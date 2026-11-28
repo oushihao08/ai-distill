@@ -14,6 +14,7 @@ import {exportPreparedMaterials} from './material-export';
 import {feishuAttachmentFormat,feishuTarget,readFeishuConfig,syncFeishuBatch,FEISHU_CONFIG_TIMEOUT_MS,FEISHU_REQUEST_TIMEOUT_MS} from './feishu';
 import {syncLocalFeishu} from './feishu-local';
 import {loadPackageIntoProject,onboardProjectMaterials} from './project-onboard';
+import {runDispatchPipeline,waitDispatchBatch} from './dispatch-pipeline';
 import {
   UUID_PATTERN,
   abortableSleep,
@@ -37,7 +38,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   project settings show --project UUID | project settings apply --project UUID --file JSON | project prompt update --project UUID --ordinal 4|5|6 --file 提示词文件 [--expected-prompt-file 旧文本] | project sync --project UUID
   project-group list | project-group phases --group UUID | project-group rename|archive|restore --group UUID [--name 名称]
   rules list --project UUID | rules file --project UUID --path 路径 | rules update --project UUID --path materials/文件名 --file 本地文件 [--expected-sha256 SHA|null] | rules delete --project UUID --path materials/文件名 --expected-sha256 SHA
-  project skill list --project UUID | project skill generate --project UUID --file JSON | project skill adopt --project UUID --attempt UUID
+  project skill list --project UUID | project skill generate --project UUID --file JSON | project skill adopt --project UUID --attempt UUID | project skills --project UUID
 【全局材料库与期次加载】
   library files prepare --manifest JSON --out 新目录 | library import --name 名称 --request-key UUID --manifest JSON [--pdf-provider glm-ocr|mineru-api|mineru-cli] [--preserve-images]
   library imports list [--page N] [--page-size N] | library revision create --package UUID --version N --request-key UUID --manifest JSON [--pdf-provider ...] [--preserve-images]
@@ -52,13 +53,20 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   library batch plan --kind intake|extract|redact|prepare (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json
   library documents show --revision UUID --extraction-job UUID [--file UUID] | library documents export --plan JSON --out 新目录 | library documents import --plan JSON --request-key UUID
   library redaction show --redaction UUID [--file UUID] [--metadata-only] | library redaction revalidate --redaction UUID | library file download --file UUID --out 新路径
+  library bundle templates | library bundle inspect --packages UUID,... [--project UUID] [--source-mode redacted|original]
+  library bundle list [--q 词] [--page N] [--page-size N] [--archived-only] [--source-mode redacted|original] [--project UUID] | library bundle show --bundle UUID
+  library bundle create --file JSON [--request-key UUID] | library bundle update --bundle UUID --version N --file JSON | library bundle archive|restore --bundle UUID --version N
   library template list | library template show --template ID | library processing show | library processing update --version N --file JSON
   project material candidates --project UUID [--q 词] [--page N] [--page-size N] [--source-mode any|redacted|original]
   project materials mode --project UUID | project materials summary --project UUID [--processing-mode aliases|original|mask]
+  project materials policy --project UUID | project materials policy-update --project UUID [--file JSON] [--required-stage extracted|redacted|prepared] [--allow-bundle true|false] [--min-pages N|none] | project materials policy-reset --project UUID
   project materials list --project UUID [--include-removed] [--page N] [--page-size N] | project materials load --project UUID --package UUID [--redaction UUID | --revision UUID] [--reuse-workflow UUID --direction 方向] [--allow-short]
   project materials onboard --project UUID (--package UUID | --packages UUID,... | --count N [--q 词] | --file 清单.json) [--title 名称] [--request-key UUID] [--redaction UUID | --revision UUID] [--level L2|L3|L4|L5] [--scenario 场景] [--role 角色] [--direction 方向] [--tags a,b] [--reuse-workflow UUID] [--require-prepared] [--load-only] [--allow-short] [--out 新回执.json]
   project materials update --project UUID --link UUID --version N [--redaction UUID | --revision UUID] [--position N] | project materials remove|restore --project UUID --link UUID --version N
   project materials question --project UUID --link UUID --version N (--redaction UUID | --revision UUID) --title 名称 --request-key UUID [--role 角色] [--scenario 场景] [--level L2|L3|L4|L5] [--direction 方向] [--tags a,b]
+  project materials bundles --project UUID [--include-removed] | project materials load-bundle --project UUID --bundle UUID | project materials remove-bundle|restore-bundle --project UUID --link UUID --version N
+  project materials bundle-question --project UUID --link UUID --version N --title 名称 --request-key UUID [--role 角色] [--scenario 场景] [--level L2|L3|L4|L5] [--direction 方向] [--tags a,b]
+  project materials direct-question --project UUID --source-dir 目录 --title 名称 --request-key UUID [--package-name 包名] [--role 角色] [--scenario 场景] [--level L2|L3|L4|L5] [--direction 方向] [--tags a,b] [--skill-path 路径或名称] [--auto-author]
   project material uses --project UUID [--page N] [--page-size N] | project material use events --project UUID --use UUID [--page N] [--page-size N] | project material use update --project UUID --use UUID --version N --status in_use|submitted --reason 原因 [--evidence-file JSON]
   project legacy-materials list --project UUID | project legacy-materials import --project UUID --workflow UUID --request-key UUID [--apply --digest SHA256] | project legacy-materials activate --project UUID --import UUID
   material-package list --project UUID [--page N] [--page-size N] | material-package versions --workflow UUID | project material-mode --project UUID --clear-existing
@@ -67,18 +75,21 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   workflow status --project UUID (--ids UUID,... | --all) | workflow attempts --workflow UUID --ordinal N [--offset N] | workflow delivery show (--workflow UUID | --project UUID (--ids UUID,... | --all) [--base-token BASE --table TABLE])
   workflow design update --workflow UUID [--direction 文本] [--scenario 文本] [--role 文本] | workflow opening revise --workflow UUID --file JSON | workflow material-scope sync --workflow UUID
   workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID | workflow answer-score restore --workflow UUID [--answer-only]
-  workflow publish --workflow UUID [--task-id ID --org ORG] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
+  workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
+  workflow delivery-package meta --workflow UUID | workflow delivery-package download --workflow UUID --out 新路径
   workflow deleted-sources --project UUID --ids UUID,... | workflow restore-deleted --project UUID --deleted-after ISO --expected-count N
   workflow material-docx generate --workflow UUID | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
   custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
   workflow hooks show --workflow UUID | hook retry --hook UUID [--acknowledge-side-effects] | attempt resume-hooks --attempt UUID [--acknowledge-side-effects]
   material text --workflow UUID --material UUID --redacted-only | material download --material UUID --out 新路径
   models catalog | models api-catalog | models show --project UUID | models register --file JSON | models toggle --model-id UUID --enabled true|false
-  step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]]
+  step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]]
   attempt show --attempt UUID | attempt wait --ids UUID,... [--timeout 1h] [--full] | attempt cancel-waiting-score --attempt UUID --workflow UUID --executor UUID | attempt cancel-stopped-executor --attempt UUID --workflow UUID --executor UUID --expected-heartbeat ISO|null --executor-stopped --acknowledge-unknown-result
   advice show --workflow UUID | advice generate (--workflow UUID | --project UUID (--ids UUID,... | --all))
   batch create --project UUID (--ids UUID,... | --all) --size N --to STEP_KEY --out 新路径 | batch show --file 路径 | batch skip --file 路径 --ids UUID,... --reason 原因
-  dispatch preview|start (--file 清单.json | --url https://清单地址) | dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
+  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--preset 预设] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
+  dispatch preview (--file 清单.json | --url https://清单地址) | dispatch start (--file 清单.json | --url https://清单地址) [--wait [--timeout 6h]] | dispatch wait --batch UUID [--timeout 6h]
+  dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
   system health | monitor sources | monitor show [--source ID] | queue show [--history] | queue diagnose | queue cancel --job UUID | queue adopt --file JSON | queue abandon-job --job UUID --acknowledge-unknown-result | queue abandon-import --job UUID --acknowledge-unknown-result | queue reconcile-failed --job UUID --event UUID --instance UUID
   system concurrency show | system concurrency update --file JSON | system prompts show | system prompts update --file JSON | agent config show | agent config update --file JSON | agent test
   web status | web doctor | web login --provider deepseek|gemini | web close
@@ -104,7 +115,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','answer-only','executor-stopped'].includes(key)) flags.set(key,true);
+    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','answer-only','executor-stopped','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','no-deliver','dry-run'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -168,17 +179,26 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'project material-mode':['project','clear-existing'],
       'project update':['project','name','parent-name','phase-name','description','material-root','workspace-path','skill-path'], 'project delete':['project','confirm-name'],
       'project settings show':['project'], 'project settings apply':['project','file'], 'project prompt update':['project','ordinal','file','expected-prompt-file'], 'project sync':['project'],
-      'project skill list':['project'], 'project skill generate':['project','file'], 'project skill adopt':['project','attempt'],
+      'project skill list':['project'], 'project skill generate':['project','file'], 'project skill adopt':['project','attempt'], 'project skills':['project'],
       'project-group list':[],'project-group phases':['group'],'project-group rename':['group','name'],'project-group archive':['group'],'project-group restore':['group'],
       'project material candidates':['project','q','page','page-size','source-mode'],'project material uses':['project','page','page-size'],
       'project material use events':['project','use','page','page-size'],'project material use update':['project','use','version','status','reason','evidence-file'],
       'project legacy-materials list':['project'],'project legacy-materials import':['project','workflow','request-key','apply','digest'],'project legacy-materials activate':['project','import'],
       'project materials mode':['project'],'project materials summary':['project','processing-mode'],
+      'project materials policy':['project'],'project materials policy-update':['project','file','required-stage','allow-bundle','min-pages'],'project materials policy-reset':['project'],
       'project materials list':['project','include-removed','page','page-size'],'project materials load':['project','package','redaction','revision','reuse-workflow','direction','allow-short'],
       'project materials onboard':['project','package','packages','count','q','file','out','redaction','revision','request-key','title','scenario','role','level','direction','tags','reuse-workflow','require-prepared','load-only','allow-short'],
       'project materials update':['project','link','version','redaction','revision','position'],
       'project materials remove':['project','link','version'],'project materials restore':['project','link','version'],
       'project materials question':['project','link','version','redaction','revision','title','request-key','scenario','role','level','direction','tags'],
+      'project materials bundles':['project','include-removed'],'project materials load-bundle':['project','bundle'],
+      'project materials remove-bundle':['project','link','version'],'project materials restore-bundle':['project','link','version'],
+      'project materials bundle-question':['project','link','version','title','request-key','scenario','role','level','direction','tags'],
+      'project materials direct-question':['project','source-dir','title','request-key','package-name','scenario','role','level','direction','tags','skill-path','auto-author'],
+      'library bundle templates':[],'library bundle inspect':['packages','project','source-mode'],
+      'library bundle list':['q','page','page-size','archived-only','source-mode','project'],'library bundle show':['bundle'],
+      'library bundle create':['file','request-key'],'library bundle update':['bundle','version','file'],
+      'library bundle archive':['bundle','version'],'library bundle restore':['bundle','version'],
       'library package list':['q','page','page-size','ready-only','redaction-state','preparation-state','archived-only','project'],'library package show':['package'],
       'library package usage':['package'],'library package revisions':['package','page','page-size'],'library package create':['name','description','tags'],
       'library package update':['package','version','file'],'library package archive':['package','version'],'library package restore':['package','version'],
@@ -201,7 +221,8 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'workflow opening revise':['workflow','file'],'workflow material-scope sync':['workflow'],
       'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],
       'workflow answer-score restore':['workflow','answer-only'],
-      'workflow publish':['workflow','task-id','org'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
+      'workflow publish':['workflow','task-id','org','pilot-skip-optional'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
+      'workflow delivery-package meta':['workflow'],'workflow delivery-package download':['workflow','out'],
       'workflow deleted-sources':['project','ids'],'workflow restore-deleted':['project','deleted-after','expected-count'],
       'workflow material-docx generate':['workflow'],'workflow redacted-docx generate':['workflow'],
       'workflow material-image-docx download':['workflow','out','preparation'],
@@ -220,7 +241,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'system health':[],'system concurrency show':[],'system concurrency update':['file'],'system prompts show':[],'system prompts update':['file'],
       'agent config show':[],'agent config update':['file'],'agent test':[],
       'advice show':['workflow'],'advice generate':['workflow','project','ids','all'],
-      'result list':['page','page-size','q','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
+      'result list':['page','page-size','q','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
@@ -230,7 +251,8 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'feishu draft-sync':['workflow','base-token','table','revision-attempt','replace-record-id','attachment-format','combined-material'],'feishu draft-sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
       'export failed':['project','ids','all'],
       'export review':['project','ids'],
-      'dispatch preview':['file','url'],'dispatch start':['file','url'],'dispatch list':[],'dispatch show':['batch','summary','state'],'dispatch limits':['batch','file'],'dispatch stop':['batch'],'dispatch events':['batch','after'],
+      'dispatch pipeline':['project','all','ids','from','packages','count','q','require-prepared','allow-short','bundles','source-dirs','skill-path','level','direction','provider','model','reasoning-effort','preset','reset-failed','regrade-only','pilot-skip-optional','no-deliver','agent-limit','delivery-limit','dry-run','out','wait','timeout'],
+      'dispatch preview':['file','url'],'dispatch start':['file','url','wait','timeout'],'dispatch wait':['batch','timeout'],'dispatch list':[],'dispatch show':['batch','summary','state'],'dispatch limits':['batch','file'],'dispatch stop':['batch'],'dispatch events':['batch','after'],
       'artifact download':['artifact','out'],'monitor sources':[],'monitor show':['source'],
       'batch create':['project','ids','all','size','to','out'],'batch show':['file'],'batch skip':['file','ids','reason'],
     };
@@ -412,8 +434,16 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'workflow archive-xlsx download': data=await api.downloadTo(`/api/workflows/${uuid('workflow')}/archive-xlsx`,required('out'),signal);break;
       case 'workflow publish': {
         if(flags.has('task-id')!==flags.has('org'))throw new CliError('--task-id 与 --org 须同时提供');
-        const body=flags.has('task-id')?{delivery_identity:{task_id:required('task-id'),org:required('org')}}:undefined;
-        data=await post(`/api/workflows/${uuid('workflow')}/publish`,body??{});break;
+        const body={
+          ...(flags.has('task-id')?{delivery_identity:{task_id:required('task-id'),org:required('org')}}:{}),
+          ...(flags.has('pilot-skip-optional')?{pilot_skip_optional:true}:{}),
+        };
+        data=await post(`/api/workflows/${uuid('workflow')}/publish`,body);break;
+      }
+      case 'workflow delivery-package meta': data=await get(`/api/workflows/${uuid('workflow')}/delivery-package/meta`);break;
+      case 'workflow delivery-package download': {
+        const out=required('out');
+        data={...await api.downloadTo(`/api/workflows/${uuid('workflow')}/delivery-package`,out,signal),package:'standard_delivery_package',submission_performed:false};break;
       }
       case 'workflow archive withdraw': data=await post(`/api/workflows/${uuid('workflow')}/withdraw-archive`);break;
       case 'workflow library-history': data=await get(`/api/workflows/${uuid('workflow')}/library-history`);break;
@@ -431,7 +461,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'custom-step cancel': data=await post(`/api/workflows/${uuid('workflow')}/custom-steps/${encodeURIComponent(stepSlug('step'))}/cancel`);break;
       case 'custom-step repair-evaluation': data=await put(`/api/workflows/${uuid('workflow')}/custom-steps/${encodeURIComponent(stepSlug('step'))}/repair-evaluation`,await readJsonFile(required('file'),'返修评价'));break;
       case 'custom-step wait': {
-        const workflowId=uuid('workflow'),targetStep=stepSlug('step'),deadline=performance.now()+duration(flags.has('timeout')?required('timeout'):'1h');
+        const workflowId=uuid('workflow'),targetStep=stepSlug('step'),deadline=performance.now()+duration(flags.has('timeout')?required('timeout'):'1h',86400000);
         do {
           const listing=object(await get(`/api/workflows/${workflowId}/custom-steps`),'定制步骤');
           const steps=Array.isArray(listing.steps)?listing.steps:[];
@@ -621,6 +651,27 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       case 'project legacy-materials activate': data=await post(`/api/projects/${uuid('project')}/legacy-material-imports/${uuid('import')}/activate`);break;
       case 'project materials mode': data=await get(`/api/projects/${uuid('project')}/material-processing`);break;
+      case 'project materials policy': data=await get(`/api/projects/${uuid('project')}/material-load-policy`);break;
+      case 'project materials policy-update': {
+        let body:Record<string,unknown>=flags.has('file')?await readJsonFile(required('file'),'加载准入策略'):{};
+        if(flags.has('required-stage')){
+          const stage=required('required-stage');
+          if(!['extracted','redacted','prepared'].includes(stage))throw new CliError('--required-stage 须为 extracted、redacted 或 prepared');
+          body={...body,required_stage:stage};
+        }
+        if(flags.has('allow-bundle')){
+          const v=required('allow-bundle');
+          if(!['true','false'].includes(v))throw new CliError('--allow-bundle 须为 true 或 false');
+          body={...body,allow_bundle:v==='true'};
+        }
+        if(flags.has('min-pages')){
+          const raw=required('min-pages');
+          body={...body,min_estimated_pages:raw==='none'||raw==='null'?null:positiveInteger(raw,'最小估算页数')};
+        }
+        if(!Object.keys(body).length)throw new CliError('请提供 --file 或至少一项策略参数（--required-stage / --allow-bundle / --min-pages）');
+        data=await put(`/api/projects/${uuid('project')}/material-load-policy`,body);break;
+      }
+      case 'project materials policy-reset': data=await del(`/api/projects/${uuid('project')}/material-load-policy`);break;
       case 'project materials summary': {
         const projectId=uuid('project');
         let mode=flags.has('processing-mode')?required('processing-mode'):undefined;
@@ -705,6 +756,72 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
           ...(flags.has('scenario')?{scenario:required('scenario')}:{}) ,...(flags.has('role')?{role_perspective:required('role')}:{}) ,
           ...(level?{target_level:level}:{}),...(flags.has('direction')?{authoring_direction:required('direction')}:{}) ,
           ...(flags.has('tags')?{question_tags:required('tags').split(',').map(tag=>tag.trim()).filter(Boolean)}:{}),
+        });break;
+      }
+      case 'project materials bundles': data=await get(`/api/projects/${uuid('project')}/loaded-bundles${queryString([['include_removed',flags.has('include-removed')?'true':undefined]])}`);break;
+      case 'project materials load-bundle': data=await post(`/api/projects/${uuid('project')}/loaded-bundles`,{bundle_id:uuid('bundle')});break;
+      case 'project materials remove-bundle': data=await versioned(`/api/projects/${uuid('project')}/loaded-bundles/${uuid('link')}`,'DELETE',required('version'));break;
+      case 'project materials restore-bundle': data=await versioned(`/api/projects/${uuid('project')}/loaded-bundles/${uuid('link')}/restore`,'POST',required('version'));break;
+      case 'project materials bundle-question': {
+        const level=flags.has('level')?required('level'):undefined;
+        if(level!==undefined&&!['L2','L3','L4','L5'].includes(level))throw new CliError('目标等级须为 L2 至 L5');
+        data=await post(`/api/projects/${uuid('project')}/loaded-bundles/${uuid('link')}/questions`,{
+          request_key:uuid('request-key'),
+          expected_link_version:positiveInteger(required('version'),'组合引用版本'),
+          title:required('title'),
+          ...(flags.has('scenario')?{scenario:required('scenario')}:{}),
+          ...(flags.has('role')?{role_perspective:required('role')}:{}),
+          ...(level?{target_level:level}:{}),
+          ...(flags.has('direction')?{authoring_direction:required('direction')}:{}),
+          ...(flags.has('tags')?{question_tags:required('tags').split(',').map(tag=>tag.trim()).filter(Boolean)}:{}),
+        });break;
+      }
+      case 'library bundle templates': data=await get('/api/material-library/bundle-templates');break;
+      case 'library bundle inspect': {
+        const packageIds=[...new Set(required('packages').split(',').map(v=>id(v.trim(),'packages')))];
+        const sourceMode=flags.has('source-mode')?required('source-mode'):undefined;
+        if(sourceMode!==undefined&&!['redacted','original'].includes(sourceMode))throw new CliError('--source-mode 须为 redacted 或 original');
+        data=await post('/api/material-library/bundles/inspect-candidates',{
+          package_ids:packageIds,
+          ...(flags.has('project')?{project_id:uuid('project')}:{}),
+          ...(sourceMode?{material_mode:sourceMode}:{}),
+        });break;
+      }
+      case 'library bundle list': {
+        const query=queryString([
+          ['q',flags.has('q')?required('q'):undefined],
+          ['page',flags.has('page')?String(positiveInteger(required('page'),'页码')):undefined],
+          ['page_size',flags.has('page-size')?String(positiveInteger(required('page-size'),'每页数量')):undefined],
+          ['archived_only',flags.has('archived-only')?'true':undefined],
+          ['material_mode',flags.has('source-mode')?required('source-mode'):undefined],
+          ['usage_project_id',flags.has('project')?uuid('project'):undefined],
+        ]);
+        data=await get(`/api/material-library/bundles${query}`);break;
+      }
+      case 'library bundle show': data=await get(`/api/material-library/bundles/${uuid('bundle')}`);break;
+      case 'library bundle create': {
+        const payload=await readJsonFile(required('file'),'材料包组合配置');
+        data=await post('/api/material-library/bundles',{...payload,...(flags.has('request-key')?{request_key:uuid('request-key')}:{})});break;
+      }
+      case 'library bundle update': data=await versioned(`/api/material-library/bundles/${uuid('bundle')}`,'PATCH',required('version'),await readJsonFile(required('file'),'材料包组合更新'));break;
+      case 'library bundle archive': data=await versioned(`/api/material-library/bundles/${uuid('bundle')}`,'DELETE',required('version'));break;
+      case 'library bundle restore': data=await versioned(`/api/material-library/bundles/${uuid('bundle')}/restore`,'POST',required('version'));break;
+      case 'project materials direct-question': {
+        const level=flags.has('level')?required('level'):undefined;
+        if(level!==undefined&&!['L2','L3','L4','L5'].includes(level))throw new CliError('目标等级须为 L2 至 L5');
+        const tags=flags.has('tags')?required('tags').split(',').map(tag=>tag.trim()).filter(Boolean):undefined;
+        data=await post(`/api/projects/${uuid('project')}/direct-raw-questions`,{
+          request_key:uuid('request-key'),
+          source_dir:required('source-dir'),
+          title:required('title'),
+          ...(flags.has('package-name')?{package_name:required('package-name')}:{}),
+          ...(flags.has('scenario')?{scenario:required('scenario')}:{}),
+          ...(flags.has('role')?{role_perspective:required('role')}:{}),
+          ...(level?{target_level:level}:{}),
+          ...(flags.has('direction')?{authoring_direction:required('direction')}:{}),
+          ...(tags?.length?{question_tags:tags}:{}),
+          ...(flags.has('skill-path')?{skill_path:required('skill-path')}:{}),
+          ...(flags.has('auto-author')?{auto_author:true}:{}),
         });break;
       }
       case 'library batch plan': data=await planLibraryBatch(api,flags,required('out'),signal);break;
@@ -954,6 +1071,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'project skill list': data=await get(`/api/projects/${uuid('project')}/skill/attempts`);break;
       case 'project skill generate': data=await post(`/api/projects/${uuid('project')}/skill/generate`,await readJsonFile(required('file'),'Skill生成设置'));break;
       case 'project skill adopt': data=await post(`/api/projects/${uuid('project')}/skill/attempts/${uuid('attempt')}/adopt`);break;
+      case 'project skills': data=await get(`/api/projects/${uuid('project')}/skills`);break;
       case 'models catalog': data=await get('/api/answer-models');break;
       case 'models api-catalog': data=await get('/api/llm-api/models');break;
       case 'models show': data=await get(`/api/projects/${uuid('project')}/answer-models`);break;
@@ -1011,9 +1129,14 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         }
         return{outcome:results.every(row=>row.status==='queued')?'complete':'partial',project_id:project,results,advice_attempt_ids:results.filter(row=>row.status==='queued').map(row=>row.id)};
       }
+      case 'dispatch pipeline': {
+        return await runDispatchPipeline(api,flags,raw=>duration(raw??'6h',86400000),signal);
+      }
       case 'dispatch preview':
       case 'dispatch start': {
         if(flags.has('file')===flags.has('url'))throw new CliError('须且只能指定 --file 或 --url');
+        if(flags.has('timeout')&&!flags.has('wait'))throw new CliError('--timeout 须与 --wait 同用');
+        const waitMs=flags.has('wait')?duration(flags.has('timeout')?required('timeout'):'6h',86400000):0;
         let manifest:unknown;
         if(flags.has('file'))manifest=await readJsonFile(required('file'),'批次清单');
         else {
@@ -1021,7 +1144,12 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
           const response=await fetch(url,{signal:signal?AbortSignal.any([signal,AbortSignal.timeout(30000)]):AbortSignal.timeout(30000)});
           if(!response.ok)throw new CliError('读取线上清单失败 HTTP '+response.status);manifest=await response.json();
         }
-        data=await post('/api/dispatch-batches'+(command==='dispatch preview'?'/preview':''),manifest);break;
+        data=await post('/api/dispatch-batches'+(command==='dispatch preview'?'/preview':''),manifest);
+        if(command==='dispatch start'&&flags.has('wait'))return await waitDispatchBatch(api,id(data?.id,'batch'),waitMs,signal);
+        break;
+      }
+      case 'dispatch wait': {
+        return await waitDispatchBatch(api,uuid('batch'),duration(flags.has('timeout')?required('timeout'):'6h',86400000),signal);
       }
       case 'dispatch list': data=await get('/api/dispatch-batches');break;
       case 'dispatch show': data=await get('/api/dispatch-batches/'+uuid('batch')+(flags.has('summary')?'?summary=1':flags.has('state')?'?state='+encodeURIComponent(required('state')):''));break;
@@ -1062,11 +1190,13 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         const providerFlag=flags.get('provider');
         const modelFlag=flags.get('model');
         const effortFlag=flags.get('reasoning-effort')??flags.get('effort');
-        if((providerFlag||modelFlag||effortFlag)&&step.ordinal!==4)throw new CliError('--provider / --model / --reasoning-effort 仅用于 author_question');
-        const authoringSettings=(providerFlag||modelFlag||effortFlag)?{
+        const skillPathFlag=flags.has('skill-path')?required('skill-path'):undefined;
+        if((providerFlag||modelFlag||effortFlag||skillPathFlag)&&step.ordinal!==4)throw new CliError('--provider / --model / --reasoning-effort / --skill-path 仅用于 author_question');
+        const authoringSettings=(providerFlag||modelFlag||effortFlag||skillPathFlag)?{
           ...(providerFlag?{provider:providerFlag}:{}),
           ...(modelFlag?{model:modelFlag}:{}),
           ...(effortFlag?{reasoning_effort:effortFlag}:{}),
+          ...(skillPathFlag?{skill_path:skillPathFlag}:{}),
         }:undefined;
         const {project,selected}=await scope(step.ordinal);
         const batches: any[]=[];const results:any[]=[];let failed=false;

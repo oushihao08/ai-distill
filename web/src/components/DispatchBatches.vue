@@ -36,6 +36,7 @@ const labels: Record<string, string> = {
   redact: '脱敏',
   prepare: '整理',
   author: '出题',
+  custom_step: '定制步骤 / 标定',
   deliver: '交付'
 };
 const label = (state: string) => labels[state] ?? state;

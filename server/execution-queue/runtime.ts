@@ -13,6 +13,8 @@ export function localQueue(root=storageDirectory()){let q=queues.get(root);if(!q
 interface Execution {queue:LocalQueue;job:QueueJob}
 const current=new AsyncLocalStorage<Execution>();
 const registrationRoot=new AsyncLocalStorage<string>();
+const groupAdmissionContext=new AsyncLocalStorage<boolean>();
+const deferredConfirmContext=new AsyncLocalStorage<boolean>();
 const committedListeners=new WeakMap<LocalQueue,Set<()=>void>>();
 export function onLocalBusinessCommit(q:LocalQueue,listener:()=>void){
  const listeners=committedListeners.get(q)??new Set();listeners.add(listener);committedListeners.set(q,listeners);
@@ -22,11 +24,14 @@ export function onLocalBusinessCommit(q:LocalQueue,listener:()=>void){
 export function notifyLocalBusinessCommit(id:string){
  const c=current.getStore();if(!c||c.job.id!==id)return;
  try{
-  const saved=c.queue.db.query("INSERT OR IGNORE INTO dispatch_commits(job) SELECT job FROM dispatch_tasks WHERE job=?").run(id);
+  const saved=c.queue.db.query("INSERT OR IGNORE INTO dispatch_commits(job) SELECT job FROM dispatch_tasks WHERE job=? UNION SELECT job FROM dispatch_task_jobs WHERE job=?").run(id,id);
   if(saved.changes)current.exit(()=>{for(const listener of committedListeners.get(c.queue)??[])listener();});
  }catch(error){logEvent('queue.reconciliation_failed',{component:'batch_dispatch',level:'warn',...classifyLogError(error)});}
 }
 export function withLocalQueueRoot<T>(root:string,run:()=>T){return registrationRoot.run(root,run);}
+export function currentLocalQueueRoot(){return registrationRoot.getStore()??current.getStore()?.queue.root;}
+export function withLocalGroupAdmission<T>(run:()=>T){return groupAdmissionContext.run(true,run);}
+export function withDeferredLocalConfirm<T>(run:()=>T){return deferredConfirmContext.run(true,run);}
 export function localExecutionQueue(){return current.getStore()?.queue??localQueue(registrationRoot.getStore());}
 export function hasActiveLocalExecution(){return localQueueEnabled()&&Boolean(current.getStore());}
 export function withLocalExecution<T>(queue:LocalQueue,job:QueueJob,execute:()=>Promise<T>){return current.run({queue,job},execute);}
@@ -57,11 +62,21 @@ export async function supersedeForeignPending(db:Pick<PoolClient,'query'>,scope:
 export async function registerLocalJob(db:Pick<PoolClient,'query'>,id:string,kind:JobKind,lane:Lane,route:string){
  return registerLocalJobs(db,[{id,kind,lane,route}]);
 }
-export function localQueueLimits(q:LocalQueue){const limits=readConcurrencySettings(process.env,q.root);return{agent:readActiveConcurrencyLimit(q.root)??limits.agent,api:readActiveConcurrencyLimit(join(q.root,'.execution-api-slots'))??limits.llmApi,internal:readActiveConcurrencyLimit(join(q.root,'.execution-internal-slots'))??limits.llmApi,hook:1,remote:1,web:readActiveConcurrencyLimit(join(q.root,'.execution-web-slots'))??webAgentSlotLimit()};}
+export function localQueueLimits(q:LocalQueue):Record<Lane,number>{const limits=readConcurrencySettings(process.env,q.root);return{agent:readActiveConcurrencyLimit(q.root)??limits.agent,api:readActiveConcurrencyLimit(join(q.root,'.execution-api-slots'))??limits.llmApi,internal:readActiveConcurrencyLimit(join(q.root,'.execution-internal-slots'))??limits.llmApi,hook:1,remote:1,web:readActiveConcurrencyLimit(join(q.root,'.execution-web-slots'))??webAgentSlotLimit()};}
+/** 事务运行组（如 5+1 = 6 槽、3+1 = 4 槽、8+1 = 11 槽、多模型面板）的整组排队缓冲池上限；实际并发执行仍由 AgentConcurrencyGate 按 1 Agent = 1 槽位门禁。 */
+export function localGroupQueueLimits(q:LocalQueue):Record<Lane,number>{const base=localQueueLimits(q);return{...base,agent:Math.min(128,Math.max(base.agent*6,48)),api:Math.min(128,Math.max(base.api*4,48)),internal:Math.min(128,Math.max(base.internal*4,48))};}
 /** 网页通道槽位：环境变量WEB_AGENT_SLOTS，缺省与上限均为WEB_AGENT_SLOT_LIMIT；超出1..上限的数值夹取，非数字用缺省。 */
 export function webAgentSlotLimit(env:NodeJS.ProcessEnv=process.env){const parsed=Number.parseInt(env.WEB_AGENT_SLOTS?.trim()??'',10);return Number.isFinite(parsed)?Math.min(WEB_AGENT_SLOT_LIMIT,Math.max(1,parsed)):WEB_AGENT_SLOT_LIMIT;}
 /** 同一业务事务的新任务先整组原子预留，再登记PG归属；调用方失败时仍按原事务回滚，不拆出部分模型。 */
-const registrations=new WeakMap<object,{queue:LocalQueue;ids:Set<string>}>();
+const registrations=new WeakMap<object,{queue:LocalQueue;ids:Set<string>;confirmable:Map<string,number>}>();
+/** 仅在同一连接COMMIT已成功后调用：将本次事务内归属本机的预留任务立即转为 queued，消除 5s 对账等待。 */
+export function confirmCommittedLocalRegistrations(db:object):void{
+ const registered=registrations.get(db);if(!registered)return;
+ if(!deferredConfirmContext.getStore()){
+  for(const [id,limit] of registered.confirmable)registered.queue.confirm(id,limit);
+ }
+ registrations.delete(db);
+}
 /** 仅在同一连接ROLLBACK已确认后调用：再次读取归属，释放确定未提交的容量，不删除意图或重放未知请求。 */
 export function forgetLocalRegistrations(db:object){registrations.delete(db);}
 export async function releaseRolledBackRegistrations(db:Pick<PoolClient,'query'>){
@@ -73,15 +88,34 @@ export async function releaseRolledBackRegistrations(db:Pick<PoolClient,'query'>
   registrations.delete(db);
  }catch(error){logEvent('queue.admission_rollback_unknown',{level:'error',component:'local_execution_queue',...classifyLogError(error)});}
 }
-export async function registerLocalJobs(db:Pick<PoolClient,'query'>,entries:QueueIntent[]){
+function singleJobEffectiveLimits(q:LocalQueue):Record<Lane,number>{
+ const group=localGroupQueueLimits(q);
+ if(groupAdmissionContext.getStore())return group;
+ const base=localQueueLimits(q);
+ const rows=q.db.query("SELECT lane,count(*) AS c FROM jobs WHERE kind='custom_step' AND ((state='queued' AND cancel_requested=0) OR (state='pending_registration' AND cancel_requested=0 AND EXISTS(SELECT 1 FROM admissions a WHERE a.job_id=jobs.id))) GROUP BY lane").all() as {lane:Lane;c:number}[];
+ if(!rows.length)return base;
+ const adjusted={...base};
+ for(const r of rows){
+  if(r.lane in adjusted)adjusted[r.lane]=Math.min(group[r.lane],base[r.lane]+r.c);
+ }
+ return adjusted;
+}
+async function registerLocalJobsWithLimits(db:Pick<PoolClient,'query'>,entries:QueueIntent[],resolveLimits:(q:LocalQueue)=>Record<Lane,number>){
  if(!localQueueEnabled()||!entries.length)return;
- const q=current.getStore()?.queue??localQueue(registrationRoot.getStore());q.reserveIntents(entries,localQueueLimits(q));
- const registered=registrations.get(db)??{queue:q,ids:new Set<string>()};for(const entry of entries)registered.ids.add(entry.id);registrations.set(db,registered);
+ const q=current.getStore()?.queue??localQueue(registrationRoot.getStore()),limits=resolveLimits(q);q.reserveIntents(entries,limits);
+ const registered=registrations.get(db)??{queue:q,ids:new Set<string>(),confirmable:new Map<string,number>()};for(const entry of entries)registered.ids.add(entry.id);registrations.set(db,registered);
  for(const {id,kind,lane,route} of entries){
   const row=(await db.query(`INSERT INTO ai_distill.execution_dispatches(job_id,job_kind,executor_id,lane,route) VALUES($1,$2,$3,$4,$5)
   ON CONFLICT(job_id) DO UPDATE SET job_id=excluded.job_id RETURNING executor_id`,[id,kind,q.executorId,lane,route])).rows[0];
-  if(row.executor_id!==q.executorId){const local=q.get(id);if(local?.state==='pending_registration'){q.cancel(id);q.confirmCancellation(id);}}
+  if(row.executor_id!==q.executorId){const local=q.get(id);if(local?.state==='pending_registration'){q.cancel(id);q.confirmCancellation(id);}registered.confirmable.delete(id);}
+  else registered.confirmable.set(id,limits[lane]);
  }
+}
+export async function registerLocalJobs(db:Pick<PoolClient,'query'>,entries:QueueIntent[]){
+ return registerLocalJobsWithLimits(db,entries,singleJobEffectiveLimits);
+}
+export async function registerLocalGroupJobs(db:Pick<PoolClient,'query'>,entries:QueueIntent[]){
+ return registerLocalJobsWithLimits(db,entries,localGroupQueueLimits);
 }
 const cursors=new WeakMap<LocalQueue,Map<string,Pick<QueueJob,'created_at'|'id'>>>();
 function reconciliationBatch(q:LocalQueue,key:'registration'|'cancel'|'finished'){
@@ -93,8 +127,8 @@ function reconciliationBatch(q:LocalQueue,key:'registration'|'cancel'|'finished'
 export async function reconcileRegistrations(pool:Pool,q:LocalQueue){
  const pending=reconciliationBatch(q,'registration');if(!pending.length)return;
  const rows=(await pool.query(boundedQuery('SELECT job_id,executor_id,generation FROM ai_distill.execution_dispatches WHERE job_id=ANY($1::uuid[])'),[pending.map(j=>j.id)])).rows;
- const limits=localQueueLimits(q);
- for(const row of rows)if(row.executor_id===q.executorId){const job=q.get(row.job_id);if((row.generation??0)===job?.generation)q.confirm(row.job_id,limits[job!.lane]);}else{q.cancel(row.job_id);q.confirmCancellation(row.job_id);}
+ const groupLimits=localGroupQueueLimits(q);
+ for(const row of rows)if(row.executor_id===q.executorId){const job=q.get(row.job_id);if((row.generation??0)===job?.generation)q.confirm(row.job_id,groupLimits[job!.lane]);}else{q.cancel(row.job_id);q.confirmCancellation(row.job_id);}
 }
 // 当前pg实现支持逐查询read timeout；类型包未声明该可选属性。Pool.query错误路径会释放失败连接。
 function boundedQuery(text:string):QueryConfig&{query_timeout:number}{return{text,query_timeout:15000};}

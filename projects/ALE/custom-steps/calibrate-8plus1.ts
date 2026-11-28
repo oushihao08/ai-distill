@@ -1,11 +1,12 @@
 /**
- * 职责：ALE 出题后第 2 道定制步骤（`ale_calibrate_8plus1`，`agent` 通道，每次子运行固定占 1 个槽位）：
- *       支持正式 `8+1` 并发一起跑模式（默认首轮 `8 路标定 + 3 路示范 = 11 路` 同发，也可显式回退先 8 后 3）与低成本抽测模式（如 `3` 轮或 `5` 轮）、超上限/必败自动早停取消剩余待跑轮次。
+ * 职责：ALE 出题后第 2 道定制步骤（持久化 `step_key: 'ale_calibrate_8plus1'`，`agent` 通道，每次子运行固定占 1 个槽位）：
+ *       全面采用 Order v2 离线容器隔离标定与 `server/agent/runAgent()` 统一调度（旧版 v1 本机 `8+1` 已下线）：
+ *       默认 `formal_5plus1`（`5 路标定 + 1 路对照 = 6 槽` 单波齐发），支持 `formal_5`（`5` 槽）、`sample_3plus1`（`4` 槽）、`sample_3`/`sample_5` 及自定义参数，具备超上限/超时熔断/必败自动早停撤单与 `regrade_only` 零模型调用秒级重评。
  * 主要公开入口：`resolveAleCalibrationPolicy()`、`planAleCalibrationSubRuns()`、`executeAleCalibrationSubRun()`。
- * 边界：仅操作当前工作流沙盒内已通过 `ale_verify_gate` 的题包，绝不修改其他项目或宿主配置。
+ * 边界：仅操作当前工作流沙盒内已通过 `ale_verify_gate` 的 Order v2 题包，绝不修改其他项目或宿主配置。
  */
 import { existsSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type {
   IsolatedRunContext,
@@ -15,12 +16,12 @@ import type {
   SubRunDecision,
   SubRunPlanContext,
 } from '../../../server/custom-steps/contract';
-import { regradeSavedRuns, runCalibration } from '../scripts/calibrate';
-import { materializeAleTaskFromDraft } from '../scripts/delivery';
+import { materializeAleTaskFromDraft, resolveAleTaskIdFromDraft } from '../scripts/delivery';
+import { buildOrderV2TaskImage, executeOrderV2SingleRun, regradeOrderV2SavedRun } from '../scripts/order-v2-calibrate';
 import { prepareStagedMaterialsForAleDraft } from './verify-gate';
 
 export interface AleCalibrationPolicy {
-  preset: 'formal_8plus1' | 'sample_3' | 'sample_5' | 'custom';
+  preset: 'formal_5plus1' | 'formal_5' | 'sample_3plus1' | 'sample_3' | 'sample_5' | 'custom';
   calibration_runs: number;
   min_pass: number;
   max_pass: number;
@@ -33,7 +34,9 @@ export interface AleCalibrationPolicy {
   reasoning_effort: string;
   timeout_minutes: number;
   early_stop_impossible: boolean;
-  is_formal_8plus1: boolean;
+  is_formal_5?: boolean;
+  is_formal_5plus1?: boolean;
+  strict_reward_one?: boolean;
 }
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -42,29 +45,55 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, Math.trunc(num)));
 }
 
-/** 解析灵活的标定策略：默认正式 8+1，同时支持 sample_3（3轮过1-2）、sample_5（5轮过1-2）或任意自定义参数。 */
+/** 解析标定策略：默认 `formal_5plus1`（5+1 = 6 槽并发），支持 `formal_5`（5 槽）、`sample_3plus1`（3+1 = 4 槽）、`sample_3`、`sample_5` 或自定义参数。 */
 export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): AleCalibrationPolicy {
   const rawPreset = typeof options?.preset === 'string' ? options.preset : undefined;
   const preset: AleCalibrationPolicy['preset'] =
-    rawPreset === 'sample_3' || rawPreset === 'sample_5' || rawPreset === 'formal_8plus1'
+    rawPreset === 'formal_5plus1' ||
+    rawPreset === 'formal_5' ||
+    rawPreset === 'sample_3plus1' ||
+    rawPreset === 'sample_3' ||
+    rawPreset === 'sample_5'
       ? rawPreset
       : options?.calibration_runs !== undefined
         ? 'custom'
-        : 'formal_8plus1';
+        : 'formal_5plus1';
 
-  const defaultRuns = preset === 'sample_3' ? 3 : preset === 'sample_5' ? 5 : 8;
+  const defaultRuns =
+    preset === 'sample_3' || preset === 'sample_3plus1'
+      ? 3
+      : 5;
   const calibrationRuns = clampInt(options?.calibration_runs, defaultRuns, 1, 16);
 
   const defaultMinPass = 1;
   const defaultMaxPass =
-    calibrationRuns <= 2 ? 1 : calibrationRuns <= 5 ? 2 : Math.max(1, Math.floor(calibrationRuns * 0.375));
+    preset === 'formal_5' || preset === 'formal_5plus1'
+      ? 3
+      : calibrationRuns <= 2
+        ? 1
+        : calibrationRuns <= 5
+          ? 2
+          : Math.max(1, Math.floor(calibrationRuns * 0.375));
   const minPass = clampInt(options?.min_pass, defaultMinPass, 0, calibrationRuns);
   const maxPass = clampInt(options?.max_pass, defaultMaxPass, minPass, calibrationRuns);
 
-  const defaultDemoReq = preset === 'sample_3' || preset === 'sample_5' ? 0 : calibrationRuns === 8 ? 1 : 0;
+  const defaultDemoReq =
+    preset === 'formal_5plus1' || preset === 'sample_3plus1'
+      ? 1
+      : 0;
   const demoRequired = clampInt(options?.demo_required, defaultDemoReq, 0, 3);
-  const demoMaxAttempts = clampInt(options?.demo_max_attempts, Math.max(demoRequired, 6), Math.max(1, demoRequired), 10);
-  const demoParallel = clampInt(options?.demo_parallel, demoRequired > 0 ? 3 : 1, 1, 6);
+  const defaultDemoMaxAttempts =
+    preset === 'formal_5plus1' ? 3 : preset === 'sample_3plus1' ? 2 : Math.max(1, demoRequired * 2);
+  const demoMaxAttempts = clampInt(
+    options?.demo_max_attempts,
+    defaultDemoMaxAttempts,
+    Math.max(1, demoRequired),
+    10,
+  );
+  // 5+1 严格单波占 6 槽（5 标定 + 1 示范），3+1 严格单波占 4 槽（3 标定 + 1 示范）
+  const defaultDemoParallel =
+    preset === 'formal_5plus1' || preset === 'sample_3plus1' ? 1 : demoRequired > 0 ? Math.min(3, demoRequired) : 1;
+  const demoParallel = clampInt(options?.demo_parallel, defaultDemoParallel, 1, 6);
   const concurrentDemoWithCalibration =
     demoRequired > 0
       ? typeof options?.concurrent_demo_with_calibration === 'boolean'
@@ -83,12 +112,31 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
   const reasoningEffort =
     typeof options?.reasoning_effort === 'string' && options.reasoning_effort.trim()
       ? options.reasoning_effort.trim()
-      : 'max';
-  const timeoutMinutes = clampInt(options?.timeout_minutes, 45, 5, 180);
-  const isFormal8Plus1 =
-    calibrationRuns === 8 && minPass === 1 && maxPass === 3 && demoRequired >= 1 && reasoningEffort === 'max';
+      : 'xhigh';
+  const timeoutMinutes = clampInt(
+    options?.timeout_minutes,
+    preset === 'formal_5' || preset === 'formal_5plus1' ? 90 : 75,
+    5,
+    480,
+  );
+  const isFormal5 =
+    preset === 'formal_5' &&
+    calibrationRuns === 5 &&
+    minPass === 1 &&
+    maxPass === 3 &&
+    demoRequired === 0 &&
+    (reasoningEffort === 'high' || reasoningEffort === 'xhigh');
+  const isFormal5Plus1 =
+    preset === 'formal_5plus1' &&
+    calibrationRuns === 5 &&
+    minPass === 1 &&
+    maxPass === 3 &&
+    demoRequired >= 1 &&
+    (reasoningEffort === 'high' || reasoningEffort === 'xhigh');
   const earlyStopImpossible =
-    typeof options?.early_stop_impossible === 'boolean' ? options.early_stop_impossible : !isFormal8Plus1;
+    typeof options?.early_stop_impossible === 'boolean'
+      ? options.early_stop_impossible
+      : !isFormal5 && !isFormal5Plus1;
 
   return {
     preset,
@@ -104,7 +152,8 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
     reasoning_effort: reasoningEffort,
     timeout_minutes: timeoutMinutes,
     early_stop_impossible: earlyStopImpossible,
-    is_formal_8plus1: isFormal8Plus1,
+    ...(isFormal5 ? { is_formal_5: true, strict_reward_one: true } : {}),
+    ...(isFormal5Plus1 ? { is_formal_5plus1: true, strict_reward_one: true } : {}),
   };
 }
 
@@ -122,7 +171,14 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
 
   const completedCal = calRuns.filter((r) => r.status === 'succeeded');
   const activeCal = calRuns.filter((r) => r.status === 'waiting' || r.status === 'running');
-  const calPassCount = completedCal.filter((r) => r.result?.run_success === true).length;
+  const calTimeoutCount = completedCal.filter((r) => r.result?.termination_status === 'timeout').length;
+  const calPassCount = completedCal.filter((r) => {
+    if (policy.strict_reward_one) {
+      const score = Number(r.result?.normalized_score ?? 0);
+      return r.result?.run_success === true && r.result?.termination_status !== 'timeout' && Math.abs(score - 1) <= 1e-6;
+    }
+    return r.result?.run_success === true;
+  }).length;
   const calFailCount = completedCal.length - calPassCount;
 
   const completedDemo = demoRuns.filter((r) => r.status === 'succeeded');
@@ -130,12 +186,17 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
   const demoPassCount = completedDemo.filter((r) => r.result?.run_success === true).length;
 
   const baseSummary = {
-    mode: policy.is_formal_8plus1 ? 'formal_8plus1' : 'configurable_sampling',
+    mode: policy.is_formal_5plus1
+      ? 'formal_5plus1'
+      : policy.is_formal_5
+        ? 'formal_5'
+        : 'configurable_sampling',
     policy,
     calibration_completed: completedCal.length,
     calibration_total: policy.calibration_runs,
     calibration_pass_count: calPassCount,
     calibration_fail_count: calFailCount,
+    ...(policy.is_formal_5 || policy.is_formal_5plus1 ? { calibration_timeout_count: calTimeoutCount } : {}),
     demo_completed: completedDemo.length,
     demo_pass_count: demoPassCount,
   };
@@ -151,6 +212,19 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       cancel_waiting_sub_runs: true,
       summary: { ...baseSummary, infra_failed_sub_run: infraFailed.sub_run_key },
       repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: relevant, policy, reason }),
+    };
+  }
+
+  // 0.5 formal_5 / formal_5plus1 新标准硬门控：5 次校准中 >=3 次超时即判为 unmeasured，立即中止须重测
+  if ((policy.is_formal_5 || policy.is_formal_5plus1) && calTimeoutCount >= 3) {
+    const reason = `${policy.preset} 已有 ${calTimeoutCount}/5 轮超时（>=3），依规范视为 unmeasured（未测得），须调整后重新校准`;
+    return {
+      action: 'early_stop_failed',
+      reason,
+      progress_label: `未测得（超时 ${calTimeoutCount}/5）`,
+      cancel_waiting_sub_runs: true,
+      summary: { ...baseSummary, unmeasured: true },
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }),
     };
   }
 
@@ -246,7 +320,7 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
     };
   }
 
-  // 5. 若无需采集额外示范轨迹（如 3 轮/5 轮快速抽测模式 demo_required=0），直接判定通过！
+  // 5. 若无需采集额外示范轨迹（如 3 轮/5 轮抽测或 formal_5 demo_required=0），直接判定通过！
   if (policy.demo_required === 0) {
     return {
       action: 'succeeded',
@@ -254,7 +328,7 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       cancel_waiting_sub_runs: true,
       summary: {
         ...baseSummary,
-        qualification_status: policy.is_formal_8plus1 ? 'formal_qualified' : 'sampling_qualified',
+        qualification_status: policy.is_formal_5 ? 'formal_qualified' : 'sampling_qualified',
       },
     };
   }
@@ -271,7 +345,7 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       cancel_waiting_sub_runs: true,
       summary: {
         ...baseSummary,
-        qualification_status: policy.is_formal_8plus1 ? 'formal_qualified' : 'custom_qualified',
+        qualification_status: policy.is_formal_5plus1 ? 'formal_qualified' : 'custom_qualified',
       },
     };
   }
@@ -324,50 +398,200 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
 }
 
 const inflightStagedDirs = new Map<string, Promise<string>>();
+const activeAleCalibrationControllers = new Map<string, Set<AbortController>>();
+
+export function triggerInFlightAleCalibrationAbort(
+  groupKey: string,
+  excludeController?: AbortController,
+): number {
+  const set = activeAleCalibrationControllers.get(groupKey);
+  if (!set || set.size === 0) return 0;
+  let abortedCount = 0;
+  for (const ctrl of set) {
+    if (ctrl !== excludeController && !ctrl.signal.aborted) {
+      ctrl.abort();
+      abortedCount += 1;
+    }
+  }
+  return abortedCount;
+}
 
 async function resolveStagedTaskDir(ctx: IsolatedRunContext): Promise<string> {
-  const stagedTasksBase = join(ctx.project_workflow_dir, 'staged', 'tasks');
-  if (existsSync(stagedTasksBase)) {
-    const dirs = await readdir(stagedTasksBase, { withFileTypes: true });
-    const first = dirs.find((d: { isDirectory(): boolean; name: string }) => d.isDirectory());
-    if (first) return join(stagedTasksBase, first.name);
-  }
-  const existing = inflightStagedDirs.get(ctx.project_workflow_dir);
+  const cacheKey = `${ctx.project_workflow_dir}:${ctx.source_digest}`;
+  const existing = inflightStagedDirs.get(cacheKey);
   if (existing) return existing;
 
+  const stagedRoot = join(ctx.project_workflow_dir, 'staged');
+  const stagedTasksBase = join(stagedRoot, 'tasks');
+  const digestStampPath = join(stagedRoot, '.source-digest.json');
+
+  let resolvedDraft: { taskId: string; alePkg: any } | null = null;
+  try {
+    resolvedDraft = resolveAleTaskIdFromDraft(ctx.question_draft, ctx.workflow_id);
+  } catch {
+    resolvedDraft = null;
+  }
+
+  const expectedInstr = String((ctx.question_draft as any)?.question ?? resolvedDraft?.alePkg?.instruction_md ?? '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+
+  const hasDigestStamp = existsSync(digestStampPath);
+  let digestMatches = true;
+  if (hasDigestStamp) {
+    try {
+      const parsed = JSON.parse(await readFile(digestStampPath, 'utf8'));
+      if (ctx.source_digest && parsed?.source_digest !== ctx.source_digest) {
+        digestMatches = false;
+      }
+    } catch {
+      digestMatches = false;
+    }
+  }
+
+  const verifyCandidateInstructionMatch = async (dirPath: string): Promise<boolean> => {
+    const instrPath = join(dirPath, 'instruction.md');
+    if (!existsSync(instrPath)) {
+      return !expectedInstr;
+    }
+    if (!expectedInstr) return true;
+    const diskInstr = (await readFile(instrPath, 'utf8')).replace(/\r\n/g, '\n').trim();
+    return diskInstr === expectedInstr;
+  };
+
+  if (digestMatches && existsSync(stagedTasksBase)) {
+    if (resolvedDraft) {
+      const exactCandidate = join(stagedTasksBase, resolvedDraft.taskId);
+      if (existsSync(exactCandidate) && (await verifyCandidateInstructionMatch(exactCandidate))) {
+        return exactCandidate;
+      }
+    }
+    if (!hasDigestStamp) {
+      const dirs = (await readdir(stagedTasksBase, { withFileTypes: true })).filter((d) => d.isDirectory());
+      if (dirs.length === 1) {
+        const fallbackCandidate = join(stagedTasksBase, dirs[0]!.name);
+        if (!resolvedDraft || (await verifyCandidateInstructionMatch(fallbackCandidate))) {
+          return fallbackCandidate;
+        }
+      }
+    }
+  }
+
+  const inflightAfterCheck = inflightStagedDirs.get(cacheKey);
+  if (inflightAfterCheck) return inflightAfterCheck;
+
   const taskPromise = (async () => {
+    await rm(stagedRoot, { recursive: true, force: true });
     const inputMaterials = await prepareStagedMaterialsForAleDraft(ctx.question_draft, ctx.attachments);
     const built = await materializeAleTaskFromDraft({
       draft: ctx.question_draft,
       taskIdFallback: `ALE-${ctx.workflow_id.slice(0, 8).toUpperCase()}`,
       inputMaterials,
-      outputParentDir: join(ctx.project_workflow_dir, 'staged'),
+      outputParentDir: stagedRoot,
       executeDynamic: false,
     });
+    await writeFile(
+      digestStampPath,
+      `${JSON.stringify(
+        {
+          workflow_id: ctx.workflow_id,
+          source_digest: ctx.source_digest,
+          task_id: built.task_id,
+          updated_at: new Date().toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
     return built.task_dir;
   })().finally(() => {
-    inflightStagedDirs.delete(ctx.project_workflow_dir);
+    inflightStagedDirs.delete(cacheKey);
   });
 
-  inflightStagedDirs.set(ctx.project_workflow_dir, taskPromise);
+  inflightStagedDirs.set(cacheKey, taskPromise);
   return taskPromise;
 }
 
-/** 执行单个 1 槽位原子子运行（调用本机隔离 Codex CLI 跑 1 次并离线调用 grade.py 评分；若显式传入 regrade_only=true 则秒级离线重评已保存产物）。 */
+const inflightOrderV2Images = new Map<string, Promise<string>>();
+
+async function ensureOrderV2ImageTag(taskDir: string, workflowId: string, sourceDigest: string): Promise<string> {
+  const cacheKey = `${taskDir}:${sourceDigest}`;
+  const existing = inflightOrderV2Images.get(cacheKey);
+  if (existing) return existing;
+
+  const imageTag = `ale-v2-wf-${workflowId.slice(0, 8).toLowerCase()}-${sourceDigest.slice(0, 8).toLowerCase()}`;
+  const buildPromise = (async () => {
+    try {
+      return await buildOrderV2TaskImage(taskDir, { imageTag });
+    } catch {
+      return await buildOrderV2TaskImage(taskDir, {
+        imageTag,
+        localBaseImageOverride: 'ubuntu:22.04',
+      });
+    }
+  })().catch((err) => {
+    inflightOrderV2Images.delete(cacheKey);
+    throw err;
+  });
+
+  inflightOrderV2Images.set(cacheKey, buildPromise);
+  return buildPromise;
+}
+
+/** 执行单个 1 槽位原子子运行（统一经 Order v2 --network none 容器隔离执行器与 server/agent/runAgent() 调度；支持 regrade_only 秒级重评）。 */
 export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Promise<Record<string, unknown>> {
   const policy = resolveAleCalibrationPolicy(ctx.run_config);
-  const isDemo = ctx.sub_run_key.startsWith('demo_run_');
+  const baseSubRunKey = ctx.sub_run_key.replace(/__regrade$/, '');
+  const isDemo = baseSubRunKey.startsWith('demo_run_');
   const targetModel = isDemo ? policy.demo_model : policy.calibration_model;
-  const role = isDemo ? 'clean_trajectory' : 'calibration_8x';
+  const role = isDemo ? 'clean_trajectory' : 'calibration';
   const taskDir = await resolveStagedTaskDir(ctx);
+  const isOrderV2 = existsSync(join(taskDir, 'task.toml')) && existsSync(join(taskDir, 'environment', 'Dockerfile'));
+  if (!isOrderV2) {
+    throw new Error(
+      `ALE 旧版 v1 本机标定已下线，当前题包缺少 Order v2 容器标定必需的 task.toml 或 environment/Dockerfile: ${taskDir}`,
+    );
+  }
 
-  if (ctx.run_config.regrade_only === true) {
-    const savedArtifactsDir = join(taskDir, 'runs', targetModel, ctx.sub_run_key, 'artifacts');
-    if (isDemo && !existsSync(savedArtifactsDir)) {
+  if (ctx.run_config.regrade_only === true || ctx.run_input?.regrade_only === true) {
+    const v2ControlOutDir = join(taskDir, 'control_trajectories', baseSubRunKey, 'artifacts', 'output');
+    const v2TrajOutDir = existsSync(v2ControlOutDir)
+      ? v2ControlOutDir
+      : join(taskDir, 'trajectories', baseSubRunKey, 'artifacts', 'output');
+    if (existsSync(v2TrajOutDir)) {
+      let imageTag: string | undefined;
+      try {
+        imageTag = await ensureOrderV2ImageTag(taskDir, ctx.workflow_id, ctx.source_digest);
+      } catch {
+        imageTag = undefined;
+      }
+      const v2Regraded = await regradeOrderV2SavedRun({
+        taskDir,
+        runId: baseSubRunKey,
+        imageTag,
+      });
       return {
         passed: true,
         mode: 'regrade_only',
-        sub_run_key: ctx.sub_run_key,
+        sub_run_key: baseSubRunKey,
+        phase: role,
+        model: targetModel,
+        reasoning_effort: policy.reasoning_effort,
+        run_success: v2Regraded.success,
+        reward: v2Regraded.reward,
+        normalized_score: v2Regraded.normalized_score,
+        termination_status: v2Regraded.termination_status,
+        failed_items: v2Regraded.failed_items,
+        run_dir: v2Regraded.run_dir,
+      };
+    }
+
+    if (isDemo) {
+      return {
+        passed: true,
+        mode: 'regrade_only',
+        sub_run_key: baseSubRunKey,
         phase: role,
         model: targetModel,
         reasoning_effort: policy.reasoning_effort,
@@ -377,56 +601,63 @@ export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Prom
         missing_saved_artifacts: true,
       };
     }
-    const regraded = await regradeSavedRuns(taskDir, targetModel, ctx.sub_run_key);
-    const hit = regraded.runs[0];
-    if (!hit) throw new Error(`未找到可供离线重评的已存产物: ${ctx.sub_run_key}`);
-    return {
-      passed: true,
-      mode: 'regrade_only',
-      sub_run_key: ctx.sub_run_key,
-      phase: role,
+    throw new Error(`未找到可供离线重评的已存产物: ${baseSubRunKey}`);
+  }
+
+  const imageTag = await ensureOrderV2ImageTag(taskDir, ctx.workflow_id, ctx.source_digest);
+  const parsedIdx = Number.parseInt(baseSubRunKey.replace(/\D+/g, ''), 10);
+  const runIndex = Number.isFinite(parsedIdx) && parsedIdx > 0 ? parsedIdx : 1;
+
+  const groupKey = `${ctx.workflow_id}:${ctx.source_digest}`;
+  const subAbort = new AbortController();
+  const onParentAbort = () => subAbort.abort();
+  if (ctx.signal?.aborted) {
+    subAbort.abort();
+  } else {
+    ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
+  }
+  let groupSet = activeAleCalibrationControllers.get(groupKey);
+  if (!groupSet) {
+    groupSet = new Set();
+    activeAleCalibrationControllers.set(groupKey, groupSet);
+  }
+  groupSet.add(subAbort);
+
+  let v2Out: Awaited<ReturnType<typeof executeOrderV2SingleRun>>;
+  try {
+    v2Out = await executeOrderV2SingleRun({
+      taskDir,
+      imageTag,
+      runIndex,
+      runId: baseSubRunKey,
       model: targetModel,
-      reasoning_effort: policy.reasoning_effort,
-      run_success: hit.success,
-      normalized_score: hit.normalized_score,
-      failed_items: hit.failed_items ?? [],
-      run_dir: hit.run_dir,
-    };
+      reasoningEffort: policy.reasoning_effort,
+      timeoutSec: policy.timeout_minutes * 60,
+      abortSignal: subAbort.signal,
+    });
+  } finally {
+    ctx.signal?.removeEventListener('abort', onParentAbort);
+    groupSet.delete(subAbort);
+    if (groupSet.size === 0) {
+      activeAleCalibrationControllers.delete(groupKey);
+    }
   }
-
-  const out = await runCalibration({
-    taskDir,
-    runs: 1,
-    parallel: 1,
-    model: targetModel,
-    reasoningEffort: policy.reasoning_effort,
-    role,
-    runPrefix: isDemo ? 'demo_run_' : 'cal_run_',
-    exactRunId: ctx.sub_run_key,
-    timeoutMinutes: policy.timeout_minutes,
-    dryRun: false,
-    force: false,
-  });
-
-  const single = out.runs[0];
-  if (!single) {
-    throw new Error(`未获得子任务 ${ctx.sub_run_key} 的运行结果`);
-  }
-
   return {
     passed: true,
-    sub_run_key: ctx.sub_run_key,
+    sub_run_key: baseSubRunKey,
     phase: role,
     model: targetModel,
     reasoning_effort: policy.reasoning_effort,
-    run_success: single.success,
-    normalized_score: single.normalized_score,
-    failed_items: single.failed_items ?? [],
-    model_turns: single.model_turns,
-    tool_calls: single.tool_calls,
-    total_tokens: single.total_tokens,
-    termination_status: single.termination_status,
-    run_dir: single.run_dir,
+    run_success: v2Out.metadata.reward === 1,
+    reward: v2Out.metadata.reward,
+    normalized_score: v2Out.metadata.raw_score,
+    failed_items: v2Out.failedItems ?? [],
+    tool_calls: v2Out.metadata.tool_calls,
+    professional_software_calls: v2Out.metadata.professional_software_calls,
+    total_tokens: v2Out.metadata.trajectory_tokens_cl100k,
+    termination_status: v2Out.metadata.termination_status,
+    metadata: v2Out.metadata,
+    run_dir: v2Out.runDir,
   };
 }
 
@@ -492,6 +723,17 @@ export function buildAleCalibrationRepairEvaluation(params: {
 
   const tooEasy = passCount > policy.max_pass;
   const hasUniversalFail = diagnosticDenom >= 2 && hotspots.some((h) => h.fail_rate === 1);
+  const unanimousSameObsIds: string[] = [];
+  if (diagnosticDenom >= 3) {
+    for (const h of hotspots) {
+      if (h.fail_rate === 1 && h.observed_samples.length >= 3) {
+        const serialized = h.observed_samples.map((s) => JSON.stringify(s));
+        if (new Set(serialized).size === 1 && serialized[0] !== 'null' && serialized[0] !== '""') {
+          unanimousSameObsIds.push(h.criterion_id);
+        }
+      }
+    }
+  }
 
   const verdict: RepairEvaluationJson['verdict'] = tooEasy
     ? 'too_easy_tighten'
@@ -506,6 +748,11 @@ export function buildAleCalibrationRepairEvaluation(params: {
       : 'incremental_question_patch';
 
   const actions: string[] = [];
+  if (unanimousSameObsIds.length > 0) {
+    actions.push(
+      `【同值全灭熔断告警】判据 [${unanimousSameObsIds.join(', ')}] 在 ≥3 路中产出完全一致的同一非空观察值却全部失分：高度疑似题面措辞撞名/断句歧义或 grade.py 工程误杀，请优先核查题面消歧与评分器，切勿误判为模型能力不足`,
+    );
+  }
   if (tooEasy) {
     actions.push(
       `当前 ${passCount}/${totalRuns} 轮通过（超出上限 ${policy.max_pass}）：在现有题包基础上增加 1–2 处跨表隐蔽勾稽或收紧关键门控，无需重写整题`,

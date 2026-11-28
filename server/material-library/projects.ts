@@ -9,9 +9,11 @@ import {redactionJobCurrentValidationSql} from './processing-policy';
 import {randomUUID} from 'node:crypto';
 import {assertMaterialUse,claimMaterialUse,indexLegacyMaterialUse,readPackageSignature} from './uses';
 import {assertLibraryLoadEligible,ensureLibraryLoadEligibility,libraryLoadEligibilityLateralSql} from './load-eligibility';
+import {assertSelectionMeetsLoadPolicy,buildPolicyFromProjectRow,evaluateLoadedPackagePolicy,readProjectMaterialLoadPolicy,redactionProcessingMode} from './load-policy';
+import type {MaterialLoadPolicyBlockReason} from '../../shared/material-load-policy';
 
 type Db=Pool|PoolClient;
-type LoadedLink={selected_version_usable?:boolean;load_estimated_docx_pages?:number|null;load_eligible?:boolean|null;id:string;project_id:string;package_id:string;package_name:string;selected_revision_id:string|null;selected_redaction_id:string|null;current_revision_id:string|null;position:number;lock_version:number;removed_at:string|null;created_at:string;updated_at:string;material_use_id?:string|null;usage_status?:'in_use'|'submitted';use_lock_version?:number;reuse_source_workflow_id?:string|null;reuse_direction?:string|null};
+type LoadedLink={policy_usable?:boolean;policy_block_reason?:MaterialLoadPolicyBlockReason|null;selected_version_usable?:boolean;load_estimated_docx_pages?:number|null;load_eligible?:boolean|null;id:string;project_id:string;package_id:string;package_name:string;selected_revision_id:string|null;selected_redaction_id:string|null;current_revision_id:string|null;position:number;lock_version:number;removed_at:string|null;created_at:string;updated_at:string;material_use_id?:string|null;usage_status?:'in_use'|'submitted';use_lock_version?:number;reuse_source_workflow_id?:string|null;reuse_direction?:string|null};
 const conflict=(message:string)=>new HTTPException(409,{message});
 const notFound=(message:string)=>new HTTPException(404,{message});
 
@@ -23,14 +25,17 @@ function validateSelection(value:unknown):string|null{
 
 async function selectedRedaction(db:Db,packageId:string,redactionId:string|null){
  if(!redactionId)throw conflict('请先完成脱敏并选择可用脱敏结果，再加载到项目');
- const row=(await db.query(`SELECT r.id,r.package_id,r.revision_id,r.extraction_job_id,r.validation_report->>'usable_for_question' AS usable
+ const row=(await db.query(`SELECT r.id,r.package_id,r.revision_id,r.extraction_job_id,r.validation_report->>'usable_for_question' AS usable,
+   j.config_snapshot->'redaction_template'->>'workflow' AS redaction_template_workflow,
+   r.validation_report->>'redaction_template_id' AS redaction_template_id
   FROM ai_distill.library_redactions r
   JOIN ai_distill.library_revisions rev ON rev.id=r.revision_id AND rev.package_id=r.package_id AND rev.state='ready'
   JOIN ai_distill.library_jobs e ON e.id=r.extraction_job_id AND e.revision_id=r.revision_id AND e.kind='extract' AND e.status='succeeded'
   JOIN ai_distill.library_jobs j ON j.id=r.redaction_job_id AND j.revision_id=r.revision_id AND j.kind='redact' AND j.status='succeeded'
   WHERE r.id=$1 AND ${redactionJobCurrentValidationSql('j')}`,[redactionId])).rows[0];
  if(!row||row.package_id!==packageId||row.usable!=='true')throw conflict('所选脱敏结果不存在、已失效或不属于该材料包');
- return{revision_id:String(row.revision_id),redaction_id:String(row.id),extraction_job_id:String(row.extraction_job_id)};
+ const mode=row.redaction_template_workflow||row.redaction_template_id?redactionProcessingMode(row):undefined;
+ return{revision_id:String(row.revision_id),redaction_id:String(row.id),extraction_job_id:String(row.extraction_job_id),...(mode?{redaction_processing_mode:mode}:{})};
 }
 
 async function selectedExtraction(db:Db,packageId:string,revisionId:string|null){
@@ -56,9 +61,17 @@ async function lockPackageProject(db:PoolClient,projectId:string,packageId:strin
  if(!pkg||pkg.deleted_at)throw notFound('材料包不存在或已归档');
  // 按包→主项目→期次锁定，与历史导入/状态写入保持相同顺序。
  await db.query('SELECT g.id FROM ai_distill.project_groups g JOIN ai_distill.projects p ON p.project_group_id=g.id WHERE p.id=$1 FOR UPDATE OF g',[projectId]);
- const project=(await db.query('SELECT id,material_backend,deleted_at,project_group_id,phase_name,phase_no FROM ai_distill.projects WHERE id=$1 FOR UPDATE',[projectId])).rows[0];
+ let project:any;
+ try{
+  project=(await db.query('SELECT id,name,parent_name,material_load_policy,material_backend,deleted_at,project_group_id,phase_name,phase_no FROM ai_distill.projects WHERE id=$1 FOR UPDATE',[projectId])).rows[0];
+ }catch(err){
+  if(!err||typeof err!=='object'||(err as {code?:string}).code!=='42703')throw err;
+  project=(await db.query('SELECT id,name,parent_name,material_backend,deleted_at,project_group_id,phase_name,phase_no FROM ai_distill.projects WHERE id=$1 FOR UPDATE',[projectId])).rows[0];
+ }
  if(!project||project.deleted_at)throw notFound('项目不存在');
- return{pkg,project};
+ const step4Config=(await db.query('SELECT config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=4',[projectId])).rows[0]?.config;
+ const policy=buildPolicyFromProjectRow(project,step4Config);
+ return{pkg,project,policy};
 }
 
 async function withTransaction<T>(pool:Pool,operation:(db:PoolClient)=>Promise<T>):Promise<T>{
@@ -85,9 +98,21 @@ const selectedVersionJoins=`LEFT JOIN ai_distill.library_redactions red ON red.i
   LEFT JOIN ai_distill.library_jobs red_job ON red_job.id=red.redaction_job_id`;
 
 export async function readLoadedLibrarySummary(pool:Pool,projectId:string,processingMode:string){
- const {rows:[summary]}=await pool.query<{count:number;usable:number;inUse:number;submitted:number}>(`
+ let policyStage:'extracted'|'redacted'|'prepared'='redacted';
+ try{policyStage=(await readProjectMaterialLoadPolicy(pool,projectId)).effective_required_stage;}catch{}
+ const requirePrepared=policyStage==='prepared';
+ const prepExistsSql=requirePrepared?`AND EXISTS(
+   SELECT 1 FROM ai_distill.library_preparations prep
+   JOIN ai_distill.library_jobs prep_job ON prep_job.id=prep.job_id AND prep_job.status='succeeded'
+   WHERE prep.package_id=l.package_id AND prep.revision_id=l.selected_revision_id
+    AND prep.redaction_id IS NOT DISTINCT FROM l.selected_redaction_id
+    AND (CASE WHEN COALESCE(pr.parent_name,split_part(pr.name,' - ',1)) IN ('豆包高经济价值','豆包高经济价值-返修')
+      THEN (prep_job.input_snapshot->>'full_dossier'='true' OR NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(prep.result->'documents','[]'::jsonb)) doc WHERE doc->>'visibility'='hidden'))
+      ELSE (prep.project_id=pr.id OR prep.project_id IS NULL) END)
+  )`:'';
+ const {rows:[summary]}=await pool.query<{count:number;usable:number;inUse:number;submitted:number;bundleCount?:number}>(`
   SELECT count(*)::int AS count,
-   (count(*) FILTER (WHERE (${selectedProcessingMode})=$2 AND (${selectedVersionUsable})))::int AS usable,
+   (count(*) FILTER (WHERE (${selectedProcessingMode})=$2 AND (${selectedVersionUsable}) ${prepExistsSql}))::int AS usable,
    (count(*) FILTER (WHERE coalesce(phase_use.status,linked_use.status) IS DISTINCT FROM 'submitted'))::int AS "inUse",
    (count(*) FILTER (WHERE coalesce(phase_use.status,linked_use.status)='submitted'))::int AS submitted
   FROM ai_distill.project_library_packages l
@@ -98,6 +123,13 @@ export async function readLoadedLibrarySummary(pool:Pool,projectId:string,proces
    AND phase_use.project_group_id=pr.project_group_id AND phase_use.owner_phase_id=pr.id
   ${selectedVersionJoins}
   WHERE l.project_id=$1 AND l.removed_at IS NULL`,[projectId,processingMode]);
+ const hasBundles=(await pool.query("SELECT to_regclass('ai_distill.project_library_bundles') IS NOT NULL AS available").catch(()=>({rows:[]}))).rows[0]?.available===true;
+ if(hasBundles&&summary){
+  const bRow=(await pool.query(`SELECT count(*)::int AS bundle_count FROM ai_distill.project_library_bundles plb
+   JOIN ai_distill.library_bundles lb ON lb.id=plb.bundle_id AND lb.deleted_at IS NULL
+   WHERE plb.project_id=$1 AND plb.removed_at IS NULL`,[projectId]).catch(()=>({rows:[]}))).rows[0];
+  if(bRow&&typeof bRow.bundle_count==='number')summary.bundleCount=bRow.bundle_count;
+ }
  return summary;
 }
 
@@ -119,25 +151,57 @@ export async function readLoadedLibraryPackages(pool:Pool,projectId:string,optio
   ${libraryLoadEligibilityLateralSql('load_check','l.selected_revision_id','l.selected_redaction_id')}
   WHERE l.project_id=$1 AND ($2::boolean OR l.removed_at IS NULL) AND p.deleted_at IS NULL
   ORDER BY l.position,l.id${paged?' LIMIT $3 OFFSET $4':''}`,params);
- return result.rows.map(row=>({...row,lock_version:Number(row.lock_version),...(row.use_lock_version==null?{}:{use_lock_version:Number(row.use_lock_version)})})) as LoadedLink[];
+ let policy:Awaited<ReturnType<typeof readProjectMaterialLoadPolicy>>|undefined;
+ try{policy=await readProjectMaterialLoadPolicy(pool,projectId);}catch{}
+ const prepMap=new Map<string,boolean>();
+ if(policy?.require_prepared&&result.rows.length){
+  const prepAvailable=(await pool.query("SELECT to_regclass('ai_distill.library_preparations') IS NOT NULL AS available").catch(()=>({rows:[]}))).rows[0]?.available===true;
+  if(prepAvailable){
+   const linkIds=result.rows.map(r=>r.id).filter(Boolean);
+   if(linkIds.length){
+    const prepRows=(await pool.query(`SELECT l.id,
+      EXISTS(SELECT 1 FROM ai_distill.library_preparations prep JOIN ai_distill.library_jobs pj ON pj.id=prep.job_id AND pj.status='succeeded'
+       WHERE prep.package_id=l.package_id AND prep.revision_id=l.selected_revision_id AND prep.redaction_id IS NOT DISTINCT FROM l.selected_redaction_id
+        AND (CASE WHEN COALESCE(pr.parent_name,split_part(pr.name,' - ',1)) IN ('豆包高经济价值','豆包高经济价值-返修')
+          THEN (pj.input_snapshot->>'full_dossier'='true' OR NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(prep.result->'documents','[]'::jsonb)) doc WHERE doc->>'visibility'='hidden'))
+          ELSE (prep.project_id=pr.id OR prep.project_id IS NULL) END)) AS has_prep,
+      EXISTS(SELECT 1 FROM ai_distill.question_library_sources qls WHERE qls.project_material_id=l.id AND (qls.snapshot_manifest->'origin'->>'raw_passthrough')='true') AS raw_passthrough
+     FROM ai_distill.project_library_packages l JOIN ai_distill.projects pr ON pr.id=l.project_id
+     WHERE l.id=ANY($1::uuid[])`,[linkIds]).catch(()=>({rows:[]}))).rows;
+    for(const prRow of prepRows)prepMap.set(String(prRow.id),Boolean(prRow.has_prep||prRow.raw_passthrough));
+   }
+  }
+ }
+ return result.rows.map(row=>{
+  const evaluated=policy?evaluateLoadedPackagePolicy(policy,{
+   selected_processing_mode:row.selected_processing_mode,
+   selected_version_usable:row.selected_version_usable,
+   selected_redaction_id:row.selected_redaction_id,
+   has_compatible_preparation:policy.require_prepared?(prepMap.get(String(row.id))??false):null,
+   load_estimated_docx_pages:row.load_estimated_docx_pages,
+  }):undefined;
+  return{...row,lock_version:Number(row.lock_version),...(row.use_lock_version==null?{}:{use_lock_version:Number(row.use_lock_version)}),...(evaluated??{})};
+ }) as LoadedLink[];
 }
 
-export async function loadLibraryPackage(pool:Pool,projectId:string,packageId:string,redactionValue?:string|null,revisionValue?:string|null,reuse?:{source_workflow_id:string;direction:string}){
+export async function loadLibraryPackage(pool:Pool,projectId:string,packageId:string,redactionValue?:string|null,revisionValue?:string|null,reuse?:{source_workflow_id:string;direction:string},options?:{allow_short?:boolean}){
  const redactionId=validateSelection(redactionValue);
  await preflightSelection(pool,packageId,redactionId,revisionValue);
  const result=await withTransaction(pool,async db=>{
-  const {project}=await lockPackageProject(db,projectId,packageId);
+  const {project,policy}=await lockPackageProject(db,projectId,packageId);
   const selection=revisionValue!==undefined?await selectedExtraction(db,packageId,revisionValue):await selectedRedaction(db,packageId,redactionId);
   await assertLibraryLoadEligible(db,selection.revision_id,selection.extraction_job_id);
+  await assertSelectionMeetsLoadPolicy(db,projectId,policy,{package_id:packageId,...selection},options);
   const signature=project.project_group_id?await readPackageSignature(db,packageId,selection.revision_id):null;
   const historical=signature?await indexLegacyMaterialUse(db,project,packageId,signature):null;
   if(historical&&!reuse)return{blocked_reason:`该材料已在${historical.phase_name||'历史期次'}使用，已登记原期占用，不能在本项目其他期次重复加载`};
   // 显式复用只借用原期的永久占用，不新建或转移使用账；来源题和新方向随加载关系冻结。
   const source=reuse?(await db.query(`SELECT w.id,w.authoring_direction,w.project_id,u.id AS use_id,u.owner_phase_id
    FROM ai_distill.workflows w JOIN ai_distill.question_library_sources q ON q.workflow_id=w.id
-   JOIN ai_distill.projects p ON p.id=w.project_id JOIN ai_distill.project_material_uses u ON u.package_id=q.package_id AND u.project_group_id=p.project_group_id
+   JOIN ai_distill.projects p ON p.id=w.project_id JOIN ai_distill.project_material_uses u ON u.package_id=$2 AND u.project_group_id=p.project_group_id
    JOIN ai_distill.steps s ON s.workflow_id=w.id AND s.ordinal=4 AND s.status='succeeded'
-   WHERE w.id=$1 AND q.package_id=$2 AND p.project_group_id=$3 AND w.project_id<>$4 AND w.deleted_at IS NULL`,[reuse.source_workflow_id,packageId,project.project_group_id,projectId])).rows[0]:null;
+   WHERE w.id=$1 AND (q.package_id=$2 OR EXISTS(SELECT 1 FROM ai_distill.library_bundle_members bm WHERE bm.bundle_id=q.bundle_id AND bm.package_id=$2))
+    AND p.project_group_id=$3 AND w.project_id<>$4 AND w.deleted_at IS NULL`,[reuse.source_workflow_id,packageId,project.project_group_id,projectId])).rows[0]:null;
   if(reuse&&(!source||source.owner_phase_id!==source.project_id||reuse.direction.trim()===String(source.authoring_direction??'').trim()))throw conflict('跨期复用须指定同主项目原期成功题目和不同的新出题方向');
   const use=reuse?{id:source.use_id}:signature?await claimMaterialUse(db,project,packageId,signature):null;
   const current=(await db.query(`SELECT id,project_id,package_id,selected_revision_id,selected_redaction_id,position,lock_version,removed_at,material_use_id,reuse_source_workflow_id,reuse_direction
@@ -199,7 +263,7 @@ export async function updateLoadedLibraryPackage(pool:Pool,projectId:string,link
  return withTransaction(pool,async db=>{
   const identity=(await db.query('SELECT package_id FROM ai_distill.project_library_packages WHERE id=$1 AND project_id=$2',[linkId,projectId])).rows[0];
   if(!identity)throw notFound('项目加载的材料包不存在');
-  const {project}=await lockPackageProject(db,projectId,String(identity.package_id));
+  const {project,policy}=await lockPackageProject(db,projectId,String(identity.package_id));
   const link=await lockLoadedLink(db,projectId,linkId);
   if(project.project_group_id)await assertMaterialUse(db,projectId,link.package_id,link.material_use_id,link.id);
   if(Number(link.lock_version)!==expectedVersion)throw conflict('项目材料加载关系已更新，请刷新后重试');
@@ -207,6 +271,7 @@ export async function updateLoadedLibraryPackage(pool:Pool,projectId:string,link
   if(changingSource){
    const next='revision_id'in input?await selectedExtraction(db,link.package_id,input.revision_id??null):await selectedRedaction(db,link.package_id,input.redaction_id??null);
    await assertLibraryLoadEligible(db,next.revision_id,next.extraction_job_id);
+   await assertSelectionMeetsLoadPolicy(db,projectId,policy,{package_id:link.package_id,...next});
    selection=next;
   }
   const position=input.position??link.position;
@@ -242,11 +307,12 @@ export async function restoreLoadedLibraryPackage(pool:Pool,projectId:string,lin
  return withTransaction(pool,async db=>{
   const identity=(await db.query('SELECT package_id FROM ai_distill.project_library_packages WHERE id=$1 AND project_id=$2',[linkId,projectId])).rows[0];
   if(!identity)throw notFound('原期次材料引用不存在');
-  await lockPackageProject(db,projectId,identity.package_id);
+  const {policy}=await lockPackageProject(db,projectId,identity.package_id);
   const link=(await db.query('SELECT * FROM ai_distill.project_library_packages WHERE id=$1 AND project_id=$2 FOR UPDATE',[linkId,projectId])).rows[0];
   if(Number(link.lock_version)!==expectedVersion)throw conflict('材料引用已更新，请刷新后重试');
   const selection=link.selected_redaction_id?await selectedRedaction(db,link.package_id,link.selected_redaction_id):await selectedExtraction(db,link.package_id,link.selected_revision_id);
   await assertLibraryLoadEligible(db,selection.revision_id,selection.extraction_job_id);
+  await assertSelectionMeetsLoadPolicy(db,projectId,policy,{package_id:link.package_id,...selection});
   await assertMaterialUse(db,projectId,link.package_id,link.material_use_id,link.id);
   const saved=await db.query('UPDATE ai_distill.project_library_packages SET removed_at=NULL,lock_version=lock_version+1,updated_at=now() WHERE id=$1 AND project_id=$2 RETURNING *',[linkId,projectId]);
   return saved.rows[0];

@@ -5,7 +5,6 @@
  *   2. CLI 模式：`bun projects/ALE/scripts/delivery.ts --from-draft <result.json> --materials-dir <dir> --out <dir> [--staged-task-dir <dir>] [--execute]`，直接将出题草稿与材料组装为第 7 节 `tasks/<task_id>/` 目录树并执行 `verify-task.ts`。
  * 副作用边界：仅向指定输出目录写入单题包、`check_records_<task_id>.json` 与诚实状态报告；拒绝任何符号链接；复用 `server/document-generation` 生成真实 OOXML `.docx` 与带活公式的 `.xlsx`；绝不伪造未执行的模型标定或买方接收状态。
  */
-import { spawnSync } from 'node:child_process';
 import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -14,7 +13,7 @@ import { canonicalJson } from '../../../shared/workflow-config';
 import { buildDocx } from '../../../server/document-generation/docx';
 import { buildXlsx, type WorkbookSheet } from '../../../server/document-generation/xlsx';
 import type { DeliveryInput } from '../../../server/publishing/project-delivery';
-import { ALE_FORBIDDEN_FILENAMES, isSafeRelativePath, sha256Hex } from './contracts';
+import { ALE_FORBIDDEN_FILENAMES, isSafeRelativePath, runAsyncCmd, sha256Hex } from './contracts';
 import { resolveAleInputMaterials } from './docx-material';
 import { verifyTaskDirectory } from './verify-task';
 
@@ -28,6 +27,9 @@ export interface AleStagedDeliveryBinding {
   has_runs: boolean;
   has_review: boolean;
   has_staged_grade_py: boolean;
+  has_trajectories?: boolean;
+  has_control_trajectories?: boolean;
+  has_evidence?: boolean;
 }
 
 export type AleDeliveryInput = DeliveryInput & {
@@ -36,7 +38,7 @@ export type AleDeliveryInput = DeliveryInput & {
 
 interface AleReferenceFileSpec {
   path: string;
-  kind: 'docx' | 'xlsx' | 'text' | 'json';
+  kind: 'docx' | 'xlsx' | 'text' | 'json' | 'base64';
   content: string;
   sheets?: {
     name: string;
@@ -82,6 +84,8 @@ async function writeArtifactBySpec(baseDir: string, spec: AleReferenceFileSpec):
     if (!spec.sheets?.length) throw new Error(`XLSX 参考产物缺少结构化 sheets: ${spec.path}`);
     const bytes = buildXlsx(toWorkbookSheets(spec.sheets, spec.content));
     await writeFile(target, bytes, { mode: 0o600 });
+  } else if (spec.kind === 'base64') {
+    await writeFile(target, Buffer.from(spec.content, 'base64'), { mode: 0o600 });
   } else {
     await writeFile(target, spec.content, { mode: 0o600 });
   }
@@ -139,7 +143,7 @@ export function resolveAleTaskIdFromDraft(
 }
 
 function isIgnoredSystemEntry(name: string): boolean {
-  return ALE_FORBIDDEN_FILENAMES.has(name) || name.startsWith('._');
+  return ALE_FORBIDDEN_FILENAMES.has(name) || name.startsWith('._') || name.endsWith('.pyc') || name.endsWith('.pyo');
 }
 
 async function assertNoSymlinksInDirectory(rootDir: string, realRoot: string): Promise<void> {
@@ -222,12 +226,83 @@ async function validateAndPrepareStagedDir(stagedTaskDir: string, targetTaskRoot
   return realStagedDir;
 }
 
+interface SyncedOrderV2MetaSummary {
+  run_id: string;
+  reward: number;
+  timed_out: boolean;
+  termination_status: string;
+  model: string;
+}
+
+async function copySafeOrderV2TrajectoryBucket(
+  srcBucketDir: string,
+  destBucketDir: string,
+  realStagedDir: string,
+  label: string,
+): Promise<SyncedOrderV2MetaSummary[]> {
+  const bucketStat = await lstat(srcBucketDir).catch(() => null);
+  if (!bucketStat) return [];
+  if (bucketStat.isSymbolicLink() || !bucketStat.isDirectory()) {
+    throw new Error(`staged ${label} 路径不是有效普通目录`);
+  }
+
+  const runEntries = (await readdir(srcBucketDir, { withFileTypes: true })).sort((a, b) =>
+    a.name.localeCompare(b.name, 'en'),
+  );
+  const copied: SyncedOrderV2MetaSummary[] = [];
+  for (const runEntry of runEntries) {
+    if (isIgnoredSystemEntry(runEntry.name) || runEntry.name.startsWith('.')) continue;
+    const runSrc = join(srcBucketDir, runEntry.name);
+    const rStat = await lstat(runSrc);
+    if (rStat.isSymbolicLink()) {
+      throw new Error(`拒绝复制符号链接: ${label}/${runEntry.name}`);
+    }
+    if (!rStat.isDirectory()) continue;
+
+    // 仅复制已落盘 metadata.json 的完整 Order v2 运行记录，自动跳过并发早停未提交的半成品目录
+    const metaPath = join(runSrc, 'metadata.json');
+    const hasCommittedMeta = await lstat(metaPath)
+      .then((s) => s.isFile() && !s.isSymbolicLink())
+      .catch(() => false);
+    if (!hasCommittedMeta) continue;
+
+    await mkdir(destBucketDir, { recursive: true, mode: 0o700 });
+    await copySafeRegularTree(runSrc, join(destBucketDir, runEntry.name), realStagedDir);
+    try {
+      const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+      copied.push({
+        run_id: String(meta?.run_id || runEntry.name),
+        reward: Number(meta?.reward ?? 0),
+        timed_out: Boolean(meta?.timed_out),
+        termination_status: String(meta?.termination_status || ''),
+        model: String(meta?.model || ''),
+      });
+    } catch {
+      copied.push({
+        run_id: runEntry.name,
+        reward: 0,
+        timed_out: false,
+        termination_status: 'unknown',
+        model: '',
+      });
+    }
+  }
+  return copied;
+}
+
 async function syncStagedCalibrationAssets(params: {
   realStagedDir: string;
   taskRoot: string;
   taskId: string;
   alePkg: any;
-}): Promise<{ hasRuns: boolean; hasReview: boolean; syncedGradePy: boolean }> {
+}): Promise<{
+  hasRuns: boolean;
+  hasReview: boolean;
+  syncedGradePy: boolean;
+  v2Trajectories: SyncedOrderV2MetaSummary[];
+  v2ControlTrajectories: SyncedOrderV2MetaSummary[];
+  hasEvidence: boolean;
+}> {
   const { realStagedDir, taskRoot, taskId, alePkg } = params;
 
   const stagedCardPath = join(realStagedDir, 'task_card.json');
@@ -239,6 +314,19 @@ async function syncStagedCalibrationAssets(params: {
     const stagedTaskId = String(stagedCard?.task_id ?? '');
     if (stagedTaskId !== taskId) {
       throw new Error(`staged 任务目录 task_id(${stagedTaskId}) 与当前草稿(${taskId})不一致`);
+    }
+  }
+
+  const stagedInstructionPath = join(realStagedDir, 'instruction.md');
+  const currentInstructionPath = join(taskRoot, 'instruction.md');
+  const hasStagedInstruction = await lstat(stagedInstructionPath)
+    .then((s) => s.isFile() && !s.isSymbolicLink())
+    .catch(() => false);
+  if (hasStagedInstruction) {
+    const stagedInstr = (await readFile(stagedInstructionPath, 'utf8')).replace(/\r\n/g, '\n').trim();
+    const currentInstr = (await readFile(currentInstructionPath, 'utf8')).replace(/\r\n/g, '\n').trim();
+    if (stagedInstr !== currentInstr) {
+      throw new Error('staged 任务目录 instruction.md 与当前草稿不一致，题面修订后旧标定已失效，拒绝同步');
     }
   }
 
@@ -341,7 +429,31 @@ async function syncStagedCalibrationAssets(params: {
     await copySafeRegularTree(stagedReviewDir, join(taskRoot, 'review'), realStagedDir);
   }
 
-  return { hasRuns, hasReview, syncedGradePy };
+  const v2Trajectories = await copySafeOrderV2TrajectoryBucket(
+    join(realStagedDir, 'trajectories'),
+    join(taskRoot, 'trajectories'),
+    realStagedDir,
+    'trajectories',
+  );
+  const v2ControlTrajectories = await copySafeOrderV2TrajectoryBucket(
+    join(realStagedDir, 'control_trajectories'),
+    join(taskRoot, 'control_trajectories'),
+    realStagedDir,
+    'control_trajectories',
+  );
+
+  let hasEvidence = false;
+  const stagedEvidenceDir = join(realStagedDir, 'evidence');
+  const evidenceStat = await lstat(stagedEvidenceDir).catch(() => null);
+  if (evidenceStat) {
+    if (evidenceStat.isSymbolicLink() || !evidenceStat.isDirectory()) {
+      throw new Error('staged evidence 路径不是有效普通目录');
+    }
+    hasEvidence = true;
+    await copySafeRegularTree(stagedEvidenceDir, join(taskRoot, 'evidence'), realStagedDir);
+  }
+
+  return { hasRuns, hasReview, syncedGradePy, v2Trajectories, v2ControlTrajectories, hasEvidence };
 }
 
 async function listRegularFilesRecursive(dir: string): Promise<string[]> {
@@ -440,13 +552,12 @@ async function verifySavedRunArtifactsOffline(taskRoot: string): Promise<{ calIs
           }
 
           const outPath = join(tempBase, `regrade-${modelEntry.name}-${runId}.json`);
-          const proc = spawnSync(
+          const proc = await runAsyncCmd(
             'python3',
-            [join(sandboxTask, 'tests', 'grade.py'), '--artifacts-dir', artifactsDir, '--output', outPath],
+            ['-B', join(sandboxTask, 'tests', 'grade.py'), '--artifacts-dir', artifactsDir, '--output', outPath],
             {
               cwd: sandboxTask,
-              encoding: 'utf8',
-              timeout: 120_000,
+              timeoutMs: 120_000,
               env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
             },
           );
@@ -473,13 +584,12 @@ async function verifySavedRunArtifactsOffline(taskRoot: string): Promise<{ calIs
           }
         } else if (savedArtifactFiles.length > 0 && runData.termination_status !== 'infra_error') {
           const outPath = join(tempBase, `regrade-fail-${modelEntry.name}-${runId}.json`);
-          const proc = spawnSync(
+          const proc = await runAsyncCmd(
             'python3',
-            [join(sandboxTask, 'tests', 'grade.py'), '--artifacts-dir', artifactsDir, '--output', outPath],
+            ['-B', join(sandboxTask, 'tests', 'grade.py'), '--artifacts-dir', artifactsDir, '--output', outPath],
             {
               cwd: sandboxTask,
-              encoding: 'utf8',
-              timeout: 120_000,
+              timeoutMs: 120_000,
               env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
             },
           );
@@ -526,21 +636,27 @@ export async function materializeAleTaskFromDraft(options: {
   await mkdir(join(taskRoot, 'tests', 'reference'), { recursive: true, mode: 0o700 });
   await mkdir(join(taskRoot, 'solution', 'artifacts'), { recursive: true, mode: 0o700 });
 
-  // 1. 写入 task_card.json 与 instruction.md
+  // 1. 写入 task_card.json、可选 task.toml 与 instruction.md
   await writeFile(join(taskRoot, 'task_card.json'), JSON.stringify(taskCard, null, 2) + '\n', { mode: 0o600 });
+  if (typeof alePkg.task_toml === 'string' && alePkg.task_toml.trim()) {
+    await writeFile(join(taskRoot, 'task.toml'), alePkg.task_toml.replace(/\r\n/g, '\n').trimEnd() + '\n', { mode: 0o600 });
+  }
   const instructionText = String(draft.question ?? alePkg.instruction_md ?? '').trim();
   if (!instructionText) throw new Error('instruction.md (question) 正文为空');
   await writeFile(join(taskRoot, 'instruction.md'), instructionText.replace(/\r\n/g, '\n') + '\n', { mode: 0o600 });
 
   // 2. 写入 environment/（Dockerfile、env.json、requirements.lock、reset.sh、tools/office_lint.py、input/）
   await writeFile(join(taskRoot, 'environment', 'env.json'), JSON.stringify(alePkg.env_spec, null, 2) + '\n', { mode: 0o600 });
-  const officeLintDest = join(taskRoot, 'environment', 'tools', 'office_lint.py');
-  await copyFile(OFFICE_LINT_SRC, officeLintDest);
-  await chmod(officeLintDest, 0o755);
+  const isOrderV2 = Boolean(alePkg.task_toml || alePkg.test_sh || String(alePkg.dockerfile ?? '').includes('agentslastexam/ale-ubuntu22-docker'));
+  if (!isOrderV2) {
+    const officeLintDest = join(taskRoot, 'environment', 'tools', 'office_lint.py');
+    await copyFile(OFFICE_LINT_SRC, officeLintDest);
+    await chmod(officeLintDest, 0o755);
+  }
 
   if (alePkg.dockerfile) {
     let dfText = String(alePkg.dockerfile).replace(/\r\n/g, '\n').trimEnd() + '\n';
-    if (!/\bCOPY\b[^\n]*\btools\b/.test(dfText)) {
+    if (!isOrderV2 && !/\bCOPY\b[^\n]*\btools\b/.test(dfText)) {
       dfText += 'COPY tools/ /workspace/tools/\n';
     }
     await writeFile(join(taskRoot, 'environment', 'Dockerfile'), dfText, { mode: 0o600 });
@@ -591,6 +707,11 @@ export async function materializeAleTaskFromDraft(options: {
   const gradePath = join(taskRoot, 'tests', 'grade.py');
   await writeFile(gradePath, String(alePkg.grade_py).replace(/\r\n/g, '\n'), { mode: 0o755 });
   await chmod(gradePath, 0o755);
+  if (typeof alePkg.test_sh === 'string' && alePkg.test_sh.trim()) {
+    const testShPath = join(taskRoot, 'tests', 'test.sh');
+    await writeFile(testShPath, alePkg.test_sh.replace(/\r\n/g, '\n').trimEnd() + '\n', { mode: 0o755 });
+    await chmod(testShPath, 0o755);
+  }
 
   if (alePkg.reference_ground_truth !== undefined) {
     await writeFile(
@@ -626,8 +747,11 @@ export async function materializeAleTaskFromDraft(options: {
     );
   }
 
-  // 4.5 若提供了 staged 任务目录，安全校验并同步 runs/、review/ 及同契约复评后的 tests/grade.py
+  // 4.5 若提供了 staged 任务目录，安全校验并同步 Order v2 trajectories/、control_trajectories/、evidence/ 或 v1 runs/、review/ 及同契约复评后的 tests/grade.py
   let hasRuns = false;
+  let v2Trajectories: SyncedOrderV2MetaSummary[] = [];
+  let v2ControlTrajectories: SyncedOrderV2MetaSummary[] = [];
+  let hasV2Evidence = false;
   if (realStagedDir) {
     const synced = await syncStagedCalibrationAssets({
       realStagedDir,
@@ -636,6 +760,9 @@ export async function materializeAleTaskFromDraft(options: {
       alePkg,
     });
     hasRuns = synced.hasRuns || synced.hasReview;
+    v2Trajectories = synced.v2Trajectories;
+    v2ControlTrajectories = synced.v2ControlTrajectories;
+    hasV2Evidence = synced.hasEvidence;
   }
 
   // 5. 运行 verify-task 及全量成功轨迹保存产物离线重评，生成诚实质检记录与待办报告
@@ -673,6 +800,28 @@ export async function materializeAleTaskFromDraft(options: {
   const chk06Passed = summary.records.find((r) => r.check_id === 'CHK-06-CALIBRATION-8X')?.status === 'PASS';
   const chk07Passed = summary.records.find((r) => r.check_id === 'CHK-07-CLEAN-TRAJECTORY')?.status === 'PASS';
 
+  const useOrderV2Report =
+    (isOrderV2 && !hasRuns) || v2Trajectories.length > 0 || v2ControlTrajectories.length > 0 || hasV2Evidence;
+  const v2CalTotal = v2Trajectories.length;
+  const v2CalPass = v2Trajectories.filter((m) => m.reward === 1).length;
+  const v2CalTimeouts = v2Trajectories.filter((m) => m.timed_out || m.termination_status === 'timeout').length;
+  const v2CalQualified = v2CalTotal === 5 && v2CalTimeouts < 3 && v2CalPass >= 1 && v2CalPass <= 3;
+  const v2ControlPass = v2ControlTrajectories.filter((m) => m.reward === 1).length;
+
+  const statusChecklistLines = useOrderV2Report
+    ? [
+        `- [${effectiveExecuteDynamic && chk05Passed ? 'x' : ' '}] 在目标声明容器/VM 环境执行参考基线、\`no-op\`、等价解与单因子反例动态测试（\`CHK-05-DYNAMIC-QA\`）`,
+        `- [${v2CalQualified ? 'x' : ' '}] Order v2 5+1 隔离容器标定（\`trajectories/\`）：已完成 ${v2CalTotal}/5 轮独立标定（成功 ${v2CalPass} 轮，超时 ${v2CalTimeouts} 轮，目标 1–3 轮 \`reward=1\`）`,
+        `- [${v2ControlPass >= 1 ? 'x' : ' '}] Order v2 对照轨迹核验（\`control_trajectories/\`）：已采集 ${v2ControlTrajectories.length} 条对照运行（成功 ${v2ControlPass} 条）`,
+        '- [ ] 运行 `bun projects/ALE/scripts/batch-package.ts` 汇总 Order v2 批次 `manifest.json`、`checksums.sha256`、5-gram Jaccard 去重报告与 ZIP 交付包，经买方冻结哈希书面确认接收',
+      ]
+    : [
+        `- [${effectiveExecuteDynamic && chk05Passed ? 'x' : ' '}] 在目标声明容器/VM 环境执行参考基线、\`no-op\`、等价解与单因子反例动态测试（\`CHK-05-DYNAMIC-QA\`）`,
+        `- [${summary.calibration_summary.qualified_band && chk06Passed ? 'x' : ' '}] 使用 \`GPT-6.1-Sol\` 或 \`Opus-5.5\`（\`reasoning_effort = max\`）干净状态独立执行 8 次标定，验证成功数落在 1–3 次（12.5% / 25% / 37.5%）`,
+        `- [${summary.clean_trajectory_summary.present && chk07Passed ? 'x' : ' '}] 采集至少 1 条 \`opus-5\` 或 \`gpt-5.6-sol\` 真实完整成功轨迹，完成 \`review/<run_id>.json\` 防 hack 审计与离线产物重评`,
+        '- [ ] 运行 `bun projects/ALE/scripts/batch-package.ts` 汇总批次清单、去重净量、`trajectory_stats.csv` 与 `SHA256SUMS.txt`，经买方冻结哈希书面确认接收',
+      ];
+
   const statusReport = [
     `# ALE 单题交付预备包核验报告：${taskId}`,
     '',
@@ -690,10 +839,7 @@ export async function materializeAleTaskFromDraft(options: {
     '',
     '## 二、正式批次接收前仍须完成的独立步骤（严禁冒充已完成）',
     '',
-    `- [${effectiveExecuteDynamic && chk05Passed ? 'x' : ' '}] 在目标声明容器/VM 环境执行参考基线、\`no-op\`、等价解与单因子反例动态测试（\`CHK-05-DYNAMIC-QA\`）`,
-    `- [${summary.calibration_summary.qualified_band && chk06Passed ? 'x' : ' '}] 使用 \`GPT-6.1-Sol\` 或 \`Opus-5.5\`（\`reasoning_effort = max\`）干净状态独立执行 8 次标定，验证成功数落在 1–3 次（12.5% / 25% / 37.5%）`,
-    `- [${summary.clean_trajectory_summary.present && chk07Passed ? 'x' : ' '}] 采集至少 1 条 \`opus-5\` 或 \`gpt-5.6-sol\` 真实完整成功轨迹，完成 \`review/<run_id>.json\` 防 hack 审计与离线产物重评`,
-    '- [ ] 运行 `bun projects/ALE/scripts/batch-package.ts` 汇总批次清单、去重净量、`trajectory_stats.csv` 与 `SHA256SUMS.txt`，经买方冻结哈希书面确认接收',
+    ...statusChecklistLines,
     '',
   ].join('\n');
   await writeFile(join(resolve(outputParentDir), `交付状态与待办核验_${taskId}.md`), statusReport, { mode: 0o600 });
@@ -734,7 +880,7 @@ export async function deliverFromWorkbench(input: AleDeliveryInput | any, output
     stagedTaskDir = input.ale_staged.staged_task_dir;
   }
 
-  await materializeAleTaskFromDraft({
+  const built = await materializeAleTaskFromDraft({
     draft: input.question,
     taskIdFallback: buildAleTaskIdFallback(input.workflow_id),
     inputMaterials: materials,
@@ -742,6 +888,64 @@ export async function deliverFromWorkbench(input: AleDeliveryInput | any, output
     executeDynamic: true,
     stagedTaskDir,
   });
+
+  // 打包单题标准交付压缩包并写入跨项目统一交付回执 delivery-package.json，供工作台与 CLI 一键下载
+  const resolvedParent = resolve(outputParentDir);
+  const zipFilename = `delivery_${built.task_id}.zip`;
+  const zipAbsPath = join(resolvedParent, zipFilename);
+  const pyZipCode = [
+    'import os, sys, zipfile',
+    'parent, task_id, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]',
+    'targets = [f"tasks/{task_id}", f"check_records_{task_id}.json", f"交付状态与待办核验_{task_id}.md"]',
+    'forbidden_dirs = {".git", "__MACOSX", "__pycache__", "node_modules", ".venv"}',
+    'with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:',
+    '    for rel in targets:',
+    '        full = os.path.join(parent, rel)',
+    '        if os.path.isfile(full):',
+    '            zf.write(full, rel)',
+    '        elif os.path.isdir(full):',
+    '            for root, dirs, files in os.walk(full):',
+    '                dirs[:] = sorted(d for d in dirs if d not in forbidden_dirs and not d.startswith("._"))',
+    '                for fn in sorted(files):',
+    '                    if fn == ".DS_Store" or fn.startswith("._") or fn.endswith((".pyc", ".pyo")):',
+    '                        continue',
+    '                    p = os.path.join(root, fn)',
+    '                    if not os.path.islink(p):',
+    '                        zf.write(p, os.path.relpath(p, parent))',
+  ].join('\n');
+  const zipProc = await runAsyncCmd('python3', ['-B', '-c', pyZipCode, resolvedParent, built.task_id, zipAbsPath], {
+    timeoutMs: 120_000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  if (zipProc.status !== 0) {
+    throw new Error(`ALE 标准交付包 ZIP 生成失败: ${(zipProc.stderr || zipProc.stdout).trim()}`);
+  }
+  {
+    const zipBytes = await readFile(zipAbsPath);
+    const zipSha = sha256Hex(zipBytes);
+    const manifest = {
+      schema_version: 'ai_distill.delivery_package.v1',
+      workflow_id: String(input.workflow_id ?? ''),
+      source_digest: String(input.source_digest ?? ''),
+      ...(input.question_version ? { question_version: String(input.question_version) } : {}),
+      ...(input.rubric_version ? { rubric_version: String(input.rubric_version) } : {}),
+      filename: zipFilename,
+      artifact_relative_path: zipFilename,
+      sha256: zipSha,
+      size_bytes: zipBytes.byteLength,
+      content_type: 'application/zip',
+      download_label: '下载 ALE 标准交付包 ZIP',
+      metadata: {
+        task_id: built.task_id,
+        task_version: built.summary.task_version,
+        package_hash: built.summary.package_hash,
+      },
+      generated_at: new Date().toISOString(),
+    };
+    await writeFile(join(resolvedParent, 'delivery-package.json'), `${JSON.stringify(manifest, null, 2)}\n`, {
+      mode: 0o600,
+    });
+  }
 }
 
 function readRequiredFlagValue(args: string[], flag: string): string {

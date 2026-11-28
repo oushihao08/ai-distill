@@ -57,15 +57,18 @@ async function publicationBinding(db:Pick<Pool,'query'>,workflowId:string):Promi
  return{project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:accepted.id,source_digest:accepted.input.source_digest,delivery_digest:delivery.digest};
 }
 
-export async function enqueuePublication(pool:Pool,workflowId:string,root:string,identity?:Identity&{pilot_skip_optional?:boolean},exportsRoot=assetRoot){
+export type PublicationDispatchOptions=(Identity&{pilot_skip_optional?:boolean})|{pilot_skip_optional?:boolean};
+export async function enqueuePublication(pool:Pool,workflowId:string,root:string,identity?:PublicationDispatchOptions,exportsRoot=assetRoot){
  const db=await pool.connect();
  try{
   await db.query('BEGIN');await assertWorkflowNotArchived(db,workflowId);
   const binding=await publicationBinding(db,workflowId);
-  await assertBeforePublishCustomStepsReady(db,customStepRegistry,binding.parent_name,workflowId,isEvaluationPipelineSealed()?binding.source_digest:undefined,{pilot_skip_optional:identity?.pilot_skip_optional===true});
+  const pilotSkip=identity?.pilot_skip_optional===true;
+  await assertBeforePublishCustomStepsReady(db,customStepRegistry,binding.parent_name,workflowId,isEvaluationPipelineSealed()?binding.source_digest:undefined,{pilot_skip_optional:pilotSkip});
   const projectArchive=await loadProjectArchive(await resolveProjectDelivery(binding.parent_name));
   const legacyAgentConfig=await projectArchive?.readConfig?.(db,binding.project_id,workflowId)??null;
-  const input={binding,legacy_agent_config:legacyAgentConfig,delivery_identity:identity??null,exports_root:exportsRoot};
+  const cleanIdentity=identity&&'task_id'in identity&&typeof identity.task_id==='string'&&'org'in identity&&typeof identity.org==='string'?{task_id:identity.task_id,org:identity.org}:null;
+  const input={binding,legacy_agent_config:legacyAgentConfig,delivery_identity:cleanIdentity,...(pilotSkip?{pilot_skip_optional:true}:{}),exports_root:exportsRoot};
   await withLocalQueueRoot(root,()=>supersedeForeignPending(db,{kind:'step',id:workflowId,ordinal:8}));
   const previous=(await db.query("SELECT id,input FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=8 AND status IN ('waiting','running') ORDER BY attempt DESC LIMIT 1",[workflowId])).rows[0];
   if(previous){
@@ -119,7 +122,7 @@ export async function runNextPublication(pool:Pool,root:string,signal:AbortSigna
    if(!expected)throw new Error('交付任务缺少冻结来源');
    await emitLifecycle(pool,'before',{stage:'delivery',execution_id:job.id,workflow_id:job.workflow_id,project_id:expected.project_id,signal:taskSignal});
    await (dependencies.publish??publishWorkflow)(pool,job.workflow_id,root,job.input.delivery_identity??undefined,{
-    attemptId:job.id,expected,signal:taskSignal,exportsRoot:job.input.exports_root,expectedLegacyAgentConfig:job.input.legacy_agent_config??undefined,
+    attemptId:job.id,expected,signal:taskSignal,exportsRoot:job.input.exports_root,expectedLegacyAgentConfig:job.input.legacy_agent_config??undefined,pilotSkipOptional:Boolean(job.input.pilot_skip_optional),
     prepareArtifacts:async()=>{
      taskSignal.throwIfAborted();
      const docx=await (dependencies.docx??exportCurrentMaterialDocx)(pool,job.workflow_id,root,job.input.exports_root,undefined,{allowPublicationInProgress:true});

@@ -16,13 +16,15 @@ Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和
 | [scoring/](scoring/README.md) | 同版匿名评分输入、Codex/API执行、报告解析及版本校验 |
 | [decisions/](decisions/README.md) | 按项目配置解释评分指标，同依据及当前结果复用原判定，变化时更新达标依据 |
 | [document-generation/](document-generation/README.md) | 各项目共用DOCX与XLSX字节生成、表格显示布局，不承担项目交付资格 |
-| [publishing/](publishing/README.md) | 持久派发第八步、复核达标、调用各项目交付、产物齐全后记录归档/撤回及下载五件套 |
+| [project-cage/](project-cage/README.md) | 多项目入笼契约（三大插座）、跨项目统一交付回执 `delivery-package.json` 读写校验与前端动态能力探测 |
+| [publishing/](publishing/README.md) | 持久派发第八步、复核达标、调用各项目交付、产物齐全后记录归档/撤回及下载标准交付包/五件套 |
 | [reporting/](reporting/README.md) | 单题/项目 Excel、版本一致性、费用与统计投影 |
 | [agent/](agent/README.md)、[codex/](codex/README.md)、[antigravity/](antigravity/README.md) | 本地 Agent 任务契约、共用 CLI 进程/沙箱底座（`agent/cli-runtime.ts`）、注册驱动判断（`isRegisteredAgentProvider()`）及底层 Codex / Antigravity CLI 适配；作者和盲作答/评分使用不同隔离策略 |
 | [llm-api/](llm-api/README.md) | API配置、凭证、JSON/SSE共用的消息字段拒绝规则及本机请求槽位；model返回值未知时为null |
 | [skill-generation/](skill-generation/README.md) | 项目规则生成候选 Skill、来源校验与采用 |
-| [execution-queue/](execution-queue/README.md) | 每机独立 SQLite 执行队列（`agent`/`api`/`web`/`internal`）、容量门控、跨机认领与故障对账 |
-| [custom-steps/](custom-steps/README.md) | 项目级隔离定制步骤插座（独立表 `custom_step_runs`、前后置关卡与单槽位滑动窗口子运行） |
+| [execution-queue/](execution-queue/README.md) | 每机独立 SQLite 执行队列（`agent`/`api`/`web`/`internal`）、容量门控、事务组缓冲池、跨机认领与故障对账 |
+| [custom-steps/](custom-steps/README.md) | 项目级隔离定制步骤插座（独立表 `custom_step_runs`、前后置关卡与单槽位并发子运行） |
+| [run-group/](run-group/README.md) | 跨项目事务式多子运行组协调器（统一支撑 `5+1` 6 槽、`3+1` 4 槽、`formal_5` 5 槽及异构多模型面板的整组屏障、早停撤单与重评诊断） |
 | [lifecycle/](lifecycle/README.md) | 主项目键解析、同步可插拔步骤后置增强与基线契约 |
 | [web-agent/](web-agent/README.md)、[web-executors/](web-executors/README.md) | 浏览器 CDP 会话适配（DeepSeek/Gemini/Fake）与网页对话内校验执行器 |
 | [batch-dispatch/](batch-dispatch/README.md) | 本机清单、事件、依赖放行、加权派发和分项进度 API |
@@ -53,7 +55,7 @@ Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和
 | `intake.ts` | `receiveMaterials()`：旧上传/目录接收、原件及指纹、材料修改后下游失效；库级上传另由material-library管理 |
 | `intake-jobs.ts` | `enqueueIngestion()` / `enqueueIntake()` 与 `runNextIntake()`：持久目录接收及接续提取，按执行端领取 |
 | `system-step-prompts.ts` | 新主项目首期的出题/作答/评分默认提示词与历史脱敏提示词兼容读取；同一主项目后续新期从`project-step-prompts.ts`继承当前提示词；出题专用model/effort独立保存 |
-| `rule-files.ts` | 工作区清单、有效Skill选择、实际文件读取/摘要校验及受限资料写入；独立历史审计/报表可校验Skill指纹，通用归档不据此增加门槛 |
+| `rule-files.ts` | 工作区清单、单目录 `skill/` 与纯多垂类 `skills/*` 有效Skill选择（`skill_path` 支持相对/绝对路径、Skill `name` 或目录短名）、实际文件读取/摘要校验及受限资料写入；独立历史审计/报表可校验Skill指纹，通用归档不据此增加门槛 |
 | `rules.ts` | `readProjectRules()`、`editProjectRuleFile()`、`adoptProjectSkill()`：资料管理和候选采用，期次覆盖优先；不向评分者传入Skill |
 | `rule-loading.ts` | 停用的编号规则绑定兼容入口；明确410，不创建新规则版本或隐藏步骤 |
 | `step-dispatch.ts` | `dispatchWorkflowStep()`：稳定ordinal映射到现有业务入口，本身不做队列或达标判断 |
@@ -121,7 +123,7 @@ Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和
 - `server` 必须是server目标，处理服务器材料/人工声明和无本地钩子的API作答，不运行Agent和评分。
 - 可选 `WORKER_WORKFLOW_IDS` 接收逗号分隔的工作流 UUID；设置后，仅处理范围内工作流的出题、作答、评分及交付；local队列还允许显式返修建议。材料、脱敏、项目Skill和历史hook任务不进入该范围。未设置时保持上述默认行为。该范围只限制领取和中断恢复，不改变已冻结任务输入。
 
-新材料库任务按internal/API/Agent lane加入相应公平队列；legacy任务还检查provider、execution_target和钩子归属。配置保存不代表每个进程已经加载。并发逐项优先读取 `.env`／进程环境中的 `AGENT_CONCURRENCY`、`LLM_API_CONCURRENCY`（1–32），未设置或空白才读取 `STORAGE_DIR/.concurrency/agent-slots.sqlite3` 中的持久设置，均缺失时默认Agent2/API8；非法环境值直接报错，两项均配置时不读取持久设置。修改环境变量后须重启API和worker；页面保存的是回退设置，被环境变量覆盖的项不因保存而改变生效值；页面可设置Agent 1–14、API 1–20；范围以 `concurrency.ts` 的常量为准，环境兼容范围另见该文件，变更后按接口的restart_required核对进程。Agent槽位协调同一存储下的进程；API传输槽位见llm-api模块，不宣称跨机器全局限制。内存监控可能暂停新领取，不终止已执行任务。
+新材料库任务按internal/API/Agent lane加入相应公平队列；legacy任务还检查provider、execution_target和钩子归属。配置保存不代表每个进程已经加载。并发逐项优先读取 `.env`／进程环境中的 `AGENT_CONCURRENCY`、`LLM_API_CONCURRENCY`（1–32），未设置或空白才读取 `STORAGE_DIR/.concurrency/agent-slots.sqlite3` 中的持久设置，均缺失时默认Agent2/API8；非法环境值直接报错，两项均配置时不读取持久设置。修改环境变量后须重启API和worker；页面保存的是回退设置，被环境变量覆盖的项不因保存而改变生效值；页面可设置Agent 1–24、API 1–24；范围以 `concurrency.ts` 的常量为准，环境兼容范围另见该文件，变更后按接口的restart_required核对进程。Agent槽位协调同一存储下的进程；API传输槽位见llm-api模块，不宣称跨机器全局限制。内存监控可能暂停新领取，不终止已执行任务。
 
 `steps`是当前状态，`step_attempts`是尝试历史。`waiting`须结合活动尝试、就绪原因和worker归属判断；HTTP202只表示已接受或等待未终结。按原attempt/job/request key恢复，不因超时重新派发。单题与批量资格分别由入口及业务模块复核；批量一题失败不把其余结果改成失败。独立评分已完成但缺少明确可比较分数、且达标仍waiting时，可由用户显式重新评分；旧validation标记本身不是达标门槛。已有达标或归档结果仍受重复派发保护，不自动重试。
 

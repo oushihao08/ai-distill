@@ -71,6 +71,7 @@ export async function claimMaterialUse(db:PoolClient,phase:Phase,packageId:strin
  if(existing){
   if(existing.owner_phase_id!==phase.id)throw conflict(`该材料已在${existing.phase_name||`第${existing.phase_no??'?'}期`}使用（${existing.status==='submitted'?'已提交':'使用中'}），不能在本项目其他期次重复加载`);
   if(existing.package_id!==packageId)throw conflict('本期已使用相同原件的材料包，请恢复原材料包引用，不能重复加载副本');
+  if(!options.historical&&existing.status==='submitted')throw conflict('该材料已提交；如需返修或重新加载，请先在原期次将状态退回使用中');
   return existing;
  }
  if(!options.historical){
@@ -84,14 +85,15 @@ export async function claimMaterialUse(db:PoolClient,phase:Phase,packageId:strin
  return use;
 }
 
-export async function assertMaterialUse(db:PoolClient,phaseId:string,packageId:string,useId:string|null|undefined,linkId?:string){
+export async function assertMaterialUse(db:Pick<PoolClient,'query'>,phaseId:string,packageId:string,useId:string|null|undefined,linkId?:string){
  if(!useId)throw conflict('该材料尚未建立主项目使用关联，请先核对历史来源');
  const use=(await db.query('SELECT * FROM ai_distill.project_material_uses WHERE id=$1 FOR UPDATE',[useId])).rows[0];
  if(!use||use.package_id!==packageId)throw conflict('材料使用记录不属于本期加载关系');
  if(use.owner_phase_id!==phaseId){
   const grant=linkId?(await db.query(`SELECT l.id FROM ai_distill.project_library_packages l
    JOIN ai_distill.workflows w ON w.id=l.reuse_source_workflow_id
-   JOIN ai_distill.question_library_sources q ON q.workflow_id=w.id AND q.package_id=l.package_id
+   JOIN ai_distill.question_library_sources q ON q.workflow_id=w.id
+    AND (q.package_id=l.package_id OR EXISTS(SELECT 1 FROM ai_distill.library_bundle_members bm WHERE bm.bundle_id=q.bundle_id AND bm.package_id=l.package_id))
    WHERE l.id=$1 AND l.project_id=$2 AND l.package_id=$3 AND l.material_use_id=$4
     AND w.project_id=$5 AND l.reuse_direction IS NOT NULL AND length(btrim(l.reuse_direction))>0`,[linkId,phaseId,packageId,useId,use.owner_phase_id])).rows[0]:null;
   if(!grant)throw conflict('材料使用记录不属于本期加载关系');

@@ -10,7 +10,7 @@ import { useResource } from '../composables/useResource';
 import {workflowStepDisplay} from '../utils/workflow-status';
 import { dateLabel, fileSize, numberedRubric } from '../utils/format';
 import { isStepSealed } from '@shared/step-registry';
-import { statusLabels, type Attempt, type WorkflowDetail, type Step, type RedactionProgress } from '../types/api';
+import { statusLabels, type Attempt, type DeliveryPackageMeta, type ProjectSkillOption, type WorkflowDetail, type Step, type RedactionProgress } from '../types/api';
 import WorkflowCustomSteps from '../components/WorkflowCustomSteps.vue';
 import WorkflowHookRecords from '../components/WorkflowHookRecords.vue';
 import MaterialRecordsTable from '../components/MaterialRecordsTable.vue';
@@ -90,6 +90,44 @@ const syncingFeishu=shallowRef(false);
 const feishuReceipt=computed(()=>(data.value?.steps.find(step=>step.ordinal===8)?.result?.feishu_sync as FeishuSyncReceipt|undefined)??feishuDraftReceipt.value);
 const feishuIssues=computed(()=>[...new Set([...(feishuReceipt.value?.verification?.fields??[]),...(feishuReceipt.value?.verification?.differences??[]).map(item=>item.field)])].join('、'));
 const archived=computed(()=>stepStatus(8)==='succeeded');
+const projectSkills=shallowRef<ProjectSkillOption[]>([]);
+const selectedSkillPath=shallowRef<string>('');
+const deliveryMeta=shallowRef<DeliveryPackageMeta|null>(null);
+let skillsLoadToken=0;
+let deliveryMetaToken=0;
+async function loadDeliveryMeta(workflowId:string){
+ const token=++deliveryMetaToken;
+ try{
+  const result=await api<DeliveryPackageMeta>(`/workflows/${workflowId}/delivery-package/meta`);
+  if(token===deliveryMetaToken)deliveryMeta.value=result;
+ }catch{if(token===deliveryMetaToken)deliveryMeta.value=null;}
+}
+const latestAuthoringSkillPath=computed(()=>{
+ const attempt=[...(data.value?.attempts??[])].filter(item=>item.ordinal===4).sort((a,b)=>Date.parse(b.started_at)-Date.parse(a.started_at))[0];
+ const raw=attempt?.input&&typeof attempt.input==='object'&&'skill_path'in attempt.input?String((attempt.input as {skill_path?:unknown}).skill_path??''):'';
+ return raw.replaceAll('\\','/').trim();
+});
+const latestAuthoringSkillLabel=computed(()=>{
+ const raw=latestAuthoringSkillPath.value;
+ if(!raw)return '';
+ const matched=projectSkills.value.find(item=>item.path.replaceAll('\\','/')===raw||item.relative_path===raw||raw.endsWith('/'+item.relative_path));
+ return matched?matched.label:(raw.split('/projects/').at(-1)?`projects/${raw.split('/projects/').at(-1)}`:raw);
+});
+async function loadProjectSkills(projectId:string){
+ const token=++skillsLoadToken;
+ try{
+  const result=await api<{default_skill_path:string;items:ProjectSkillOption[]}>(`/projects/${projectId}/skills`);
+  if(token!==skillsLoadToken)return;
+  projectSkills.value=result.items??[];
+  const last=latestAuthoringSkillPath.value;
+  const matchedLast=last?projectSkills.value.find(item=>item.path.replaceAll('\\','/')===last||item.relative_path===last||last.endsWith('/'+item.relative_path)):undefined;
+  if(!selectedSkillPath.value||!projectSkills.value.some(item=>item.relative_path===selectedSkillPath.value)){
+   selectedSkillPath.value=matchedLast?.relative_path??result.default_skill_path??projectSkills.value[0]?.relative_path??'';
+  }
+ }catch{if(token===skillsLoadToken)projectSkills.value=[];}
+}
+watch(()=>data.value?.project.id,(projectId)=>{if(projectId)void loadProjectSkills(projectId);},{immediate:true});
+watch(()=>[data.value?.workflow.id,stepStatus(8)] as const,([workflowId])=>{if(workflowId&&!materialPackage.value)void loadDeliveryMeta(workflowId);else deliveryMeta.value=null;},{immediate:true});
 const authorDisabled=computed(()=>archived.value || submitting.value || (!derivedQuestion.value&&!libraryQuestion.value&&data.value?.steps.find(step=>step.ordinal===9)?.status!=='succeeded') || data.value?.attempts.some(attempt=>attempt.ordinal===4 && ['waiting','running'].includes(attempt.status)));
 function addMaterial(){materialOpen.value=true;}
 async function intake(){try{submitting.value=true;await api(`/workflows/${route.params.id}/intake`,{method:'POST'});await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:'接收失败';}finally{submitting.value=false;}}
@@ -100,7 +138,15 @@ async function redact() {
  finally {submitting.value=false;}
 }
 async function clearGenerated(){try{submitting.value=true;const result=await api<{file_cleanup:string}>(`/workflows/${route.params.id}/generated`,{method:'DELETE'});clearOpen.value=false;await refresh();if(result.file_cleanup!=='completed')error.value='数据库已清理，但隔离文件清理未完成，请检查存储权限';}catch(cause){error.value=cause instanceof Error?cause.message:'清理失败';}finally{submitting.value=false;}}
-async function author(){try{submitting.value=true;await api(`/workflows/${route.params.id}/author`,{method:'POST'});await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:'出题提交失败';}finally{submitting.value=false;}}
+async function author(){
+ try{
+  submitting.value=true;
+  const init=selectedSkillPath.value?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({skill_path:selectedSkillPath.value})}:{method:'POST'};
+  await api(`/workflows/${route.params.id}/author`,init);
+  await refresh();
+ }catch(cause){error.value=cause instanceof Error?cause.message:'出题提交失败';}
+ finally{submitting.value=false;}
+}
 const publishDisabled=computed(()=>archived.value || submitting.value || activeTask.value || stepStatus(4)!=='succeeded');
 function goToDelivery(){document.getElementById('workflow-step-8')?.scrollIntoView({behavior:'smooth',block:'center'});}
 const deliveryPrerequisiteMessage=computed(()=>{
@@ -108,6 +154,7 @@ const deliveryPrerequisiteMessage=computed(()=>{
  return '出题已完成，可直接进入交付归档。';
 });
 const isWorkProject=computed(()=>data.value?.project.parent_name==='Work法律全场景');
+const isChuniuProject=computed(()=>data.value?.project.parent_name==='初牛');
 const isDoubaoProject=computed(()=>['豆包高经济价值','豆包高经济价值-医疗','豆包高经济价值-返修'].includes(data.value?.project.parent_name??''));
 const archiveIdentityValid=computed(()=>(!archiveTaskId.value.trim()&&!archiveOrg.value.trim())||(/^LAW-\d{3,}$/.test(archiveTaskId.value.trim())&&/^[a-z0-9][a-z0-9-]{1,31}$/.test(archiveOrg.value.trim())));
 const attemptNames:Record<number,string>={1:'入库',2:'PDF文本提取（入库内部）',3:'旧规则绑定（历史）',4:'出题',8:'交付归档',9:'脱敏与检查'};
@@ -142,7 +189,7 @@ function questionSections(step:Step){
 }
 function artifactLabel(kind:string){return kind==='published_result'?'下载发布成果':kind==='authored_question'?'下载题目包文本':kind==='score_report'?'下载评分报告':kind==='model_answer'?'下载模型答案':kind==='redacted_markdown'?'下载脱敏文本':'下载页码索引';}
 function deliveryLabel(step:Step){const value=step.result?.delivery;return value&&typeof value==='object'&&'mode'in value&&value.mode==='noop'?'项目交付空函数已执行':'项目交付脚本已执行';}
-async function publish(){try{submitting.value=true;error.value='';const result=await api<{docx_archive_path?:string}>(`/workflows/${route.params.id}/publish`,{method:'POST',...(isWorkProject.value&&(archiveTaskId.value.trim()||archiveOrg.value.trim())?{headers:{'Content-Type':'application/json'},body:JSON.stringify({delivery_identity:{task_id:archiveTaskId.value.trim(),org:archiveOrg.value.trim()}})}:{})});if(result.docx_archive_path)docxArchivePath.value=`assets/out/${result.docx_archive_path}`;await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:'归档或 DOCX 生成失败';}finally{submitting.value=false;}}
+async function publish(pilotSkipOptional=false){try{submitting.value=true;error.value='';const payload={...(isWorkProject.value&&(archiveTaskId.value.trim()||archiveOrg.value.trim())?{delivery_identity:{task_id:archiveTaskId.value.trim(),org:archiveOrg.value.trim()}}:{}),...(pilotSkipOptional?{pilot_skip_optional:true}:{})};const hasPayload=Object.keys(payload).length>0;const result=await api<{docx_archive_path?:string}>(`/workflows/${route.params.id}/publish`,{method:'POST',...(hasPayload?{headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{})});if(result.docx_archive_path)docxArchivePath.value=`assets/out/${result.docx_archive_path}`;await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:'归档或 DOCX 生成失败';}finally{submitting.value=false;}}
 async function syncFeishu(stage:'draft'|'archived'){try{syncingFeishu.value=true;error.value='';const result=await api<FeishuSyncReceipt>(`/workflows/${route.params.id}/${stage==='draft'?'feishu-draft-sync':'feishu-sync'}`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(stage==='draft')feishuDraftReceipt.value=result;await refresh();if(result.status==='failed')error.value=`飞书同步失败：${result.reason_code||'请查看核对回执'}`;}catch(cause){error.value=cause instanceof Error?cause.message:'飞书同步失败';}finally{syncingFeishu.value=false;}}
 async function withdrawArchive(){try{submitting.value=true;error.value='';await api(`/workflows/${route.params.id}/withdraw-archive`,{method:'POST'});withdrawArchiveOpen.value=false;await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:'撤回归档失败';}finally{submitting.value=false;}}
 watch(()=>route.params.id,()=>{docxArchivePath.value='';directionOpen.value=false;feishuDraftReceipt.value=undefined;});
@@ -164,9 +211,9 @@ async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArch
    <a v-if="feishuReceipt.url" :href="feishuReceipt.url" target="_blank" rel="noopener noreferrer">查看飞书记录</a>
   </v-alert>
   <v-alert type="info">{{ materialPackage?'本材料包只执行入库、结构化提取和可选脱敏；成功后可按期次设置选择原文或脱敏版本创建题目。已创建题目的快照不随材料包变化。':derivedQuestion?`本题使用创建时冻结的材料包${questionMaterialModeLabel}快照。出题、作答、评分与交付均按此来源模式读取；更新材料请返回材料包后新建题目。`:'原件保留在本机。PDF/DOCX入库时结构化提取，TXT/MD本地解析；然后按附件脱敏方式处理。请核对提取与脱敏产物。' }}</v-alert>
-  <p v-if="derivedQuestion" class="text-sm text-muted">来源材料包：<RouterLink :to="`/workflows/${data.workflow.source_workflow_id}`" class="link-text">{{ data.source_material_package?.title??'查看材料包' }}</RouterLink> · 冻结来源：{{ questionMaterialModeLabel }}材料{{ data.question_material_origin?.kind==='library_v1'?` · 版本 ${data.question_material_origin.revision_id} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`:` · 脱敏尝试 ${data.workflow.source_redaction_attempt_id??'无'}` }} · 下方附件为本题冻结快照</p>
+  <p v-if="derivedQuestion" class="text-sm text-muted">来源材料包：<RouterLink v-if="data.workflow.source_workflow_id" :to="`/workflows/${data.workflow.source_workflow_id}`" class="link-text">{{ data.source_material_package?.title??'查看材料包' }}</RouterLink><span v-else>{{ data.question_material_origin?.kind==='library_v1'&&data.question_material_origin.bundle_id?'材料包组合':'共享材料包' }}</span> · 冻结来源：{{ questionMaterialModeLabel }}材料{{ data.question_material_origin?.kind==='library_v1'?(data.question_material_origin.bundle_id?` · 组合 ${data.question_material_origin.bundle_id.slice(0,8)} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`:` · 版本 ${data.question_material_origin.revision_id} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`):` · 脱敏尝试 ${data.workflow.source_redaction_attempt_id??'无'}` }} · 下方附件为本题冻结快照</p>
   <LegacyMaterialOrigin :key="data.workflow.id" :workflow-id="data.workflow.id" />
-  <section v-if="data.publication_history?.length" class="surface-card p-16"><Column :gap="12"><h2 class="section-title">归档记录与材料来源</h2><div v-for="event in data.publication_history" :key="event.id" class="border border-surface-border rounded-md p-12"><p class="font-semibold">{{ event.event_type==='archived'?'已归档':'已撤回' }} · {{ event.provenance.project_name??event.project_name }} · {{ event.provenance.workflow_title??event.workflow_title }} · {{ dateLabel(event.created_at) }}</p><p v-if="event.provenance.material_origin.kind==='library_v1'" class="text-sm text-muted break-all">标准材料包 {{ event.provenance.standard_material_package_name??event.provenance.material_origin.package_id }} · 包 ID {{ event.provenance.material_origin.package_id }} · 版本 {{ event.provenance.material_origin.revision_id }} · {{ event.provenance.material_origin.material_mode==='original'?'原文提取':'脱敏' }} · 冻结摘要 {{ event.provenance.material_origin.snapshot_digest }}</p><p v-else class="text-sm text-muted break-all">旧流程脱敏尝试 {{ event.provenance.material_origin.redaction_attempt_id }}</p><p v-for="file in event.provenance.source_files??[]" :key="file.file_id" class="text-xs text-muted break-all">标准材料：{{ file.original_name }} · 文件 {{ file.file_id }} · 原件摘要 {{ file.sha256 }}</p><p class="text-xs text-muted">题目附件摘要：{{ event.provenance.materials.map(item=>`${item.artifact_id}:${item.sha256}`).join('、')||'无' }}</p></div></Column></section>
+  <section v-if="data.publication_history?.length" class="surface-card p-16"><Column :gap="12"><h2 class="section-title">归档记录与材料来源</h2><div v-for="event in data.publication_history" :key="event.id" class="border border-surface-border rounded-md p-12"><p class="font-semibold">{{ event.event_type==='archived'?'已归档':'已撤回' }} · {{ event.provenance.project_name??event.project_name }} · {{ event.provenance.workflow_title??event.workflow_title }} · {{ dateLabel(event.created_at) }}</p><p v-if="event.provenance.material_origin.kind==='library_v1'" class="text-sm text-muted break-all">{{ event.provenance.material_origin.bundle_id?'材料包组合':'标准材料包' }} {{ event.provenance.standard_material_package_name??event.provenance.material_origin.bundle_id??event.provenance.material_origin.package_id }} · {{ event.provenance.material_origin.bundle_id?`组合 ID ${event.provenance.material_origin.bundle_id}`:`包 ID ${event.provenance.material_origin.package_id} · 版本 ${event.provenance.material_origin.revision_id}` }} · {{ event.provenance.material_origin.material_mode==='original'?'原文提取':'脱敏' }} · 冻结摘要 {{ event.provenance.material_origin.snapshot_digest }}</p><p v-else class="text-sm text-muted break-all">旧流程脱敏尝试 {{ event.provenance.material_origin.redaction_attempt_id }}</p><p v-for="file in event.provenance.source_files??[]" :key="file.file_id" class="text-xs text-muted break-all">标准材料：{{ file.original_name }} · 文件 {{ file.file_id }} · 原件摘要 {{ file.sha256 }}</p><p class="text-xs text-muted">题目附件摘要：{{ event.provenance.materials.map(item=>`${item.artifact_id}:${item.sha256}`).join('、')||'无' }}</p></div></Column></section>
   <Row v-if="derivedQuestion&&(data.workflow.question_tags?.length||data.workflow.target_level)" wrap :gap="4"><span class="text-sm text-muted">出题标签：</span><v-chip v-for="tag in data.workflow.question_tags?.length?data.workflow.question_tags:[data.workflow.target_level!]" :key="tag" size="small">{{ tag }}</v-chip></Row>
   <MaterialPackageQuestionForm v-if="materialPackage" :package-id="data.workflow.id" :project-tags="data.project.question_tags??[]" @created="router.push(`/workflows/${$event}`)" />
   <MaterialPackageQuestions v-if="materialPackage&&data.material_package_questions" :project-id="data.project.id" :questions="data.material_package_questions" @refresh="refresh" />
@@ -185,12 +232,14 @@ async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArch
       <v-btn color="secondary" variant="outlined" @click="questionOpen=true">查看完整题目</v-btn>
       <v-btn color="primary" variant="outlined" @click="goToDelivery">前往交付</v-btn>
      </Row>
+  <v-select v-if="step.ordinal===4 && projectSkills.length>1" v-model="selectedSkillPath" :items="projectSkills" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择本次出题 Skill" hide-details :disabled="authorDisabled" class="min-w-220px max-w-320px" />
   <v-btn v-if="step.ordinal===4" color="primary" variant="flat" :loading="submitting" :disabled="authorDisabled" @click="author">{{ hasSucceededAuthoring ? '重新生成题目' : '生成题目' }}</v-btn>
-   <Column v-if="step.ordinal===8" :gap="8" class="w-full"><Row v-if="isWorkProject" stack-on-mobile :gap="8"><v-text-field v-model="archiveTaskId" label="Harbor task_id（选填）" placeholder="LAW-001" hint="生成Siriser五件套无需填写；仅额外转换Harbor时使用。" persistent-hint :disabled="submitting" /><v-text-field v-model="archiveOrg" label="Harbor org（选填）" placeholder="小写字母或数字" hint="与task_id成对填写；无值时留空。" persistent-hint :disabled="submitting" /></Row><Row wrap y="center" :gap="8"><v-btn color="primary" variant="flat" :loading="submitting" :disabled="publishDisabled||(isWorkProject&&!archiveIdentityValid)" @click="publish">{{ step.status==='succeeded' ? '已归档' : '归档题目并执行项目交付' }}</v-btn><v-btn v-if="isDoubaoProject && stepStatus(4)==='succeeded' && !archived" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu||activeTask" @click="syncFeishu('draft')">同步飞书草稿</v-btn><v-btn v-if="isDoubaoProject && step.status==='succeeded'" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu" @click="syncFeishu('archived')">补传飞书</v-btn><v-btn v-if="step.status==='succeeded'" color="error" variant="outlined" :disabled="submitting" @click="withdrawArchiveOpen=true">撤回归档</v-btn><v-btn v-if="isWorkProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/siriser-zip`" color="primary" variant="outlined">下载五件套 ZIP</v-btn><v-btn v-if="step.status==='succeeded' && step.result?.archive_workbook" :href="`/api/workflows/${data.workflow.id}/archive-xlsx`" color="secondary" variant="outlined">下载本题归档 Excel</v-btn><span v-if="step.status==='succeeded' && step.result?.delivery" class="text-xs text-muted">{{ deliveryLabel(step) }}</span></Row></Column>
+   <Column v-if="step.ordinal===8" :gap="8" class="w-full"><Row v-if="isWorkProject" stack-on-mobile :gap="8"><v-text-field v-model="archiveTaskId" label="Harbor task_id（选填）" placeholder="LAW-001" hint="生成Siriser五件套无需填写；仅额外转换Harbor时使用。" persistent-hint :disabled="submitting" /><v-text-field v-model="archiveOrg" label="Harbor org（选填）" placeholder="小写字母或数字" hint="与task_id成对填写；无值时留空。" persistent-hint :disabled="submitting" /></Row><Row wrap y="center" :gap="8"><v-btn color="primary" variant="flat" :loading="submitting" :disabled="publishDisabled||(isWorkProject&&!archiveIdentityValid)" @click="publish(false)">{{ step.status==='succeeded' ? '已归档' : '归档题目并执行项目交付' }}</v-btn><v-btn v-if="(deliveryMeta?.allow_pilot_skip_publish || isChuniuProject) && step.status!=='succeeded'" color="secondary" variant="outlined" :loading="submitting" :disabled="publishDisabled" @click="publish(true)">{{ isChuniuProject ? '按 L3 豁免实跑归档' : '豁免实跑试归档' }}</v-btn><v-btn v-if="isDoubaoProject && stepStatus(4)==='succeeded' && !archived" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu||activeTask" @click="syncFeishu('draft')">同步飞书草稿</v-btn><v-btn v-if="isDoubaoProject && step.status==='succeeded'" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu" @click="syncFeishu('archived')">补传飞书</v-btn><v-btn v-if="step.status==='succeeded'" color="error" variant="outlined" :disabled="submitting" @click="withdrawArchiveOpen=true">撤回归档</v-btn><v-btn v-if="step.status==='succeeded' && deliveryMeta?.has_package" :href="`/api/workflows/${data.workflow.id}/delivery-package`" color="primary" variant="outlined">{{ deliveryMeta.download_label }}</v-btn><v-btn v-else-if="isWorkProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/siriser-zip`" color="primary" variant="outlined">下载五件套 ZIP</v-btn><v-btn v-else-if="isChuniuProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/chuniu-zip`" color="primary" variant="outlined">下载初牛交付包 ZIP</v-btn><v-btn v-if="step.status==='succeeded' && step.result?.archive_workbook" :href="`/api/workflows/${data.workflow.id}/archive-xlsx`" color="secondary" variant="outlined">下载本题归档 Excel</v-btn><span v-if="step.status==='succeeded' && step.result?.delivery" class="text-xs text-muted">{{ deliveryLabel(step) }}</span></Row></Column>
     </template>
     <template #artifacts="{step}">
      <v-alert v-if="step.ordinal===8 && !archived" type="info" density="compact" class="mt-8">{{ deliveryPrerequisiteMessage }}</v-alert>
      <p v-if="step.ordinal===9 && redactionProgressLabel(step)" class="text-xs text-muted break-all">{{ redactionProgressLabel(step) }}</p>
+     <p v-if="step.ordinal===4 && latestAuthoringSkillLabel" class="text-xs text-muted mt-8 break-all">最近出题 Skill：{{ latestAuthoringSkillLabel }}</p>
      <Column v-if="step.ordinal===4 && materialScopeSelections(step).length" class="mt-8 rounded border border-line-subtle p-8" :gap="4">
       <strong class="text-xs">本题实际采用的材料范围</strong>
       <Column v-for="(selection,index) in materialScopeSelections(step)" :key="index" :gap="4">

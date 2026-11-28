@@ -16,6 +16,26 @@
 | `processes.ts` | 登记本 worker 的 Agent 子进程，供现有资源监控采样。 |
 | `processes.test.ts` | 检查 PID 重复登记、引用计数和注销；只使用当前测试进程 PID，不启动 Agent。 |
 | `runner.test.ts` | 检查任务设置转交、fresh-authoring 边界、多驱动路由（codex/agy/custom）及可替换适配器；不调用真实 CLI。 |
+| `sandbox-and-mounts.test.ts` | 使用本地替身子进程核验 `cleanroom`/`direct` 上下文围栏、多垂类 `skill_dirs` 子树只读隔离、附加文件/二进制挂载、动态 `mcp_servers`、隔离 `CODEX_HOME` 原生会话遥测、`artifacts` 防软链回收及 `observe` 模式进程组强杀。 |
+
+## 参数化上下文工作区与能力控制（`AgentTask` 扩展契约）
+
+为支撑多项目出题、盲作答、多槽标定（如 ALE、初牛）及定制审查统一复用本底座，无需各项目重复手写 `child_process.spawn`，`runAgent()` 在保持全部历史默认行为不变的前提下支持以下声明式可选参数：
+
+1. **上下文入口与文件范围（`workspace_mode`）**
+   - `'default'`（默认）：`fresh_authoring` 沿用项目 `working_directory`；其他任务复制到临时目录隔离执行。
+   - `'cleanroom'`（独立干净项目文件夹）：在 `sandbox_parent_dir ?? os.tmpdir()` 下创建脱离宿主 Git 树的工作区，不串读上层 `AGENTS.md`、兄弟垂类 Skill 或历史观察记录；自动挂载指定的 `skill_dirs`、`mounts` 与多级/二进制 `input_files`，并在挂载存在时生成极简工作区导航 `AGENTS.md`。
+   - `'direct'`：直接以已预置好的独立沙箱目录运行（支持外置 `output_directory`、`scratch_directory`，兼容容器卷挂载）。
+2. **指定垂类 Skill 绑定（`skill_dirs`）与附加文件挂载（`mounts`）**
+   - `skill_dirs`：传入 1..N 个具体 Skill 目录（如 `'projects/ALE/skills/legal'`），底座校验无符号链接与 `SKILL.md` 存在后，将整棵子树（含 `references/`、`assets/`）只读拷入工作区 `skills/<slug>/` 与 `.agents/skills/<slug>/`，同时屏蔽宿主全局无关 Skill（AGY 自动从 `.agents/skills.json` 排除清单豁免已绑定白名单）。
+   - `mounts`：支持 `'copy_ro'`（默认只读拷贝）、`'copy_rw'`、`'direct_ro'`（Codex 写入 `permissions.distill_role.filesystem="read"`，严禁用可写的 `--add-dir` 挂载只读目录）、`'direct_rw'`；临时沙箱清理前统一递归解锁只读权限，防止 `0o444`/`0o555` 导致残留。
+3. **提示词、工具能力与驱动参数（`system_prompt` / `capabilities` / `codex_options` / `agy_options`）**
+   - `system_prompt`：显式覆盖 `developer_instructions`（传空串强制置空，未传保持历史任务默认）。
+   - `capabilities`：独立控制 `shell`、`network`、`web_search`、`load_project_docs`、`skills_mode`（`'none'|'scoped'|'host'`）、`runtime_read_dirs` 及单次动态注入的 `mcp_servers`（仅当次命令行生效，敏感 `env` 值不写入 `request.json`）。
+   - `codex_options` / `agy_options`：支持 Codex `auth_policy`（默认 `'chatgpt_only'`）、`session_mode: 'isolated_home'`（单次独立 `CODEX_HOME` 仅拷 `auth.json` 并归档脱敏原生 `codex_session.jsonl`）、`scrub_work_root`（`direct` 模式外层沙盒根路径脱敏）、`host_output_writable`、`config_overrides`，以及 AGY `mode`、`settings`、`new_project`、`auto_resume`。
+4. **多文件产物与标定观测结算（`output_format: 'artifacts'` + `settle_mode: 'observe'` + `telemetry`）**
+   - `output_format: 'artifacts'` 免除 JSON Schema 要求，递归执行 `lstat` 拦截符号链接后安全回收 `output/` 多文件产物并返回 SHA-256 清单。
+   - `settle_mode: 'observe'` 在超时或非零退出时杀灭整个进程组（`-pid SIGKILL`）并触发 `onKillCleanup`，不抛异常销毁工作区，保留半成品与部分轨迹并返回归一化 `AgentTelemetry`（真实轮数、工具调用数、缓存/未缓存/推理 Token、上下文窗口峰值、逐轮 `per_turn_usage`、归一化 `normalized_trajectory_jsonl` 与 `stderr`）；仅外部 `AbortSignal` 取消时抛错并保留同组早停联动原因。
 
 ## 如何扩展新的 CLI Agent 驱动
 

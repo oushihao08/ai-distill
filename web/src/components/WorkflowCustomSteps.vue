@@ -1,4 +1,4 @@
-<!-- 职责：展示与操控当前项目注册的专属定制步骤（如 ALE 反例硬筛、最高 12 路并发 8+1 / 3 / 5 轮标定、结构化 JSON 返修评价与秒级重评）；未注册项目零渲染。 -->
+<!-- 职责：声明式展示与操控当前项目注册的专属定制步骤（自动读取服务端下发的 section_title 与 ui_presets，支持 5+1 = 6 槽、3+1 = 4 槽、异构多模型面板、结构化 JSON 返修评价与秒级离线重评；未注册项目零渲染、无硬编码项目分支）。 -->
 <script setup lang="ts">
 import { api } from '../api/client';
 import { dateLabel } from '../utils/format';
@@ -33,11 +33,21 @@ interface SubRunRecord {
   finished_at: string | null;
 }
 
+interface PresetOption {
+  value: string;
+  title: string;
+  description?: string;
+  default_parallel_slots: number;
+  total_units?: number;
+}
+
 interface CustomStepView {
   project_key: string;
   step_key: string;
   name: string;
   description: string;
+  section_title?: string | null;
+  ui_presets?: PresetOption[];
   anchor: { ordinal: number; placement: 'before' | 'after'; order: number };
   mode: 'inline_before_gate' | 'queued_single' | 'queued_subruns';
   lane: 'internal' | 'agent' | 'api';
@@ -70,30 +80,76 @@ const error = shallowRef('');
 const notice = shallowRef('');
 const steps = shallowRef<CustomStepView[]>([]);
 
-const calibrationPreset = shallowRef<'formal_8plus1' | 'sample_5' | 'sample_3'>('formal_8plus1');
-const parallelLimit = shallowRef<number>(11);
+const presetByStep = ref<Record<string, string>>({});
+const parallelByStep = ref<Record<string, number>>({});
 
 const editingRepairStep = shallowRef<string | null>(null);
 const repairJsonDraft = shallowRef('');
 
-const presetOptions = [
-  { title: '正式 8+1 标定（默认 8 标定 + 3 示范同发，通过 1–3 次 + 示范轨迹）', value: 'formal_8plus1' },
-  { title: '5 轮打版抽测（5 路并发，通过 1–2 次达标）', value: 'sample_5' },
-  { title: '3 轮快速抽测（3 路并发，通过 1–2 次达标）', value: 'sample_3' },
-];
-const parallelOptions = [
-  { title: '12 路并发（上限）', value: 12 },
-  { title: '11 路全并发（8 标定 + 3 示范一轮同发，默认）', value: 11 },
-  { title: '8 路并发（先标定后示范）', value: 8 },
-  { title: '5 路并发', value: 5 },
-  { title: '3 路并发', value: 3 },
-  { title: '2 路并发', value: 2 },
-  { title: '单路串行（占 1 槽）', value: 1 },
+const sectionTitle = computed(
+  () => steps.value.find((s) => s.section_title)?.section_title ?? '项目专属质检、多路事务标定与返修诊断',
+);
+
+const FALLBACK_PRESETS: PresetOption[] = [
+  {
+    value: 'formal_5plus1',
+    title: '正式 5+1 标定（5 标定 + 1 对照 = 6 槽并发）',
+    default_parallel_slots: 6,
+    total_units: 6,
+  },
+  {
+    value: 'sample_3plus1',
+    title: '快速 3+1 抽测（3 标定 + 1 对照 = 4 槽并发）',
+    default_parallel_slots: 4,
+    total_units: 4,
+  },
+  {
+    value: 'sample_3',
+    title: '3 轮快速抽测（3 槽并发）',
+    default_parallel_slots: 3,
+    total_units: 3,
+  },
 ];
 
-watch(calibrationPreset, (val) => {
-  parallelLimit.value = val === 'formal_8plus1' ? 11 : val === 'sample_5' ? 5 : 3;
-});
+function presetsForStep(step: CustomStepView): PresetOption[] {
+  return step.ui_presets && step.ui_presets.length > 0 ? step.ui_presets : FALLBACK_PRESETS;
+}
+
+function parallelOptionsForStep(step: CustomStepView): Array<{ title: string; value: number }> {
+  const maxSlots = Math.max(1, Math.min(12, step.max_parallel_subruns ?? 12));
+  const candidates = [12, 11, 8, 6, 5, 4, 3, 2, 1].filter((n) => n <= maxSlots);
+  const selectedPreset = presetsForStep(step).find((p) => p.value === presetByStep.value[step.step_key]);
+  if (selectedPreset && selectedPreset.default_parallel_slots <= maxSlots && !candidates.includes(selectedPreset.default_parallel_slots)) {
+    candidates.push(selectedPreset.default_parallel_slots);
+    candidates.sort((a, b) => b - a);
+  }
+  return candidates.map((n) => {
+    const isDefault = selectedPreset?.default_parallel_slots === n;
+    const hint =
+      n === 6
+        ? '（5+1 全并发占 6 槽）'
+        : n === 4
+          ? '（3+1 / 四模型占 4 槽）'
+          : n === 3
+            ? '（3 路 / 三模型占 3 槽）'
+            : n === 1
+              ? '（单路串行占 1 槽）'
+              : '';
+    return {
+      value: n,
+      title: `${n} 槽并发${hint}${isDefault ? ' · 推荐' : ''}`,
+    };
+  });
+}
+
+function onPresetChange(step: CustomStepView, nextPreset: string) {
+  presetByStep.value[step.step_key] = nextPreset;
+  const hit = presetsForStep(step).find((p) => p.value === nextPreset);
+  const maxSlots = Math.max(1, Math.min(12, step.max_parallel_subruns ?? 12));
+  if (hit) {
+    parallelByStep.value[step.step_key] = Math.min(maxSlots, Math.max(1, hit.default_parallel_slots));
+  }
+}
 
 const statusText: Record<string, string> = {
   not_started: '待执行',
@@ -132,6 +188,15 @@ async function load() {
     const res = await api<{ available: boolean; steps: CustomStepView[] }>(`/workflows/${props.workflowId}/custom-steps`);
     available.value = res.available;
     steps.value = res.steps ?? [];
+    for (const s of steps.value) {
+      if (s.mode !== 'queued_subruns') continue;
+      if (!presetByStep.value[s.step_key]) {
+        const first = presetsForStep(s)[0]!;
+        const maxSlots = Math.max(1, Math.min(12, s.max_parallel_subruns ?? 12));
+        presetByStep.value[s.step_key] = first.value;
+        parallelByStep.value[s.step_key] = Math.min(maxSlots, Math.max(1, first.default_parallel_slots));
+      }
+    }
     loaded.value = true;
   } catch (cause) {
     if (cause instanceof Error && cause.message === '接口不存在') {
@@ -154,8 +219,9 @@ async function triggerStep(step: CustomStepView, regradeOnly = false) {
     const payload =
       step.mode === 'queued_subruns'
         ? {
-            preset: calibrationPreset.value,
-            max_parallel_subruns: parallelLimit.value,
+            preset: presetByStep.value[step.step_key] ?? presetsForStep(step)[0]!.value,
+            max_parallel_subruns:
+              parallelByStep.value[step.step_key] ?? presetsForStep(step)[0]!.default_parallel_slots,
             ...(regradeOnly ? { regrade_only: true } : {}),
           }
         : {};
@@ -251,7 +317,7 @@ watch(
     <Column :gap="12">
       <Row x="between" y="center" wrap :gap="8">
         <Row y="center" :gap="8">
-          <h2 class="section-title">项目专属质检、8+1 标定与返修诊断</h2>
+          <h2 class="section-title">{{ sectionTitle }}</h2>
           <v-chip size="small" color="secondary">{{ steps[0]?.project_key }}</v-chip>
         </Row>
         <v-btn variant="outlined" size="small" :loading="refreshing" :disabled="refreshing || !!busyStep" @click="load">
@@ -316,21 +382,22 @@ watch(
 
         <Row v-if="step.mode === 'queued_subruns'" stack-on-mobile :gap="8">
           <v-select
-            v-model="calibrationPreset"
-            :items="presetOptions"
+            :model-value="presetByStep[step.step_key]"
+            :items="presetsForStep(step)"
             item-title="title"
             item-value="value"
-            label="标定轮数档位"
+            label="事务模式 / 标定档位"
             density="compact"
             hide-details
             :disabled="step.active_sub_runs > 0 || !!busyStep"
+            @update:model-value="(val) => onPresetChange(step, String(val))"
           />
           <v-select
-            v-model="parallelLimit"
-            :items="parallelOptions"
+            v-model="parallelByStep[step.step_key]"
+            :items="parallelOptionsForStep(step)"
             item-title="title"
             item-value="value"
-            label="并发槽位数"
+            label="并发槽位数（1 Agent = 1 槽）"
             density="compact"
             hide-details
             :disabled="step.active_sub_runs > 0 || !!busyStep"
@@ -401,7 +468,10 @@ watch(
             <Row v-for="sub in step.sub_runs" :key="sub.id" x="between" wrap :gap="8" class="text-xs">
               <span>
                 <code>{{ sub.sub_run_key }}</code> · {{ statusText[sub.status] ?? sub.status }}
-                <template v-if="sub.result && typeof sub.result.normalized_score === 'number'">
+                <template v-if="sub.result && typeof sub.result.score_100 === 'number'">
+                  · 得分率 {{ sub.result.score_100 }} 分
+                </template>
+                <template v-else-if="sub.result && typeof sub.result.normalized_score === 'number'">
                   · 得分 {{ sub.result.normalized_score }}
                 </template>
               </span>

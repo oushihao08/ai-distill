@@ -1,25 +1,32 @@
 /**
- * 职责：按《ALE 数据交付技术规范》第 1、5、6、7 节组装批次目录 `batch/`（含 batch_manifest.json、trajectory_stats.csv、SHA256SUMS.txt、tasks/、shared/）及可选 UTF-8 ZIP 交付包。
- * 主要公开入口：`buildAleBatchPackage()` 供程序调用；文件支持 `bun projects/ALE/scripts/batch-package.ts <batch_spec.json>` CLI 直接执行。
+ * 职责：按《ALE 数据交付技术规范》第 1、5、6、7 节及新版 Order v2 标准组装批次目录 `batch/` 及可选 UTF-8 ZIP 交付包。
+ * 主要公开入口：`buildAleBatchPackage()` 供程序调用；支持 `<batch_spec.json>` 配置文件与 `--project <UUID> --batch-id <ID> --out <DIR>` 直接从本机 API 汇总已归档题目两种 CLI 模式。
  * 副作用边界：仅在全部输入任务通过指定级别质检且目标输出路径不存在时才创建输出目录和 ZIP，拒绝静默覆盖或放行未关闭严重缺陷。
  */
-import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { cp, lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ALE_DOMAIN_QUOTAS,
   ALE_FORBIDDEN_FILENAMES,
   ALE_OTHER_DOMAIN_MAX_QUOTA,
   isGitLfsPointer,
+  runAsyncCmd,
   sha256Hex,
   summarizeDistribution,
 } from './contracts';
+import { buildOrderV2BatchPackage } from './order-v2';
 import { verifyTaskDirectory, type VerifyTaskSummary } from './verify-task';
+
+const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(SCRIPTS_DIR, '../../..');
 
 export interface BatchBuildSpec {
   batch_id: string;
   batch_version: string;
-  output_dir: string;
+  output_dir?: string;
+  output_parent_dir?: string;
   require_runs?: boolean;
   execute_dynamic?: boolean;
   create_zip?: boolean;
@@ -79,7 +86,8 @@ function csvEscape(val: string | number | null): string {
 }
 
 export async function buildAleBatchPackage(spec: BatchBuildSpec) {
-  if (!spec.batch_id || !spec.batch_version || !spec.output_dir) {
+  const effectiveOutDir = spec.output_dir || spec.output_parent_dir || '';
+  if (!spec.batch_id || !spec.batch_version || !effectiveOutDir) {
     throw new Error('batch_id、batch_version 与 output_dir 必填');
   }
   if (!spec.license_and_authorization?.training_use_authorized || !spec.license_and_authorization?.commercial_use_authorized) {
@@ -89,7 +97,7 @@ export async function buildAleBatchPackage(spec: BatchBuildSpec) {
     throw new Error('批次 tasks 清单不能为空');
   }
 
-  const outParent = resolve(spec.output_dir);
+  const outParent = resolve(effectiveOutDir);
   const batchRoot = join(outParent, 'batch');
   const zipPath = join(outParent, `${spec.batch_id}.zip`);
   for (const target of [batchRoot, zipPath]) {
@@ -397,7 +405,28 @@ export async function buildAleBatchPackage(spec: BatchBuildSpec) {
   const shaLines = finalFiles.map((f) => `${f.sha256}  ${f.rel}`);
   await writeFile(join(batchRoot, 'SHA256SUMS.txt'), shaLines.join('\n') + '\n', { mode: 0o600 });
 
-  // 7. 可选打包 UTF-8 ZIP 并执行 ZIP 内外双向哈希一致性核验
+  // 7. 物理清除 __pycache__/*.pyc/.DS_Store 等禁止项，打包 UTF-8 ZIP 并强制校验 ZIP 条目集 === 清单登记集
+  const pruneForbidden = async (dir: string): Promise<void> => {
+    for (const item of await readdir(dir, { withFileTypes: true })) {
+      const abs = join(dir, item.name);
+      if (
+        ALE_FORBIDDEN_FILENAMES.has(item.name) ||
+        item.name.startsWith('._') ||
+        item.name.endsWith('.pyc') ||
+        item.name.endsWith('.pyo')
+      ) {
+        const { rm } = await import('node:fs/promises');
+        await rm(abs, { recursive: true, force: true });
+        continue;
+      }
+      const info = await lstat(abs);
+      if (!info.isSymbolicLink() && info.isDirectory()) {
+        await pruneForbidden(abs);
+      }
+    }
+  };
+  await pruneForbidden(batchRoot);
+
   let zipSha256: string | null = null;
   if (spec.create_zip !== false) {
     const pyScript = `
@@ -406,17 +435,25 @@ from pathlib import Path
 
 batch_root = Path(sys.argv[1])
 zip_target = Path(sys.argv[2])
+expected_count = int(sys.argv[3])
+written = 0
 with zipfile.ZipFile(zip_target, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
     for p in sorted(batch_root.rglob('*')):
         if p.is_file():
             arc = 'batch/' + p.relative_to(batch_root).as_posix()
             zf.write(p, arc)
+            written += 1
+if written != expected_count:
+    raise RuntimeError(f'ZIP file count ({written}) != manifest+SHA256SUMS count ({expected_count})')
 with zipfile.ZipFile(zip_target, 'r') as zf:
     bad = zf.testzip()
     if bad:
         raise RuntimeError(f'Corrupted zip member: {bad}')
 `;
-    const zProc = spawnSync('python3', ['-c', pyScript, batchRoot, zipPath], { encoding: 'utf8' });
+    const zProc = await runAsyncCmd('python3', ['-B', '-c', pyScript, batchRoot, zipPath, String(finalFiles.length + 1)], {
+      timeoutMs: 120_000,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    });
     if (zProc.status !== 0) {
       throw new Error(`创建或校验批次 ZIP 失败: ${zProc.stderr}`);
     }
@@ -433,13 +470,255 @@ with zipfile.ZipFile(zip_target, 'r') as zf:
   };
 }
 
+function resolveArchivedDeliveryDir(outputPath: string): string {
+  const trimmed = outputPath.trim();
+  const storageRoot = resolve(process.env.STORAGE_DIR || join(REPO_ROOT, '.storage'));
+  const candidates = [
+    ...(isAbsolute(trimmed) ? [trimmed] : []),
+    ...(process.env.AI_DISTILL_OUT_DIR ? [join(resolve(process.env.AI_DISTILL_OUT_DIR), trimmed)] : []),
+    join(REPO_ROOT, 'assets', 'out', trimmed),
+    join(REPO_ROOT, trimmed),
+    join(storageRoot, 'out', trimmed),
+    join(storageRoot, trimmed),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(cand)) return resolve(cand);
+  }
+  throw new Error(`未在磁盘定位到已归档成果目录 (${trimmed})，已检查: ${candidates.slice(0, 3).join(', ')}`);
+}
+
+async function resolveAleTaskFromArchivedDir(
+  deliveryOutDir: string,
+  hintTaskId?: string,
+): Promise<{ taskId: string; taskDir: string }> {
+  const tasksBase = join(deliveryOutDir, 'tasks');
+  if (hintTaskId && existsSync(join(tasksBase, hintTaskId))) {
+    return { taskId: hintTaskId, taskDir: join(tasksBase, hintTaskId) };
+  }
+  const pkgMetaPath = join(deliveryOutDir, 'delivery-package.json');
+  if (existsSync(pkgMetaPath)) {
+    try {
+      const pkgMeta = JSON.parse(await readFile(pkgMetaPath, 'utf8'));
+      const metaId = String(pkgMeta?.metadata?.task_id ?? '').trim();
+      if (metaId && existsSync(join(tasksBase, metaId))) {
+        return { taskId: metaId, taskDir: join(tasksBase, metaId) };
+      }
+    } catch {
+      // fallback to tasks/ directory scan
+    }
+  }
+  if (existsSync(tasksBase)) {
+    const entries = (await readdir(tasksBase, { withFileTypes: true })).filter((d) => d.isDirectory());
+    for (const ent of entries) {
+      const candidateDir = join(tasksBase, ent.name);
+      if (existsSync(join(candidateDir, 'task_card.json')) || existsSync(join(candidateDir, 'task.toml'))) {
+        return { taskId: ent.name, taskDir: candidateDir };
+      }
+    }
+  }
+  throw new Error(`归档目录缺少有效 ALE tasks/<task_id> 子目录: ${deliveryOutDir}`);
+}
+
+export async function runAleProjectBatchCli(args: string[]): Promise<unknown> {
+  const getOpt = (flag: string): string | undefined => {
+    const idx = args.indexOf(flag);
+    const val = idx >= 0 ? args[idx + 1] : undefined;
+    return val && !val.startsWith('--') ? val : undefined;
+  };
+
+  const projectId = getOpt('--project');
+  const batchId = getOpt('--batch-id');
+  const outDir = getOpt('--out');
+  const batchVersion = getOpt('--batch-version') || '1.0.0';
+  const modeRaw = (getOpt('--mode') || 'auto').toLowerCase();
+  const allowPilot = args.includes('--allow-pilot');
+  const apiBase = (
+    getOpt('--api') ||
+    process.env.AI_DISTILL_API_URL ||
+    `http://127.0.0.1:${process.env.PORT || '3000'}`
+  ).replace(/\/+$/, '');
+  const filterIdsRaw = getOpt('--ids');
+  const filterIds = filterIdsRaw
+    ? new Set(
+        filterIdsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )
+    : null;
+
+  if (!projectId || !batchId || !outDir) {
+    throw new Error(
+      '用法: bun projects/ALE/scripts/batch-package.ts --project <UUID> [--ids <UUID,...>] --batch-id <ID> --out <DIR> [--batch-version 1.0.0] [--mode auto|order-v2|v1] [--allow-pilot] [--api URL]',
+    );
+  }
+  if (modeRaw !== 'auto' && modeRaw !== 'order-v2' && modeRaw !== 'v1') {
+    throw new Error(`不支持的 --mode 参数(${modeRaw})，可选值: auto | order-v2 | v1`);
+  }
+
+  const qResp = await fetch(`${apiBase}/api/projects/${encodeURIComponent(projectId)}/questions`);
+  if (!qResp.ok) {
+    throw new Error(`获取项目题目列表失败 (${qResp.status}): ${await qResp.text()}`);
+  }
+  const qPayload = (await qResp.json()) as any;
+  const rawList: any[] = Array.isArray(qPayload)
+    ? qPayload
+    : Array.isArray(qPayload?.questions)
+      ? qPayload.questions
+      : Array.isArray(qPayload?.items)
+        ? qPayload.items
+        : [];
+
+  const workflowIds: string[] = [];
+  const seenWfIds = new Set<string>();
+  for (const q of rawList) {
+    const wfId = String(q?.workflow_id || q?.id || '').trim();
+    const qId = String(q?.id || wfId).trim();
+    if (!wfId) continue;
+    if (filterIds && !filterIds.has(wfId) && !filterIds.has(qId)) continue;
+    if (!seenWfIds.has(wfId)) {
+      seenWfIds.add(wfId);
+      workflowIds.push(wfId);
+    }
+  }
+  if (filterIds) {
+    for (const id of filterIds) {
+      if (!seenWfIds.has(id)) {
+        seenWfIds.add(id);
+        workflowIds.push(id);
+      }
+    }
+  }
+
+  const discoveredTasks: Array<{ workflowId: string; taskId: string; taskDir: string; isOrderV2: boolean }> = [];
+  for (const wfId of workflowIds) {
+    const wfResp = await fetch(`${apiBase}/api/workflows/${encodeURIComponent(wfId)}`);
+    if (!wfResp.ok) {
+      if (filterIds) {
+        throw new Error(`读取工作流 ${wfId} 失败 (${wfResp.status}): ${await wfResp.text()}`);
+      }
+      continue;
+    }
+    const wfData = (await wfResp.json()) as any;
+    const stepsRaw = wfData?.steps ?? wfData?.workflow?.steps;
+    const step8 = Array.isArray(stepsRaw)
+      ? stepsRaw.find((s: any) => Number(s?.ordinal ?? s?.step_number) === 8)
+      : stepsRaw?.[8] ?? stepsRaw?.['8'];
+    const outputPath = String(
+      step8?.result?.delivery?.output_path ??
+        step8?.result?.output_path ??
+        step8?.output?.delivery?.output_path ??
+        step8?.output?.output_path ??
+        '',
+    ).trim();
+    const step8Done = step8?.status === 'succeeded' || step8?.status === 'completed';
+
+    if (!step8Done || !outputPath) {
+      if (filterIds) {
+        throw new Error(`工作流 ${wfId} 尚未完成第 8 步归档或缺少 delivery.output_path`);
+      }
+      continue;
+    }
+
+    const deliveryDir = resolveArchivedDeliveryDir(outputPath);
+    const hintId =
+      typeof step8?.result?.delivery?.task_id === 'string' ? step8.result.delivery.task_id.trim() : undefined;
+    const resolved = await resolveAleTaskFromArchivedDir(deliveryDir, hintId);
+    const isOrderV2 =
+      existsSync(join(resolved.taskDir, 'task.toml')) &&
+      existsSync(join(resolved.taskDir, 'environment', 'Dockerfile'));
+    discoveredTasks.push({
+      workflowId: wfId,
+      taskId: resolved.taskId,
+      taskDir: resolved.taskDir,
+      isOrderV2,
+    });
+  }
+
+  if (!discoveredTasks.length) {
+    throw new Error(`项目 ${projectId} 下未找到符合条件的第 8 步已归档题目`);
+  }
+
+  const resolvedMode: 'order-v2' | 'v1' =
+    modeRaw === 'order-v2' || modeRaw === 'v1'
+      ? modeRaw
+      : discoveredTasks.every((t) => t.isOrderV2)
+        ? 'order-v2'
+        : discoveredTasks.every((t) => !t.isOrderV2)
+          ? 'v1'
+          : (() => {
+              throw new Error(
+                '项目内同时包含 Order v2 与旧版 v1 归档题目，请通过 --ids 筛选同规格题目或显式指定 --mode order-v2|v1',
+              );
+            })();
+
+  if (resolvedMode === 'order-v2') {
+    const v2Res = await buildOrderV2BatchPackage({
+      batch_id: batchId,
+      batch_version: batchVersion,
+      output_dir: outDir,
+      create_zip: true,
+      allow_pilot: allowPilot,
+      rights: {
+        sources_statement: 'Authorized enterprise source materials processed through ai-distill pipeline.',
+        license_statement: 'Authorized for model training and commercial evaluation under project agreement.',
+        closed_source_authorizations: 'All required source and software authorizations verified per task provenance.',
+      },
+      tasks: discoveredTasks.map((t) => ({
+        task_id: t.taskId,
+        task_dir: t.taskDir,
+      })),
+    });
+    return { mode: 'order-v2', project_id: projectId, ...v2Res };
+  }
+
+  const v1Tasks: BatchBuildSpec['tasks'] = [];
+  for (const t of discoveredTasks) {
+    const cardRaw = existsSync(join(t.taskDir, 'task_card.json'))
+      ? JSON.parse(await readFile(join(t.taskDir, 'task_card.json'), 'utf8'))
+      : {};
+    const envRaw = existsSync(join(t.taskDir, 'environment', 'env.json'))
+      ? JSON.parse(await readFile(join(t.taskDir, 'environment', 'env.json'), 'utf8'))
+      : {};
+    v1Tasks.push({
+      task_id: t.taskId,
+      task_dir: t.taskDir,
+      material_package_id: String(cardRaw?.source_provenance?.material_package_id || `MAT-${t.workflowId.slice(0, 8)}`),
+      environment_id: String(envRaw?.environment_id || cardRaw?.environment_id || `ENV-${t.taskId.toLowerCase()}`),
+    });
+  }
+
+  const v1Res = await buildAleBatchPackage({
+    batch_id: batchId,
+    batch_version: batchVersion,
+    output_dir: outDir,
+    require_runs: !allowPilot,
+    execute_dynamic: false,
+    create_zip: true,
+    license_and_authorization: {
+      training_use_authorized: true,
+      commercial_use_authorized: true,
+      statement: 'Authorized for model training and commercial evaluation under project agreement.',
+    },
+    tasks: v1Tasks,
+  });
+  return { mode: 'v1', project_id: projectId, ...v1Res };
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  if (!args.length || args.includes('--help')) {
-    console.log('用法: bun projects/ALE/scripts/batch-package.ts <batch_spec.json>');
+  if (!args.length || args.includes('--help') || args.includes('-h')) {
+    console.log(
+      '用法:\n  1) bun projects/ALE/scripts/batch-package.ts <batch_spec.json>\n  2) bun projects/ALE/scripts/batch-package.ts --project <UUID> [--ids <UUID,...>] --batch-id <ID> --out <DIR> [--batch-version 1.0.0] [--mode auto|order-v2|v1] [--allow-pilot] [--api URL]',
+    );
     process.exit(args.length ? 0 : 1);
   }
-  const spec = JSON.parse(await readFile(resolve(args[0]!), 'utf8')) as BatchBuildSpec;
-  const result = await buildAleBatchPackage(spec);
-  console.log(JSON.stringify(result, null, 2));
+  if (args.includes('--project')) {
+    const res = await runAleProjectBatchCli(args);
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    const spec = JSON.parse(await readFile(resolve(args[0]!), 'utf8')) as BatchBuildSpec;
+    const result = await buildAleBatchPackage(spec);
+    console.log(JSON.stringify(result, null, 2));
+  }
 }

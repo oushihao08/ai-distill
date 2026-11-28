@@ -10,7 +10,7 @@ import {cp,lstat,mkdir,readdir,realpath,rename,rm} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {HTTPException} from 'hono/http-exception';
 import {classifyLogError,logEvent} from './logging';
-import {resolveEffectiveProjectSkill,resolveRuleWorkspacePaths,scanRuleWorkspace,verifyRuleSnapshot,changeRuleFile} from './rule-files';
+import {listProjectSkills,resolveEffectiveProjectSkill,resolveRuleWorkspacePaths,scanRuleWorkspace,verifyRuleSnapshot,changeRuleFile} from './rule-files';
 type Queryable=Pick<Pool,'query'>;
 export async function invalidateProjectRuleOutputs(db:Queryable,id:string,scope:'phase'|'project'='project'){
  // 已完成题目保留其出题 attempt 内冻结的 skill 来源；共享 skill 变化时，重建该主项目所有期次的工作簿。
@@ -29,8 +29,15 @@ async function context(db:Queryable,id:string,locked=false,root?:string){
 }
 export async function readProjectRules(pool:Pool,id:string){
  try{
-  const {workspace,skill}=await context(pool,id);return{workspace,skill};
+  const {project,workspace,skill}=await context(pool,id);
+  const {items}=await listProjectSkills(project);
+  return{workspace,skill,available_skills:items};
  }catch(error){throw error;}
+}
+export async function readProjectSkills(pool:Pool,id:string){
+ const project=(await pool.query('SELECT * FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL',[id])).rows[0];
+ if(!project)throw new HTTPException(404,{message:'项目不存在'});
+ return listProjectSkills(project);
 }
 export async function editProjectRuleFile(pool:Pool,id:string,path:string,bytes:Uint8Array|null,expected:string|null){
  const db=await pool.connect();

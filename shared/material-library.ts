@@ -147,9 +147,10 @@ export type QuestionMaterialOrigin =
       kind: 'library_v1';
       material_mode: QuestionMaterialMode;
       material_processing_mode?:MaterialProcessingMode;
-      package_id: string;
-      revision_id: string;
+      package_id: string | null;
+      revision_id: string | null;
       redaction_id: string | null;
+      bundle_id?: string | null;
       snapshot_digest: string;
       load_estimated_docx_pages?: number | null;
       load_eligible?: boolean | null;
@@ -158,9 +159,11 @@ export type QuestionMaterialOrigin =
 export interface QuestionLibrarySource {
   workflow_id: string;
   project_id: string;
-  project_material_id: string;
-  package_id: string;
-  revision_id: string;
+  project_material_id: string | null;
+  project_bundle_id?: string | null;
+  bundle_id?: string | null;
+  package_id: string | null;
+  revision_id: string | null;
   redaction_id: string | null;
   material_mode: QuestionMaterialMode;
   source_digest: string;

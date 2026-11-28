@@ -18,6 +18,7 @@ import datetime as _dt
 import json
 import math
 import re
+import statistics
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1209,6 +1210,176 @@ class WorkbookLinter:
             if fn == "SUBSTITUTE":
                 return s0.replace(str(evs(1) or ""), str(evs(2) or ""))
             return s0
+        while fn.startswith("_XLFN.") or fn.startswith("_XLWS."):
+            fn = fn.split(".", 1)[1]
+        if fn in ("STDEV", "STDEV.S", "STDEVA", "STDEV.P", "STDEVP", "VAR", "VAR.S", "VAR.P", "VARP", "GEOMEAN", "HARMEAN"):
+            nums = []
+            for a in args:
+                v = self._eval_ast(a, sh, coord, env)
+                for it in (v.flat() if isinstance(v, GridVal) else [v]):
+                    if isinstance(it, (int, float)) and not isinstance(it, bool):
+                        nums.append(float(it))
+            if fn in ("GEOMEAN", "HARMEAN"):
+                if not nums or any(x <= 0.0 for x in nums):
+                    raise FormulaEvalError("#NUM!")
+                return math.exp(sum(math.log(x) for x in nums) / len(nums)) if fn == "GEOMEAN" else len(nums) / sum(1.0 / x for x in nums)
+            is_pop = fn in ("STDEV.P", "STDEVP", "VAR.P", "VARP")
+            if len(nums) < (1 if is_pop else 2):
+                raise FormulaEvalError("#DIV/0!")
+            mv = sum(nums) / len(nums)
+            vv = sum((x - mv) ** 2 for x in nums) / (len(nums) if is_pop else len(nums) - 1)
+            return vv if fn.startswith("VAR") else math.sqrt(vv)
+        if fn in ("PERCENTILE", "PERCENTILE.INC", "PERCENTILE.EXC", "QUARTILE", "QUARTILE.INC", "QUARTILE.EXC"):
+            rv = ev(0)
+            nums = sorted(float(it) for it in (rv.flat() if isinstance(rv, GridVal) else [rv]) if isinstance(it, (int, float)) and not isinstance(it, bool))
+            if not nums:
+                raise FormulaEvalError("#NUM!")
+            a1 = to_num(evs(1))
+            excl = fn.endswith(".EXC")
+            pv = (math.trunc(a1) / 4.0) if fn.startswith("QUARTILE") else a1
+            n_l = len(nums)
+            pos = (pv * (n_l + 1) - 1.0) if excl else (pv * (n_l - 1))
+            if pos < -1e-12 or pos > n_l - 1 + 1e-12:
+                raise FormulaEvalError("#NUM!")
+            pos = max(0.0, min(float(n_l - 1), pos))
+            lo_i = int(math.floor(pos))
+            hi_i = min(n_l - 1, lo_i + 1)
+            return nums[lo_i] + (pos - lo_i) * (nums[hi_i] - nums[lo_i])
+        if fn in ("SLOPE", "INTERCEPT", "CORREL", "RSQ"):
+            yv, xv = ev(0), ev(1)
+            ys = yv.flat() if isinstance(yv, GridVal) else [yv]
+            xs = xv.flat() if isinstance(xv, GridVal) else [xv]
+            prs = [(float(x), float(y)) for x, y in zip(xs, ys) if isinstance(x, (int, float)) and not isinstance(x, bool) and isinstance(y, (int, float)) and not isinstance(y, bool)]
+            if len(prs) < 2:
+                raise FormulaEvalError("#DIV/0!")
+            mx = sum(p[0] for p in prs) / len(prs)
+            my = sum(p[1] for p in prs) / len(prs)
+            sxx = sum((p[0] - mx) ** 2 for p in prs)
+            syy = sum((p[1] - my) ** 2 for p in prs)
+            sxy = sum((p[0] - mx) * (p[1] - my) for p in prs)
+            if sxx <= 1e-30:
+                raise FormulaEvalError("#DIV/0!")
+            if fn == "SLOPE":
+                return sxy / sxx
+            if fn == "INTERCEPT":
+                return my - (sxy / sxx) * mx
+            if syy <= 1e-30:
+                raise FormulaEvalError("#DIV/0!")
+            rv_c = sxy / math.sqrt(sxx * syy)
+            return rv_c * rv_c if fn == "RSQ" else rv_c
+        if fn in ("SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH"):
+            xv = to_num(evs(0))
+            return {"SINH": math.sinh, "COSH": math.cosh, "TANH": math.tanh, "ASINH": math.asinh, "ACOSH": math.acosh, "ATANH": math.atanh}[fn](xv)
+        if fn in (
+            "NORM.S.DIST", "NORMSDIST", "NORM.DIST", "NORMDIST",
+            "NORM.S.INV", "NORMSINV", "NORM.INV", "NORMINV",
+            "T.DIST.2T", "TDIST", "T.DIST", "T.DIST.RT",
+            "T.INV.2T", "TINV", "T.INV",
+        ):
+            nd = statistics.NormalDist(0.0, 1.0)
+            def _ibeta(x_v: float, a_v: float, b_v: float) -> float:
+                if x_v <= 0.0:
+                    return 0.0
+                if x_v >= 1.0:
+                    return 1.0
+                if x_v > (a_v + 1.0) / (a_v + b_v + 2.0):
+                    return 1.0 - _ibeta(1.0 - x_v, b_v, a_v)
+                lbeta = math.lgamma(a_v) + math.lgamma(b_v) - math.lgamma(a_v + b_v)
+                front = math.exp(a_v * math.log(x_v) + b_v * math.log(1.0 - x_v) - lbeta) / a_v
+                tiny = 1e-30
+                qab, qap, qam = a_v + b_v, a_v + 1.0, a_v - 1.0
+                c_v = 1.0
+                d_v = 1.0 - qab * x_v / qap
+                d_v = 1.0 / (tiny if abs(d_v) < tiny else d_v)
+                h_v = d_v
+                for m_i in range(1, 201):
+                    m2 = 2 * m_i
+                    aa = m_i * (b_v - m_i) * x_v / ((qam + m2) * (a_v + m2))
+                    d_v = 1.0 / (tiny if abs(1.0 + aa * d_v) < tiny else (1.0 + aa * d_v))
+                    c_v = tiny if abs(1.0 + aa / c_v) < tiny else (1.0 + aa / c_v)
+                    h_v *= d_v * c_v
+                    aa = -(a_v + m_i) * (qab + m_i) * x_v / ((a_v + m2) * (qap + m2))
+                    d_v = 1.0 / (tiny if abs(1.0 + aa * d_v) < tiny else (1.0 + aa * d_v))
+                    c_v = tiny if abs(1.0 + aa / c_v) < tiny else (1.0 + aa / c_v)
+                    del_v = d_v * c_v
+                    h_v *= del_v
+                    if abs(del_v - 1.0) < 1e-14:
+                        break
+                return max(0.0, min(1.0, front * h_v))
+            def _t_dist_2t(x_v: float, df_f: float) -> float:
+                if x_v < 0.0 or df_f < 1.0:
+                    raise FormulaEvalError("#NUM!")
+                if x_v == 0.0:
+                    return 1.0
+                return _ibeta(df_f / (df_f + x_v * x_v), 0.5 * df_f, 0.5)
+            def _t_inv_2t(prob: float, df_f: float) -> float:
+                if prob <= 0.0 or prob > 1.0 or df_f < 1.0:
+                    raise FormulaEvalError("#NUM!")
+                if abs(prob - 1.0) <= 1e-15:
+                    return 0.0
+                lo_t, hi_t = 0.0, max(10.0, abs(nd.inv_cdf(1.0 - prob / 2.0)) * (1.0 + 4.0 / df_f) + 5.0)
+                while _t_dist_2t(hi_t, df_f) > prob and hi_t < 1e8:
+                    hi_t *= 2.0
+                for _ in range(90):
+                    mid_t = 0.5 * (lo_t + hi_t)
+                    if _t_dist_2t(mid_t, df_f) > prob:
+                        lo_t = mid_t
+                    else:
+                        hi_t = mid_t
+                    if hi_t - lo_t <= 1e-12 * max(1.0, mid_t):
+                        break
+                return 0.5 * (lo_t + hi_t)
+            if fn in ("NORM.S.DIST", "NORMSDIST"):
+                zv = to_num(evs(0))
+                cum = True if fn == "NORMSDIST" or len(args) < 2 else bool(evs(1))
+                return nd.cdf(zv) if cum else nd.pdf(zv)
+            if fn in ("NORM.DIST", "NORMDIST"):
+                xv, mu, sd = to_num(evs(0)), to_num(evs(1)), to_num(evs(2))
+                if sd <= 0.0:
+                    raise FormulaEvalError("#NUM!")
+                cum = True if len(args) < 4 else bool(evs(3))
+                zv = (xv - mu) / sd
+                return nd.cdf(zv) if cum else nd.pdf(zv) / sd
+            if fn in ("NORM.S.INV", "NORMSINV"):
+                pv = to_num(evs(0))
+                if pv <= 0.0 or pv >= 1.0:
+                    raise FormulaEvalError("#NUM!")
+                return nd.inv_cdf(pv)
+            if fn in ("NORM.INV", "NORMINV"):
+                pv, mu, sd = to_num(evs(0)), to_num(evs(1)), to_num(evs(2))
+                if pv <= 0.0 or pv >= 1.0 or sd <= 0.0:
+                    raise FormulaEvalError("#NUM!")
+                return mu + sd * nd.inv_cdf(pv)
+            if fn in ("T.DIST.2T", "TDIST"):
+                xv, dfv = to_num(evs(0)), math.trunc(to_num(evs(1)))
+                p2 = _t_dist_2t(xv, float(dfv))
+                if fn == "TDIST" and len(args) >= 3 and int(math.trunc(to_num(evs(2)))) == 1:
+                    return 0.5 * p2
+                return p2
+            if fn == "T.DIST":
+                xv, dfv = to_num(evs(0)), math.trunc(to_num(evs(1)))
+                if dfv < 1:
+                    raise FormulaEvalError("#NUM!")
+                cum = True if len(args) < 3 else bool(evs(2))
+                if not cum:
+                    return math.exp(math.lgamma(0.5 * (dfv + 1.0)) - math.lgamma(0.5 * dfv)) / math.sqrt(dfv * math.pi) * ((1.0 + (xv * xv) / dfv) ** (-0.5 * (dfv + 1.0)))
+                p2 = _t_dist_2t(abs(xv), float(dfv))
+                return 0.5 * p2 if xv < 0.0 else 1.0 - 0.5 * p2
+            if fn == "T.DIST.RT":
+                xv, dfv = to_num(evs(0)), math.trunc(to_num(evs(1)))
+                if dfv < 1:
+                    raise FormulaEvalError("#NUM!")
+                p2 = _t_dist_2t(abs(xv), float(dfv))
+                return 0.5 * p2 if xv >= 0.0 else 1.0 - 0.5 * p2
+            if fn == "T.INV":
+                pv, dfv = to_num(evs(0)), math.trunc(to_num(evs(1)))
+                if pv <= 0.0 or pv >= 1.0 or dfv < 1:
+                    raise FormulaEvalError("#NUM!")
+                if abs(pv - 0.5) <= 1e-15:
+                    return 0.0
+                return -_t_inv_2t(2.0 * pv, float(dfv)) if pv < 0.5 else _t_inv_2t(2.0 * (1.0 - pv), float(dfv))
+            pv, dfv = to_num(evs(0)), math.trunc(to_num(evs(1)))
+            return _t_inv_2t(pv, float(dfv))
         raise FormulaEvalError(f"#FUNC:{fn}")
 
 

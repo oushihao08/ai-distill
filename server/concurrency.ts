@@ -20,7 +20,7 @@ export class AgentConcurrencyConfigurationError extends Error{
 }
 
 export interface WorkerConcurrencySettings{agent:number;llmApi:number}
-export const SAFE_WORKER_CONCURRENCY_LIMITS={agent:14,llmApi:20} as const;
+export const SAFE_WORKER_CONCURRENCY_LIMITS={agent:24,llmApi:24} as const;
 
 function openConcurrencyDatabase(root:string){
  const directory=join(resolve(root),'.concurrency');

@@ -1,17 +1,43 @@
 # 本机批次调度
 
-工作台、CLI 和 AI 共用本机 HTTP API。AI 或操作人先把筛选结果导成清单，例如只选第七期中已确认人名的飞书行。清单应写入准确的期次、材料包版本、题目或目标行 ID，人员写入对应分项的 `owner`。程序只处理提交的分项；飞书账号筛选、提取材料和生成清单由上游负责。服务保存启动时的清单和后续状态，关闭网页或结束 AI 会话后，已有 Worker 可以继续办理。
+工作台、CLI 和零记忆 Agent 共用本机 HTTP API（`/api/dispatch-batches`）。服务在 SQLite 持久化保存启动时的有向无环图（DAG）清单与后续状态，关闭网页或结束 AI 会话后，后台 Worker 继续自动按空槽跨阶段补位。注意区分本模块的持久化调度命令 `dispatch` 与仅维护本地静态切片文件的 `cli/batches.ts`（`batch create/show/skip`）。
 
-## 生成清单
+## 零记忆 `<30s` 一键流水线标准 SOP（推荐 Agent 首选）
 
-一份清单可包含四类不同的分项。每项需要本批唯一的 `id`、`type` 和 `input.project_id`。依赖用分项 ID 指向上游，同一材料结果可供多个分项使用。已有合格的上游结果可直接填业务 ID 单独启动。默认估时是脱敏 16、整理 6、出题 17、交付 1 分钟，各项可覆盖 `expected_minutes` 与 `weight`（默认 1）。
+无需手工拼接 JSON 清单，直接使用 `dispatch pipeline` 自动读取项目定制步骤与各题实时状态、跳过已归档与已过门禁项、锁死单波满槽并发（如 ALE `formal_5plus1`=6 槽、初牛 `formal_3models`=3 槽）并提交持久化 DAG：
+
+```sh
+# 1) 启动流式流水线（现有题默认 --from post-author 绝不重出题；新建题支持 --source-dirs / --packages / --count / --bundles）
+bun run ai-distill dispatch pipeline --project <UUID> --all --json
+
+# 2) 巡检摘要或有界等待至终态（支持最长 24h，默认 6h；超时返回退出码 3 不取消后台批次）
+bun run ai-distill dispatch show --batch <BATCH_UUID> --summary --json
+bun run ai-distill dispatch wait --batch <BATCH_UUID> --timeout 6h --json
+
+# 3) 终态后执行买方标准整批封包
+bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR> --require-l4-runs
+bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR>
+```
+
+### 故障恢复三路决策表
+
+| 场景 | 命令 | 行为与保护边界 |
+| --- | --- | --- |
+| 仅修补判分脚本 `grade.py` / `checks.py`（题面与输入未变） | `bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --regrade-only --json` | 自动跳过 `verify_gate` 保护已存轨迹与补丁，传 `options:{regrade_only:true}` 秒级重评（0 模型调用）并衔接 `deliver(archive)` |
+| 环境/超时偶发失败或抽测升正式（题包未变） | `bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --reset-failed --json` | 仅对失败或 `sampling_qualified` 题目注入 `options:{reset_failed:true}` 单波重跑；未启动与已通过项不重跑 |
+| 题面/参考解/难度立意需修改 | 修订方向或生成建议后跑 `step dispatch author_question`（或 `dispatch pipeline --from auto`） | 产生新步骤 4 版本，自动使下游旧定制步骤失效并重跑完整链路 |
+
+## 自定义清单契约（底层通用格式）
+
+一份清单可包含五类不同的分项。每项需要本批唯一的 `id`、`type` 和 `input.project_id`。依赖用分项 ID 指向上游，同一材料结果可供多个分项使用。已有合格的上游结果可直接填业务 ID 单独启动。默认估时是脱敏 16、整理 6、出题 17、定制步骤/标定 25、交付 1 分钟，各项可覆盖 `expected_minutes` 与 `weight`（默认 1）。
 
 | type | 输入及实际办理 |
 | --- | --- |
 | redact | 指定 package_id、revision_id、extraction_job_id。复用同来源的有效脱敏结果；明确重做时填 previous_job_id，受原业务续作规则约束。 |
 | prepare | 指定 package_id、revision_id，从 redaction_from、redaction_id、extraction_job_id 中选一个。force 可要求重新整理。 |
-| author | 已有题填 workflow_id，按题目冻结来源出题。新建题填 load_package_id 或 link_id + link_version，以及 title；用 material_from 指向脱敏或整理，也可以直接指定 redaction_id 或原文 revision_id。新建题按期次材料使用规则加载。跨期复用填 original_workflow_id 和新 direction。对已加载关系显式设置 select_source 可按锁版本切换至上游新来源。已创建题目的来源须匹配，发生冲突会留下失败原因。 |
-| deliver | mode=draft 可接 author_from，或直接指定 workflow_id 和 author_attempt_id。mode=archived 用于已有有效归档，明确指定题与出题尝试。每个目的地写明 base_token、table_id。草稿可指定本题已有的 record_id，远端状态和身份须符合已有交付规则。成功需要实际同步回读及记录 ID。 |
+| author | 已有题填 workflow_id，按题目冻结来源出题。新建题支持两种来源：① **数据库材料包**：填 load_package_id 或 link_id + link_version 及 title，用 material_from 指向脱敏/整理，或直接指定 redaction_id / 原文 revision_id（跨期复用填 original_workflow_id 和新 direction；select_source 可按锁版本切换至上游新来源）；② **指定本地目录直通**：填 `source_dir`（仓库相对路径或本机绝对路径）及 `title`，免云端 OCR 秒级冻结原件建题。可选填 `skill_path` 指定多垂类 `skills/<名>` 或单目录 `skill`。 |
+| custom_step | 指定 step_key，从 workflow_id、author_from、step_from 中选一个唯一来源；可选 preset（如 `formal_5plus1`、`sample_3plus1`、`formal_3models`）、max_parallel_subruns（1..12，**必须不少于该 preset 总槽位数以保证单波全并发齐发，严禁把 `5+1` 压成 `2`/`3` 拆波等待**）与 options。子任务映射写入本机 `dispatch_task_jobs` 表：每个运行中 Agent 子任务固定占 1 个批次并发槽位（如 `5+1` 占 6 槽），全组事务屏障达成 `succeeded` 才向后继传递题目与出题版本，早停或失败自动将下游标记为 `blocked`。 |
+| deliver | 支持三类模式：① `mode=archive`：执行本机第 8 步项目笼归档（校验定制步骤门禁、运行 `scripts/archive.ts` + `scripts/delivery.ts` 生成 `delivery-package.json` 及归档工作簿；可选 `pilot_skip_optional: true` 豁免试归档，接 `author_from`、`step_from` 或 `workflow_id`）；② `mode=draft`：飞书草稿同步（接 `author_from`/`step_from` 或 `workflow_id`+`author_attempt_id`，必填 `base_token`、`table_id`）；③ `mode=archived`：已归档题补传飞书（必填 `workflow_id`、`author_attempt_id`、`base_token`、`table_id`）。 |
 
 材料分项可指定 model 与 reasoning_effort；出题还可指定 provider（codex / agy）。省略时按相应业务配置解析。批次使用本机 Agent 执行脱敏、整理与出题，交付占独立并发。字段全集及值约束见 [manifest.ts](manifest.ts)。
 
@@ -45,7 +71,8 @@
 
 ```sh
 bun run ai-distill dispatch preview --file scope.json
-bun run ai-distill dispatch start --file scope.json
+bun run ai-distill dispatch start --file scope.json [--wait --timeout 6h]
+bun run ai-distill dispatch wait --batch <批次UUID> --timeout 6h
 bun run ai-distill dispatch show --batch <批次UUID> --summary
 bun run ai-distill dispatch show --batch <批次UUID> --state blocked
 bun run ai-distill dispatch events --batch <批次UUID> --after 0

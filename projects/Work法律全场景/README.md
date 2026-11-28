@@ -48,7 +48,7 @@ AI 开始处理本项目任务前先读 [AGENTS.md](AGENTS.md)，了解钉钉官
 | [`skill/assets/题目信息填写示例.md`](skill/assets/题目信息填写示例.md) | 题目信息表栏目组织示例（仅参考形式，不继承案件事实、分值或等级） |
 | [`skill/assets/检索轨迹填写示例.tsv`](skill/assets/检索轨迹填写示例.tsv) | 检索轨迹表栏目填写示例（仅参考形式，不替代本次真实联网核验） |
 
-> `skill-c/` 保留重构前的平铺 6 文件原版作为只读对照备份，工作台默认不加载 `skill-c/`。
+> 重构前的平铺 6 文件原版（原 `skill-c/`）已移至 [`../../unused/legacy-skill-backups/Work法律全场景__skill-c/`](../../unused/legacy-skill-backups/Work法律全场景__skill-c/) 作为只读对照备份，工作台默认不加载。
 
 ### 2. 项目脚本与辅助资料
 

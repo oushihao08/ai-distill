@@ -7,7 +7,7 @@
 | --- | --- |
 | `AppShell`、`UiIcon` | 应用外壳、路由出口与固定图标；材料库桌面端使用视口高度容器，切换材料包时保留页面实例与列表状态 |
 | `ProjectForm` | 创建主项目首期或新增期次；分期编辑只维护业务说明和标签、不提交材料目录/后端/工作区或共享 skill 字段；grouped legacy 目录只作为历史来源，未分期旧项目保留目录编辑兼容；项目详情以 `tagsOnly` 只保存本期题目标签 |
-| `ProjectLibraryMaterials` | 在期次建立全局材料包版本的加载关系；首屏仅读取本期引用和使用摘要，候选及版本按需读取并显示合并DOCX估算页数/加载资格，估算10页及以下的所选版本禁载，未知页数由服务端在加载前快速评估；每个加载包仅创建一道活动题，包名含L2–L5时等级自动带入；可编辑场景、角色、方向和标签，支持恢复本期已移除引用；同时提供 `DirectRawQuestionDialog` 入口支持原件包免提取/免脱敏直接建题出题 |
+| `ProjectLibraryMaterials` | 在期次展示与配置项目级材料加载准入策略（`material-load-policy`），管理全局单包与【材料包组合】（`loaded-bundles`）的加载关系及从单包/组合快照建题；未满足准入门槛的候选提供带 `?projectId=` 跳转处理入口避免操作死锁；同时提供 `DirectRawQuestionDialog` 入口支持原件包免提取/免脱敏直接建题出题 |
 | `DirectRawQuestionDialog` | 期次内选择原件文件夹或多份原件文件（支持 XLSX/CSV/TSV/PDF/DOCX/JSON/Parquet 等），通过 `/projects/:id/direct-raw-questions` 免云端提取与脱敏直接创建题目并可选立即加入出题队列 |
 | `MaterialUsePanel` | 显示主项目材料使用／提交状态；提交和返修原因在对话框编辑，事件历史通过单条使用记录接口按需读取，不随本期材料首屏加载 |
 | `LibraryPackageUseMarker` | 在全局材料包列表展示未使用／已使用项目数；点开后查看每个主项目的所属期次与使用状态，不读取事件历史 |
@@ -33,7 +33,7 @@
 | `ModelEvaluationSummary` | 关联本轮答案与评分，按模型展示百分制分数、上限及通过状态，并展示整体达标／未达标状态；弹窗按模型展示答案、按最新失败时间展示评分失败记录与文本 |
 | `RevisionHistory.vue` | 空兼容占位，当前页面不引用；仅待下一次组件类型声明生成时一并清除，不提供用户入口 |
 | `WorkerMonitor`、`MonitorTaskTable` | WorkerMonitor 读取执行器心跳、内存与队列，将项目和材料库任务映射为 MonitorTaskTable 的行数据；两组共用表头、状态和可展开的执行详情 |
-| `WorkflowCustomSteps` | 按需读取 `/workflows/:id/custom-steps`，对已注册定制步骤的项目（如 ALE）展示反例硬筛与灵活 3/5/8+1 标定档位、并发窗口及子任务进度；未注册项目零渲染 |
+| `WorkflowCustomSteps` | 按需读取 `/workflows/:id/custom-steps`，对已注册定制步骤的项目（如 ALE、初牛）按 `project_key` 展示专属质检硬筛、跑分预设（ALE `8+1` / 初牛 `L4 3模型`）、并发窗口及子任务进度；未注册项目零渲染 |
 | [rules](rules/README.md) | 规则资料、skill 候选及冻结版本 |
 
 `ProjectStepRecords` 分批读取既有工作流详情，不派发任务；逐题详情返回的 `ready` 与 `ready_reason` 来自服务端统一就绪判断，组件不复制前置条件。未达标轮次的作答、评分显示后端返回的“须先根据返修建议重新出题”；新出题入队后沿用前置步骤等待原因。该弹窗没有定时轮询，页面刷新或用户操作后更新。`MaterialRecordsTable` 的附件进度由题目步骤推导；全文通过附件接口按需读取，共享材料题按冻结来源显示对应原文或脱敏正文，脱敏视图不返回原始提取页；旧流程附件仍可能标记脱敏却缺少附件级脱敏正文。

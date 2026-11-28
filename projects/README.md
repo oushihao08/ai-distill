@@ -27,10 +27,17 @@ projects/
 │   ├── skill/                          # 作者出题 Skill
 │   └── scripts/                        # 直交说明及项目转换边界
 ├── ALE/                                # ALE 跨领域专业工作任务包与环境/评分/轨迹主项目
-│   ├── materials/                      # 项目方技术规范原文转换稿
-│   ├── skill/                          # 跨领域高强度任务设计与打包 Skill
-│   ├── custom-steps/                   # 项目隔离定制步骤（出题前置锁、反例硬筛与多路并发标定）
-│   └── scripts/                        # 单题归档、动态/反例质检与第 7 节批次组包工具
+│   ├── materials/                      # 项目方技术规范原文转换稿（受保护哈希子树，禁放 README）
+│   ├── skill/                          # 历史 v1 冻结兼容目录（受保护哈希子树，禁放 README；Order v2 出题请传 skills/legal 或 skills/life_science）
+│   ├── skills/                         # Order v2 多垂类主力出题 Skill（legal/、life_science/；受保护哈希子树，禁放 README）
+│   ├── custom-steps/                   # 项目隔离定制步骤（出题前置锁、反例硬筛与 formal_5plus1=6槽 / formal_5=5槽 / sample_3plus1=4槽 并发标定）
+│   ├── scripts/                        # 单题归档（输出 delivery-package.json）、Order v2 容器标定与批次组包工具
+│   └── raw-materials/                  # 本地原件直通多文件材料存放区（供 source_dir 免云端提取直接建题）
+├── 初牛/                               # 初牛 L0–L4 跨行业工作场景与 Harbor 任务包主项目
+│   ├── materials/                      # 初牛业务需求规范原文转换稿
+│   ├── skill/                          # 12 大行业出题、部分分 Rubric 与 Harbor 打包 Skill
+│   ├── custom-steps/                   # 项目隔离定制步骤（材料哈希锁、四类样本硬筛与 L4 三模型早停实跑）
+│   └── scripts/                        # 单题 Harbor 归档、四类样本校准与 delivery_<batch_id> 组包工具
 ├── 法律垂类评测（材料-场景-交付物）参考.md # 跨项目可读的 37 项律师业务方向参考表副本
 └── Work法律全场景/                     # Work 主项目
     ├── materials/                      # 共享项目规范
@@ -89,3 +96,27 @@ projects/
 本项目某期使用的材料不能在同一主项目后续期重复加载；其他主项目可按自己的使用记录加载。移除引用、删题或删期不释放材料占用。提交/退回返修需要真实依据，返修回原期，不通过新题 ID 绕过使用账。
 
 日常删除项目、重置题目和材料引用移除分别遵守当前服务端接口，不从历史一次性清理记录推导日常权限。历史材料同步只导入入库/提取来源，不修改旧题、答案、评分或已提交成果。运行态以当前 API 为准。
+
+---
+
+## 【AI 必读】多项目入笼规范（20+ 项目扩展、参数化能力与三大标准插座）
+
+接入新项目时，所有专属规则、垂类 Skill、定制质检/标定与打包脚本必须**关在 `projects/<主项目名>/` 笼子内**，通过 [`server/project-cage/`](../server/project-cage/README.md) 定义的三大插座对接公共工作台、CLI 与批次调度器。**在能力与约束之间优先保证能力与灵活**：公共层只约束路径防越界、文件指纹与交付回执格式，绝不限制笼内的脚本语言、容器运行器或评分拓扑。
+
+### 1. 受保护哈希子树红线（严禁放 `README.md` 或临时草稿）
+
+| 目录路径 | 扫描机制 | 绝对禁令 |
+| --- | --- | --- |
+| `<主项目>/materials/` | `scanRuleWorkspace()` 全文件计算 SHA-256 指纹 | **严禁**新建 `README.md`、草稿或缓存文件；目录说明统一写在 `<主项目>/README.md` |
+| `<主项目>/skill/` 与 `<主项目>/skills/<垂类>/` | `scanRuleWorkspace()` 与冻结快照逐文件校验 SHA-256 | **严禁**新建目录说明 `README.md`、测试日志或软链接；仅保留作者需读的 `SKILL.md`、`references/`、`assets/`、`domains/` |
+| `<主项目>/scripts/` | `resolveProjectDelivery()` 递归计算交付脚本摘要 | 允许放 `scripts/README.md`；**严禁**任何符号链接（归档前强制拦截） |
+
+### 2. 三大参数化能力速查表
+
+| 能力维度 | 支持形态 | API / CLI / 批次清单传参方式 |
+| --- | --- | --- |
+| **Skill 布局** | ① 单目录 `skill/SKILL.md`<br>② 纯多垂类 `skills/<垂类名>/SKILL.md`（无需根 `skill/`）<br>③ 混合 `skill/` + `skills/*` | • 查可用列表：`GET /api/projects/:id/skills` 或 `bun run ai-distill project skills --project <UUID>`<br>• 单题/批量派发：`skill_path`（传相对路径 `projects/ALE/skills/legal`、绝对路径、Skill `name` 或目录短名 `legal` 均可）<br>• CLI：`step dispatch author_question --project <UUID> --ids <UUID> --skill-path life_science`<br>• 批次清单：`author.input.skill_path` |
+| **出题材料输入** | ① **数据库材料包**（`library_v1`：支持 `aliases` 脱敏或 `original` 提取原文）<br>② **指定本地路径直通**（`raw_passthrough`：免云端 OCR、免脱敏，原样保留 `.xlsx`/`.csv`/`.pdf`/`.docx`/`.md` 二进制） | • 数据库材料包：`project materials onboard --project <UUID> --package <UUID>`<br>• 本地路径直通：`POST /api/projects/:id/direct-raw-questions`（JSON `{"source_dir": "projects/ALE/raw-materials/包01", "title": "...", "skill_path": "life_science", "auto_author": true}` 或 `{"file_paths": [...]}`）<br>• CLI：`project materials direct-question --project <UUID> --source-dir <目录> --title <标题> --request-key <UUID> [--skill-path <名>] [--auto-author]`<br>• 批次清单：`author.input.source_dir`（递归扫描时自动对同名子目录文件按 `subdir__filename` 消歧） |
+| **定制步骤与统一交付** | • 多槽位事务运行组（**1 Agent = 1 槽位**：`5+1`=6 槽、`3+1`=4 槽、`4模型`=4 槽）<br>• 第 8 步统一交付回执 `delivery-package.json` | • 定制步骤：`projects/<主项目>/custom-steps/index.ts`（配合 `server/run-group/`），前端按 `ui_presets` 自动渲染按钮<br>• 统一交付：`projects/<主项目>/scripts/delivery.ts` 落盘压缩包并写 `delivery-package.json` → 前端详情页自动展示下载按钮，CLI 运行 `workflow delivery-package download --workflow <UUID> --out <新路径.zip>`，批次清单支持 `deliver.input.mode = "archive"` |
+| **底层纯工具单源同步（告别多写）** | • 跨项目唯一零业务规则母版：`server/project-cage/python/{office_lint.py, ooxml_verifier_core.py}` + TS `deterministic-materials.ts`<br>• 项目笼内仅维护买方专属尾文件 `scripts/*_tail.py`（约 200 行）与 `scripts/cage-tools.json` | • **严禁直接手改自动生成的 `scripts/*_lib.py` 或 `skill(s)/*/assets/*_lib.py` 副本**；只改 `scripts/*_tail.py` 或公共母版<br>• 出题派发前由 `ensureCageToolsSyncedForAuthoring()` 自动在计算指纹前原子同步全部垂类副本；手动同步/对账运行 `bun scripts/runtime/sync-cage-tools.ts [--project <名>] [--check]`；结项项目设 `"pinned": true` 即可永久冻结 |
+

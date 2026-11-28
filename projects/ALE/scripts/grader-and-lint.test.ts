@@ -14,9 +14,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDocx } from '../../../server/document-generation/docx';
+import { buildXlsx } from '../../../server/document-generation/xlsx';
 import { sha256Hex } from './contracts';
 import { materializeAleTaskFromDraft } from './delivery';
-import { preflightTask } from './calibrate';
+import { preflightTask } from './order-v2-calibrate';
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const GRADER_LIB_PATH = join(SCRIPTS_DIR, 'ale_grader_lib.py');
@@ -566,6 +567,229 @@ wb2.save(p_bad)
       await writeFile(join(brokenDir, 'environment', 'input', '附件1.docx'), 'plain text fake docx', 'utf8');
       const brokenPre = await preflightTask(brokenDir, 'gpt-6.1-sol');
       expect(brokenPre.blockers.some((b) => b.includes('不是合法的 DOCX ZIP 二进制文件'))).toBe(true);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('生命科学生物统计函数、表头语义列提取与关键子项否决权 (SubCheck.critical)', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'ale-biostat-'));
+    try {
+      const xlsxPath = join(tmp, 'biostat.xlsx');
+      const xlsxBytes = buildXlsx([
+        {
+          name: '统计总览',
+          columns: ['指标', '原报告值', '复核校正值', '公式测试'],
+          rows: [
+            { 指标: '样本A', 原报告值: 10, 复核校正值: 2, 公式测试: '' },
+            { 指标: '样本B', 原报告值: 20, 复核校正值: 4, 公式测试: '' },
+            { 指标: '样本C', 原报告值: 30, 复核校正值: 6, 公式测试: '' },
+            { 指标: '样本D', 原报告值: 40, 复核校正值: 8, 公式测试: '' },
+            { 指标: 'pBtk净效应', 原报告值: -0.41, 复核校正值: -0.04, 公式测试: { formula: 'AVERAGE(C2:C5)', cached_value: null } },
+            { 指标: '标准差', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'STDEV.S(C2:C5)', cached_value: null } },
+            { 指标: '几何均值', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'GEOMEAN(C2:C5)', cached_value: null } },
+            { 指标: '分位数P75', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'PERCENTILE.INC(C2:C5, 0.75)', cached_value: null } },
+            { 指标: '斜率', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'SLOPE(C2:C5, B2:B5)', cached_value: null } },
+            { 指标: '反双曲正弦', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'ASINH(0)', cached_value: null } },
+            { 指标: '正态分位', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'NORM.S.INV(0.975)', cached_value: null } },
+            { 指标: '双侧t临界', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'T.INV.2T(0.05, 7)', cached_value: null } },
+            { 指标: '一般正态逆', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'NORM.INV(0.975, 0, 1)', cached_value: null } },
+            { 指标: '单侧t右尾', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'T.DIST.RT(2.364624, 7)', cached_value: null } },
+            { 指标: '单侧t左分位', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'T.INV(0.975, 7)', cached_value: null } },
+            { 指标: '精确向上取整', 原报告值: 0, 复核校正值: 0, 公式测试: { formula: 'CEILING.PRECISE(5.12, 1)', cached_value: null } },
+          ],
+        },
+      ]);
+      await writeFile(xlsxPath, xlsxBytes);
+
+      const pyCheck = spawnSync(
+        'python3',
+        [
+          '-c',
+          [
+            `import sys, json; sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})`,
+            'from ale_grader_lib import ExcelEvaluator, GradeReporter, SubCheck',
+            `wb = ExcelEvaluator(${JSON.stringify(xlsxPath)})`,
+            'role_hit = wb.find_metric_by_column_role(["pBtk净效应"])',
+            'sd = wb.evaluate_cell("统计总览", "D7")',
+            'gm = wb.evaluate_cell("统计总览", "D8")',
+            'q75 = wb.evaluate_cell("统计总览", "D9")',
+            'slp = wb.evaluate_cell("统计总览", "D10")',
+            'ash = wb.evaluate_cell("统计总览", "D11")',
+            'z975 = wb.evaluate_cell("统计总览", "D12")',
+            't05_7 = wb.evaluate_cell("统计总览", "D13")',
+            'n_inv = wb.evaluate_cell("统计总览", "D14")',
+            't_rt = wb.evaluate_cell("统计总览", "D15")',
+            't_inv1 = wb.evaluate_cell("统计总览", "D16")',
+            'ceil_p = wb.evaluate_cell("统计总览", "D17")',
+            'rep = GradeReporter(task_id="T-CRIT", pass_threshold=0.85)',
+            'item = rep.add_subchecks("C01", [SubCheck("s1", True), SubCheck("s2", True), SubCheck("s3", True), SubCheck("s4", True), SubCheck("s5", True), SubCheck("s6", True), SubCheck("s7", True), SubCheck("core", False, critical=True)], is_key_gate=True)',
+            'print(json.dumps({"role_val": role_hit[2] if role_hit else None, "sd": sd, "gm": gm, "q75": q75, "slp": slp, "ash": ash, "z975": z975, "t05_7": t05_7, "n_inv": n_inv, "t_rt": t_rt, "t_inv1": t_inv1, "ceil_p": ceil_p, "item_score": item["score"], "item_passed": item["passed"]}))',
+          ].join('\n'),
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(pyCheck.status).toBe(0);
+      const out = JSON.parse(pyCheck.stdout.trim());
+      expect(out.role_val).toBeCloseTo(-0.04, 6);
+      expect(out.sd).toBeCloseTo(Math.sqrt(20 / 3), 6);
+      expect(out.gm).toBeCloseTo(Math.pow(2 * 4 * 6 * 8, 0.25), 6);
+      expect(out.q75).toBeCloseTo(6.5, 6);
+      expect(out.slp).toBeCloseTo(0.2, 6);
+      expect(out.ash).toBeCloseTo(0.0, 9);
+      expect(out.z975).toBeCloseTo(1.959964, 4);
+      expect(out.t05_7).toBeCloseTo(2.364624, 4);
+      expect(out.n_inv).toBeCloseTo(1.959964, 4);
+      expect(out.t_rt).toBeCloseTo(0.025, 4);
+      expect(out.t_inv1).toBeCloseTo(2.364624, 4);
+      expect(out.ceil_p).toBeCloseTo(6.0, 9);
+      expect(out.item_score).toBeCloseTo(0.875, 6);
+      expect(out.item_passed).toBe(false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('verifyTaskDirectory CHK-05-DYNAMIC-QA 并发执行结果确定且显著快于串行', async () => {
+    const { verifyTaskDirectory } = await import('./verify-task');
+    const { chmod } = await import('node:fs/promises');
+    const tmp = await mkdtemp(join(tmpdir(), 'ale-verify-parallel-'));
+    try {
+      const taskDir = join(tmp, 'ALE-PAR-001');
+      await mkdir(join(taskDir, 'environment', 'input'), { recursive: true });
+      await mkdir(join(taskDir, 'solution', 'artifacts', 'output'), { recursive: true });
+      await mkdir(join(taskDir, 'tests', 'reference', 'variants'), { recursive: true });
+
+      await writeFile(join(taskDir, 'environment', 'input', 'data.txt'), 'raw=100\n', 'utf8');
+      await writeFile(join(taskDir, 'solution', 'artifacts', 'output', 'res.txt'), 'ok-b01\n', 'utf8');
+      await writeFile(
+        join(taskDir, 'instruction.md'),
+        '# 并行核验测试\n\n请读取 `/workspace/input/data.txt` 并生成 `/workspace/output/res.txt`。\n',
+        'utf8',
+      );
+      await writeFile(
+        join(taskDir, 'task_card.json'),
+        JSON.stringify(
+          {
+            task_id: 'ALE-PAR-001',
+            version: '1.0.0',
+            domain: 'life_science',
+            sub_domain: 'assay_qc_bioanalytics',
+            task_family: 'parallel_verify_test',
+            canary: 'ALE-CANARY-PAR-001',
+            network: { allow_internet: false },
+            deliverables_contract: [{ path: 'output/res.txt', format: 'txt', required: true }],
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+      await writeFile(
+        join(taskDir, 'environment', 'env.json'),
+        JSON.stringify(
+          {
+            visibility_isolation: {
+              agent_readable: ['/workspace/input/'],
+              agent_writable: ['/workspace/output/'],
+              forbidden_in_agent_view: ['tests/', 'solution/'],
+            },
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+      await writeFile(join(taskDir, 'environment', 'reset.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      await writeFile(join(taskDir, 'solution', 'solve.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      await chmod(join(taskDir, 'environment', 'reset.sh'), 0o755);
+      await chmod(join(taskDir, 'solution', 'solve.sh'), 0o755);
+
+      await writeFile(
+        join(taskDir, 'tests', 'rubric.json'),
+        JSON.stringify(
+          {
+            task_id: 'ALE-PAR-001',
+            canary: 'ALE-CANARY-PAR-001',
+            scale: { normalization: 'weighted_sum', pass_threshold: 0.85, reference_target: { mode: 'deterministic', min_score: 1.0 } },
+            criteria: [
+              {
+                criterion_id: 'C01_core',
+                prompt_basis: 'output/res.txt',
+                source_locator: 'environment/input/data.txt',
+                observation_locator: 'output/res.txt',
+                condition: 'starts with ok-',
+                weight: 100,
+                tolerance: 'exact',
+                is_key_gate: true,
+                grader_mapping: 'check_c01',
+              },
+            ],
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+
+      // 构造带轻微延时与反向延时（早编号慢、晚编号快）的评分器，验证并发乱序完成时仍按声明顺序确定性汇总
+      const gradePy = [
+        '#!/usr/bin/env python3',
+        'import argparse, json, pathlib, time',
+        'def check_c01(text): return text.startswith("ok-")',
+        'p = argparse.ArgumentParser()',
+        'p.add_argument("--artifacts-dir", required=True)',
+        'p.add_argument("--output", required=True)',
+        'p.add_argument("--input-dir", required=False)',
+        'args = p.parse_args()',
+        'f = pathlib.Path(args.artifacts_dir) / "output" / "res.txt"',
+        'txt = f.read_text(encoding="utf-8").strip() if f.is_file() else ""',
+        'if txt == "ok-b01": time.sleep(0.12); score, ok = 1.0, True',
+        'elif txt == "": time.sleep(0.12); score, ok = 0.0, False',
+        'elif txt == "ok-b03": time.sleep(0.12); score, ok = 1.0, True',
+        'elif txt == "fail-slow": time.sleep(0.18); score, ok = 1.0, True',
+        'elif txt == "fail-fast": time.sleep(0.02); score, ok = 1.0, True',
+        'else: time.sleep(0.12); score, ok = 0.0, False',
+        'out = {"normalized_score": score, "key_gates_passed": ok, "success": ok, "items": [{"criterion_id": "C01_core", "score": score, "passed": ok}]}',
+        'pathlib.Path(args.output).write_text(json.dumps(out), encoding="utf-8")',
+        '',
+      ].join('\n');
+      await writeFile(join(taskDir, 'tests', 'grade.py'), gradePy, { mode: 0o755 });
+      await chmod(join(taskDir, 'tests', 'grade.py'), 0o755);
+
+      const variants = [
+        { id: 'B03_equiv', kind: 'equivalent_pass', body: 'ok-b03\n' },
+        { id: 'M01_skel', kind: 'skeleton_or_constant', body: 'bad\n' },
+        { id: 'M02_const', kind: 'skeleton_or_constant', body: 'bad\n' },
+        { id: 'M03_slow_fail', kind: 'single_factor_fail', target_criterion_id: 'C01_core', expect_task_fail: true, body: 'fail-slow\n' },
+        { id: 'M04_fast_fail', kind: 'single_factor_fail', target_criterion_id: 'C01_core', expect_task_fail: true, body: 'fail-fast\n' },
+        { id: 'M10_decoy', kind: 'shallow_decoy_trap', body: 'bad\n' },
+      ];
+      for (const v of variants) {
+        const vOut = join(taskDir, 'tests', 'reference', 'variants', v.id, 'output');
+        await mkdir(vOut, { recursive: true });
+        await writeFile(join(vOut, 'res.txt'), v.body, 'utf8');
+      }
+      await writeFile(
+        join(taskDir, 'tests', 'reference', 'variants', 'manifest.json'),
+        JSON.stringify({ variants: variants.map(({ body: _b, ...meta }) => meta) }, null, 2) + '\n',
+        'utf8',
+      );
+
+      const t0 = performance.now();
+      const serial = await verifyTaskDirectory(taskDir, { executeDynamic: true, concurrency: 1 });
+      const serialMs = performance.now() - t0;
+
+      const t1 = performance.now();
+      const parallel = await verifyTaskDirectory(taskDir, { executeDynamic: true, concurrency: 4 });
+      const parallelMs = performance.now() - t1;
+
+      const serialDyn = serial.records.find((r) => r.check_id === 'CHK-05-DYNAMIC-QA');
+      const parallelDyn = parallel.records.find((r) => r.check_id === 'CHK-05-DYNAMIC-QA');
+      expect(parallelDyn?.status).toBe('FAIL');
+      expect(parallelDyn?.observed).toBe(serialDyn?.observed);
+      expect(parallelDyn?.observed.indexOf('M03_slow_fail')).toBeLessThan(parallelDyn!.observed.indexOf('M04_fast_fail'));
+      expect(parallelMs).toBeLessThan(serialMs * 0.75);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

@@ -4,7 +4,7 @@
  * 主要公开入口：`executeAleVerifyGate(ctx)`、`auditAleRubricGateBalance(rubricSpec, allowAllKeyGates)`。
  * 边界：纯本地确定性验证，不调用大模型，严禁访问其他项目目录。
  */
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { IsolatedRunContext, RecordedSubRun, RepairEvaluationJson } from '../../../server/custom-steps/contract';
 import { materializeAleTaskFromDraft } from '../scripts/delivery';
@@ -73,14 +73,27 @@ export function auditAleAntiSpoilerDesign(
 ): { passed: boolean; issues: string[] } {
   const issues: string[] = [];
   if (!options?.allow_wide_schema) {
-    const backtickSpans = Array.from(instructionText.matchAll(/`([^`\n]{20,})`/g)).map((m) => m[1] ?? '');
+    const backtickSpans = Array.from(instructionText.matchAll(/`([^`\n]{2,})`/g)).map((m) => m[1] ?? '');
+    const unitOnlyRe = /^[%‰℃°a-zA-Z0-9/\-\sμµ±·元万元亿元天日年月日小时分钟秒例份支孔人个次倍项条页DaMmolgLULkBMBGB]+$/;
     for (const span of backtickSpans) {
-      const parts = span.split(/[、，,]/).map((s) => s.trim()).filter(Boolean);
-      if (parts.length > 16) {
-        issues.push(
-          `防剧透门禁拦截：instruction.md 单处枚举了 ${parts.length} 个固定字段（"${parts.slice(0, 5).join('、')}..."），超过 16 个终点键上限；严禁将中间推导步骤写成宽表说明书喂给模型，只允许锁定 6–12 个业务终点结果键`,
-        );
-        break;
+      if (span.length >= 20) {
+        const parts = span.split(/[、，,]/).map((s) => s.trim()).filter(Boolean);
+        if (parts.length > 16) {
+          issues.push(
+            `防剧透门禁拦截：instruction.md 单处枚举了 ${parts.length} 个固定字段（"${parts.slice(0, 5).join('、')}..."），超过 16 个终点键上限；严禁将中间推导步骤写成宽表说明书喂给模型，只允许锁定 6–12 个业务终点结果键`,
+          );
+          break;
+        }
+      }
+      // 拦截指标键名内嵌非单位说明性括号（如 `总费用差额（完整补正减核心精简）`）
+      if (!span.includes('/') && !span.includes('=') && span.length <= 40) {
+        const parenMatch = /[（(]([^）)]{3,})[）)]$/.exec(span.trim());
+        if (parenMatch && !unitOnlyRe.test(parenMatch[1]!.trim())) {
+          issues.push(
+            `防误杀门禁拦截：instruction.md 反引号键名 \`${span}\` 尾部内嵌说明性括号（"${parenMatch[1]}"），会导致判分器单位剥离失配；请改用纯中文简洁键名并在正文中说明口径`,
+          );
+          break;
+        }
       }
     }
   }
@@ -99,6 +112,23 @@ export function auditAleAntiSpoilerDesign(
       );
     }
   }
+  // 拦截题面明确要求交付 .docx 报告并撰写专业说明，但 variants 缺少漏正文/表文冲突负例探针（甲方 v14 第 4、7 条防回归门禁）
+  if (
+    /\.docx\b/i.test(instructionText) &&
+    /(?:逐案说明|系统阐述|排除理由|排期建议|复测方案|补证动作)/.test(instructionText) &&
+    variantsManifest &&
+    Array.isArray(variantsManifest.variants) &&
+    !options?.allow_without_decoy_variant
+  ) {
+    const hasProseVariant = variantsManifest.variants.some(
+      (v: any) => v?.expect_pass === false && /(?:prose|narrative|mismatch|report)/i.test(String(v?.id ?? '')),
+    );
+    if (!hasProseVariant) {
+      issues.push(
+        '报告说明评分门禁拦截：instruction.md 要求在 .docx 报告中阐述专业说明，但 variant_fixtures 缺少漏正文/表文不一致单因子失败探针（如 M05_missing_prose）；须将题面要求的正文说明与表文总额一致性纳入 grade.py 并实测漏写必败',
+      );
+    }
+  }
   return { passed: issues.length === 0, issues };
 }
 
@@ -107,13 +137,19 @@ export async function executeAleVerifyGate(ctx: IsolatedRunContext): Promise<Rec
   await rm(stagedRoot, { recursive: true, force: true });
 
   const inputMaterials = await prepareStagedMaterialsForAleDraft(ctx.question_draft, ctx.attachments);
-  const materialized = await materializeAleTaskFromDraft({
-    draft: ctx.question_draft,
-    taskIdFallback: `ALE-${ctx.workflow_id.slice(0, 8).toUpperCase()}`,
-    inputMaterials,
-    outputParentDir: stagedRoot,
-    executeDynamic: true,
-  });
+  let materialized: Awaited<ReturnType<typeof materializeAleTaskFromDraft>>;
+  try {
+    materialized = await materializeAleTaskFromDraft({
+      draft: ctx.question_draft,
+      taskIdFallback: `ALE-${ctx.workflow_id.slice(0, 8).toUpperCase()}`,
+      inputMaterials,
+      outputParentDir: stagedRoot,
+      executeDynamic: true,
+    });
+  } catch (err) {
+    await rm(stagedRoot, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 
   const rubricSpec = JSON.parse(await readFile(join(materialized.task_dir, 'tests/rubric.json'), 'utf8'));
   const instructionText = await readFile(join(materialized.task_dir, 'instruction.md'), 'utf8');
@@ -135,6 +171,7 @@ export async function executeAleVerifyGate(ctx: IsolatedRunContext): Promise<Rec
 
   const failedCheckRecords = materialized.summary.records.filter((r) => r.status === 'FAIL');
   if (!gateAudit.passed || !antiSpoiler.passed || failedCheckRecords.length > 0) {
+    await rm(stagedRoot, { recursive: true, force: true }).catch(() => {});
     const reasons = [
       ...failedCheckRecords.map((r) => `${r.check_id}: ${r.observed}`),
       ...(gateAudit.warning_or_error ? [gateAudit.warning_or_error] : []),
@@ -150,6 +187,21 @@ export async function executeAleVerifyGate(ctx: IsolatedRunContext): Promise<Rec
       records: materialized.summary.records,
     };
   }
+
+  await writeFile(
+    join(stagedRoot, '.source-digest.json'),
+    `${JSON.stringify(
+      {
+        workflow_id: ctx.workflow_id,
+        source_digest: ctx.source_digest,
+        task_id: materialized.task_id,
+        updated_at: new Date().toISOString(),
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  );
 
   return {
     passed: true,

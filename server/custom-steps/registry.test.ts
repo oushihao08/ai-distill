@@ -12,12 +12,19 @@ import { CustomStepRegistry, defineProjectCustomSteps } from './registry';
 const repoRoot = resolve(import.meta.dir, '../..');
 
 describe('CustomStepRegistry 与笼式物理隔离校验 (T1)', () => {
-  test('默认全局注册表仅挂载 ALE，对豆包、Work 与未知项目 O(1) 返回空数组', () => {
+  test('默认全局注册表精确挂载 ALE 与初牛，对豆包、Work 与未知项目 O(1) 返回空数组', () => {
     expect(customStepRegistry.hasProject('ALE')).toBe(true);
     expect(customStepRegistry.listForProject('ALE').map((s) => s.step_key)).toEqual([
       'ale_pre_authoring_lock',
       'ale_verify_gate',
       'ale_calibrate_8plus1',
+    ]);
+
+    expect(customStepRegistry.hasProject('初牛')).toBe(true);
+    expect(customStepRegistry.listForProject('初牛').map((s) => s.step_key)).toEqual([
+      'chuniu_pre_authoring_lock',
+      'chuniu_harbor_verify_gate',
+      'chuniu_l4_rollout_3models',
     ]);
 
     for (const untouched of ['豆包高经济价值', 'Work法律全场景', 'Skill Dependency', '', null, undefined]) {
@@ -134,12 +141,12 @@ describe('CustomStepRegistry 与笼式物理隔离校验 (T1)', () => {
     ).toThrow(/超出安全范围 1\.\.12/);
   });
 
-  test('静态笼式边界：server/custom-steps 核心实现零业务项目硬编码，projects/ALE/custom-steps 零跨项目引用', () => {
+  test('静态笼式边界：server/custom-steps 核心实现零业务项目硬编码，ALE 与初牛 custom-steps 各自零跨项目引用', () => {
     const coreDir = join(repoRoot, 'server/custom-steps');
     for (const name of readdirSync(coreDir)) {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts') || name === 'index.ts') continue;
       const content = readFileSync(join(coreDir, name), 'utf8');
-      expect(content).not.toMatch(/projects\/ALE|豆包高经济价值|Work法律全场景/);
+      expect(content).not.toMatch(/projects\/ALE|projects\/初牛|豆包高经济价值|Work法律全场景/);
     }
 
     const aleCustomDir = join(repoRoot, 'projects/ALE/custom-steps');
@@ -147,7 +154,15 @@ describe('CustomStepRegistry 与笼式物理隔离校验 (T1)', () => {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
       const content = readFileSync(join(aleCustomDir, name), 'utf8');
       expect(content).not.toMatch(/projects\/(?!ALE\/)/);
-      expect(content).not.toMatch(/豆包高经济价值|Work法律全场景/);
+      expect(content).not.toMatch(/豆包高经济价值|Work法律全场景|初牛/);
+    }
+
+    const chuniuCustomDir = join(repoRoot, 'projects/初牛/custom-steps');
+    for (const name of readdirSync(chuniuCustomDir)) {
+      if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
+      const content = readFileSync(join(chuniuCustomDir, name), 'utf8');
+      expect(content).not.toMatch(/projects\/(?!初牛\/)/);
+      expect(content).not.toMatch(/豆包高经济价值|Work法律全场景|projects\/ALE/);
     }
   });
 });

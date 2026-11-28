@@ -3,7 +3,7 @@
  */
 import {api} from './client';
 import type {BatchStepResult,WorkflowStatusView} from '../utils/workflow-status';
-export async function dispatchWorkflowBatch(projectId:string,ordinal:number,workflowIds:string[],progress:(results:BatchStepResult[],total:number)=>void){
+export async function dispatchWorkflowBatch(projectId:string,ordinal:number,workflowIds:string[],progress:(results:BatchStepResult[],total:number)=>void,options?:{skill_path?:string}){
  const ids=[...new Set(workflowIds)],results:BatchStepResult[]=[];
  for(let offset=0;offset<ids.length;offset+=2){
   try{
@@ -20,7 +20,8 @@ export async function dispatchWorkflowBatch(projectId:string,ordinal:number,work
     }
    }
    if(!dispatchIds.length){progress([...results],ids.length);continue;}
-   const receipt=await api<{results:BatchStepResult[]}>(`/projects/${projectId}/steps/${ordinal}/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workflow_ids:dispatchIds})});
+   const payload:Record<string,unknown>={workflow_ids:dispatchIds,...(ordinal===4&&options?.skill_path?{skill_path:options.skill_path}:{})};
+   const receipt=await api<{results:BatchStepResult[]}>(`/projects/${projectId}/steps/${ordinal}/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
    results.push(...receipt.results);progress([...results],ids.length);
   }catch(cause){
    const attemptIds=results.flatMap(item=>item.attempt_ids??(item.attempt_id?[item.attempt_id]:[]));

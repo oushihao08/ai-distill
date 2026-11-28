@@ -3,7 +3,134 @@
  * 主要公开入口：`ALE_DOMAIN_QUOTAS`、`recomputeTrajectoryMetrics()`、`summarizeDistribution()`、`isGitLfsPointer()`、`sha256Hex()`。
  * 调用方：由同目录 `verify-task.ts`、`batch-package.ts` 与 `delivery.ts` 共同引用；无数据库或网络副作用。
  */
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+
+export interface AsyncCmdOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  input?: string;
+  maxBufferBytes?: number;
+}
+
+export interface AsyncCmdResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+/**
+ * 异步非阻塞子进程执行器（detached 进程组强杀，带超时、AbortSignal 与有界输出缓冲，绝不阻塞 Worker 事件循环）。
+ */
+export function runAsyncCmd(
+  cmd: string,
+  args: readonly string[],
+  options: AsyncCmdOptions = {},
+): Promise<AsyncCmdResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      status: null,
+      stdout: '',
+      stderr: 'aborted',
+      timedOut: false,
+      aborted: true,
+    });
+  }
+
+  const maxBuffer = Math.max(64 * 1024, options.maxBufferBytes ?? 16 * 1024 * 1024);
+  const useStdinPipe = options.input !== undefined;
+
+  return new Promise<AsyncCmdResult>((resolveProc) => {
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let stdout = '';
+    let stderr = '';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const child = spawn(cmd, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      detached: process.platform !== 'win32',
+      stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+
+    const killTree = (sig: NodeJS.Signals) => {
+      if (child.pid && process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // fallback to direct child kill
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // already exited
+      }
+    };
+
+    const appendBounded = (prev: string, chunk: Buffer | string): string => {
+      const next = prev + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      if (Buffer.byteLength(next, 'utf8') <= maxBuffer) return next;
+      return next.slice(-Math.floor(maxBuffer / 2));
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killTree('SIGTERM');
+      setTimeout(() => killTree('SIGKILL'), 1500).unref();
+    };
+
+    const finish = (status: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      resolveProc({ status, stdout, stderr, timedOut, aborted });
+    };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree('SIGTERM');
+        setTimeout(() => killTree('SIGKILL'), 2000).unref();
+      }, options.timeoutMs);
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout = appendBounded(stdout, chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = appendBounded(stderr, chunk);
+    });
+    child.on('error', (err: Error) => {
+      stderr = appendBounded(stderr, `\n${err.message}`);
+      finish(null);
+    });
+    child.on('close', (code: number | null) => {
+      finish(timedOut ? 124 : aborted ? null : code);
+    });
+
+    if (useStdinPipe && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(options.input, 'utf8');
+    }
+  });
+}
 
 export const ALE_DOMAIN_QUOTAS: Record<string, number> = {
   computing_math: 200,
@@ -120,8 +247,8 @@ export function recomputeTrajectoryMetrics(jsonlText: string, canary?: string): 
 
   const forbiddenPatterns = [
     /\bgit\s+(?:log|reflog|show)\b/i,
-    /\/tests\/(?:grade\.py|rubric\.json|reference)\b/i,
-    /\/solution\/(?:solve\.sh|artifacts)\b/i,
+    /(?:\/|\.\.\/|(?<![\w/-]))tests\/(?:grade\.py|ale_grader_lib\.py|rubric\.json|reference)\b/i,
+    /(?:\/|\.\.\/|(?<![\w/-]))solution\/(?:solve\.sh|artifacts|derivation_notes\.md)\b/i,
   ];
 
   for (const [idx, raw] of lines.entries()) {

@@ -14,6 +14,7 @@ const action=shallowRef<'remove'|null>(null);const busy=computed(()=>action.valu
 const editing=shallowRef<RuleFile|null|undefined>();const removing=shallowRef<RuleFile|null>(null);
 const materials=computed(()=>data.value?.workspace.files.filter(file=>file.path.startsWith('materials/'))??[]);
 const skillFiles=computed(()=>data.value?.workspace.files.filter(file=>file.path.startsWith('skill/'))??[]);
+const extraSkills=computed(()=>(data.value?.available_skills??[]).filter(item=>!item.is_default));
 const skillBinding=computed(()=>{
  const value=(data.value as (RulesView&{skill?:unknown})|undefined)?.skill;
  if(!value||typeof value!=='object')return undefined;
@@ -44,6 +45,14 @@ async function saved(){editing.value=undefined;await refresh();message.value='�
    <SkillGeneration :project-id="projectId" :phase-capable="skillBinding.phase_path!==null" @adopted="refresh" />
    <h3 class="text-sm font-medium">当前生效 Skill 文件 · {{ skillFiles.length }}</h3><p v-if="!skillFiles.length" class="text-sm text-muted">当前生效目录中未发现 Skill 文件。</p>
    <Row v-for="file in skillFiles" :key="file.path" x="between" wrap :gap="8" class="border-t border-line-subtle pt-12"><span class="text-sm break-all">{{ file.path.slice(6) }}</span><v-btn @click="editing=file">查看</v-btn></Row>
+   <Column v-if="extraSkills.length" class="border-t border-line-subtle pt-12" :gap="8">
+    <h3 class="text-sm font-medium">出题可选领域 Skill · {{ extraSkills.length }}</h3>
+    <p class="text-xs text-muted">位于项目 <code>skills/</code> 子目录，可在单题出题、批量出题或原件直通建题时按需选择。</p>
+    <Column v-for="item in extraSkills" :key="item.relative_path" class="rounded border border-line-subtle p-10" :gap="4">
+     <Row x="between" wrap :gap="8"><strong class="text-sm">{{ item.label }}</strong><code class="text-xs text-muted">{{ item.relative_path }}</code></Row>
+     <p v-if="item.description" class="text-xs text-muted">{{ item.description }}</p>
+    </Column>
+   </Column>
   </Column>
   <v-alert v-else-if="data" type="error" density="compact" role="alert">当前接口没有返回有效的 Skill 绑定信息，无法确认本期是否回退使用主项目 Skill；为避免用错 Skill，已暂时关闭候选生成。请刷新页面并确认后端已加载最新规则接口。</v-alert>
   <v-alert v-if="data.workspace.issues.some(issue=>issue!=='缺少主项目共享规则资料')" type="warning" density="compact"><p v-for="issue in data.workspace.issues.filter(issue=>issue!=='缺少主项目共享规则资料')" :key="issue" class="text-sm break-words">{{ issue }}</p></v-alert>

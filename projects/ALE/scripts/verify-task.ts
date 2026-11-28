@@ -3,8 +3,8 @@
  * 主要公开入口：`verifyTaskDirectory()` 供批次打包与归档脚本调用；文件可直接通过 `bun projects/ALE/scripts/verify-task.ts` 作为 CLI 运行。
  * 副作用边界：静态核验纯只读；仅在显式传入 `--execute` 时在系统临时目录克隆隔离沙盒执行 reset.sh、参考基线、no-op 与单因子反例测试并自动清理临时目录。
  */
-import { spawnSync } from 'node:child_process';
-import { cp, lstat, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import {
@@ -15,6 +15,7 @@ import {
   isGitLfsPointer,
   isSafeRelativePath,
   recomputeTrajectoryMetrics,
+  runAsyncCmd,
   sha256Hex,
   type AleCheckRecord,
 } from './contracts';
@@ -22,6 +23,7 @@ import {
 export interface VerifyTaskOptions {
   executeDynamic?: boolean;
   requireRuns?: boolean;
+  concurrency?: number;
 }
 
 export interface VerifyTaskSummary {
@@ -71,42 +73,102 @@ async function walkFiles(root: string): Promise<{ rel: string; abs: string; mode
   return out.sort((a, b) => a.rel.localeCompare(b.rel, 'en'));
 }
 
-function runGradeInSandbox(
+interface SandboxGradeResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  grade?: any;
+}
+
+async function runGradeInSandboxAsync(
   taskRoot: string,
   artifactsDir: string,
   gradeOutPath: string,
   inputDir: string = join(taskRoot, 'environment', 'input'),
-): { code: number; stdout: string; stderr: string; grade?: any } {
-  const proc = spawnSync(
-    'python3',
-    [
-      join(taskRoot, 'tests', 'grade.py'),
-      '--artifacts-dir',
-      artifactsDir,
-      '--output',
-      gradeOutPath,
-      '--input-dir',
-      inputDir,
-    ],
-    {
-      cwd: taskRoot,
-      encoding: 'utf8',
-      timeout: 120_000,
-      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-    },
-  );
+  timeoutMs = 120_000,
+): Promise<SandboxGradeResult> {
+  const procRes = await new Promise<{ code: number; stdout: string; stderr: string }>((resolveProc) => {
+    const child = spawn(
+      'python3',
+      [
+        join(taskRoot, 'tests', 'grade.py'),
+        '--artifacts-dir',
+        artifactsDir,
+        '--output',
+        gradeOutPath,
+        '--input-dir',
+        inputDir,
+      ],
+      {
+        cwd: taskRoot,
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveProc({ code, stdout, stderr });
+    };
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stderr += `\ngrade.py timed out after ${timeoutMs}ms`;
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+    }, timeoutMs);
+    child.on('error', (err) => {
+      stderr += `\n${err.message}`;
+      finish(1);
+    });
+    child.on('close', (code) => {
+      finish(timedOut ? 124 : (code ?? 1));
+    });
+  });
+
   let grade: any;
   try {
-    grade = JSON.parse(require('node:fs').readFileSync(gradeOutPath, 'utf8'));
+    grade = JSON.parse(await readFile(gradeOutPath, 'utf8'));
   } catch {
     grade = undefined;
   }
   return {
-    code: proc.status ?? 1,
-    stdout: proc.stdout ?? '',
-    stderr: proc.stderr ?? '',
+    code: procRes.code,
+    stdout: procRes.stdout,
+    stderr: procRes.stderr,
     grade,
   };
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOptions = {}): Promise<VerifyTaskSummary> {
@@ -121,7 +183,14 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
   const files = await walkFiles(root);
   const fileSet = new Set(files.map((f) => f.rel));
   const digestSeed = files
-    .filter((f) => !f.rel.startsWith('runs/') && !f.rel.startsWith('review/'))
+    .filter(
+      (f) =>
+        !f.rel.startsWith('runs/') &&
+        !f.rel.startsWith('review/') &&
+        !f.rel.startsWith('trajectories/') &&
+        !f.rel.startsWith('control_trajectories/') &&
+        !f.rel.startsWith('evidence/'),
+    )
     .map((f) => `${f.rel}:${f.size}`)
     .join('|');
   let packageHash = sha256Hex(digestSeed).slice(0, 16);
@@ -181,8 +250,14 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       if (/\.(?:sh|py)$/i.test(f.rel) && bytes.includes(13)) {
         hygieneIssues.push(`脚本包含 CRLF 换行: ${f.rel}`);
       }
-      const ph = detectPlaceholderIssue(text);
-      if (ph) hygieneIssues.push(`${f.rel}: ${ph}`);
+      if (
+        !f.rel.startsWith('runs/') &&
+        !f.rel.startsWith('trajectories/') &&
+        !f.rel.startsWith('control_trajectories/')
+      ) {
+        const ph = detectPlaceholderIssue(text);
+        if (ph) hygieneIssues.push(`${f.rel}: ${ph}`);
+      }
     }
   }
   for (const execRel of ['environment/reset.sh', 'solution/solve.sh', 'tests/grade.py']) {
@@ -266,6 +341,9 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       }
       if (/(?:法释〔\d{4}〕|法发〔\d{4}〕|2020年8月20日修正)/.test(instruction)) {
         contractErrors.push('instruction.md 违规剧透具体司法解释文号或修法切换日期（法定规范与时际切换须由作答模型独立识别）');
+      }
+      if (/(?:5\s*\*\s*sinh|阴性参考群[^\n]{0,16}回归|事后总体中位数[^\n]{0,16}对撞|不得用\s*700\s*行)/.test(instruction)) {
+        contractErrors.push('instruction.md 违规剧透生命科学底层破局步骤伪代码（科学建模路径与数据暗坑须由作答模型独立识别）');
       }
 
       push(
@@ -388,10 +466,41 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       await cp(root, sandboxTask, { recursive: true });
       const sandboxInputDir = join(sandboxTask, 'environment', 'input');
       const dynErrors: string[] = [];
+      const concurrency = Math.max(1, Math.min(6, Math.trunc(options.concurrency ?? 4)));
+
+      const emptyArtifacts = join(tempBase, 'empty-artifacts');
+      await mkdir(emptyArtifacts, { recursive: true });
+
+      const variantsManifestPath = join(sandboxTask, 'tests/reference/variants/manifest.json');
+      let variantsList: any[] = [];
+      let variantsLoadError: string | null = null;
+      try {
+        const variantsManifest = JSON.parse(await readFile(variantsManifestPath, 'utf8'));
+        variantsList = Array.isArray(variantsManifest.variants) ? variantsManifest.variants : [];
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          variantsLoadError = '缺少 tests/reference/variants/manifest.json 单因子反例与等价解测试集';
+        } else {
+          variantsLoadError = `读取反例测试集失败: ${(err as Error).message}`;
+        }
+      }
+      const variantCount = variantsList.length;
+
+      // 有界并发执行 B01、B02 与全部单因子/等价变体（只读共享 sandboxInputDir，各自独立输出 JSON，按声明顺序确定性汇总）
+      const gradeJobs: Array<{ artifactsDir: string; outPath: string }> = [
+        { artifactsDir: join(sandboxTask, 'solution/artifacts'), outPath: join(tempBase, 'grade-b01.json') },
+        { artifactsDir: emptyArtifacts, outPath: join(tempBase, 'grade-b02.json') },
+        ...variantsList.map((v, idx) => ({
+          artifactsDir: join(sandboxTask, 'tests/reference/variants', String(v.id)),
+          outPath: join(tempBase, `grade-variant-${idx}-${String(v.id).replace(/[^a-zA-Z0-9._-]/g, '_')}.json`),
+        })),
+      ];
+      const gradeResults = await runWithConcurrency(gradeJobs, concurrency, (job) =>
+        runGradeInSandboxAsync(sandboxTask, job.artifactsDir, job.outPath, sandboxInputDir),
+      );
 
       // B01: 参考成品基线验证
-      const b01Out = join(tempBase, 'grade-b01.json');
-      const b01 = runGradeInSandbox(sandboxTask, join(sandboxTask, 'solution/artifacts'), b01Out, sandboxInputDir);
+      const b01 = gradeResults[0]!;
       const refMode = rubricSpec?.scale?.reference_target?.mode ?? 'deterministic';
       const minRefScore = refMode === 'deterministic' ? 1.0 : 0.9;
       if (
@@ -408,30 +517,21 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       }
 
       // B02: 空提交 no-op 验证
-      const emptyArtifacts = join(tempBase, 'empty-artifacts');
-      await cp(join(sandboxTask, 'environment/input'), join(tempBase, 'input-backup'), { recursive: true });
-      await writeFile(join(tempBase, 'keep'), '');
-      await rm(emptyArtifacts, { recursive: true, force: true });
-      await cp(join(tempBase), emptyArtifacts, { recursive: false }).catch(() => {});
-      await require('node:fs/promises').mkdir(emptyArtifacts, { recursive: true });
-      const b02Out = join(tempBase, 'grade-b02.json');
-      const b02 = runGradeInSandbox(sandboxTask, emptyArtifacts, b02Out, sandboxInputDir);
+      const b02 = gradeResults[1]!;
       if (b02.code !== 0 || !b02.grade || b02.grade.normalized_score !== 0 || b02.grade.success !== false) {
         dynErrors.push(
           `B02 空提交(no-op)异常(code=${b02.code}, score=${b02.grade?.normalized_score}, success=${b02.grade?.success}${b02.stderr ? `, err=${b02.stderr.slice(0, 160)}` : ''})`,
         );
       }
 
-      // 单因子变体与等价解验证（tests/reference/variants/manifest.json）
-      const variantsManifestPath = join(sandboxTask, 'tests/reference/variants/manifest.json');
-      let variantCount = 0;
-      try {
-        const variantsManifest = JSON.parse(await readFile(variantsManifestPath, 'utf8'));
-        for (const v of variantsManifest.variants ?? []) {
-          variantCount += 1;
-          const vDir = join(sandboxTask, 'tests/reference/variants', v.id);
-          const vOut = join(tempBase, `grade-${v.id}.json`);
-          const res = runGradeInSandbox(sandboxTask, vDir, vOut, sandboxInputDir);
+      // 单因子变体与等价解验证（按 manifest 原顺序确定性汇总）
+      if (variantsLoadError) {
+        dynErrors.push(variantsLoadError);
+      } else {
+        for (let idx = 0; idx < variantsList.length; idx += 1) {
+          const v = variantsList[idx]!;
+          const vDir = join(sandboxTask, 'tests/reference/variants', String(v.id));
+          const res = gradeResults[2 + idx]!;
           if (res.code !== 0 || !res.grade) {
             dynErrors.push(`变体 ${v.id} 评分器异常退出(code=${res.code}): ${res.stderr.slice(0, 120)}`);
             continue;
@@ -439,6 +539,30 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
           if (v.kind === 'equivalent_pass') {
             if (res.grade.success !== true || res.grade.normalized_score < (rubricSpec?.scale?.pass_threshold ?? 0.85)) {
               dynErrors.push(`等价正确解 ${v.id} 被误罚(score=${res.grade.normalized_score}, success=${res.grade.success})`);
+            } else {
+              // 校验等价解并非对 B01 参考产物的原封不动复制
+              const b01RelFiles = await walkFiles(join(sandboxTask, 'solution/artifacts'));
+              const vRelFiles = await walkFiles(vDir);
+              if (b01RelFiles.length > 0 && b01RelFiles.length === vRelFiles.length) {
+                let identicalAll = true;
+                for (const rf of b01RelFiles) {
+                  const b1Path = join(sandboxTask, 'solution/artifacts', rf.rel);
+                  const b3Path = join(vDir, rf.rel);
+                  const b3Buf = await readFile(b3Path).catch(() => null);
+                  if (!b3Buf) {
+                    identicalAll = false;
+                    break;
+                  }
+                  const b1Buf = await readFile(b1Path);
+                  if (Buffer.compare(b1Buf, b3Buf) !== 0) {
+                    identicalAll = false;
+                    break;
+                  }
+                }
+                if (identicalAll) {
+                  dynErrors.push(`等价解变体 ${v.id} 与 B01 参考成品逐字节完全相同，须提供表结构/公式/措辞有真实差异的等价实现`);
+                }
+              }
             }
           } else if (v.kind === 'skeleton_or_constant') {
             if (res.grade.normalized_score > 0.2 + 1e-6 || res.grade.success !== false) {
@@ -464,11 +588,61 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
             }
           }
         }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-          dynErrors.push('缺少 tests/reference/variants/manifest.json 单因子反例与等价解测试集');
-        } else {
-          dynErrors.push(`读取反例测试集失败: ${(err as Error).message}`);
+      }
+
+      // B03_AUTO: 程序化给参考成品 .docx 表格追加右侧备注列，拦截锁死列数或贪婪吞备注列的脆弱判分器
+      if (b01.code === 0 && b01.grade?.success === true && dynErrors.length === 0) {
+        const autoDir = join(tempBase, 'auto-b03-docx');
+        await cp(join(sandboxTask, 'solution/artifacts'), autoDir, { recursive: true });
+        const mutRes = await runAsyncCmd(
+          'python3',
+          [
+            '-B',
+            '-c',
+            [
+              'import pathlib, sys, xml.etree.ElementTree as ET, zipfile',
+              'root = pathlib.Path(sys.argv[1])',
+              'W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"',
+              'mutated = 0',
+              'for p in root.rglob("*.docx"):',
+              '    with zipfile.ZipFile(p, "r") as zin:',
+              '        names = zin.namelist()',
+              '        if "word/document.xml" not in names: continue',
+              '        data = {n: zin.read(n) for n in names}',
+              '    tree = ET.fromstring(data["word/document.xml"])',
+              '    changed = False',
+              '    for tbl in tree.iter(f"{W}tbl"):',
+              '        for r_idx, tr in enumerate(tbl.findall(f"{W}tr")):',
+              '            tc = ET.SubElement(tr, f"{W}tc")',
+              '            wp = ET.SubElement(tc, f"{W}p")',
+              '            wr = ET.SubElement(wp, f"{W}r")',
+              '            wt = ET.SubElement(wr, f"{W}t")',
+              '            wt.text = "备注说明" if r_idx == 0 else "经独立复核确认无误"',
+              '            changed = True',
+              '    if changed:',
+              '        data["word/document.xml"] = ET.tostring(tree, encoding="utf-8", xml_declaration=True)',
+              '        with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as zout:',
+              '            for n, b in data.items(): zout.writestr(n, b)',
+              '        mutated += 1',
+              'print(mutated)',
+            ].join('\n'),
+            autoDir,
+          ],
+          { timeoutMs: 15_000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } },
+        );
+        if (mutRes.status === 0 && Number((mutRes.stdout || '').trim()) > 0) {
+          const autoOut = join(tempBase, 'grade-b03-auto.json');
+          const autoGrade = await runGradeInSandboxAsync(sandboxTask, autoDir, autoOut, sandboxInputDir);
+          if (
+            autoGrade.code !== 0 ||
+            !autoGrade.grade ||
+            autoGrade.grade.success !== true ||
+            autoGrade.grade.normalized_score < (rubricSpec?.scale?.pass_threshold ?? 0.85)
+          ) {
+            dynErrors.push(
+              `B03_AUTO 多列备注扰动未通过(score=${autoGrade.grade?.normalized_score}, success=${autoGrade.grade?.success})：grade.py 在 Word 表格新增备注列后发生误杀，请改用单格提取或 DocxExtractor 标准接口`,
+            );
+          }
         }
       }
 

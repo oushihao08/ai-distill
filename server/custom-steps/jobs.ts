@@ -17,13 +17,15 @@ import { join, relative, resolve, sep } from 'node:path';
 import type { Pool, PoolClient } from 'pg';
 import { canonicalJson } from '../../shared/workflow-config';
 import {
+  confirmCommittedLocalRegistrations,
   forgetLocalRegistrations,
   localClaimSql,
   localExecutionQueue,
+  localGroupQueueLimits,
   localQueueEnabled,
-  localQueueLimits,
   localWaitingSql,
-  registerLocalJobs,
+  notifyLocalBusinessCommit,
+  registerLocalGroupJobs,
   releaseRolledBackRegistrations,
   supersedeForeignPending,
   withLocalQueueRoot,
@@ -49,14 +51,21 @@ type Db = Pick<Pool | PoolClient, 'query'>;
 
 export function resolveParallelCap(def: CustomStepDefinition, config?: Record<string, unknown>): number {
   const preset = typeof config?.preset === 'string' ? config.preset : undefined;
+  const declared = preset ? def.ui_presets?.find((p) => p.value === preset)?.default_parallel_slots : undefined;
   const presetDefault =
-    preset === 'sample_3'
-      ? 3
-      : preset === 'sample_5'
-        ? 5
-        : preset === 'formal_8plus1'
-          ? (def.max_parallel_subruns ?? 12)
-          : (def.max_parallel_subruns ?? 8);
+    typeof declared === 'number'
+      ? declared
+      : preset === 'sample_3' || preset === 'panel_3models'
+        ? 3
+        : preset === 'sample_3plus1' || preset === 'panel_4models'
+          ? 4
+          : preset === 'sample_5' || preset === 'formal_5'
+            ? 5
+            : preset === 'formal_5plus1'
+              ? 6
+              : preset === 'formal_8plus1'
+                ? (def.max_parallel_subruns ?? 12)
+                : (def.max_parallel_subruns ?? 8);
   const raw = Number(config?.max_parallel_subruns ?? presetDefault);
   if (!Number.isFinite(raw)) return Math.min(MAX_ALLOWED_PARALLEL_SUBRUNS, Math.max(1, Math.trunc(presetDefault)));
   return Math.min(MAX_ALLOWED_PARALLEL_SUBRUNS, Math.max(1, Math.trunc(raw)));
@@ -255,7 +264,7 @@ function deriveStepSummary(
   }
 
   const orderedAsc = [...currentRuns].reverse();
-  const frozenOptions = options ?? orderedAsc[0]?.config;
+  const frozenOptions = options ?? currentRuns[0]?.config ?? orderedAsc[0]?.config;
   const decision = def.planSubRuns!({
     project_key: def.project_key,
     workflow_id: workflowId,
@@ -394,6 +403,8 @@ export async function listWorkflowCustomSteps(
       step_key: def.step_key,
       name: def.name,
       description: def.description,
+      section_title: def.section_title ?? null,
+      ui_presets: def.ui_presets ?? [],
       anchor: def.anchor,
       mode: def.mode,
       lane: def.lane,
@@ -465,6 +476,12 @@ export async function assertBeforePublishCustomStepsReady(
     const derived = deriveStepSummary(def, workflowId, effectiveDigest, stepRuns);
     if (derived.status !== 'succeeded') {
       missingNames.push(`${def.name}${derived.error ? `（${derived.error}）` : ''}`);
+    } else if (
+      !options?.pilot_skip_optional &&
+      def.allow_explicit_pilot_skip &&
+      derived.summary?.qualification_status === 'sampling_qualified'
+    ) {
+      missingNames.push(`${def.name}（当前仅完成抽测档位，正式归档须完成正式标定或显式传 pilot_skip_optional=true）`);
     }
   }
 
@@ -515,7 +532,7 @@ async function insertQueuedSubRuns(
     intents.push({ id, kind: 'custom_step', lane: def.lane, route: 'custom_step' });
   }
 
-  await registerLocalJobs(db, intents);
+  await registerLocalGroupJobs(db, intents);
   return createdIds;
 }
 
@@ -580,7 +597,8 @@ export async function enqueueCustomStep(
         await db.query(
           `SELECT id, step_key, sub_run_key, status, config, result, error, started_at, finished_at
            FROM ai_distill.custom_step_runs
-           WHERE workflow_id = $1 AND source_digest = $2`,
+           WHERE workflow_id = $1 AND source_digest = $2
+           ORDER BY started_at DESC, id DESC`,
           [workflowId, sourceDigest],
         )
       ).rows;
@@ -617,32 +635,79 @@ export async function enqueueCustomStep(
         forgetLocalRegistrations(db);
         return { enqueued_ids: [active.id], status: active.status, progress_label: '已在执行或排队中' };
       }
+      if (recorded[0]?.status === 'succeeded' && options?.reset_failed !== true && options?.force !== true) {
+        await db.query('COMMIT');
+        forgetLocalRegistrations(db);
+        return { enqueued_ids: [], status: 'succeeded', progress_label: '检查通过' };
+      }
       const ids = await withLocalQueueRoot(storageRoot, () =>
         insertQueuedSubRuns(db, def, workflowId, wf.project_id, sourceDigest, [
           { sub_run_key: 'main', config: options ?? {} },
         ]),
       );
       await db.query('COMMIT');
-      forgetLocalRegistrations(db);
+      confirmCommittedLocalRegistrations(db);
       return { enqueued_ids: ids, status: 'queued', progress_label: '已入队' };
     }
 
-    // queued_subruns：若用户传 reset_failed=true 或 regrade_only=true，允许将旧子运行归档跳过以开启新一轮标定或秒级重评
+    // queued_subruns：reset_failed=true 在未通过时归档旧记录重跑；regrade_only=true 归档旧运行记录但保留磁盘 staged/ 轨迹供秒级离线重评
     let effectiveRecorded = recorded;
-    if (
-      (options?.reset_failed === true || options?.regrade_only === true) &&
-      !recorded.some((r) => r.status === 'waiting' || r.status === 'running')
-    ) {
+    const hasActiveSubRuns = recorded.some((r) => r.status === 'waiting' || r.status === 'running');
+    if (options?.reset_failed === true && !hasActiveSubRuns && options?.regrade_only !== true) {
+      if (options?.force !== true && recorded.length > 0) {
+        const currentDecision = def.planSubRuns!({
+          project_key: def.project_key,
+          workflow_id: workflowId,
+          source_digest: sourceDigest,
+          options: options ?? recorded[0]?.config,
+          sub_runs: [...recorded].reverse(),
+        });
+        if (currentDecision.action === 'succeeded') {
+          await db.query('COMMIT');
+          forgetLocalRegistrations(db);
+          return { enqueued_ids: [], status: 'succeeded', progress_label: currentDecision.progress_label };
+        }
+      }
       await db.query(
         `UPDATE ai_distill.custom_step_runs
          SET status = 'skipped', error = COALESCE(error, '') || $4
          WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3`,
-        [workflowId, stepKey, sourceDigest, options?.regrade_only === true ? ' [离线重评归档]' : ' [显式重置重跑]'],
+        [workflowId, stepKey, sourceDigest, ' [显式重置重跑]'],
       );
       effectiveRecorded = [];
+    } else if (options?.regrade_only === true && !hasActiveSubRuns) {
+      const hasRegradeSuffix = recorded.some((r) => r.sub_run_key.endsWith('__regrade'));
+      if (hasRegradeSuffix) {
+        await db.query(
+          `UPDATE ai_distill.custom_step_runs
+           SET status = 'skipped', error = COALESCE(error, '') || $4
+           WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3 AND sub_run_key LIKE '%\\_\\_regrade' ESCAPE '\\'`,
+          [workflowId, stepKey, sourceDigest, ' [离线重评归档]'],
+        );
+      }
+      const withoutRegrade = recorded.filter((r) => !r.sub_run_key.endsWith('__regrade'));
+      const probeDecision = def.planSubRuns!({
+        project_key: def.project_key,
+        workflow_id: workflowId,
+        source_digest: sourceDigest,
+        options,
+        sub_runs: [...withoutRegrade].reverse(),
+      });
+      if (probeDecision.action === 'enqueue' && probeDecision.next_sub_runs.length > 0) {
+        effectiveRecorded = withoutRegrade;
+      } else {
+        await db.query(
+          `UPDATE ai_distill.custom_step_runs
+           SET status = 'skipped', error = COALESCE(error, '') || $4
+           WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3`,
+          [workflowId, stepKey, sourceDigest, ' [离线重评归档]'],
+        );
+        effectiveRecorded = [];
+      }
     }
 
-    const activeCount = effectiveRecorded.filter((r) => r.status === 'waiting' || r.status === 'running').length;
+    const activeRuns = effectiveRecorded.filter((r) => r.status === 'waiting' || r.status === 'running');
+    const activeCount = activeRuns.length;
     const cap = resolveParallelCap(def, options);
     const decision = def.planSubRuns!({
       project_key: def.project_key,
@@ -663,13 +728,8 @@ export async function enqueueCustomStep(
       });
     }
 
-    const queueAvailable = await withLocalQueueRoot(storageRoot, async () => {
-      const q = localExecutionQueue();
-      const limits = localQueueLimits(q);
-      return q.capacity(def.lane, limits[def.lane]).available;
-    });
-    const availableWindow = Math.min(Math.max(0, cap - activeCount), queueAvailable > 0 ? queueAvailable : 1);
-    const toEnqueue = decision.action === 'enqueue' ? decision.next_sub_runs.slice(0, availableWindow) : [];
+    const desiredWindow = Math.max(0, cap - activeCount);
+    const toEnqueue = decision.action === 'enqueue' ? decision.next_sub_runs.slice(0, desiredWindow) : [];
     const ids = await withLocalQueueRoot(storageRoot, () =>
       insertQueuedSubRuns(
         db,
@@ -686,10 +746,11 @@ export async function enqueueCustomStep(
     );
 
     await db.query('COMMIT');
-    forgetLocalRegistrations(db);
+    confirmCommittedLocalRegistrations(db);
+    const returnedIds = ids.length ? ids : activeRuns.map((r) => r.id);
     return {
-      enqueued_ids: ids,
-      status: ids.length || activeCount > 0 ? 'queued' : 'waiting',
+      enqueued_ids: returnedIds,
+      status: returnedIds.length > 0 ? 'queued' : 'waiting',
       progress_label: decision.progress_label,
     };
   } catch (err) {
@@ -837,17 +898,19 @@ export async function runNextCustomStep(
       String(claimed.sub_run_key),
     );
     const loadedMaterials = await readQuestionMaterials(pool, String(claimed.workflow_id), storageRoot);
-    const structuredDocx = await readCurrentRedactionForDocx(pool, String(claimed.workflow_id)).catch(() => undefined);
-    const preparedDocuments =
-      structuredDocx && 'prepared_documents' in structuredDocx && Array.isArray(structuredDocx.prepared_documents)
-        ? structuredDocx.prepared_documents
+    const modelAtts = loadedMaterials.model_attachments?.length
+      ? loadedMaterials.model_attachments
+      : loadedMaterials.attachments;
+    const fallbackStructured =
+      loadedMaterials.attachments.length === 1 && !modelAtts[0]?.prepared_documents
+        ? await readCurrentRedactionForDocx(pool, String(claimed.workflow_id)).catch(() => undefined)
+        : undefined;
+    const fallbackPreparedDocs =
+      fallbackStructured && 'prepared_documents' in fallbackStructured && Array.isArray(fallbackStructured.prepared_documents)
+        ? fallbackStructured.prepared_documents
         : undefined;
     let originalFiles: Array<{ name: string; sha256: string; content_base64: string }> | undefined;
-    if (
-      loadedMaterials.origin.kind === 'library_v1' &&
-      loadedMaterials.origin.material_mode === 'original' &&
-      !(structuredDocx && 'selected_materials' in structuredDocx && structuredDocx.selected_materials)
-    ) {
+    if (loadedMaterials.origin.kind === 'library_v1' && loadedMaterials.origin.material_mode === 'original') {
       const snapRow = (
         await pool
           .query('SELECT snapshot_manifest FROM ai_distill.question_library_sources WHERE workflow_id=$1', [
@@ -856,13 +919,14 @@ export async function runNextCustomStep(
           .catch(() => ({ rows: [] }))
       ).rows[0];
       const manifest = snapRow?.snapshot_manifest;
-      const expected = Array.isArray(manifest?.files)
-        ? manifest.files.map((f: any) => ({
-            material_id: String(f.material_id),
-            original_name: String(f.original_name),
-            sha256: String(f.source_sha256),
-          }))
-        : [];
+      const expected =
+        manifest?.origin?.raw_passthrough === true && Array.isArray(manifest?.files)
+          ? manifest.files.map((f: any) => ({
+              material_id: String(f.material_id),
+              original_name: String(f.original_name),
+              sha256: String(f.source_sha256),
+            }))
+          : [];
       if (expected.length) {
         const rawLoaded = await readOriginalFilesForDelivery(
           pool,
@@ -879,19 +943,19 @@ export async function runNextCustomStep(
         }
       }
     }
-    const modelAtts = loadedMaterials.model_attachments?.length
-      ? loadedMaterials.model_attachments
-      : loadedMaterials.attachments;
-    const attachments = loadedMaterials.attachments.map((att, idx) => ({
-      id: att.id,
-      name: `材料-${String(idx + 1).padStart(3, '0')}.md`,
-      sha256: att.sha256,
-      text: att.content,
-      model_sha256: modelAtts[idx]?.sha256,
-      model_text: modelAtts[idx]?.content,
-      ...(preparedDocuments ? { prepared_documents: preparedDocuments } : {}),
-      ...(idx === 0 && originalFiles ? { original_files: originalFiles } : {}),
-    }));
+    const attachments = loadedMaterials.attachments.map((att, idx) => {
+      const perAttDocs = modelAtts[idx]?.prepared_documents ?? att.prepared_documents ?? fallbackPreparedDocs;
+      return {
+        id: att.id,
+        name: `材料-${String(idx + 1).padStart(3, '0')}.md`,
+        sha256: att.sha256,
+        text: att.content,
+        model_sha256: modelAtts[idx]?.sha256,
+        model_text: modelAtts[idx]?.content,
+        ...(perAttDocs ? { prepared_documents: perAttDocs } : {}),
+        ...(idx === 0 && originalFiles ? { original_files: originalFiles } : {}),
+      };
+    });
 
     const out = await withLogContext(
       {
@@ -940,6 +1004,7 @@ export async function runNextCustomStep(
   // 结算当前子运行，并在同一事务中推进 queued_subruns 状态机（早停取消未开始任务、补充下一槽位子任务，并持久化结构化 repair_evaluation JSON）
   const settleDb = await pool.connect();
   const toCancelInLocalQueue: string[] = [];
+  let spawnedIds: string[] = [];
   try {
     await settleDb.query('BEGIN');
     const singleRepairEval =
@@ -967,7 +1032,7 @@ export async function runNextCustomStep(
           `SELECT id, sub_run_key, status, config, result, repair_evaluation, error, started_at, finished_at
            FROM ai_distill.custom_step_runs
            WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3
-           ORDER BY started_at ASC, id ASC`,
+           ORDER BY started_at DESC, id DESC`,
           [claimed.workflow_id, def.step_key, claimed.source_digest],
         )
       ).rows;
@@ -1003,9 +1068,9 @@ export async function runNextCustomStep(
         const cancelledSiblings = await settleDb.query(
           `UPDATE ai_distill.custom_step_runs
            SET status = 'cancelled', error = $4, finished_at = now()
-           WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3 AND status = 'waiting'
+           WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3 AND status IN ('waiting', 'running') AND id <> $5
            RETURNING id`,
-          [claimed.workflow_id, def.step_key, claimed.source_digest, cancelNote],
+          [claimed.workflow_id, def.step_key, claimed.source_digest, cancelNote, claimed.id],
         );
         for (const row of cancelledSiblings.rows) toCancelInLocalQueue.push(String(row.id));
       } else if (decision.action === 'enqueue' && decision.next_sub_runs.length > 0) {
@@ -1013,13 +1078,13 @@ export async function runNextCustomStep(
         const cap = resolveParallelCap(def, (claimed.config ?? {}) as Record<string, unknown>);
         const queueAvailable = await withLocalQueueRoot(storageRoot, async () => {
           const q = localExecutionQueue();
-          const limits = localQueueLimits(q);
+          const limits = localGroupQueueLimits(q);
           return q.capacity(def.lane, limits[def.lane]).available;
         });
-        const room = Math.min(Math.max(0, cap - activeCount), queueAvailable > 0 ? queueAvailable : 0);
+        const room = Math.min(Math.max(0, cap - activeCount), queueAvailable);
         const batch = decision.next_sub_runs.slice(0, room);
         if (batch.length > 0) {
-          await withLocalQueueRoot(storageRoot, () =>
+          spawnedIds = await withLocalQueueRoot(storageRoot, () =>
             insertQueuedSubRuns(
               settleDb,
               def,
@@ -1047,12 +1112,29 @@ export async function runNextCustomStep(
     settleDb.release();
   }
 
-  if (localQueueEnabled() && toCancelInLocalQueue.length) {
+  if (localQueueEnabled() && (toCancelInLocalQueue.length || spawnedIds.length)) {
     await withLocalQueueRoot(storageRoot, async () => {
       const q = localExecutionQueue();
+      const groupLimits = localGroupQueueLimits(q);
       for (const id of toCancelInLocalQueue) q.cancel(id);
+      if (spawnedIds.length) {
+        const parentLinks = q.db
+          .query('SELECT batch, task FROM dispatch_task_jobs WHERE job = ?')
+          .all(String(claimed.id)) as Array<{ batch: string; task: string }>;
+        for (const newId of spawnedIds) {
+          q.confirm(newId, groupLimits[def.lane]);
+          for (const link of parentLinks) {
+            q.db.query('INSERT OR IGNORE INTO dispatch_task_jobs(batch, task, job) VALUES (?, ?, ?)').run(
+              link.batch,
+              link.task,
+              newId,
+            );
+          }
+        }
+      }
     });
   }
+  notifyLocalBusinessCommit(String(claimed.id));
 
   return true;
 }
@@ -1078,18 +1160,31 @@ export async function saveCustomStepRepairEvaluation(
   if (!(await customStepsTableAvailable(pool))) {
     throw new HTTPException(409, { message: '当前数据库尚未应用 065_project_custom_steps.sql 迁移' });
   }
+  const authorRow = (
+    await pool.query(
+      `SELECT id, status, input, result
+       FROM ai_distill.step_attempts
+       WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded'
+       ORDER BY attempt DESC LIMIT 1`,
+      [workflowId],
+    )
+  ).rows[0];
+  if (!authorRow?.result?.question_version) {
+    throw new HTTPException(409, { message: '当前题目尚无有效出题版本，无法绑定返修评价 JSON' });
+  }
+  const currentDigest = computeAuthoringSourceDigest(authorRow);
   const latest = (
     await pool.query(
       `SELECT id
        FROM ai_distill.custom_step_runs
-       WHERE workflow_id = $1 AND step_key = $2
+       WHERE workflow_id = $1 AND step_key = $2 AND source_digest = $3
        ORDER BY started_at DESC, id DESC
        LIMIT 1`,
-      [workflowId, stepKey],
+      [workflowId, stepKey, currentDigest],
     )
   ).rows[0];
   if (!latest) {
-    throw new HTTPException(409, { message: '该定制步骤尚无执行记录，无法绑定返修评价 JSON' });
+    throw new HTTPException(409, { message: '该定制步骤在当前题目版本下尚无执行记录，无法绑定返修评价 JSON' });
   }
   await pool.query(
     `UPDATE ai_distill.custom_step_runs
@@ -1110,14 +1205,26 @@ export async function readLatestCustomRepairEvaluation(
   if (!registry.hasProject(projectKey)) return undefined;
   if (!(await customStepsTableAvailable(db))) return undefined;
 
+  const authorRow = (
+    await db.query(
+      `SELECT id, status, input, result
+       FROM ai_distill.step_attempts
+       WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded'
+       ORDER BY attempt DESC LIMIT 1`,
+      [workflowId],
+    )
+  ).rows[0];
+  if (!authorRow?.result?.question_version) return undefined;
+  const currentDigest = computeAuthoringSourceDigest(authorRow);
+
   const row = (
     await db.query(
       `SELECT step_key, repair_evaluation
        FROM ai_distill.custom_step_runs
-       WHERE workflow_id = $1 AND repair_evaluation IS NOT NULL
+       WHERE workflow_id = $1 AND source_digest = $2 AND repair_evaluation IS NOT NULL
        ORDER BY started_at DESC, id DESC
        LIMIT 1`,
-      [workflowId],
+      [workflowId, currentDigest],
     )
   ).rows[0];
   if (!row?.repair_evaluation || typeof row.repair_evaluation !== 'object' || Array.isArray(row.repair_evaluation)) {

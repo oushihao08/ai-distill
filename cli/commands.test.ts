@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ApiClient} from './client';
 import {HELP,runCommand} from './commands';
+import {validateManifest} from '../server/batch-dispatch/manifest';
 
 const project = '00000000-0000-4000-8000-000000000001';
 const question = '00000000-0000-4000-8000-000000000002';
@@ -1415,5 +1416,674 @@ describe('网页Agent派发参数', () => {
       await rm(projectExportDir, { recursive: true, force: true });
       await rmdir(exportBaseRoot).catch(() => {});
     }
+  });
+
+  test('CLI 支持多垂类 project skills、本地目录 direct-question、step dispatch --skill-path 及统一 delivery-package 下载', async () => {
+    const tmpOutDir = await mkdtemp(join(tmpdir(), 'cli-cage-test-'));
+    const calls: { method: string; path: string; body?: any }[] = [];
+    const client = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path: url.pathname, body });
+      if (url.pathname === `/api/projects/${project}/skills`) {
+        return Response.json({
+          default_skill_path: 'projects/ALE/skill',
+          items: [
+            { name: 'ale-legal', label: 'ALE 法务', path: '/repo/projects/ALE/skills/legal', relative_path: 'projects/ALE/skills/legal', source: 'project_skills' },
+            { name: 'ale-bio', label: 'ALE 生科', path: '/repo/projects/ALE/skills/life_science', relative_path: 'projects/ALE/skills/life_science', source: 'project_skills' },
+          ],
+        });
+      }
+      if (url.pathname === `/api/projects/${project}/direct-raw-questions`) {
+        return Response.json({ id: question, reused: false, author_attempt_id: attempt });
+      }
+      if (url.pathname === `/api/projects/${project}/steps/4/run-batch`) {
+        return Response.json({ results: [{ workflow_id: question, status: 'queued', attempt_id: attempt }] });
+      }
+      if (url.pathname === `/api/workflows/${question}/publish`) {
+        return Response.json({ id: attempt, completed: false });
+      }
+      if (url.pathname === `/api/workflows/${question}/delivery-package/meta`) {
+        return Response.json({ project_key: 'ALE', archived: true, has_package: true, download_label: '下载 ALE 标准交付包 ZIP' });
+      }
+      if (url.pathname === `/api/workflows/${question}/delivery-package`) {
+        return new Response('PK\x03\x04standard-zip');
+      }
+      return Response.json({});
+    });
+
+    try {
+      const skillsRes = await runCommand(['project', 'skills', '--project', project], client);
+      expect(skillsRes.data.items).toHaveLength(2);
+
+      const directRes = await runCommand(
+        [
+          'project',
+          'materials',
+          'direct-question',
+          '--project',
+          project,
+          '--source-dir',
+          'projects/ALE/raw-materials/案卷01',
+          '--title',
+          '生科直通测试题',
+          '--request-key',
+          second,
+          '--skill-path',
+          'life_science',
+          '--auto-author',
+        ],
+        client,
+      );
+      expect(directRes.data.id).toBe(question);
+      expect(calls.find((c) => c.path.endsWith('/direct-raw-questions'))?.body).toMatchObject({
+        request_key: second,
+        source_dir: 'projects/ALE/raw-materials/案卷01',
+        title: '生科直通测试题',
+        skill_path: 'life_science',
+        auto_author: true,
+      });
+
+      await runCommand(
+        ['step', 'dispatch', 'author_question', '--project', project, '--ids', question, '--skill-path', 'legal'],
+        client,
+      );
+      expect(calls.find((c) => c.path.endsWith('/steps/4/run-batch'))?.body).toMatchObject({
+        workflow_ids: [question],
+        authoring_settings: { skill_path: 'legal' },
+      });
+
+      await runCommand(['workflow', 'publish', '--workflow', question, '--pilot-skip-optional'], client);
+      expect(calls.find((c) => c.path.endsWith('/publish'))?.body).toEqual({ pilot_skip_optional: true });
+
+      const metaRes = await runCommand(['workflow', 'delivery-package', 'meta', '--workflow', question], client);
+      expect(metaRes.data.has_package).toBe(true);
+
+      const zipOut = join(tmpOutDir, 'delivery.zip');
+      const dlRes = await runCommand(
+        ['workflow', 'delivery-package', 'download', '--workflow', question, '--out', zipOut],
+        client,
+      );
+      expect(dlRes.data.package).toBe('standard_delivery_package');
+      expect(await readFile(zipOut, 'utf8')).toBe('PK\x03\x04standard-zip');
+    } finally {
+      await rm(tmpOutDir, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI 支持项目级材料加载准入策略查询修改、材料包组合模板/碰撞预检/创建与期次组合建题闭环', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'ai-distill-cli-bundle-'));
+    const bundleFile = join(tmpDir, 'bundle.json');
+    await writeFile(
+      bundleFile,
+      JSON.stringify({
+        name: '双卷组合',
+        template_key: 'budget_pool_competition',
+        members: [
+          { package_id: attempt, revision_id: attempt, redaction_id: attempt, member_label: '甲卷' },
+          { package_id: second, revision_id: second, redaction_id: second, member_label: '乙卷' },
+        ],
+      }),
+    );
+    const bundleId = '00000000-0000-4000-8000-000000000088';
+    const bundleLinkId = '00000000-0000-4000-8000-000000000099';
+    const calls: { method: string; path: string; body?: any }[] = [];
+    const client = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, path: url.pathname + url.search, body });
+      if (url.pathname === `/api/projects/${project}/material-load-policy`) {
+        return Response.json({
+          project_id: project,
+          project_key: '初牛',
+          processing_mode: 'aliases',
+          require_prepared: false,
+          effective_required_stage: 'redacted',
+          allow_bundle: true,
+          min_estimated_pages: body?.min_estimated_pages ?? null,
+          source: body ? 'override' : 'default',
+        });
+      }
+      if (url.pathname === '/api/material-library/bundle-templates') {
+        return Response.json({ templates: [{ key: 'budget_pool_competition', title: '共享预算池与拨款顺位竞争' }] });
+      }
+      if (url.pathname === '/api/material-library/bundles/inspect-candidates') {
+        return Response.json({ can_create_redacted_bundle: true, alias_collisions: [] });
+      }
+      if (url.pathname === '/api/material-library/bundles' && method === 'POST') {
+        return Response.json({ id: bundleId, name: body.name, member_count: 2 });
+      }
+      if (url.pathname === `/api/projects/${project}/loaded-bundles` && method === 'POST') {
+        return Response.json({ id: bundleLinkId, project_id: project, bundle_id: bundleId, lock_version: 1 });
+      }
+      if (url.pathname === `/api/projects/${project}/loaded-bundles/${bundleLinkId}/questions` && method === 'POST') {
+        return Response.json({ id: question, reused: false });
+      }
+      return Response.json({ items: [] });
+    });
+
+    try {
+      const pol = await runCommand(['project', 'materials', 'policy', '--project', project], client);
+      expect(pol.data.allow_bundle).toBe(true);
+
+      const polUpd = await runCommand(
+        ['project', 'materials', 'policy-update', '--project', project, '--required-stage', 'redacted', '--allow-bundle', 'true', '--min-pages', '25'],
+        client,
+      );
+      expect(polUpd.data.min_estimated_pages).toBe(25);
+
+      const tpl = await runCommand(['library', 'bundle', 'templates'], client);
+      expect(tpl.data.templates).toHaveLength(1);
+
+      const insp = await runCommand(['library', 'bundle', 'inspect', '--packages', `${attempt},${second}`, '--project', project], client);
+      expect(insp.data.can_create_redacted_bundle).toBe(true);
+
+      const createdBundle = await runCommand(
+        ['library', 'bundle', 'create', '--file', bundleFile, '--request-key', attempt],
+        client,
+      );
+      expect(createdBundle.data.id).toBe(bundleId);
+
+      const loadedBundle = await runCommand(['project', 'materials', 'load-bundle', '--project', project, '--bundle', bundleId], client);
+      expect(loadedBundle.data.id).toBe(bundleLinkId);
+
+      const createdQ = await runCommand(
+        [
+          'project',
+          'materials',
+          'bundle-question',
+          '--project',
+          project,
+          '--link',
+          bundleLinkId,
+          '--version',
+          '1',
+          '--request-key',
+          attempt,
+          '--title',
+          '双卷统筹核查题',
+          '--level',
+          'L4',
+        ],
+        client,
+      );
+      expect(createdQ.data.id).toBe(question);
+      expect(calls.find((c) => c.path.includes(`/loaded-bundles/${bundleLinkId}/questions`))?.body).toMatchObject({
+        request_key: attempt,
+        expected_link_version: 1,
+        title: '双卷统筹核查题',
+        target_level: 'L4',
+      });
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('dispatch pipeline 支持 ALE/初牛混合状态全自动裁剪、单波满槽锁死与 --reset-failed 精准隔离', async () => {
+    const wfArchived = '00000000-0000-4000-8000-000000000101';
+    const wfAuthoring = '00000000-0000-4000-8000-000000000102';
+    const wfUnauthored = '00000000-0000-4000-8000-000000000103';
+    const wfFresh = '00000000-0000-4000-8000-000000000104';
+    const wfGatePassed = '00000000-0000-4000-8000-000000000105';
+    const wfCalFailed = '00000000-0000-4000-8000-000000000106';
+    const wfAllPassed = '00000000-0000-4000-8000-000000000107';
+    const wfSamplingOnly = '00000000-0000-4000-8000-000000000108';
+    const batchId = '00000000-0000-4000-8000-000000000199';
+
+    let submittedManifest: any = null;
+    const aleClient = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      if (url.pathname === `/api/projects/${project}/custom-steps`) {
+        return Response.json({ error: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === `/api/projects/${project}`) {
+        return Response.json({ project: { id: project, name: 'ALE 第一期', parent_name: 'ALE' } });
+      }
+      if (url.pathname === `/api/projects/${project}/questions`) {
+        return Response.json({
+          project_id: project,
+          page: 1,
+          has_more: false,
+          workflows: [
+            { id: wfArchived, title: '已归档题', authoring_status: 'succeeded', publication_status: 'succeeded' },
+            { id: wfAuthoring, title: '出题中', authoring_status: 'running', publication_status: 'not_started' },
+            { id: wfUnauthored, title: '未出题', authoring_status: 'not_started', publication_status: 'not_started' },
+            { id: wfFresh, title: '刚出完题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfGatePassed, title: '已过门禁', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfCalFailed, title: '标定失败题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfAllPassed, title: '标定已过待归档', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfSamplingOnly, title: '仅抽测通过题', authoring_status: 'succeeded', publication_status: 'not_started' },
+          ],
+        });
+      }
+      if (url.pathname.endsWith('/custom-steps') && url.pathname.startsWith('/api/workflows/')) {
+        const wfId = url.pathname.split('/')[3]!;
+        if (wfId === wfFresh) {
+          return Response.json({
+            steps: [
+              { step_key: 'ale_verify_gate', status: 'not_started' },
+              { step_key: 'ale_calibrate_8plus1', status: 'not_started' },
+            ],
+          });
+        }
+        if (wfId === wfGatePassed) {
+          return Response.json({
+            steps: [
+              { step_key: 'ale_verify_gate', status: 'succeeded' },
+              { step_key: 'ale_calibrate_8plus1', status: 'not_started' },
+            ],
+          });
+        }
+        if (wfId === wfCalFailed) {
+          return Response.json({
+            steps: [
+              { step_key: 'ale_verify_gate', status: 'succeeded' },
+              { step_key: 'ale_calibrate_8plus1', status: 'failed' },
+            ],
+          });
+        }
+        if (wfId === wfAllPassed) {
+          return Response.json({
+            steps: [
+              { step_key: 'ale_verify_gate', status: 'succeeded' },
+              { step_key: 'ale_calibrate_8plus1', status: 'succeeded', summary: { qualification_status: 'formal_qualified' } },
+            ],
+          });
+        }
+        if (wfId === wfSamplingOnly) {
+          return Response.json({
+            steps: [
+              { step_key: 'ale_verify_gate', status: 'succeeded' },
+              { step_key: 'ale_calibrate_8plus1', status: 'succeeded', summary: { qualification_status: 'sampling_qualified' } },
+            ],
+          });
+        }
+      }
+      if (url.pathname === '/api/dispatch-batches' && method === 'POST') {
+        submittedManifest = JSON.parse(String(init?.body));
+        return Response.json({ id: batchId, state: 'active', total: submittedManifest.tasks.length });
+      }
+      return Response.json({});
+    });
+
+    // 1) 默认不传 --reset-failed：跳过已归档、出题中、未出题、标定失败题与仅抽测题；锁定 formal_5plus1 = 6 槽
+    const defaultRun = await runCommand(['dispatch', 'pipeline', '--project', project, '--all'], aleClient);
+    expect(defaultRun.outcome).toBe('complete');
+    expect(defaultRun.data.id).toBe(batchId);
+    expect(defaultRun.data.skipped).toEqual([
+      { workflow_id: wfArchived, title: '已归档题', reason: 'already_archived' },
+      { workflow_id: wfAuthoring, title: '出题中', reason: 'author_in_progress' },
+      { workflow_id: wfUnauthored, title: '未出题', reason: 'author_not_completed' },
+      { workflow_id: wfCalFailed, title: '标定失败题', reason: 'custom_step_failed_pass_reset_failed_or_regrade_only' },
+      { workflow_id: wfSamplingOnly, title: '仅抽测通过题', reason: 'sampling_only_needs_reset_failed_or_pilot_skip' },
+    ]);
+    const validated1 = validateManifest(submittedManifest);
+    expect(validated1.tasks).toHaveLength(6); // wfFresh(3) + wfGatePassed(2) + wfAllPassed(1)
+    expect(submittedManifest.tasks).toEqual([
+      {
+        id: 'q04-gate',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 2,
+        input: { project_id: project, workflow_id: wfFresh, step_key: 'ale_verify_gate' },
+      },
+      {
+        id: 'q04-cal',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 25,
+        input: {
+          project_id: project,
+          step_from: 'q04-gate',
+          step_key: 'ale_calibrate_8plus1',
+          preset: 'formal_5plus1',
+          max_parallel_subruns: 6,
+        },
+      },
+      {
+        id: 'q04-archive',
+        type: 'deliver',
+        weight: 1,
+        expected_minutes: 1,
+        input: { project_id: project, step_from: 'q04-cal', mode: 'archive' },
+      },
+      {
+        id: 'q05-cal',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 25,
+        input: {
+          project_id: project,
+          workflow_id: wfGatePassed,
+          step_key: 'ale_calibrate_8plus1',
+          preset: 'formal_5plus1',
+          max_parallel_subruns: 6,
+        },
+      },
+      {
+        id: 'q05-archive',
+        type: 'deliver',
+        weight: 1,
+        expected_minutes: 1,
+        input: { project_id: project, step_from: 'q05-cal', mode: 'archive' },
+      },
+      {
+        id: 'q07-archive',
+        type: 'deliver',
+        weight: 1,
+        expected_minutes: 1,
+        input: { project_id: project, workflow_id: wfAllPassed, mode: 'archive' },
+      },
+    ]);
+
+    // 2) 传入 --reset-failed：仅失败项和抽测未正式达标项带 options: { reset_failed: true }，未启动项绝不误带 reset_failed
+    await runCommand(['dispatch', 'pipeline', '--project', project, '--all', '--reset-failed'], aleClient);
+    validateManifest(submittedManifest);
+    const freshCal = submittedManifest.tasks.find((t: any) => t.id === 'q05-cal');
+    const failedCal = submittedManifest.tasks.find((t: any) => t.id === 'q06-cal');
+    const samplingCal = submittedManifest.tasks.find((t: any) => t.id === 'q08-cal');
+    expect(freshCal.input.options).toBeUndefined();
+    expect(failedCal.input.options).toEqual({ reset_failed: true });
+    expect(samplingCal.input.options).toEqual({ reset_failed: true });
+
+    // 3) 初牛服务端定制步骤元数据发现 + formal_3models = 3 槽锁死 + --from auto 补出题
+    let chuniuManifest: any = null;
+    const chuniuClient = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/api/projects/${project}/custom-steps`) {
+        return Response.json({
+          project_key: '初牛',
+          steps: [
+            { step_key: 'chuniu_pre_authoring_lock', mode: 'inline_before_gate', lane: 'internal', anchor: { ordinal: 4, placement: 'before', order: 1 } },
+            { step_key: 'chuniu_harbor_verify_gate', mode: 'queued_single', lane: 'internal', allow_explicit_pilot_skip: false, anchor: { ordinal: 4, placement: 'after', order: 1 }, ui_presets: [] },
+            {
+              step_key: 'chuniu_l4_rollout_3models',
+              mode: 'queued_subruns',
+              lane: 'agent',
+              allow_explicit_pilot_skip: true,
+              anchor: { ordinal: 4, placement: 'after', order: 2 },
+              ui_presets: [
+                { value: 'formal_3models', default_parallel_slots: 3 },
+                { value: 'sample_2models', default_parallel_slots: 2 },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.pathname === `/api/projects/${project}/questions`) {
+        return Response.json({
+          project_id: project,
+          page: 1,
+          has_more: false,
+          workflows: [
+            { id: wfUnauthored, title: '初牛待出题', authoring_status: 'not_started', publication_status: 'not_started' },
+            { id: wfGatePassed, title: '初牛待实跑', authoring_status: 'succeeded', publication_status: 'not_started' },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfGatePassed}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'chuniu_harbor_verify_gate', status: 'succeeded' },
+            { step_key: 'chuniu_l4_rollout_3models', status: 'not_started' },
+          ],
+        });
+      }
+      if (url.pathname === '/api/dispatch-batches' && init?.method === 'POST') {
+        chuniuManifest = JSON.parse(String(init.body));
+        return Response.json({ id: batchId, state: 'active' });
+      }
+      return Response.json({});
+    });
+
+    await runCommand(['dispatch', 'pipeline', '--project', project, '--all', '--from', 'auto'], chuniuClient);
+    validateManifest(chuniuManifest);
+    expect(chuniuManifest.tasks.map((t: any) => [t.id, t.type, t.input.step_key ?? null, t.input.max_parallel_subruns ?? null])).toEqual([
+      ['q01-author', 'author', null, null],
+      ['q01-gate', 'custom_step', 'chuniu_harbor_verify_gate', null],
+      ['q01-cal', 'custom_step', 'chuniu_l4_rollout_3models', 3],
+      ['q01-archive', 'deliver', null, null],
+      ['q02-cal', 'custom_step', 'chuniu_l4_rollout_3models', 3],
+      ['q02-archive', 'deliver', null, null],
+    ]);
+  });
+
+  test('dispatch pipeline --regrade-only 跳过 verify_gate 保护已修补脚本并仅对已完成轨迹离线秒级重评', async () => {
+    const wfReadyRegrade = '00000000-0000-4000-8000-000000000201';
+    const wfRunningSubruns = '00000000-0000-4000-8000-000000000202';
+    const wfZeroSubruns = '00000000-0000-4000-8000-000000000203';
+    const batchId = '00000000-0000-4000-8000-000000000299';
+    let submitted: any = null;
+
+    const client = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/api/projects/${project}/custom-steps`) {
+        return Response.json({ error: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === `/api/projects/${project}`) {
+        return Response.json({ project: { id: project, name: 'ALE 第二期', parent_name: 'ALE' } });
+      }
+      if (url.pathname === `/api/projects/${project}/questions`) {
+        return Response.json({
+          project_id: project,
+          page: 1,
+          has_more: false,
+          workflows: [
+            { id: wfReadyRegrade, title: '待重评题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfRunningSubruns, title: '标定运行中', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfZeroSubruns, title: '无轨迹题', authoring_status: 'succeeded', publication_status: 'not_started' },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfReadyRegrade}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'ale_verify_gate', status: 'succeeded' },
+            { step_key: 'ale_calibrate_8plus1', status: 'failed', active_sub_runs: 0, total_sub_runs: 6 },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfRunningSubruns}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'ale_verify_gate', status: 'succeeded' },
+            { step_key: 'ale_calibrate_8plus1', status: 'running', active_sub_runs: 2, total_sub_runs: 6 },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfZeroSubruns}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'ale_verify_gate', status: 'succeeded' },
+            { step_key: 'ale_calibrate_8plus1', status: 'not_started', active_sub_runs: 0, total_sub_runs: 0 },
+          ],
+        });
+      }
+      if (url.pathname === '/api/dispatch-batches' && init?.method === 'POST') {
+        submitted = JSON.parse(String(init.body));
+        return Response.json({ id: batchId, state: 'active' });
+      }
+      return Response.json({});
+    });
+
+    const res = await runCommand(
+      ['dispatch', 'pipeline', '--project', project, '--ids', `${wfReadyRegrade},${wfRunningSubruns},${wfZeroSubruns}`, '--regrade-only'],
+      client,
+    );
+    expect(res.outcome).toBe('complete');
+    expect(res.data.skipped).toEqual([
+      { workflow_id: wfRunningSubruns, title: '标定运行中', reason: 'subruns_in_progress' },
+      { workflow_id: wfZeroSubruns, title: '无轨迹题', reason: 'no_subruns_to_regrade' },
+    ]);
+    validateManifest(submitted);
+    expect(submitted.tasks).toEqual([
+      {
+        id: 'q01-cal',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 2,
+        input: {
+          project_id: project,
+          workflow_id: wfReadyRegrade,
+          step_key: 'ale_calibrate_8plus1',
+          preset: 'formal_5plus1',
+          max_parallel_subruns: 6,
+          options: { regrade_only: true },
+        },
+      },
+      {
+        id: 'q01-archive',
+        type: 'deliver',
+        weight: 1,
+        expected_minutes: 1,
+        input: {
+          project_id: project,
+          step_from: 'q01-cal',
+          mode: 'archive',
+        },
+      },
+    ]);
+  });
+
+  test('dispatch pipeline --source-dirs 生成完整四段式流水线清单并支持 --out 与 --dry-run', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'ai-distill-pipeline-out-'));
+    const outFile = join(tmpDir, 'pipeline-manifest.json');
+    let previewed: any = null;
+    const client = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/api/projects/${project}/custom-steps`) {
+        return Response.json({ error: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === `/api/projects/${project}`) {
+        return Response.json({ project: { id: project, name: 'ALE 第三期', parent_name: 'ALE' } });
+      }
+      if (url.pathname === '/api/dispatch-batches/preview' && init?.method === 'POST') {
+        previewed = JSON.parse(String(init.body));
+        return Response.json({ counts: { author: 2, custom_step: 4, deliver: 2 } });
+      }
+      return Response.json({});
+    });
+
+    try {
+      const res = await runCommand(
+        [
+          'dispatch',
+          'pipeline',
+          '--project',
+          project,
+          '--source-dirs',
+          'projects/ALE/raw-materials/案卷甲,projects/ALE/raw-materials/案卷乙',
+          '--skill-path',
+          'life_science',
+          '--preset',
+          'formal_5',
+          '--agent-limit',
+          '12',
+          '--dry-run',
+          '--out',
+          outFile,
+        ],
+        client,
+      );
+      expect(res.outcome).toBe('complete');
+      validateManifest(previewed);
+      expect(previewed.limits).toEqual({ agent: 12, delivery: 4 });
+      expect(previewed.tasks.slice(0, 4)).toEqual([
+        {
+          id: 'q01-author',
+          type: 'author',
+          weight: 1,
+          expected_minutes: 17,
+          input: {
+            project_id: project,
+            source_dir: 'projects/ALE/raw-materials/案卷甲',
+            title: '案卷甲',
+            skill_path: 'life_science',
+          },
+        },
+        {
+          id: 'q01-gate',
+          type: 'custom_step',
+          weight: 1,
+          expected_minutes: 2,
+          input: {
+            project_id: project,
+            author_from: 'q01-author',
+            step_key: 'ale_verify_gate',
+          },
+        },
+        {
+          id: 'q01-cal',
+          type: 'custom_step',
+          weight: 1,
+          expected_minutes: 25,
+          input: {
+            project_id: project,
+            step_from: 'q01-gate',
+            step_key: 'ale_calibrate_8plus1',
+            preset: 'formal_5',
+            max_parallel_subruns: 5,
+          },
+        },
+        {
+          id: 'q01-archive',
+          type: 'deliver',
+          weight: 1,
+          expected_minutes: 1,
+          input: {
+            project_id: project,
+            step_from: 'q01-cal',
+            mode: 'archive',
+          },
+        },
+      ]);
+      const saved = JSON.parse(await readFile(outFile, 'utf8'));
+      expect(saved.tasks).toHaveLength(8);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('dispatch wait 支持最长 24h 超时配置，并准确区分 complete、partial 与超时不撤单的 waiting', async () => {
+    const batchId = '00000000-0000-4000-8000-000000000399';
+    let summaryPolls = 0;
+    const calls: string[] = [];
+
+    const mkClient = (terminalState: 'succeeded' | 'incomplete' | 'active') =>
+      new ApiClient(undefined, async (input) => {
+        const url = new URL(String(input));
+        calls.push(url.pathname + url.search);
+        if (url.searchParams.get('summary') === '1') {
+          summaryPolls++;
+          if (terminalState === 'active') {
+            return Response.json({ id: batchId, state: 'active', counts: { running: 2 } });
+          }
+          return Response.json({
+            id: batchId,
+            state: summaryPolls === 1 && terminalState === 'succeeded' ? 'active' : terminalState,
+            counts: { [terminalState]: 2 },
+          });
+        }
+        return Response.json({ id: batchId, state: terminalState, items: [{ id: 'q01-archive', state: terminalState }] });
+      });
+
+    const okRes = await runCommand(['dispatch', 'wait', '--batch', batchId, '--timeout', '4h'], mkClient('succeeded'));
+    expect(okRes.outcome).toBe('complete');
+    expect(okRes.data.state).toBe('succeeded');
+    expect(okRes.data.items).toHaveLength(1);
+
+    const partialRes = await runCommand(['dispatch', 'wait', '--batch', batchId, '--timeout', '24h'], mkClient('incomplete'));
+    expect(partialRes.outcome).toBe('partial');
+    expect(partialRes.data.state).toBe('incomplete');
+
+    const waitingRes = await runCommand(['dispatch', 'wait', '--batch', batchId, '--timeout', '20ms'], mkClient('active'));
+    expect(waitingRes.outcome).toBe('waiting');
+    expect(waitingRes.data.state).toBe('active');
+    expect(calls.some((p) => p.endsWith('/stop'))).toBe(false);
+
+    await expect(runCommand(['dispatch', 'wait', '--batch', batchId, '--timeout', '25h'], mkClient('succeeded'))).rejects.toThrow('24小时');
   });
 });

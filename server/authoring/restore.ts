@@ -21,10 +21,17 @@ export async function selectHistoricalAuthoringResult(pool:Pool,workflowId:strin
   if((await db.query("SELECT 1 FROM ai_distill.step_attempts WHERE workflow_id=$1 AND status IN ('waiting','running') LIMIT 1",[workflowId])).rowCount)throw new HTTPException(409,{message:'题目仍有活动任务，不能选择历史结果'});
   const old=(await db.query("SELECT input,result FROM ai_distill.step_attempts WHERE id=$1 AND workflow_id=$2 AND ordinal=4 AND status='succeeded'",[attemptId,workflowId])).rows[0];
   if(!old?.result?.question_version||!old.result.rubric_version)throw new HTTPException(409,{message:'指定尝试没有完整的已保存成功结果'});
-  const source=(await db.query('SELECT package_id,revision_id,redaction_id,markdown_artifact_id FROM ai_distill.question_library_sources WHERE workflow_id=$1',[workflowId])).rows[0];
+  const source=(await db.query('SELECT * FROM ai_distill.question_library_sources WHERE workflow_id=$1',[workflowId])).rows[0];
   const origin=old.input?.material_origin;
-  if(!source||origin?.kind!=='library_v1'||['package_id','revision_id','redaction_id'].some(key=>(origin[key]??null)!==(source[key]??null))||
-   !Array.isArray(old.input.materials)||old.input.materials.length!==1||old.input.materials[0].id!==source.markdown_artifact_id)throw new HTTPException(409,{message:'历史结果与当前冻结材料身份不一致'});
+  const expectedMaterialIds=source?.snapshot_manifest?.version===4&&Array.isArray(source.snapshot_manifest.member_markdowns)
+   ?[...source.snapshot_manifest.member_markdowns].sort((a:any,b:any)=>Number(a.position)-Number(b.position)).map((m:any)=>String(m.artifact_id))
+   :source?[String(source.markdown_artifact_id)]:[];
+  const sourceBundleId=source?.bundle_id??source?.snapshot_manifest?.origin?.bundle_id??null;
+  if(!source||origin?.kind!=='library_v1'||
+   ['package_id','revision_id','redaction_id'].some(key=>(origin[key]??null)!==(source[key]??null))||
+   (origin.bundle_id??null)!==sourceBundleId||
+   !Array.isArray(old.input.materials)||
+   JSON.stringify(old.input.materials.map((m:any)=>String(m.id)))!==JSON.stringify(expectedMaterialIds))throw new HTTPException(409,{message:'历史结果与当前冻结材料身份不一致'});
   if((await db.query("SELECT 1 FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal BETWEEN 5 AND 8 AND status NOT IN ('waiting','skipped') LIMIT 1",[workflowId])).rowCount)throw new HTTPException(409,{message:'后续步骤已有状态，不能直接选择历史结果'});
   if(!(await db.query("SELECT 1 FROM ai_distill.artifacts WHERE workflow_id=$1 AND attempt_id=$2 AND kind='authored_question' LIMIT 1",[workflowId,attemptId])).rowCount)throw new HTTPException(409,{message:'历史成功题包产物缺失'});
   const result={...old.result,result_selection:{attempt_id:attemptId,previous_attempt_id:expectedLatestAttemptId,selected_at:new Date().toISOString()}};

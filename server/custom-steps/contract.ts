@@ -209,17 +209,32 @@ export interface IsolatedRunContext {
   signal: AbortSignal;
 }
 
+/** 前端可直接动态渲染的预设配置描述（避免在 Vue 组件硬编码各项目分支）。 */
+export interface CustomStepPresetOption {
+  value: string;
+  title: string;
+  description?: string;
+  /** 该预设默认并发槽位数（每个 Agent 子任务固定占 1 槽，如 5+1 默认为 6，3+1 默认为 4）。 */
+  default_parallel_slots: number;
+  /** 该预设总子任务槽位数（供界面展示预计槽位消耗）。 */
+  total_units?: number;
+}
+
 export interface CustomStepDefinition {
   project_key: string;
   step_key: string;
   name: string;
   description: string;
+  /** 面板卡片标题（可选；前端动态读取，避免硬编码项目名称分支）。 */
+  section_title?: string;
+  /** 可选预设列表（供前端动态渲染 5+1 / 3+1 / 多模型面板等模式与槽位数）。 */
+  ui_presets?: CustomStepPresetOption[];
   anchor: CustomStepAnchor;
   mode: 'inline_before_gate' | 'queued_single' | 'queued_subruns';
   lane: CustomStepLane;
-  /** 仅对 queued_subruns 生效：同一题目同时排队/运行的子任务上限（1..8），每次子任务独立占 1 个槽位。 */
+  /** 仅对 queued_subruns 生效：同一题目同时排队/运行的子任务上限（1..12），每次子任务独立占 1 个槽位。 */
   max_parallel_subruns?: number;
-  blocks_downstream_ordinal?: 8;
+  blocks_downstream_ordinal?: 4 | 8;
   allow_explicit_pilot_skip?: boolean;
   runBeforeGate?: (ctx: InlineBeforeGateContext) => Promise<InlineBeforeGateOutput> | InlineBeforeGateOutput;
   planSubRuns?: (ctx: SubRunPlanContext) => SubRunDecision;
@@ -237,6 +252,8 @@ export interface WorkflowCustomStepView {
   step_key: string;
   name: string;
   description: string;
+  section_title?: string | null;
+  ui_presets?: CustomStepPresetOption[];
   anchor: CustomStepAnchor;
   mode: CustomStepDefinition['mode'];
   lane: CustomStepLane;

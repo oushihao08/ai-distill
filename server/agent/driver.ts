@@ -7,19 +7,26 @@
  * - `readAgentDriverCatalogs()` / `readMergedAgentModelCatalog()`：汇总各驱动可选模型与推理强度。
  * 不变量与修改禁区：
  * - 默认 `codex` 驱动不可卸载；未带前缀且未命中其他驱动 `matchesModel` 的模型名固定回退到 `codex`。
- * - 独立评分、模型作答、返修建议、材料整理固定开启 `isolate_context` 隔离宿主上下文。
+ * - 独立评分、模型作答、返修建议、材料整理默认开启 `isolate_context` 隔离宿主上下文；新任务亦可通过 `capabilities` 精细调整受控能力。
  */
 import {runCodex} from '../codex/client';
 import {readCodexModelCatalog,type AdvertisedModel} from '../codex/models';
 import {runAgy} from '../antigravity/client';
 import {AGY_DRIVER_ID,isAgyModel,readAgyModelCatalog,stripAgyPrefix} from '../antigravity/models';
-import type {CliClientOptions} from './cli-runtime';
+import type {AgentTelemetry,CliClientOptions,CollectedArtifactFile} from './cli-runtime';
 import {registerAgentProcess} from './processes';
 import type {AgentResult,AgentTask} from './runner';
+
+export interface AgentDriverCapabilities {
+ readonly supportsInlineMcp:boolean;
+ readonly supportsKernelPathSandbox:boolean;
+ readonly supportsNativeSessionTelemetry:boolean;
+}
 
 export interface AgentDriver {
  readonly id:string;
  readonly label:string;
+ readonly capabilities?:AgentDriverCapabilities;
  /** 可选：当模型未带 `<id>:` 前缀时，判断该无前缀模型名是否归属本驱动。 */
  matchesModel?(model:string):boolean;
  /** 读取该驱动在本机公开的模型与推理强度目录。 */
@@ -34,32 +41,56 @@ export interface AgentDriverCatalog {
  model_options:AdvertisedModel[];
 }
 
-function isIsolatedTask(task_type:string):boolean{
- return task_type==='independent_scoring'||task_type==='model_answer'||task_type==='revision_advice'||task_type==='material_preparation';
+function isIsolatedTask(task:AgentTask<any>):boolean{
+ if(task.capabilities?.skills_mode==='host')return false;
+ if(task.capabilities?.skills_mode==='none'&&!task.execution_profile)return true;
+ return task.task_type==='independent_scoring'||task.task_type==='model_answer'||task.task_type==='revision_advice'||task.task_type==='material_preparation';
 }
 
 async function executeCliDriverTask<T>(
  provider:string,
  task:AgentTask<T>&{developer_instructions:string;resolved_model:string},
- runner:(options:CliClientOptions<T>)=>Promise<{result:T;session_id:string;usage:unknown;events_path:string;duration_ms:number;returned_model?:string|null}>
+ runner:(options:CliClientOptions<T>)=>Promise<{
+  result:T;
+  session_id:string;
+  usage:unknown;
+  events_path:string;
+  duration_ms:number;
+  returned_model?:string|null;
+  artifacts?:CollectedArtifactFile[];
+  native_session_path?:string|null;
+  telemetry?:AgentTelemetry;
+ }>
 ):Promise<Omit<AgentResult<T>,'result'>&{result:T}>{
  let unregister:(()=>void)|undefined;
  const result=await runner({
   directory:task.directory,
   execution_profile:task.execution_profile,
   working_directory:task.working_directory,
+  workspace_mode:task.workspace_mode,
+  sandbox_parent_dir:task.sandbox_parent_dir,
+  copy_source_directory:task.copy_source_directory,
+  output_directory:task.output_directory,
+  scratch_directory:task.scratch_directory,
   prompt:task.prompt,
   model:task.resolved_model,
   reasoning_effort:task.reasoning_effort,
   schema:task.schema,
   output_format:task.output_format,
+  settle_mode:task.settle_mode,
   input_files:task.input_files,
+  skill_dirs:task.skill_dirs,
+  mounts:task.mounts,
+  capabilities:task.capabilities,
+  codex_options:task.codex_options,
+  agy_options:task.agy_options,
   validate:task.validate,
   timeout_ms:task.timeout_ms,
   signal:task.signal,
   call_id:task.call_id,
   developer_instructions:task.developer_instructions,
-  isolate_context:isIsolatedTask(task.task_type),
+  isolate_context:isIsolatedTask(task),
+  onKillCleanup:task.onKillCleanup,
   onProcess(pid){
    if(pid===null){unregister?.();unregister=undefined;}
    else unregister=registerAgentProcess(pid);
@@ -75,12 +106,20 @@ async function executeCliDriverTask<T>(
   model:task.model,
   requested_model:task.model,
   returned_model:result.returned_model??null,
+  ...(result.artifacts?{artifacts:result.artifacts}:{}),
+  ...(result.native_session_path!==undefined?{native_session_path:result.native_session_path}:{}),
+  ...(result.telemetry?{telemetry:result.telemetry}:{}),
  };
 }
 
 export const codexDriver:AgentDriver={
  id:'codex',
  label:'Codex CLI',
+ capabilities:{
+  supportsInlineMcp:true,
+  supportsKernelPathSandbox:true,
+  supportsNativeSessionTelemetry:true,
+ },
  readModelCatalog(credentialHome?:string){
   return readCodexModelCatalog(credentialHome);
  },
@@ -92,6 +131,11 @@ export const codexDriver:AgentDriver={
 export const agyDriver:AgentDriver={
  id:AGY_DRIVER_ID,
  label:'Antigravity CLI',
+ capabilities:{
+  supportsInlineMcp:false,
+  supportsKernelPathSandbox:false,
+  supportsNativeSessionTelemetry:false,
+ },
  matchesModel(model:string){
   return isAgyModel(model);
  },

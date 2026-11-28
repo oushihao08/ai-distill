@@ -23,6 +23,7 @@ import {importMineruExtraction} from './mineru-import';
 import {importGlmExtraction} from './glm-import';
 import {readNameRevisionSource,previewNameRevision,applyNameRevision} from './name-revisions';
 import {reviewNameMappings} from './name-mapping-review';
+import {archiveLibraryBundle,createLibraryBundle,inspectBundleCandidates,listBundleTemplates,readLibraryBundle,readLibraryBundles,restoreLibraryBundle,updateLibraryBundle} from './bundles';
 import type {AgentResult,AgentTask} from '../agent';
 
 function versionHeader(value:string|undefined){
@@ -95,6 +96,21 @@ export function registerMaterialLibraryRoutes(app:Hono,pool:Pool,storageRoot:str
   const page=Number(c.req.query('page')??1),page_size=Number(c.req.query('page_size')??30);
   return c.json(await readLibraryPackages(pool,{q:c.req.query('q'),page,page_size,ready_only:c.req.query('ready_only')==='true',project_ids:c.req.queries('project_id'),redaction_state:c.req.query('redaction_state'),preparation_state:c.req.query('preparation_state'),archived_only:c.req.query('archived_only')==='true'}));
  });
+ app.get(`${prefix}/bundle-templates`,async c=>c.json(listBundleTemplates()));
+ app.post(`${prefix}/bundles/inspect-candidates`,async c=>c.json(await inspectBundleCandidates(pool,await jsonBody(c))));
+ app.get(`${prefix}/bundles`,async c=>{
+  const page=Number(c.req.query('page')??1),page_size=Number(c.req.query('page_size')??30);
+  const usageProject=c.req.query('usage_project_id');
+  return c.json(await readLibraryBundles(pool,{q:c.req.query('q'),page,page_size,archived_only:c.req.query('archived_only')==='true',material_mode:c.req.query('material_mode'),...(usageProject?{usage_project_id:uuid(usageProject)}:{})}));
+ });
+ app.post(`${prefix}/bundles`,async c=>{
+  const result=await createLibraryBundle(pool,await jsonBody(c));
+  return c.json(result,result.reused?200:201);
+ });
+ app.get(`${prefix}/bundles/:id`,async c=>c.json(await readLibraryBundle(pool,uuid(c.req.param('id')))));
+ app.patch(`${prefix}/bundles/:id`,async c=>c.json(await updateLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')),await jsonBody(c))));
+ app.delete(`${prefix}/bundles/:id`,async c=>c.json(await archiveLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')))));
+ app.post(`${prefix}/bundles/:id/restore`,async c=>c.json(await restoreLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')))));
  app.post(`${prefix}/packages`,async()=>{throw new HTTPException(410,{message:'不再先建立空材料包，请使用 /api/material-library/imports 上传并提取，成功后自动入库'});});
  app.get(`${prefix}/imports`,async c=>{
   const rawPage=c.req.query('page'),rawSize=c.req.query('page_size'),paged=rawPage!==undefined||rawSize!==undefined;

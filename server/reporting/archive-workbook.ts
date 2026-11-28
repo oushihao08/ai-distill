@@ -8,7 +8,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {lstat,mkdir,readFile,realpath,rename,rm,writeFile} from 'node:fs/promises';
 import {basename,join,relative,resolve,sep} from 'node:path';
 import {HTTPException} from 'hono/http-exception';
-import {questionResultDirectory} from '../materials/redacted-docx-export';
+import {questionResultDirectory,resolveWorkflowExportQuestionLabel} from '../materials/redacted-docx-export';
 import {buildProjectExport} from './export';
 
 const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -22,7 +22,8 @@ export async function writeArchivedWorkflowWorkbook(pool:Pool,workflowId:string,
  if(!row)throw new HTTPException(409,{message:'题目尚未归档，不能生成归档 Excel'});
  const exported=await buildProjectExport(pool,String(row.project_id),undefined,assetRoot,workflowId);
  if(exported.records.length!==1||exported.records[0]?.workflow_id!==workflowId)throw new HTTPException(409,{message:'当前达标题目数据不完整，不能生成归档 Excel'});
- const root=await realpath(resolve(assetRoot)),directory=await questionResultDirectory(root,String(row.parent_name??row.name),String(row.phase_name??''),String(row.phase_name?row.source_key||row.title:row.title));
+ const questionLabel=await resolveWorkflowExportQuestionLabel(pool,{id:workflowId,project_id:String(row.project_id),phase_name:row.phase_name??null,source_key:row.source_key??null,title:String(row.title)});
+ const root=await realpath(resolve(assetRoot)),directory=await questionResultDirectory(root,String(row.parent_name??row.name),String(row.phase_name??''),questionLabel);
  if(!inside(root,directory))throw new HTTPException(409,{message:'归档 Excel 输出目录越界'});
  await mkdir(directory,{recursive:true,mode:0o700});
  const path=join(directory,'题目归档数据.xlsx');

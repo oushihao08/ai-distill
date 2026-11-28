@@ -6,8 +6,10 @@
 import type { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import type { Pool } from 'pg';
+import { resolveStepProjectKey } from '../lifecycle/steps';
 import {
   cancelCustomStep,
+  customStepsTableAvailable,
   enqueueCustomStep,
   listWorkflowCustomSteps,
   saveCustomStepRepairEvaluation,
@@ -26,6 +28,38 @@ export function registerCustomStepRoutes(
   storageRoot: string,
   registry: CustomStepRegistry,
 ): void {
+  app.get('/api/projects/:id/custom-steps', async (c) => {
+    const projectId = parseUuid(c.req.param('id'));
+    const row = (
+      await pool.query('SELECT id, name, parent_name FROM ai_distill.projects WHERE id = $1 AND deleted_at IS NULL', [
+        projectId,
+      ])
+    ).rows[0];
+    if (!row) throw new HTTPException(404, { message: '项目不存在' });
+    const projectKey = resolveStepProjectKey({ parent_name: row.parent_name, project_name: row.name });
+    const defs = registry.listForProject(projectKey, { queuedOnly: true });
+    const available = defs.length ? await customStepsTableAvailable(pool) : true;
+    return c.json({
+      available,
+      project_id: row.id,
+      project_key: projectKey,
+      steps: defs.map((d) => ({
+        project_key: d.project_key,
+        step_key: d.step_key,
+        name: d.name,
+        description: d.description,
+        section_title: d.section_title ?? null,
+        anchor: d.anchor,
+        mode: d.mode,
+        lane: d.lane,
+        max_parallel_subruns: d.mode === 'queued_subruns' ? (d.max_parallel_subruns ?? 8) : null,
+        blocks_downstream_ordinal: d.blocks_downstream_ordinal ?? null,
+        allow_explicit_pilot_skip: Boolean(d.allow_explicit_pilot_skip),
+        ui_presets: d.ui_presets ?? [],
+      })),
+    });
+  });
+
   app.get('/api/workflows/:id/custom-steps', async (c) => {
     const workflowId = parseUuid(c.req.param('id'));
     return c.json(await listWorkflowCustomSteps(pool, registry, workflowId));

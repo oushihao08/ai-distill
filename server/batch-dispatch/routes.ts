@@ -11,6 +11,8 @@ export async function inspectScope(pool: Pool, m: Manifest) {
     workflow = new Map<string, string>(),
     revisions = new Map<string, string>(),
     links = new Map<string, string>(),
+    bundleLinks = new Map<string, string>(),
+    bundles = new Map<string, string>(),
     extracts = new Map<string, string>(),
     redactions = new Map<string, string>(),
     attempts = new Map<string, string>();
@@ -25,6 +27,8 @@ export async function inspectScope(pool: Pool, m: Manifest) {
     if (i.workflow_id) bind(workflow, i.workflow_id, i.project_id);
     if (i.package_id && i.revision_id) bind(revisions, i.revision_id, i.package_id);
     if (i.link_id) bind(links, i.link_id, i.project_id);
+    if (i.bundle_link_id) bind(bundleLinks, i.bundle_link_id, i.project_id);
+    if (i.load_bundle_id) bind(bundles, i.load_bundle_id, i.load_bundle_id);
     if (i.extraction_job_id && i.revision_id) bind(extracts, i.extraction_job_id, i.revision_id);
     if (i.redaction_id && i.revision_id) bind(redactions, i.redaction_id, i.revision_id);
     if (i.author_attempt_id && i.workflow_id) bind(attempts, i.author_attempt_id, i.workflow_id);
@@ -54,6 +58,14 @@ export async function inspectScope(pool: Pool, m: Manifest) {
     [
       links,
       'SELECT id,project_id AS owner FROM ai_distill.project_library_packages WHERE id=ANY($1) AND removed_at IS NULL'
+    ],
+    [
+      bundleLinks,
+      'SELECT id,project_id AS owner FROM ai_distill.project_library_bundles WHERE id=ANY($1) AND removed_at IS NULL'
+    ],
+    [
+      bundles,
+      'SELECT id,id AS owner FROM ai_distill.library_bundles WHERE id=ANY($1) AND deleted_at IS NULL'
     ]
   ];
   for (const [ids, sql] of checks) {
@@ -78,9 +90,27 @@ export function describe(store: BatchStore, q: LocalQueue, id: string) {
         .all(id) as { id: string; state: string }[]
     ).map((row) => [row.id, row.state])
   );
+  const childStatesRows = q.db
+    .query('SELECT dtj.task AS id, j.state FROM dispatch_task_jobs dtj JOIN jobs j ON j.id=dtj.job WHERE dtj.batch=?')
+    .all(id) as { id: string; state: string }[];
+  const childStatesByTask = new Map<string, string[]>();
+  for (const row of childStatesRows) {
+    const arr = childStatesByTask.get(row.id) ?? [];
+    arr.push(row.state);
+    childStatesByTask.set(row.id, arr);
+  }
   const items = b.items.map((e) => {
     const dep = dependency(e.task),
-      local = queueStates.get(e.id);
+      children = childStatesByTask.get(e.id),
+      local = children?.length
+        ? children.includes('running')
+          ? 'running'
+          : children.some((s) => s === 'queued' || s === 'pending_registration')
+            ? 'queued'
+            : children.includes('needs_review')
+              ? 'needs_review'
+              : 'committed'
+        : queueStates.get(e.id);
     const state =
       e.state === 'submitted'
         ? local === 'committed'
@@ -134,7 +164,10 @@ export function registerBatchRoutes(app: Hono, pool: Pool, root: string) {
     return c.json({
       manifest: m,
       counts: Object.fromEntries(
-        ['redact', 'prepare', 'author', 'deliver'].map((k) => [k, m.tasks.filter((t) => t.type === k).length])
+        ['redact', 'prepare', 'author', 'custom_step', 'deliver'].map((k) => [
+          k,
+          m.tasks.filter((t) => t.type === k).length
+        ])
       )
     });
   });

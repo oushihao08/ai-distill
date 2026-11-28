@@ -1,7 +1,7 @@
 /**
- * 文件职责：注册项目加载全局材料包的读取、加载、选版、排序和软移除接口。
- * 关键入口：`registerProjectLibraryRoutes()` 在 app 创建时调用；引用写请求交由 projects.ts；建题、使用账和旧材料导入分别调用 questions.ts、uses.ts、legacy-import.ts。
- * 使用场景：项目材料页只管理引用关系，不复制材料包，也不触发入库、提取或脱敏。
+ * 文件职责：注册项目加载全局材料包的读取、加载、选版、排序、软移除及指定本地路径直通建题接口。
+ * 关键入口：`registerProjectLibraryRoutes()` 在 app 创建时调用；引用写请求交由 projects.ts；数据库包建题、本地目录/文件直通建题（`POST /api/projects/:id/direct-raw-questions`，同时支持 JSON `source_dir`/`file_paths` 与 multipart 上传）、使用账和旧材料导入分别调用 questions.ts、direct-raw-question.ts、uses.ts、legacy-import.ts。
+ * 使用场景：项目材料页与 CLI 建题入口，统一遵守主项目跨期永久材料使用账。
  */
 import type {Hono} from 'hono';
 import type {Pool} from 'pg';
@@ -14,6 +14,8 @@ import {createLibraryQuestion} from './questions';
 import {createDirectRawQuestion} from './direct-raw-question';
 import {readPhaseMaterialUseEvents,readPhaseMaterialUses,updateMaterialUse} from './uses';
 import {readProjectMaterialProcessingMode} from './processing-policy';
+import {readProjectMaterialLoadPolicy,resetProjectMaterialLoadPolicy,saveProjectMaterialLoadPolicy} from './load-policy';
+import {createLibraryBundleQuestion,loadLibraryBundle,readLoadedLibraryBundles,removeLoadedLibraryBundle,restoreLoadedLibraryBundle} from './bundles';
 import {materialProcessingSourceMode} from '../../shared/material-library';
 
 async function jsonBody(c:any){try{return await c.req.json();}catch{throw new HTTPException(400,{message:'请求必须是有效JSON'});}}
@@ -25,7 +27,15 @@ function versionHeader(value:string|undefined){
 }
 
 export function registerProjectLibraryRoutes(app:Hono,pool:Pool,storageRoot:string){
- app.get('/api/projects/:id/material-processing',async c=>{const mode=await readProjectMaterialProcessingMode(pool,uuid(c.req.param('id')));return c.json({material_processing_mode:mode,material_source_mode:materialProcessingSourceMode(mode)});});
+ app.get('/api/projects/:id/material-processing',async c=>{
+  const projectId=uuid(c.req.param('id'));
+  const mode=await readProjectMaterialProcessingMode(pool,projectId);
+  let policy:unknown;try{policy=await readProjectMaterialLoadPolicy(pool,projectId);}catch{}
+  return c.json({material_processing_mode:mode,material_source_mode:materialProcessingSourceMode(mode),...(policy?{material_load_policy:policy}:{})});
+ });
+ app.get('/api/projects/:id/material-load-policy',async c=>c.json(await readProjectMaterialLoadPolicy(pool,uuid(c.req.param('id')))));
+ app.put('/api/projects/:id/material-load-policy',async c=>c.json(await saveProjectMaterialLoadPolicy(pool,uuid(c.req.param('id')),await jsonBody(c))));
+ app.delete('/api/projects/:id/material-load-policy',async c=>c.json(await resetProjectMaterialLoadPolicy(pool,uuid(c.req.param('id')))));
  app.get('/api/projects/:id/legacy-materials',async c=>c.json({items:await readLegacyMaterialInventory(pool,uuid(c.req.param('id')))}));
  app.post('/api/projects/:id/legacy-material-imports',async c=>c.json(await importLegacyMaterial(pool,storageRoot,uuid(c.req.param('id')),await jsonBody(c))));
  app.post('/api/projects/:id/legacy-material-imports/:importId/activate',async c=>c.json(await activateLegacyImports(pool,uuid(c.req.param('id')),uuid(c.req.param('importId')))));
@@ -79,12 +89,13 @@ export function registerProjectLibraryRoutes(app:Hono,pool:Pool,storageRoot:stri
  });
  app.post('/api/projects/:id/loaded-materials',async c=>{
   const projectId=uuid(c.req.param('id')),body=await jsonBody(c);
-  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['package_id','redaction_id','revision_id','reuse_source_workflow_id','reuse_direction'].includes(key))||typeof body.package_id!=='string'||('redaction_id'in body&&'revision_id'in body))throw new HTTPException(400,{message:'加载材料包参数无效'});
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['package_id','redaction_id','revision_id','reuse_source_workflow_id','reuse_direction','allow_short'].includes(key))||typeof body.package_id!=='string'||('redaction_id'in body&&'revision_id'in body))throw new HTTPException(400,{message:'加载材料包参数无效'});
   if(body.redaction_id!==undefined&&typeof body.redaction_id!=='string')throw new HTTPException(400,{message:'脱敏结果标识无效'});
   if(body.revision_id!==undefined&&typeof body.revision_id!=='string')throw new HTTPException(400,{message:'提取版本标识无效'});
+  if(body.allow_short!==undefined&&typeof body.allow_short!=='boolean')throw new HTTPException(400,{message:'allow_short须为布尔值'});
   if((body.reuse_source_workflow_id===undefined)!==(body.reuse_direction===undefined))throw new HTTPException(400,{message:'跨期复用须同时指定原题和新出题方向'});
   if(body.reuse_direction!==undefined&&(typeof body.reuse_direction!=='string'||!body.reuse_direction.trim()||body.reuse_direction.length>10000))throw new HTTPException(400,{message:'跨期复用出题方向无效'});
-  const result=await loadLibraryPackage(pool,projectId,uuid(body.package_id),body.redaction_id===undefined?undefined:body.redaction_id,body.revision_id===undefined?undefined:uuid(body.revision_id),body.reuse_source_workflow_id===undefined?undefined:{source_workflow_id:uuid(body.reuse_source_workflow_id),direction:body.reuse_direction.trim()});
+  const result=await loadLibraryPackage(pool,projectId,uuid(body.package_id),body.redaction_id===undefined?undefined:body.redaction_id,body.revision_id===undefined?undefined:uuid(body.revision_id),body.reuse_source_workflow_id===undefined?undefined:{source_workflow_id:uuid(body.reuse_source_workflow_id),direction:body.reuse_direction.trim()},body.allow_short===true?{allow_short:true}:undefined);
   return c.json(result,result.reused?200:201);
  });
  app.patch('/api/projects/:id/loaded-materials/:linkId',async c=>c.json(await updateLoadedLibraryPackage(
@@ -97,9 +108,48 @@ export function registerProjectLibraryRoutes(app:Hono,pool:Pool,storageRoot:stri
   const result=await createLibraryQuestion(pool,storageRoot,uuid(c.req.param('id')),uuid(c.req.param('linkId')),await jsonBody(c));
   return c.json(result,result.reused?200:201);
  });
+ app.get('/api/projects/:id/loaded-bundles',async c=>c.json({items:await readLoadedLibraryBundles(pool,uuid(c.req.param('id')),{includeRemoved:c.req.query('include_removed')==='true'})}));
+ app.post('/api/projects/:id/loaded-bundles',async c=>{
+  const projectId=uuid(c.req.param('id')),body=await jsonBody(c);
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>k!=='bundle_id')||typeof body.bundle_id!=='string')throw new HTTPException(400,{message:'加载材料包组合参数无效'});
+  const result=await loadLibraryBundle(pool,projectId,uuid(body.bundle_id));
+  return c.json(result,result.reused?200:201);
+ });
+ app.delete('/api/projects/:id/loaded-bundles/:bundleLinkId',async c=>c.json(await removeLoadedLibraryBundle(pool,uuid(c.req.param('id')),uuid(c.req.param('bundleLinkId')),versionHeader(c.req.header('If-Match')))));
+ app.post('/api/projects/:id/loaded-bundles/:bundleLinkId/restore',async c=>c.json(await restoreLoadedLibraryBundle(pool,uuid(c.req.param('id')),uuid(c.req.param('bundleLinkId')),versionHeader(c.req.header('If-Match')))));
+ app.post('/api/projects/:id/loaded-bundles/:bundleLinkId/questions',async c=>{
+  const result=await createLibraryBundleQuestion(pool,storageRoot,uuid(c.req.param('id')),uuid(c.req.param('bundleLinkId')),await jsonBody(c));
+  return c.json(result,result.reused?200:201);
+ });
  app.post('/api/projects/:id/direct-raw-questions',async c=>{
   const projectId=uuid(c.req.param('id'));
-  let form:FormData;try{form=await c.req.formData();}catch{throw new HTTPException(400,{message:'原件包上传须为 multipart/form-data'});}
+  const contentType=(c.req.header('content-type')??'').toLowerCase();
+  if(contentType.includes('application/json')){
+   const body=await jsonBody(c);
+   if(!body||typeof body!=='object'||Array.isArray(body))throw new HTTPException(400,{message:'请求体须为有效 JSON 对象'});
+   const allowed=['request_key','title','package_name','scenario','role_perspective','target_level','authoring_direction','question_tags','auto_author','skill_path','source_dir','file_paths'];
+   if(Object.keys(body).some(k=>!allowed.includes(k)))throw new HTTPException(400,{message:'包含未知建题参数'});
+   if(typeof body.request_key!=='string'||typeof body.title!=='string')throw new HTTPException(400,{message:'缺少 request_key 或题目标题'});
+   if(body.target_level!==undefined&&!['L2','L3','L4','L5'].includes(body.target_level))throw new HTTPException(400,{message:'题目难度等级无效'});
+   if(body.question_tags!==undefined&&(!Array.isArray(body.question_tags)||body.question_tags.some((t:unknown)=>typeof t!=='string')))throw new HTTPException(400,{message:'question_tags 格式无效'});
+   if(body.file_paths!==undefined&&(!Array.isArray(body.file_paths)||body.file_paths.some((p:unknown)=>typeof p!=='string')))throw new HTTPException(400,{message:'file_paths 格式无效'});
+   const result=await createDirectRawQuestion(pool,storageRoot,projectId,{
+    request_key:body.request_key,
+    title:body.title,
+    package_name:typeof body.package_name==='string'?body.package_name:undefined,
+    scenario:typeof body.scenario==='string'?body.scenario:undefined,
+    role_perspective:typeof body.role_perspective==='string'?body.role_perspective:undefined,
+    authoring_direction:typeof body.authoring_direction==='string'?body.authoring_direction:undefined,
+    target_level:body.target_level,
+    question_tags:body.question_tags,
+    auto_author:body.auto_author===true,
+    skill_path:typeof body.skill_path==='string'?body.skill_path:undefined,
+    source_dir:typeof body.source_dir==='string'?body.source_dir:undefined,
+    file_paths:body.file_paths,
+   });
+   return c.json(result,result.reused?200:201);
+  }
+  let form:FormData;try{form=await c.req.formData();}catch{throw new HTTPException(400,{message:'原件包建题须为 multipart/form-data 或 application/json'});}
   const requestKey=form.get('request_key'),title=form.get('title');
   if(typeof requestKey!=='string'||typeof title!=='string')throw new HTTPException(400,{message:'缺少 request_key 或题目标题'});
   const uploads=form.getAll('files').filter((f):f is File=>f instanceof File);
@@ -113,7 +163,7 @@ export function registerProjectLibraryRoutes(app:Hono,pool:Pool,storageRoot:stri
   const strField=(name:string)=>{const v=form.get(name);return typeof v==='string'&&v.trim()?v.trim():undefined;};
   const levelVal=strField('target_level');
   if(levelVal!==undefined&&!['L2','L3','L4','L5'].includes(levelVal))throw new HTTPException(400,{message:'题目难度等级无效'});
-  const files=await Promise.all(uploads.map(async file=>({original_name:file.name,bytes:new Uint8Array(await file.arrayBuffer())})));
+  const files=await Promise.all(uploads.map(async file=>({original_name:(file as File&{webkitRelativePath?:string}).webkitRelativePath||file.name,bytes:new Uint8Array(await file.arrayBuffer())})));
   const result=await createDirectRawQuestion(pool,storageRoot,projectId,{
    request_key:requestKey,
    title,
@@ -124,6 +174,7 @@ export function registerProjectLibraryRoutes(app:Hono,pool:Pool,storageRoot:stri
    target_level:levelVal as 'L2'|'L3'|'L4'|'L5'|undefined,
    question_tags:tags,
    auto_author:form.get('auto_author')==='true',
+   skill_path:strField('skill_path'),
    files,
   });
   return c.json(result,result.reused?200:201);

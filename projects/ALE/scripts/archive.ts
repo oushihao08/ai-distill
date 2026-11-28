@@ -52,6 +52,20 @@ async function assertNoSymlinksUnderStagedTree(dirPath: string, realStorageRoot:
   }
 }
 
+async function hasCommittedMetadataSubdirs(dirPath: string): Promise<boolean> {
+  const st = await lstat(dirPath).catch(() => null);
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) return false;
+  const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const metaStat = await lstat(join(dirPath, entry.name, 'metadata.json')).catch(() => null);
+    if (metaStat && metaStat.isFile() && !metaStat.isSymbolicLink()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function resolveValidatedStagedTaskBinding(
   input: AleDeliveryInput,
   workflowId: string,
@@ -106,12 +120,39 @@ async function resolveValidatedStagedTaskBinding(
     throw conflict('publication_staged_path_escape', 'ALE 暂存标定目录越出存储根目录');
   }
 
+  const stagedDigestPath = join(realStorageRoot, workflowId, 'custom-steps', 'ALE', 'staged', '.source-digest.json');
+  const stDigest = await lstat(stagedDigestPath).catch(() => null);
+  if (stDigest) {
+    if (stDigest.isSymbolicLink()) {
+      throw conflict('publication_staged_symlink_forbidden', 'ALE 暂存标定摘要文件禁止为符号链接');
+    }
+    if (stDigest.isFile()) {
+      try {
+        const parsedDigest = JSON.parse(await readFile(stagedDigestPath, 'utf8'));
+        const recordedDigest = typeof parsedDigest?.source_digest === 'string' ? parsedDigest.source_digest.trim() : '';
+        const currentDigest = typeof input.source_digest === 'string' ? input.source_digest.trim() : '';
+        if (recordedDigest && currentDigest && recordedDigest !== currentDigest) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+  }
+
   await assertNoSymlinksUnderStagedTree(realStagedTaskDir, realStorageRoot, realStagedTaskDir);
 
   const hasRuns = await lstat(join(realStagedTaskDir, 'runs'))
     .then((s) => s.isDirectory() && !s.isSymbolicLink())
     .catch(() => false);
   const hasReview = await lstat(join(realStagedTaskDir, 'review'))
+    .then((s) => s.isDirectory() && !s.isSymbolicLink())
+    .catch(() => false);
+  const hasTrajectories = await hasCommittedMetadataSubdirs(join(realStagedTaskDir, 'trajectories'));
+  const hasControlTrajectories = await lstat(join(realStagedTaskDir, 'control_trajectories'))
+    .then((s) => s.isDirectory() && !s.isSymbolicLink())
+    .catch(() => false);
+  const hasEvidence = await lstat(join(realStagedTaskDir, 'evidence'))
     .then((s) => s.isDirectory() && !s.isSymbolicLink())
     .catch(() => false);
 
@@ -128,13 +169,16 @@ async function resolveValidatedStagedTaskBinding(
     hasUpdatedGradePy = stagedGradeText !== draftGradeText;
   }
 
-  if (hasRuns || hasReview || hasUpdatedGradePy) {
+  if (hasRuns || hasReview || hasUpdatedGradePy || hasTrajectories || hasControlTrajectories || hasEvidence) {
     input.ale_staged = {
       task_id: taskId,
       staged_task_dir: realStagedTaskDir,
       has_runs: hasRuns,
       has_review: hasReview,
       has_staged_grade_py: hasUpdatedGradePy,
+      has_trajectories: hasTrajectories,
+      has_control_trajectories: hasControlTrajectories,
+      has_evidence: hasEvidence,
     };
   }
 }
@@ -162,20 +206,25 @@ export async function prepare(input: DeliveryInput, context: ProjectArchiveConte
     }
 
     const materialMode = frozen.material_origin.material_mode ?? 'redacted';
-    const structured = await readCurrentRedactionForDocx(pool, workflowId).catch(() => undefined);
+    const modelAttachments = source.model_attachments?.length ? source.model_attachments : source.attachments;
+    const fallbackStructured =
+      source.attachments.length === 1 && !modelAttachments[0]?.prepared_documents
+        ? await readCurrentRedactionForDocx(pool, workflowId).catch(() => undefined)
+        : undefined;
     let originalFiles: DeliveryInput['attachments'][number]['original_files'];
 
-    if (materialMode === 'original' && !structured?.selected_materials) {
+    if (materialMode === 'original' && !fallbackStructured?.selected_materials) {
       const manifest = (
         await pool.query('SELECT snapshot_manifest FROM ai_distill.question_library_sources WHERE workflow_id=$1', [workflowId])
       ).rows[0]?.snapshot_manifest;
-      const expected = Array.isArray(manifest?.files)
-        ? manifest.files.map((file: any) => ({
-            material_id: String(file.material_id),
-            original_name: String(file.original_name),
-            sha256: String(file.source_sha256),
-          }))
-        : [];
+      const expected =
+        manifest?.origin?.raw_passthrough === true && Array.isArray(manifest?.files)
+          ? manifest.files.map((file: any) => ({
+              material_id: String(file.material_id),
+              original_name: String(file.original_name),
+              sha256: String(file.source_sha256),
+            }))
+          : [];
       if (expected.length) {
         const originals = await readOriginalFilesForDelivery(pool, workflowId, root, expected).catch(() => undefined);
         if (originals?.length) {
@@ -188,25 +237,28 @@ export async function prepare(input: DeliveryInput, context: ProjectArchiveConte
       }
     }
 
-    const modelAttachments = source.model_attachments?.length ? source.model_attachments : source.attachments;
-    input.attachments = source.attachments.map((att, idx) => ({
-      id: att.id,
-      sha256: att.sha256,
-      name: `材料-${String(idx + 1).padStart(3, '0')}.md`,
-      text: att.content,
-      ...(modelAttachments[idx]
-        ? {
-            model_name: `附件${idx + 1}.docx`,
-            model_sha256: modelAttachments[idx]!.sha256,
-            model_text: modelAttachments[idx]!.content,
-          }
-        : {}),
-      material_mode: materialMode,
-      ...(structured && 'prepared_documents' in structured && structured.prepared_documents
-        ? { prepared_documents: structured.prepared_documents }
-        : {}),
-      ...(idx === 0 && originalFiles ? { original_files: originalFiles } : {}),
-    }));
+    input.attachments = source.attachments.map((att, idx) => {
+      const perAttDocs =
+        modelAttachments[idx]?.prepared_documents ??
+        att.prepared_documents ??
+        (fallbackStructured && 'prepared_documents' in fallbackStructured ? fallbackStructured.prepared_documents : undefined);
+      return {
+        id: att.id,
+        sha256: att.sha256,
+        name: `材料-${String(idx + 1).padStart(3, '0')}.md`,
+        text: att.content,
+        ...(modelAttachments[idx]
+          ? {
+              model_name: `附件${idx + 1}.docx`,
+              model_sha256: modelAttachments[idx]!.sha256,
+              model_text: modelAttachments[idx]!.content,
+            }
+          : {}),
+        material_mode: materialMode,
+        ...(perAttDocs ? { prepared_documents: perAttDocs } : {}),
+        ...(idx === 0 && originalFiles ? { original_files: originalFiles } : {}),
+      };
+    });
   } else {
     const rows = (
       await pool.query(

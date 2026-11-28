@@ -2,6 +2,7 @@
 入口：modelValue 控制弹窗；created 事件返回新创建的工作流 ID 与是否已派发出题。 -->
 <script setup lang="ts">
 import { api } from '../api/client';
+import type { ProjectSkillOption } from '../types/api';
 import { readDirectRawFolderSelection } from '../utils/material-folder';
 
 const props = defineProps<{
@@ -24,6 +25,21 @@ const busy = shallowRef(false);
 const error = shallowRef('');
 const requestKey = shallowRef('');
 const autoAuthor = shallowRef(true);
+const projectSkills = shallowRef<ProjectSkillOption[]>([]);
+const selectedSkillPath = shallowRef('');
+
+async function loadProjectSkills() {
+  try {
+    const result = await api<{ default_skill_path: string; items: ProjectSkillOption[] }>(`/projects/${props.projectId}/skills`);
+    projectSkills.value = result.items ?? [];
+    if (!selectedSkillPath.value || !projectSkills.value.some((item) => item.relative_path === selectedSkillPath.value)) {
+      selectedSkillPath.value = result.default_skill_path ?? projectSkills.value[0]?.relative_path ?? '';
+    }
+  } catch {
+    projectSkills.value = [];
+    selectedSkillPath.value = '';
+  }
+}
 
 const form = reactive({
   title: '',
@@ -115,6 +131,7 @@ async function submit() {
     if (finalLevel) body.set('target_level', finalLevel);
     if (form.question_tags.length) body.set('question_tags', JSON.stringify(form.question_tags));
     body.set('auto_author', autoAuthor.value ? 'true' : 'false');
+    if (autoAuthor.value && selectedSkillPath.value) body.set('skill_path', selectedSkillPath.value);
     for (const f of files.value) {
       body.append('files', f, f.name);
     }
@@ -134,7 +151,10 @@ async function submit() {
 watch(
   () => props.modelValue,
   (open) => {
-    if (open) resetState();
+    if (open) {
+      resetState();
+      void loadProjectSkills();
+    }
   },
 );
 </script>
@@ -182,6 +202,16 @@ watch(
         </Row>
 
         <v-switch v-model="autoAuthor" label="建题完成后立即加入出题队列" color="primary" :disabled="busy" hide-details />
+        <v-select
+          v-if="autoAuthor && projectSkills.length > 1"
+          v-model="selectedSkillPath"
+          :items="projectSkills"
+          item-title="label"
+          item-value="relative_path"
+          label="出题 Skill"
+          :disabled="busy"
+          hide-details
+        />
 
         <v-alert v-if="error" type="error" density="compact" role="alert">{{ error }}</v-alert>
 

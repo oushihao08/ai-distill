@@ -7,8 +7,8 @@
  * - 题目快照显式标记 `origin.raw_passthrough = true`，不影响同期次 `aliases` 脱敏题目的配置与行为。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { basename, join, relative, resolve } from 'node:path';
 import type { Pool, PoolClient } from 'pg';
 import { HTTPException } from 'hono/http-exception';
 import { STEP_REGISTRY } from '../../shared/step-registry';
@@ -16,6 +16,8 @@ import { canonicalJson } from '../../shared/workflow-config';
 import { enqueueAuthoring } from '../authoring/jobs';
 import { projectStepPolicies, resolveStepProjectKey } from '../lifecycle/steps';
 import { inspectDirectRawFile, isDirectRawSupportedFilename } from '../materials/raw-package-inspector';
+import { resolveProjectPath } from '../paths';
+import { resolveAuthoringProjectSkill } from '../rule-files';
 import { MAX_FILE, MAX_FOLDER_BATCH, uuid } from '../validation';
 import { LIBRARY_LOAD_ASSESSMENT_VERSION } from './load-eligibility';
 import { libraryQuestionStepOrdinals } from './questions';
@@ -48,7 +50,87 @@ export interface DirectRawQuestionInput {
   target_level?: 'L2' | 'L3' | 'L4' | 'L5';
   question_tags?: string[];
   auto_author?: boolean;
-  files: DirectRawUploadFile[];
+  skill_path?: string;
+  /** 方式 A：浏览器或内存直接传入文件字节数组 */
+  files?: DirectRawUploadFile[];
+  /** 方式 B：直接指定本机/仓库内材料文件夹路径（支持递归扫描、防符号链接越界） */
+  source_dir?: string;
+  /** 方式 C：直接指定一组本机/仓库内具体材料文件路径 */
+  file_paths?: string[];
+}
+
+/**
+ * 从指定本地目录或文件路径列表读取原件：
+ * - 同时支持仓库相对路径（如 `projects/ALE/raw-materials/案卷01`）与本机绝对路径；
+ * - 强制 `lstat` 拒绝任何符号链接（防止软链读取宿主机敏感文件）；
+ * - 递归扫描子目录并保留相对路径用于同名文件自动消歧（如 `2024/data.csv` -> `2024__data.csv`）。
+ */
+export async function readDirectRawFilesFromLocalPath(params: {
+  source_dir?: string;
+  file_paths?: string[];
+}): Promise<DirectRawUploadFile[]> {
+  const hasDir = typeof params.source_dir === 'string' && params.source_dir.trim().length > 0;
+  const hasFiles = Array.isArray(params.file_paths) && params.file_paths.length > 0;
+  if (hasDir === hasFiles) {
+    throw new HTTPException(400, { message: '指定路径建题须且只能提供 source_dir 或 file_paths 之一' });
+  }
+
+  const collected: DirectRawUploadFile[] = [];
+  if (hasDir) {
+    const rawDir = params.source_dir!.trim();
+    const absDir = rawDir.startsWith('/') ? resolve(rawDir) : resolveProjectPath(rawDir);
+    let rootStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      rootStat = await lstat(absDir);
+    } catch {
+      throw new HTTPException(400, { message: `指定的材料目录不存在或不可读：${rawDir}` });
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new HTTPException(400, { message: '指定的 source_dir 必须是真实普通目录（不支持符号链接）' });
+    }
+    const realRoot = await realpath(absDir);
+
+    const walk = async (currentDir: string): Promise<void> => {
+      const entries = (await readdir(currentDir, { withFileTypes: true })).sort((a: { name: string }, b: { name: string }) =>
+        a.name.localeCompare(b.name, 'en'),
+      );
+      for (const entry of entries) {
+        if (entry.name === '__MACOSX' || entry.name.startsWith('.') || entry.name.startsWith('~$')) continue;
+        const full = join(currentDir, entry.name);
+        const st = await lstat(full);
+        if (st.isSymbolicLink()) {
+          throw new HTTPException(400, { message: `材料目录内包含禁止的符号链接：${entry.name}` });
+        }
+        if (st.isDirectory()) {
+          await walk(full);
+        } else if (st.isFile() && isDirectRawSupportedFilename(entry.name)) {
+          const rel = relative(realRoot, await realpath(full)).split('\\').join('/');
+          collected.push({ original_name: rel, bytes: new Uint8Array(await readFile(full)) });
+        }
+      }
+    };
+    await walk(realRoot);
+    return collected;
+  }
+
+  for (const rawFile of params.file_paths!) {
+    if (typeof rawFile !== 'string' || !rawFile.trim()) {
+      throw new HTTPException(400, { message: 'file_paths 包含空路径' });
+    }
+    const trimmed = rawFile.trim();
+    const absFile = trimmed.startsWith('/') ? resolve(trimmed) : resolveProjectPath(trimmed);
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(absFile);
+    } catch {
+      throw new HTTPException(400, { message: `指定的材料文件不存在或不可读：${trimmed}` });
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new HTTPException(400, { message: `指定的材料路径不是普通文件（拒绝符号链接）：${trimmed}` });
+    }
+    collected.push({ original_name: basename(absFile), bytes: new Uint8Array(await readFile(absFile)) });
+  }
+  return collected;
 }
 
 function cleanOptionalText(value: unknown, max: number, label: string): string | undefined {
@@ -58,6 +140,52 @@ function cleanOptionalText(value: unknown, max: number, label: string): string |
   }
   const trimmed = value.trim();
   return trimmed || undefined;
+}
+
+/**
+ * 过滤隐藏/临时文件并对原件名称去重：
+ * - 全部 basename 互不重名时保留纯 basename；
+ * - 不同子目录存在同名文件（如 `2024/data.csv` 与 `2025/data.csv`）时自动转为 `2024__data.csv` 保留层级且零冲突。
+ */
+export function disambiguateDirectRawUploads(
+  incomingFiles: DirectRawUploadFile[],
+): { position: number; original_name: string; bytes: Uint8Array }[] {
+  const filteredUploads = incomingFiles.filter((f) => {
+    const norm = f.original_name.replaceAll('\\', '/');
+    if (norm.split('/').some((seg) => seg === '__MACOSX' || seg.startsWith('.') || seg.startsWith('~$'))) return false;
+    return isDirectRawSupportedFilename(norm);
+  });
+  if (!filteredUploads.length || filteredUploads.length > 100) {
+    throw new HTTPException(400, { message: '请选择 1 至 100 份受支持的原件材料' });
+  }
+
+  const cleanedEntries = filteredUploads.map((f) => {
+    const cleanRel = normalizeLibraryFilename(f.original_name);
+    return { cleanRel, base: basename(cleanRel), bytes: new Uint8Array(f.bytes) };
+  });
+  const baseCounts = new Map<string, number>();
+  for (const item of cleanedEntries) {
+    baseCounts.set(item.base, (baseCounts.get(item.base) ?? 0) + 1);
+  }
+
+  let totalBytes = 0;
+  const seenNames = new Set<string>();
+  return cleanedEntries.map((item, idx) => {
+    const needsSubdirPrefix = (baseCounts.get(item.base) ?? 0) > 1 && item.cleanRel.includes('/');
+    const finalName = needsSubdirPrefix ? item.cleanRel.replaceAll('/', '__') : item.base;
+    if (!finalName || finalName.length > 180) {
+      throw new HTTPException(400, { message: `原件文件名无效：${item.cleanRel}` });
+    }
+    if (seenNames.has(finalName)) {
+      throw new HTTPException(400, { message: `材料包内存在同名原件「${finalName}」，请确保各原件路径唯一` });
+    }
+    seenNames.add(finalName);
+    totalBytes += item.bytes.byteLength;
+    if (item.bytes.byteLength > MAX_FILE || totalBytes > MAX_FOLDER_BATCH) {
+      throw new HTTPException(413, { message: '原件单文件或整包总大小超过上限' });
+    }
+    return { position: idx + 1, original_name: finalName, bytes: item.bytes };
+  });
 }
 
 export async function createDirectRawQuestion(
@@ -84,41 +212,25 @@ export async function createDirectRawQuestion(
     throw new HTTPException(400, { message: '题目标签无效或重复' });
   }
   const autoAuthor = rawInput.auto_author === true;
+  const skillPath = cleanOptionalText(rawInput.skill_path, 500, '出题 Skill 路径');
 
-  const filteredUploads = (rawInput.files ?? []).filter((f) => {
-    const norm = f.original_name.replaceAll('\\', '/');
-    if (norm.split('/').some((seg) => seg === '__MACOSX' || seg.startsWith('.') || seg.startsWith('~$'))) return false;
-    return isDirectRawSupportedFilename(norm);
-  });
-  if (!filteredUploads.length || filteredUploads.length > 100) {
-    throw new HTTPException(400, { message: '请选择 1 至 100 份受支持的原件材料' });
-  }
+  const incomingFiles =
+    Array.isArray(rawInput.files) && rawInput.files.length > 0
+      ? rawInput.files
+      : rawInput.source_dir || rawInput.file_paths?.length
+        ? await readDirectRawFilesFromLocalPath({
+            source_dir: rawInput.source_dir,
+            file_paths: rawInput.file_paths,
+          })
+        : [];
 
-  let totalBytes = 0;
-  const seenBasenames = new Set<string>();
-  const normalizedUploads = filteredUploads.map((f, idx) => {
-    const cleanRel = normalizeLibraryFilename(f.original_name);
-    const flatName = basename(cleanRel);
-    if (!flatName || flatName.length > 180) {
-      throw new HTTPException(400, { message: `原件文件名无效：${f.original_name}` });
-    }
-    if (seenBasenames.has(flatName)) {
-      throw new HTTPException(400, { message: `材料包内存在同名原件「${flatName}」，请确保各原件文件名唯一` });
-    }
-    seenBasenames.add(flatName);
-    const bytes = new Uint8Array(f.bytes);
-    totalBytes += bytes.byteLength;
-    if (bytes.byteLength > MAX_FILE || totalBytes > MAX_FOLDER_BATCH) {
-      throw new HTTPException(413, { message: '原件单文件或整包总大小超过上限' });
-    }
-    return { position: idx + 1, original_name: flatName, bytes };
-  });
+  const normalizedUploads = disambiguateDirectRawUploads(incomingFiles);
 
   const inspectedFiles = await Promise.all(
     normalizedUploads.map(async (item) => {
       const inspected = await inspectDirectRawFile(item.original_name, item.bytes);
       const docJson = JSON.stringify(inspected.document);
-      const docJsonBytes = Buffer.from(docJson, 'utf8');
+      const docJsonBytes = new TextEncoder().encode(docJson);
       const pageTexts = inspected.document.pages.map((p) => p.text);
       const markdown = pageTexts.filter(Boolean).join('\n\n');
       return {
@@ -162,7 +274,7 @@ export async function createDirectRawQuestion(
     }
     let authorAttempt: { id: string; reused: boolean } | null = null;
     if (autoAuthor) {
-      authorAttempt = await enqueueAuthoring(pool, String(priorRow.workflow_id));
+      authorAttempt = await enqueueAuthoring(pool, String(priorRow.workflow_id), skillPath ? { skill_path: skillPath } : undefined);
     }
     return {
       id: String(priorRow.workflow_id),
@@ -257,12 +369,15 @@ export async function createDirectRawQuestion(
 
       const project = (
         await db.query(
-          'SELECT id, name, parent_name, phase_name, phase_no, project_group_id, question_tags, deleted_at FROM ai_distill.projects WHERE id=$1',
+          'SELECT id, name, parent_name, phase_name, phase_no, project_group_id, question_tags, local_skill_path, workspace_path, material_root, deleted_at FROM ai_distill.projects WHERE id=$1',
           [projectId],
         )
       ).rows[0];
       if (!project || project.deleted_at) throw new HTTPException(404, { message: '期次不存在或已删除' });
       if (!project.project_group_id) throw conflict('当前期次缺少主项目归属，无法登记原件占用');
+      if (autoAuthor && skillPath) {
+        await resolveAuthoringProjectSkill(project, skillPath);
+      }
 
       await db.query('SELECT id FROM ai_distill.project_groups WHERE id=$1 FOR UPDATE', [project.project_group_id]);
       await db.query('SELECT id FROM ai_distill.projects WHERE id=$1 FOR UPDATE', [projectId]);
@@ -284,7 +399,7 @@ export async function createDirectRawQuestion(
         await rm(questionDir, { recursive: true, force: true }).catch(() => {});
         let authorAttempt: { id: string; reused: boolean } | null = null;
         if (autoAuthor) {
-          authorAttempt = await enqueueAuthoring(pool, String(replayInTx.workflow_id));
+          authorAttempt = await enqueueAuthoring(pool, String(replayInTx.workflow_id), skillPath ? { skill_path: skillPath } : undefined);
         }
         return {
           id: String(replayInTx.workflow_id),
@@ -763,7 +878,7 @@ export async function createDirectRawQuestion(
 
     let authorAttempt: { id: string; reused: boolean } | null = null;
     if (autoAuthor) {
-      authorAttempt = await enqueueAuthoring(pool, txResult.id);
+      authorAttempt = await enqueueAuthoring(pool, txResult.id, skillPath ? { skill_path: skillPath } : undefined);
     }
     return {
       ...txResult,

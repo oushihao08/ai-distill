@@ -10,6 +10,8 @@ export const batchSchema = `
  CREATE INDEX IF NOT EXISTS dispatch_jobs ON dispatch_tasks(job);
  CREATE INDEX IF NOT EXISTS dispatch_states ON dispatch_batches(state);
  CREATE TABLE IF NOT EXISTS dispatch_commits(job TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS dispatch_task_jobs(batch TEXT NOT NULL,task TEXT NOT NULL,job TEXT PRIMARY KEY);
+ CREATE INDEX IF NOT EXISTS dispatch_task_jobs_lookup ON dispatch_task_jobs(batch,task);
  CREATE TABLE IF NOT EXISTS dispatch_limits(batch TEXT PRIMARY KEY,limits TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS dispatch_events(seq INTEGER PRIMARY KEY,batch TEXT NOT NULL,task TEXT NOT NULL,state TEXT NOT NULL,at INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS dispatch_history ON dispatch_events(batch,seq);
@@ -170,6 +172,15 @@ export class BatchStore {
           e.state
         ).changes > 0
     );
+  }
+  bindJobs(batch: string, task: string, jobIds: ReadonlyArray<string>) {
+    if (!jobIds.length) return;
+    this.db
+      .transaction(() => {
+        const ins = this.db.query('INSERT OR IGNORE INTO dispatch_task_jobs(batch,task,job) VALUES(?,?,?)');
+        for (const jobId of jobIds) ins.run(batch, task, jobId);
+      })
+      .immediate();
   }
   elect(token: string) {
     return this.db

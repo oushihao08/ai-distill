@@ -47,7 +47,10 @@ async function readRevisionOrigin(db:Pick<Pool,'query'>,workflowId:string):Promi
   FROM ai_distill.workflows w
   JOIN ai_distill.projects p ON p.id=w.project_id
   LEFT JOIN ai_distill.question_library_sources qls ON qls.workflow_id=w.id
-  LEFT JOIN ai_distill.question_library_sources oqls ON oqls.package_id=qls.package_id AND oqls.project_id<>w.project_id
+  LEFT JOIN ai_distill.question_library_sources oqls ON (
+    (qls.package_id IS NOT NULL AND oqls.package_id=qls.package_id)
+    OR ((to_jsonb(qls)->>'bundle_id') IS NOT NULL AND (to_jsonb(oqls)->>'bundle_id')=(to_jsonb(qls)->>'bundle_id'))
+  ) AND oqls.project_id<>w.project_id
   LEFT JOIN ai_distill.workflows ow ON ow.id=COALESCE(w.source_workflow_id,oqls.workflow_id) AND ow.deleted_at IS NULL
   LEFT JOIN ai_distill.projects op ON op.id=ow.project_id AND op.deleted_at IS NULL AND op.phase_name=p.phase_name
   LEFT JOIN ai_distill.steps os4 ON os4.workflow_id=ow.id AND os4.ordinal=4 AND os4.status='succeeded'

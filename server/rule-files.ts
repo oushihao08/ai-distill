@@ -1,15 +1,16 @@
 /**
- * 职责：本地项目资料边界：扫描主项目共享资料和当前生效 Skill（本期覆盖或主项目回退）、校验任务输入指纹及受限读写。
- * 关键方法与用途：`scanRuleWorkspace()` 建立当前目录清单；`readProjectPrompt()` 校验任务输入；`freezeRuleWorkspace()` 仅为skill生成任务建立私有输入副本。
- * 使用场景：项目资料 API、出题与 Skill 生成；评分仅为旧任务做绑定兼容，归档验证历史指纹，不向评分者提供项目 Skill。
+ * 职责：本地项目资料与参数化 Skill 边界：同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/`（无根 `skill/`）及混合布局，扫描主项目共享资料与当前生效 Skill、校验任务输入指纹及受限读写。
+ * 关键方法与用途：`resolveEffectiveProjectSkill()` / `listProjectSkills()` / `resolveAuthoringProjectSkill()` 支持按相对路径、绝对路径、Skill `name` 或子目录短名选择垂类 Skill；`scanRuleWorkspace()` 建立当前目录清单；`readProjectPrompt()` 校验任务输入；`freezeRuleWorkspace()` 仅为 Skill 生成任务建立私有输入副本。
+ * 使用场景：项目资料 API、出题与 Skill 生成；评分仅为旧任务做绑定兼容，不向评分者提供项目 Skill。注意：`materials/`、`skill/`、`skills/<名>/` 全文件参与指纹，严禁在内部放置说明 README。
  */
 import {readdir,lstat,readFile,mkdir,writeFile,rename,rm} from 'node:fs/promises';
-import {join,dirname,resolve,posix,isAbsolute,relative,sep} from 'node:path';
+import {basename,join,dirname,resolve,posix,isAbsolute,relative,sep} from 'node:path';
 import {createHash} from 'node:crypto';
 import {HTTPException} from 'hono/http-exception';
 import {classifyLogError,logEvent} from './logging';
-import {resolveProjectPath} from './paths';
+import {comparableProjectPath,resolveProjectPath} from './paths';
 import {validateFolder} from './project-folders';
+import type {ProjectSkillOption} from '../shared/types';
 export interface RuleFile {path:string;sha256:string;size_bytes:number}
 export interface RuleWorkspace {workspace_path:string;materials_path:string;skill_path:string;files:RuleFile[];source_digest:string;assessment:Record<string,unknown>;unresolved:{id:string;detail?:string}[];issues:string[]}
 export interface ProjectPromptSnapshot {workspace_path:string;skill_path:string;source_digest:string;files:RuleFile[]}
@@ -35,24 +36,156 @@ async function inventory(root:string,prefix='',ignoreHidden=true):Promise<RuleFi
  }catch(error){throw error;}
 }
 function sourcePath(view:RuleWorkspace,path:string){return path.startsWith('skill/')?join(view.skill_path,path.slice(6)):path.startsWith('materials/')?join(view.materials_path,path.slice(10)):join(view.workspace_path,path);}
+/**
+ * 统一从任意 Skill 路径反推项目笼子根目录：
+ * - 单目录模式：`projects/<Project>/skill` -> `projects/<Project>`
+ * - 多垂类容器：`projects/<Project>/skills` -> `projects/<Project>`
+ * - 具体垂类子目录：`projects/<Project>/skills/<Vertical>` -> `projects/<Project>`
+ */
+export function projectRootFromSkillDir(skillDir:string):string{
+ const resolved=resolve(skillDir);
+ if(basename(dirname(resolved))==='skills')return dirname(dirname(resolved));
+ if(basename(resolved)==='skill'||basename(resolved)==='skills')return dirname(resolved);
+ return dirname(resolved);
+}
+async function firstVerticalSkillDir(skillsContainer:string):Promise<string|null>{
+ const dirInfo=await info(skillsContainer);
+ if(!dirInfo||dirInfo.isSymbolicLink()||!dirInfo.isDirectory())return null;
+ const entries=((await readdir(skillsContainer)) as string[]).filter((name:string)=>!name.startsWith('.')).sort((a:string,b:string)=>a.localeCompare(b));
+ for(const entry of entries){
+  const candidate=join(skillsContainer,entry);
+  const st=await info(candidate);
+  if(!st||st.isSymbolicLink()||!st.isDirectory())continue;
+  const md=await info(join(candidate,'SKILL.md'));
+  if(md&&!md.isSymbolicLink()&&md.isFile())return candidate;
+ }
+ return null;
+}
 export async function resolveRuleWorkspacePaths(project:{material_root?:string|null;workspace_path?:string|null;local_skill_path?:string|null}){
  const workspace=project.workspace_path?resolveProjectPath(project.workspace_path):dirname(resolveProjectPath(project.material_root??project.local_skill_path??''));
- const shared=project.local_skill_path?dirname(resolveProjectPath(project.local_skill_path)):workspace;
+ const shared=project.local_skill_path?projectRootFromSkillDir(resolveProjectPath(project.local_skill_path)):workspace;
  const relativeWorkspace=relative(shared,workspace),sharedIsAncestor=relativeWorkspace===''||(!isAbsolute(relativeWorkspace)&&relativeWorkspace!=='..'&&!relativeWorkspace.startsWith(`..${sep}`));
  return{workspace_path:workspace,materials_path:join(sharedIsAncestor?shared:workspace,'materials')};
 }
-/** 本期 skill 优先；分期未建立本期 skill 时回退到主项目配置路径。 */
+/**
+ * 解析当前生效的默认 Skill 目录（同时兼容单目录 `skill/` 与多垂类目录 `skills/*`）：
+ * 1. 本期覆盖优先（本期 `skill/SKILL.md` 存在时优先使用）；
+ * 2. 主项目配置了单 `skill/SKILL.md`（或直接指向某个具体垂类目录）且入口存在时直接采用；
+ * 3. 若主项目无根 `skill/SKILL.md`（如纯多垂类项目仅维护 `skills/<垂类>/SKILL.md`，或 `local_skill_path` 指向 `skills` 容器），自动回退至字典序首个有效垂类 Skill，零阻断运行。
+ */
 export async function resolveEffectiveProjectSkill(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null}){
- if(typeof project.local_skill_path!=='string'||!project.local_skill_path)throw new HTTPException(409,{message:'请先设置主项目 skill 目录'});
- const projectSkill=resolveProjectPath(project.local_skill_path),workspace=project.workspace_path?resolveProjectPath(project.workspace_path):dirname(project.material_root?resolveProjectPath(project.material_root):projectSkill),phaseSkill=join(workspace,'skill');
- if(project.parent_name&&phaseSkill!==projectSkill){
+ let rawSkillPath=typeof project.local_skill_path==='string'&&project.local_skill_path.trim()?resolveProjectPath(project.local_skill_path):'';
+ if(!rawSkillPath&&project.workspace_path){
+  const ws=resolveProjectPath(project.workspace_path);
+  const wsSingle=await info(join(ws,'skill','SKILL.md'));
+  if(wsSingle&&!wsSingle.isSymbolicLink()&&wsSingle.isFile())rawSkillPath=join(ws,'skill');
+  else{
+   const wsVertical=await firstVerticalSkillDir(join(ws,'skills'));
+   if(wsVertical)rawSkillPath=wsVertical;
+  }
+ }
+ if(!rawSkillPath)throw new HTTPException(409,{message:'请先设置主项目 skill 目录'});
+ const projRoot=projectRootFromSkillDir(rawSkillPath);
+ let projectSkill=rawSkillPath;
+ const directEntry=await info(join(rawSkillPath,'SKILL.md'));
+ if(!directEntry||directEntry.isSymbolicLink()||!directEntry.isFile()){
+  const fallbackVertical=basename(rawSkillPath)==='skills'
+   ?await firstVerticalSkillDir(rawSkillPath)
+   :await firstVerticalSkillDir(join(projRoot,'skills'));
+  if(fallbackVertical)projectSkill=fallbackVertical;
+ }
+ const workspace=project.workspace_path?resolveProjectPath(project.workspace_path):dirname(project.material_root?resolveProjectPath(project.material_root):projRoot),phaseSkill=join(workspace,'skill');
+ if(project.parent_name&&phaseSkill!==projectSkill&&phaseSkill!==rawSkillPath){
   const directory=await info(phaseSkill),entry=await info(join(phaseSkill,'SKILL.md'));
   if(directory?.isSymbolicLink()||entry?.isSymbolicLink())throw new HTTPException(409,{message:'本期 skill 不支持符号链接'});
   if(directory&&!directory.isDirectory())throw new HTTPException(409,{message:'本期 skill 路径不是目录'});
   if(entry&&!entry.isFile())throw new HTTPException(409,{message:'本期 skill 入口不是普通文件'});
   if(entry)return{path:phaseSkill,source:'phase' as const,project_path:projectSkill,phase_path:phaseSkill};
  }
- return{path:projectSkill,source:'project' as const,project_path:projectSkill,phase_path:project.parent_name&&phaseSkill!==projectSkill?phaseSkill:null};
+ return{path:projectSkill,source:'project' as const,project_path:projectSkill,phase_path:project.parent_name&&phaseSkill!==projectSkill&&phaseSkill!==rawSkillPath?phaseSkill:null};
+}
+async function readSkillMeta(skillDir:string){
+ const entryPath=join(skillDir,'SKILL.md');
+ const entry=await info(entryPath);
+ if(!entry||entry.isSymbolicLink()||!entry.isFile())return null;
+ try{
+  const text=await readFile(entryPath,'utf8');
+  const fm=/^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1]??'';
+  const readField=(key:string)=>{
+   const m=new RegExp(`^${key}:\\s*(.+)$`,'m').exec(fm);
+   return m?m[1]!.trim().replace(/^['"]|['"]$/g,''):'';
+  };
+  const heading=/^#\s+(.+)$/m.exec(text)?.[1]?.trim()??'';
+  const folder=basename(skillDir);
+  const name=readField('name')||folder;
+  const description=readField('description');
+  return{name,description,heading,folder};
+ }catch{return null;}
+}
+/** 扫描项目默认 Skill 以及主项目/本期 `skills/*` 下的全部有效可选 Skill（跳过符号链接与无效目录）。 */
+export async function listProjectSkills(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null}):Promise<{default_skill_path:string;items:ProjectSkillOption[]}>{
+ const effective=await resolveEffectiveProjectSkill(project);
+ const defaultRel=comparableProjectPath(effective.path);
+ const items:ProjectSkillOption[]=[];
+ const seen=new Set<string>();
+ const addSkill=async(dir:string,source:ProjectSkillOption['source'],isDefault:boolean)=>{
+  const abs=resolve(dir);
+  if(seen.has(abs))return;
+  const meta=await readSkillMeta(abs);
+  if(!meta&&!isDefault)return;
+  seen.add(abs);
+  const rel=comparableProjectPath(abs);
+  const shortTitle=meta?.heading||meta?.name||basename(abs);
+  const label=isDefault?`默认 Skill（${shortTitle}）`:`${meta?.folder||basename(abs)} · ${shortTitle}`;
+  items.push({
+   id:rel,
+   name:meta?.name||basename(abs),
+   label,
+   description:meta?.description||'',
+   path:abs,
+   relative_path:rel,
+   source,
+   is_default:isDefault,
+  });
+ };
+ await addSkill(effective.path,effective.source,true);
+ const scanContainer=async(container:string,source:'project_skills'|'phase_skills')=>{
+  const dirInfo=await info(container);
+  if(!dirInfo||dirInfo.isSymbolicLink()||!dirInfo.isDirectory())return;
+  const entries=((await readdir(container)) as string[]).filter((name:string)=>!name.startsWith('.')).sort((a:string,b:string)=>a.localeCompare(b));
+  for(const entry of entries){
+   const candidate=join(container,entry);
+   const st=await info(candidate);
+   if(!st||st.isSymbolicLink()||!st.isDirectory())continue;
+   await addSkill(candidate,source,false);
+  }
+ };
+ const projectRoot=projectRootFromSkillDir(effective.project_path);
+ if(effective.phase_path){
+  const phaseRoot=projectRootFromSkillDir(effective.phase_path);
+  if(resolve(phaseRoot)!==resolve(projectRoot))await scanContainer(join(phaseRoot,'skills'),'phase_skills');
+ }
+ await scanContainer(join(projectRoot,'skills'),'project_skills');
+ return{default_skill_path:defaultRel,items};
+}
+/** 解析本次出题使用的 Skill：未传时用默认生效 Skill；传入时支持相对路径、绝对路径或垂类目录简称（如 `ale-legal`），钩子根目录始终锚定项目笼子根。 */
+export async function resolveAuthoringProjectSkill(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null},requestedSkillPath?:string){
+ const effective=await resolveEffectiveProjectSkill(project);
+ const hooksRoot=projectRootFromSkillDir(effective.project_path);
+ const raw=typeof requestedSkillPath==='string'?requestedSkillPath.trim():'';
+ if(!raw)return{path:effective.path,hooks_root:hooksRoot,source:effective.source};
+ const {items}=await listProjectSkills(project);
+ let normalized:string|undefined;
+ try{normalized=comparableProjectPath(raw);}catch{normalized=undefined;}
+ const matched=items.find(item=>
+  item.id===raw||
+  item.name===raw||
+  basename(item.path)===raw||
+  item.relative_path===raw||
+  (normalized!==undefined&&(item.relative_path===normalized||comparableProjectPath(item.path)===normalized))
+ );
+ if(!matched)throw new HTTPException(400,{message:'指定的 Skill 不属于当前项目或缺少有效 SKILL.md'});
+ return{path:matched.path,hooks_root:hooksRoot,source:matched.source};
 }
 export async function scanRuleWorkspace(root:string,skill:string,scope:'workspace'|'skill'='workspace',materialsRoot=join(root,'materials')):Promise<RuleWorkspace>{
  try{
@@ -131,7 +264,7 @@ export async function freezeRuleWorkspace(view:RuleWorkspace,id:string):Promise<
   destination=join(parent,id);await mkdir(destination,{mode:0o700});created=true;
   for(const file of view.files){const bytes=await readFile(sourcePath(view,file.path));if(hash(bytes)!==file.sha256)throw new HTTPException(409,{message:'规则资料已变化，请刷新后发布'});const target=join(destination,file.path);await mkdir(dirname(target),{recursive:true,mode:0o700});await writeFile(target,bytes,{mode:0o600,flag:'wx'});}
   if((await scanRuleWorkspace(view.workspace_path,view.skill_path,'workspace',view.materials_path)).source_digest!==view.source_digest)throw new HTTPException(409,{message:'规则资料已变化，请刷新后发布'});
-  await verifyRuleSnapshot(destination,view.files);logEvent('file.snapshot.completed',{level:'info',component:'rules',file_kind:'rule_snapshot',material_count:view.files.length});return destination;
+  await verifyRuleSnapshot(destination!,view.files);logEvent('file.snapshot.completed',{level:'info',component:'rules',file_kind:'rule_snapshot',material_count:view.files.length});return destination!;
  }catch(error){logEvent('file.snapshot.failed',{level:'error',component:'rules',file_kind:'rule_snapshot',...classifyLogError(error)});if(created&&destination)await rm(destination,{recursive:true,force:true});throw error;}
 }
 export async function readRuleFile(root:string,path:string):Promise<Uint8Array>{

@@ -11,6 +11,7 @@ bun run ai-distill library --help
 bun run ai-distill project --help
 bun run ai-distill workflow --help
 bun run ai-distill custom-step --help
+bun run ai-distill dispatch --help
 bun run ai-distill feishu --help
 bun run ai-distill queue --help
 ```
@@ -32,8 +33,9 @@ bun run ai-distill queue --help
 | `client.ts` | 本机回环 HTTP API 客户端（`json`、`form`、独占 `downloadTo`），禁用重定向与写请求自动重试 |
 | `shared.ts` | 共用基础设施：UUID 校验、SHA-256、独占/原子 JSON 落盘（`writeExclusiveJson`/`atomicWriteJson`）、`.lock` 互斥锁、工作流分页拉取（`fetchAllProjectWorkflowItems`）、可中断等待与有界并发映射（`mapWithConcurrency`） |
 | `commands.ts` | 命令参数白名单、前缀帮助（`scopedHelp`）、HTTP 路由映射、有界轮询与批量交付对账 |
+| `dispatch-pipeline.ts` | 零记忆一键流水线编排（`dispatch pipeline`）与最长 24h 批次有界等待（`dispatch wait`），自动跳过已归档/已过门禁项并锁死单波全并发槽位 |
 | `project-onboard.ts` | `project materials load` 自动选版与 `project materials onboard` 一步候选筛选、加载及确定性幂等建题 |
-| `batches.ts` | 本地固定范围步骤批次清单（`batch create/show/skip`），配合 `.lock` 与原子写防并发损坏 |
+| `batches.ts` | 本地静态切片清单文件维护（`batch create/show/skip`，**不向服务端 Worker 派发任务**；持久化 DAG 调度请使用 `dispatch`） |
 | `library-batch.ts` | 全局材料库多条件（AND）分页规划与幂等执行（`library batch plan/run`） |
 | `material-export.ts` | 校验提取页 SHA-256 并按 4 并发拉取生成本地材料预览目录（`library documents export`） |
 | `failed-export.ts` | 未达标（`repair`）与指定已评分题目的本地复核目录导出（`export failed/review`） |
@@ -47,7 +49,7 @@ bun run ai-distill queue --help
 
 - **项目与期次**：`project list`、`project show --project UUID [--workflow-page N --workflow-page-size N]`、`project create`（默认 `library_v1`，旧目录显式 `--material-backend legacy --material-root`）、`project update`、`project phase-update`、`project delete --project UUID --confirm-name 精确全名`、`project-group list|phases|rename|archive|restore`。
 - **项目配置与步骤提示词**：`project settings show | apply --project UUID --file JSON` 支持按顺序写入 `codex`（`null` 恢复系统默认）、`models`（`[{model_id, minimum_score}]`）、`steps`（`author_question`/`model_answer`/`independent_score`/`accept_or_revise`）、`answer_generation_policy`、`answer_tools`；主项目共享步骤 4/5/6 提示词同步用 `project prompt update --project UUID --ordinal 4|5|6 --file 提示词文件 [--expected-prompt-file 旧文本]`。
-- **规则文件、模型目录与项目 Skill**：`rules list`、`rules file --path`、`rules update --project UUID --path materials/xxx.md --file 本地文本 [--expected-sha256 SHA|null]`、`rules delete --expected-sha256 SHA`；`models catalog | api-catalog | show --project UUID | register --file JSON | toggle --model-id UUID --enabled true|false`；`project skill list|generate|adopt`。
+- **规则文件、模型目录与项目 Skill**：`rules list`、`rules file --path`、`rules update --project UUID --path materials/xxx.md --file 本地文本 [--expected-sha256 SHA|null]`、`rules delete --expected-sha256 SHA`；`models catalog | api-catalog | show --project UUID | register --file JSON | toggle --model-id UUID --enabled true|false`；`project skills --project UUID`（列出该项目 `skill/` 与多垂类 `skills/*` 全部可选出题 Skill 及默认路径）；`project skill list|generate|adopt`。
 - **系统健康、提示词、并发与 Agent 全局配置**：`system health`、`monitor sources`、`monitor show [--source ID]`、`system prompts show | update --file JSON`、`system concurrency show | update --file JSON`、`agent config show | update --file JSON`、`agent test`。
 
 ## 3. 全局材料库、期次加载与分页
@@ -68,7 +70,24 @@ bun run ai-distill queue --help
      # 逐包定制标题/方向/跨期复用或对中断回执文件幂等续跑：
      bun run ai-distill project materials onboard --project <期次UUID> --file <清单或回执.json> [--out <新回执.json>] --json
      ```
-   - **分步精细操作**：`project material candidates` → `project materials load --project UUID --package UUID [--redaction UUID | --revision UUID] [--reuse-workflow UUID --direction 方向]`（省略 `--redaction/--revision` 时自动按期次模式解析最新合格版本）→ `project materials question --project UUID --link UUID --version N (--redaction UUID | --revision UUID) --title 名称 --request-key UUID [...]`。跨期使用记录用 `project material uses` / `use events` / `use update`。
+   - **本地文件夹免云端提取直接建题（可选一键派发出题与指定垂类 Skill）**：
+     ```sh
+     bun run ai-distill project materials direct-question --project <期次UUID> --source-dir projects/ALE/raw-materials/案卷01 --title "CyTOF面板复核" --request-key <UUID> [--skill-path life_science] [--auto-author] --json
+     ```
+   - **分步精细操作**：`project material candidates` → `project materials load --project UUID --package UUID [--redaction UUID | --revision UUID] [--reuse-workflow UUID --direction 方向] [--allow-short]`（省略 `--redaction/--revision` 时自动按期次模式与准入策略解析最新合格版本）→ `project materials question --project UUID --link UUID --version N (--redaction UUID | --revision UUID) --title 名称 --request-key UUID [...]`。跨期使用记录用 `project material uses` / `use events` / `use update`。
+   - **项目加载准入策略与一等公民【材料包组合】（适用于初牛、ALE 等多包统筹大题）**：
+     ```sh
+     # 查看/调整/重置期次材料加载准入策略（required_stage: extracted|redacted|prepared, allow_bundle, min_estimated_pages）：
+     bun run ai-distill project materials policy --project <期次UUID> --json
+     bun run ai-distill project materials policy-update --project <期次UUID> --required-stage prepared --allow-bundle false --json
+
+     # 轻量检视多个候选单包的字数/估算Token、分册目录、主项目占用及跨包同名冲突，创建组合落库并加载建题：
+     bun run ai-distill library bundle templates --json
+     bun run ai-distill library bundle inspect --packages <UUID1,UUID2,UUID3> --project <期次UUID> --json
+     bun run ai-distill library bundle create --file bundle.json --request-key <UUID> --json
+     bun run ai-distill project materials load-bundle --project <期次UUID> --bundle <BUNDLE_UUID> --json
+     bun run ai-distill project materials bundle-question --project <期次UUID> --link <BUNDLE_LINK_UUID> --version 1 --title "题目名称" --request-key <UUID> --json
+     ```
 4. **搜索批处理**：`library batch plan --kind intake|extract|redact|prepare (--project-query 简称 | --project UUID | --q 词) [...] --out 清单.json`（全分页扫描并以 **AND** 冻结范围）→ `library batch run --file 清单.json`（容量不足或未知写入自动停止，同文件可幂等续跑）。
 5. **Codex 本地材料计划导出/导入**：`library documents export --plan JSON --out 新目录` 校验原文摘要并机械生成分册预览；`library documents import --plan JSON --request-key UUID` 正式入库脱敏结果。
 6. **分页与轻量参数**：`library package list`（默认 30，按 `total_count` 翻页）、`library imports list`（默认 50）、`library package revisions`、`library prepare list [--summary-only]`（默认 20，`--summary-only` 省去完整 JSONB）、`library redaction show [--metadata-only]`、`project materials list`、`project material uses/events`、`question list`（`--page/--limit`，1–1000）、`material-package list`、`result list`（默认 100，最大 500）、`export list` 均支持服务端分页。
@@ -89,18 +108,48 @@ bun run ai-distill library files prepare --manifest /绝对路径/原件清单.j
 - **查询与诊断**：`library prepare list --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N --page-size N] [--summary-only]`；`library prepare show --preparation UUID [--content]`；`library prepare diagnose --job UUID`（仅返回阶段、停止原因与安全计数，不含正文）。
 - **建题绑定与同步**：`project materials question` 由服务端按包、版本、来源摘要与项目自动匹配冻结最近成功整理结果（对出题可见、对作答/评分及材料 DOCX 排除 `hidden` 文书）；未归档且无活动任务的既有题目重跑整理后可用 `workflow material-scope sync --workflow UUID` 同步最新整理范围。
 
-## 4. 步骤派发、项目定制步骤、网页通道、离线作业台与远程执行
+## 4. 零记忆 `<30s` 批次流水线（推荐首选）、单步派发、定制步骤与离线/远程通道
 
-- **唯一派发与等待流**：`workflow status --project UUID (--ids ... | --all)`（每批 <=100，3 并发）→ `step dispatch STEP_KEY --project UUID (--ids ... | --all)` → `attempt wait --ids UUID,... [--timeout 1h]`（默认 `view=status`，多模型须传入全部返回的 `attempt_ids`）→ `question show --workflow UUID [--status]` 或 `result show --workflow UUID`。单题归档需要携带外部身份时可用 `workflow publish --workflow UUID [--task-id ID --org ORG]`。
-  - `step dispatch author_question` 支持单次覆盖 `--provider codex|agy --model 模型 --reasoning-effort 等级`，或改走网页通道 `--web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]`。
-- **项目隔离定制步骤（`custom-step`，如 ALE 反例硬筛与多路标定）**：
+### 零记忆三步标准流水线 SOP（`dispatch pipeline` + `dispatch wait` + `batch-package.ts`）
+
+严禁手拼千行 JSON 清单或逐题串行循环等待。推进整期既有题目或新建题全链路统一使用 `dispatch pipeline`（纯 HTTP 调服务端 SQLite 持久化有向无环图，Worker 自动跨阶段补位）：
+
+```sh
+# 1) 启动流式持久化流水线（默认 --from post-author 绝不重出已成稿题目；自动跳过已归档与已过 verify_gate 项，锁死 formal_5plus1=6槽 / formal_3models=3槽）
+bun run ai-distill dispatch pipeline --project <UUID> --all --json
+# 也可一步等待收束（最长支持 24h，默认 6h）：
+bun run ai-distill dispatch pipeline --project <UUID> --all --wait --timeout 6h --json
+# 新建题四段式全链路（出题 -> 0槽硬筛 -> 单波满槽标定 -> 第8步归档）：
+bun run ai-distill dispatch pipeline --project <UUID> --source-dirs <目录1,目录2> [--skill-path legal|life_science] --json
+bun run ai-distill dispatch pipeline --project <UUID> (--packages <UUID,...> | --count 10 [--q 词] | --bundles <UUID,...>) --json
+
+# 2) 轻量进度巡检或有界等待（超时返回 outcome="waiting" / 退出码 3，绝不取消后台运行中批次）
+bun run ai-distill dispatch show --batch <BATCH_UUID> --summary --json
+bun run ai-distill dispatch wait --batch <BATCH_UUID> --timeout 6h --json
+
+# 3) 买方整批封包与哈希核验
+bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR> --require-l4-runs
+bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR>
+```
+
+- **三路故障恢复分流表**：
+  1. **仅修补 `grade.py` / `checks.py`（题面与输入未变）**：`bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --regrade-only --json`（自动跳过 `verify_gate` 保护已存轨迹与补丁，0 模型调用秒级离线重评并衔接归档）。
+  2. **基建/超时偶发失败或抽测升正式标定（题包未变）**：`bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --reset-failed --json`（仅对失败或 `sampling_qualified` 题目传 `options:{reset_failed:true}` 单波重跑，未启动与已通过题绝不重跑）。
+  3. **题面/参考解/立意缺陷（全对过易、全错无解或 `verify_gate` 结构阻断）**：修订方向或生成返修建议后执行 `step dispatch author_question`（或 `dispatch pipeline --project <UUID> --ids <UUID,...> --from auto`）生成新步骤 4 版本并自动重走下游。
+- **区分 `dispatch` 与 `batch`**：`dispatch pipeline/start/wait/show/limits/stop/events` 驱动服务端 Worker 持久化 DAG；`batch create/show/skip`（`cli/batches.ts`）仅管理本地静态切片 JSON 文件，不会向服务端队列提交任务。
+
+### 单步派发、定制步骤、网页/离线与远程通道
+
+- **单步批量派发流**：`workflow status --project UUID (--ids ... | --all)`（每批 <=100，3 并发）→ `step dispatch STEP_KEY --project UUID (--ids ... | --all)` → `attempt wait --ids UUID,... [--timeout 1h]`（默认 `view=status`，多模型须传入全部返回的 `attempt_ids`）→ `question show --workflow UUID [--status]` 或 `result show --workflow UUID`。单题归档可执行 `workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional]`。
+  - `step dispatch author_question` 支持单次指定垂类 Skill `--skill-path <路径/Skill名/目录短名>`、覆盖 `--provider codex|agy --model 模型 --reasoning-effort 等级`，或改走网页通道 `--web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]`。
+- **项目隔离定制步骤单题控制（`custom-step`）**：
   - `custom-step list --workflow UUID` 查看该项目注册的定制步骤、就绪状态与活跃子任务数；
-  - `custom-step run --workflow UUID --step KEY [--file JSON]` 入队运行（`--file` 可传 `{"preset":"sample_3"|"sample_5"|"formal_8plus1","max_parallel_subruns":8}` 等配置）；
-  - `custom-step wait --workflow UUID --step KEY [--timeout 1h]` 有界等待至终态（全部子运行收束且 `status=succeeded` 返回 `complete`）；
+  - `custom-step run --workflow UUID --step KEY [--file JSON]` 入队运行（**必须按所选 `preset` 单波全量并发入队，严禁压低 `max_parallel_subruns` 分波跑**：如 ALE 持久化键 `ale_calibrate_8plus1` 传 `{"preset":"formal_5plus1","max_parallel_subruns":6}`、初牛传 `{"preset":"formal_3models","max_parallel_subruns":3}`；仅修判分脚本未改题面时传 `{"regrade_only":true}` 秒级重评）；
+  - `custom-step wait --workflow UUID --step KEY [--timeout 1h]` 有界等待至终态（最长支持 `24h`；全部子运行收束且 `status=succeeded` 返回 `complete`）；
   - `custom-step cancel --workflow UUID --step KEY` 取消在途子任务；`custom-step repair-evaluation --workflow UUID --step KEY --file JSON` 保存结构化返修评价 JSON。
 - **网页 Agent 通道（`web`）**：独立 6 槽位（需 064 迁移），仅支持 `library prepare start --web` 与 `step dispatch author_question --web`；管理命令：`web status`、`web doctor`、`web login --provider deepseek|gemini`、`web close`。
 - **离线作业台（`offline`）**：不自动驱动浏览器，适合人工在网页端交互：`offline export --stage redact|prepare|author --out <目录> [--count N] [--web deepseek|gemini] [--project UUID] [--ids UUID,...]` 导出每任务 zip 与 `对账台.md`；人工将回复放入 `reply/reply-1.md`（续写 `reply-2.md`...）后运行 `offline import --out <目录>` 校验入库（未通过自动生成下一轮修正 zip）；`offline status --out <目录>` 查看汇总。
-- **本地批次、复核导出与专项包下载**：`batch create|show|skip` 管理本地固定范围 JSON 清单；`export failed --project UUID (--ids ... | --all)` 与 `export review --project UUID --ids ...` 导出题目/作答/评分至 `assets/未达标题目/`；`siriser download`（Work 五件套 ZIP）、`skill-dependency download`（Skill Dependency 标准交付 ZIP）、`material download`（旧材料原件下载）、`workflow material-docx generate`、`workflow redacted-docx generate`、`workflow material-image-docx download`、`workflow archive-xlsx download` 处理专项产物。
+- **本地批次、复核导出与统一标准交付包下载**：`batch create|show|skip` 管理本地固定范围 JSON 清单；`export failed --project UUID (--ids ... | --all)` 与 `export review --project UUID --ids ...` 导出题目/作答/评分至 `assets/未达标题目/`；跨项目统一归档包探测与下载使用 `workflow delivery-package meta --workflow UUID` 与 `workflow delivery-package download --workflow UUID --out 新路径.zip`（优先读取 `delivery-package.json`，自动兼容初牛与 Work 五件套）；历史专项命令 `siriser download`、`skill-dependency download`、`material download`、`workflow material-docx generate`、`workflow redacted-docx generate`、`workflow material-image-docx download`、`workflow archive-xlsx download` 继续保留。
 - **远程执行（`remote`）**：仅用于旧材料工作流（`remote material run|start|status|sync`）与无钩子服务器作答（`remote answer run|start|status`），须先配置 SSH 本地回环隧道与 `.env` 的 `REMOTE_MATERIAL_API_URL` / `REMOTE_MATERIAL_TOKEN`（见 [REMOTE.md](../skill/REMOTE.md)）。
 
 ## 显式恢复与交付确认
@@ -147,4 +196,4 @@ bun test ./cli/client.test.ts ./cli/commands.test.ts ./cli/project-onboard.test.
 
 （注意使用 `./cli/...` 完整路径，不要运行 `bun test cli` 以免按子串误匹配其他目录。）
 
-批次清单入口为 `dispatch`，支持本地文件、线上 JSON、状态摘要、增量事件、调整容量和停止续派。参数与结构见[批次调度](../server/batch-dispatch/README.md)。
+批次流水线与自定义清单入口为 `dispatch`（`dispatch pipeline`、`dispatch wait`、`dispatch preview|start [--wait]`、`dispatch show|limits|stop|events`），底层契约与持久恢复见[批次调度](../server/batch-dispatch/README.md)。

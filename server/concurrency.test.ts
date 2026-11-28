@@ -31,15 +31,15 @@ it('容量只读上限等待另一个进程的短写锁，保留真实并发上�
 });
 
 describe('worker concurrency settings',()=>{
- it('persists Agent 14 and API 16 and rejects values above the supported bounds',async()=>{
+ it('persists Agent 24 and API 24 and rejects values above the supported bounds',async()=>{
   const root=await mkdtemp(join(tmpdir(),'ai-distill-concurrency-settings-'));
   try{
-   expect(saveWorkerConcurrencySettings(root,{agent:14,llmApi:16})).toEqual({agent:14,llmApi:16});
-   expect(readSavedWorkerConcurrencySettings(root)).toEqual({agent:14,llmApi:16});
-   expect(readConcurrencySettings({},root)).toEqual({agent:14,llmApi:16});
-   expect(()=>saveWorkerConcurrencySettings(root,{agent:15,llmApi:16})).toThrow();
-   expect(()=>saveWorkerConcurrencySettings(root,{agent:14,llmApi:17})).toThrow();
-   expect(readSavedWorkerConcurrencySettings(root)).toEqual({agent:14,llmApi:16});
+   expect(saveWorkerConcurrencySettings(root,{agent:24,llmApi:24})).toEqual({agent:24,llmApi:24});
+   expect(readSavedWorkerConcurrencySettings(root)).toEqual({agent:24,llmApi:24});
+   expect(readConcurrencySettings({},root)).toEqual({agent:24,llmApi:24});
+   expect(()=>saveWorkerConcurrencySettings(root,{agent:25,llmApi:24})).toThrow();
+   expect(()=>saveWorkerConcurrencySettings(root,{agent:24,llmApi:25})).toThrow();
+   expect(readSavedWorkerConcurrencySettings(root)).toEqual({agent:24,llmApi:24});
   }finally{await rm(root,{recursive:true,force:true});}
  });
  it('defaults to two Agent calls and eight model API calls',()=>{

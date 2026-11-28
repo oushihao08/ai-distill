@@ -5,7 +5,9 @@
 /projects/豆包高经济价值/第六期/questions/
 /projects/豆包高经济价值/第五期/questions/
 /projects/Work法律全场景/首批筹备/questions/
+/assets/out
 
+/projects
 output/
 outputs/
 tmp/
@@ -35,3 +37,14 @@ assets/out/附件库/
 
 # 离线作业台（含未脱敏材料导出，不提交）
 工作台/
+
+# Python 编译产物与测试缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 防止主项目下再次误入手工 Skill 备份目录
+projects/*/skill copy/
+projects/*/skill-c/
+projects/*/skill c/

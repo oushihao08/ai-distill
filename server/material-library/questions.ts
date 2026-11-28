@@ -16,6 +16,7 @@ import {canonicalJson} from '../../shared/workflow-config';
 import type {CreateLibraryQuestionRequest} from '../../shared/material-library';
 import {readLibraryBlob} from './storage';
 import {findMatchingPreparation} from './preparation';
+import {buildPolicyFromProjectRow} from './load-policy';
 import {redactionJobCurrentValidationSql} from './processing-policy';
 import {assertLibraryExtractionUsable} from './jobs';
 import {resolveMaterialProcessingMode,materialProcessingSourceMode,redactionProcessingMode,type MaterialProcessingMode} from '../../shared/material-library';
@@ -98,7 +99,8 @@ async function lockAndReadSource(db:Pick<PoolClient,'query'>,projectId:string,li
  if(!link||link.removed_at||link.package_id!==packageId)throw conflict('项目材料加载关系已移除或已变化');
  const activeQuestion=(await db.query(`SELECT q.workflow_id
   FROM ai_distill.question_library_sources q JOIN ai_distill.workflows w ON w.id=q.workflow_id
-  WHERE q.project_id=$1 AND q.package_id=$2 AND w.deleted_at IS NULL LIMIT 1`,[projectId,packageId])).rows[0];
+  WHERE q.project_id=$1 AND (q.package_id=$2 OR EXISTS(SELECT 1 FROM ai_distill.library_bundle_members bm WHERE bm.bundle_id=q.bundle_id AND bm.package_id=$2))
+   AND w.deleted_at IS NULL LIMIT 1`,[projectId,packageId])).rows[0];
  const projectIssue=projectStepPolicies.materialQuestion.execute(resolveStepProjectKey({parent_name:project.parent_name,name:project.name}),{project,active:!!activeQuestion});
  if(projectIssue)throw conflict(projectIssue);
  if(project.project_group_id)await assertMaterialUse(db,projectId,packageId,link.material_use_id,linkId);
@@ -232,6 +234,11 @@ async function createLibraryQuestionOnce(pool:Pool,storageRoot:string,projectId:
  // 完整正文预读不持行锁；复制后仍在正式事务中按既有锁序复核来源。
  const base=await lockAndReadSource(pool,projectId,linkId,packageId,input,false);
  const first=await attachPreparationContext(pool,base,projectId);
+ const policyRow=(await pool.query('SELECT p.name,p.parent_name,p.material_load_policy,c.config FROM ai_distill.projects p LEFT JOIN ai_distill.project_step_configs c ON c.project_id=p.id AND c.ordinal=4 WHERE p.id=$1 AND p.deleted_at IS NULL',[projectId]).catch(()=>({rows:[]}))).rows[0];
+ if(policyRow){
+  const policy=buildPolicyFromProjectRow(policyRow,policyRow.config);
+  if(policy.require_prepared&&!first.material_scope)throw conflict('本期准入要求完成「材料整理（prepare）」后才能建题；请先完成该材料版本的整理');
+ }
  if(input.copy_originals===false&&first.material_mode!=='redacted')throw conflict('原文来源建题仍须复制原件；仅脱敏来源支持不复制原件');
  const copyOriginals=input.copy_originals??(first.material_mode==='original');
  const questionId=randomUUID(),markdownArtifactId=randomUUID(),indexArtifactId=randomUUID();

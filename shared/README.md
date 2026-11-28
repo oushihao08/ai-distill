@@ -10,7 +10,9 @@
 | `score.ts` | 后端达标与前端评分展示共用百分制换算；无效分数或满分返回空值 |
 | `workflow-config.ts` | 项目阶段扩展配置及旧钩子声明的结构校验（历史 async 兼容读取，新执行统一同步）；缺省不添加字段，不解释业务规则。钩子执行由 server/lifecycle 统一接入，启用所需表仍需按环境核实 |
 | `types.ts` | 项目材料模式、材料包／派生题目身份、材料、步骤、执行尝试与 API 返回类型，含跨项目成果库摘要 |
-| `material-library.ts` | 独立材料库、项目加载关系、材料任务状态和题目材料来源的 DTO；不替代旧材料类型 |
+| `material-library.ts` | 独立材料库、项目加载关系、材料任务状态和题目材料来源（兼容单包与 `bundle_id` 组合包）的 DTO；不替代旧材料类型 |
+| `material-load-policy.ts` | 项目级材料加载准入策略（`MaterialLoadPolicy`）契约、主项目默认规则（豆包要求 `prepared`，Work 禁组合，初牛/ALE 允许组合）及按实时处理模式推导有效准入阶段的纯函数 |
+| `material-bundle.ts` | 一等公民【材料包组合】（`MaterialBundle`）参考模板目录、开放蓝图校验、`applyBundleAliasOverridesToMember()` 结构与隐藏段落同步置换器及作者单向可见上下文投影 |
 | `material-markup.ts` | 材料文本去HTML/XML标签、多层实体及文字转义的精确编辑；保留标签内正文、法规名称与比较符号，不处理DOCX |
 | `material-preparation.ts` | CLI与服务端共用的精确编辑、分册范围和完整覆盖校验；不判断主体或法律内容，不访问数据库 |
 | `workflow-results.ts` | 当前答案、评分、达标汇总的共享类型与 JSON 读取边界；不改变历史存储格式 |

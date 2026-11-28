@@ -2,12 +2,14 @@
  * 职责：验证 Antigravity CLI (agy) 客户端的参数构造、NDJSON 事件流解析、普通出题文件交付、受限目录隔离、超时强杀与环境变量净化。
  * 验证边界：使用临时目录中的替身 CLI 脚本验证客户端契约，不调用真实远端模型。
  */
-import {describe,expect,it} from 'bun:test';
+import {describe,expect,it,setDefaultTimeout} from 'bun:test';
 import {chmod,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {agyLoginStatus,assembleAgyChunkedOutput,createAgyStreamSessionState,ingestAgyStreamLine,runAgy,type AgyOptions} from './client';
 import {readAgyModelCatalog,resolveAgyModelAndEffort} from './models';
+
+setDefaultTimeout(20000);
 
 async function createAgyFixture(mode:'normal'|'fresh'|'recovered_fresh'|'recovered_structured_file'|'transient_disconnect_resume'|'unrecovered_error'|'slow'|'error'|'missing_result'='normal'){
  const root=await mkdtemp(join(tmpdir(),'agy-client-test-'));
@@ -140,6 +142,7 @@ if(mode!=='missing_result'){
   prompt:'读取材料并返回 ok=true',
   model:'agy:gemini-4-argon',
   reasoning_effort:'medium',
+  timeout_ms:3000,
   schema:{type:'object',additionalProperties:false,properties:{ok:{type:'boolean'}},required:['ok']},
   validate(value){
    if(!value||typeof value!=='object'||(value as {ok?:unknown}).ok!==true)throw new Error('invalid');

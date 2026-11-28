@@ -24,6 +24,7 @@ import type {AuthoringDispatchOptions} from './authoring/jobs';
 /** 派发附加上下文：归档交付身份，或仅本次出题派发使用的网页Agent设置/出题配置（冻结进任务，不改项目配置）。 */
 export interface DispatchContext {
  delivery_identity?:{task_id:string;org:string};
+ pilot_skip_optional?:boolean;
  web_settings?:WebAgentSettings;
  authoring_settings?:AuthoringDispatchOptions;
 }
@@ -44,7 +45,13 @@ function readAuthoringSettings(value:unknown):AuthoringDispatchOptions|undefined
  const prompt=typeof src.prompt==='string'?src.prompt:undefined;
  const timeout=typeof src.timeout_ms==='number'?src.timeout_ms:undefined;
  const skipRepairEvaluation=typeof src.skip_repair_evaluation==='boolean'?src.skip_repair_evaluation:undefined;
- if(!provider&&!model&&!effort&&!prompt&&timeout===undefined&&skipRepairEvaluation===undefined)return undefined;
+ if('skill_path' in obj&&obj.skill_path!==undefined&&typeof obj.skill_path!=='string')throw new HTTPException(400,{message:'skill_path 须为字符串'});
+ if(nested&&'skill_path' in nested&&nested.skill_path!==undefined&&typeof nested.skill_path!=='string')throw new HTTPException(400,{message:'authoring_settings.skill_path 须为字符串'});
+ const topSkill=typeof obj.skill_path==='string'&&obj.skill_path.trim()?obj.skill_path.trim():undefined;
+ const nestedSkill=nested&&typeof nested.skill_path==='string'&&nested.skill_path.trim()?nested.skill_path.trim():undefined;
+ if(topSkill&&nestedSkill&&topSkill!==nestedSkill)throw new HTTPException(400,{message:'顶层 skill_path 与 authoring_settings.skill_path 不一致'});
+ const skillPath=nestedSkill??topSkill;
+ if(!provider&&!model&&!effort&&!prompt&&timeout===undefined&&skipRepairEvaluation===undefined&&!skillPath)return undefined;
  return{
   ...(provider?{provider:provider.toLowerCase()==='antigravity'?'agy':provider.toLowerCase()}:{}),
   ...(model?{model}:{}),
@@ -52,6 +59,7 @@ function readAuthoringSettings(value:unknown):AuthoringDispatchOptions|undefined
   ...(prompt?{prompt}:{}),
   ...(timeout!==undefined?{timeout_ms:timeout}:{}),
   ...(skipRepairEvaluation!==undefined?{skip_repair_evaluation:skipRepairEvaluation}:{}),
+  ...(skillPath?{skill_path:skillPath}:{}),
  };
 }
 interface RouteDependencies {
@@ -102,7 +110,7 @@ export function registerWorkflowExecutionRoutes(app:Hono,{pool,dispatch,storageR
     let body:unknown;try{body=JSON.parse(raw);}catch{throw new HTTPException(400,{message:'出题参数须为有效JSON'});}
     if(!body||typeof body!=='object'||Array.isArray(body))throw new HTTPException(400,{message:'出题参数须为JSON对象'});
     const b=body as Record<string,unknown>;
-    const allowedKeys=['web_settings','authoring_settings','provider','model','reasoning_effort','effort','prompt','timeout_ms','skip_repair_evaluation'];
+    const allowedKeys=['web_settings','authoring_settings','provider','model','reasoning_effort','effort','prompt','timeout_ms','skip_repair_evaluation','skill_path'];
     if(Object.keys(b).some(key=>!allowedKeys.includes(key)))throw new HTTPException(400,{message:`出题参数只允许 ${allowedKeys.join(', ')}`});
     const web=readWebSettings(b.web_settings);
     const authoring=readAuthoringSettings(b);
@@ -113,10 +121,18 @@ export function registerWorkflowExecutionRoutes(app:Hono,{pool,dispatch,storageR
    const raw=await c.req.text();
    if(raw.trim()){
     let body:unknown;try{body=JSON.parse(raw);}catch{throw new HTTPException(400,{message:'归档参数须为有效JSON'});}
-    if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!('delivery_identity'in body))throw new HTTPException(400,{message:'归档参数只允许 delivery_identity'});
-    const identity=(body as {delivery_identity?:unknown}).delivery_identity;
-    if(!identity||typeof identity!=='object'||Array.isArray(identity)||Object.keys(identity).some(key=>!['task_id','org'].includes(key))||typeof (identity as any).task_id!=='string'||!(identity as any).task_id.trim()||(identity as any).task_id.length>180||typeof (identity as any).org!=='string'||!(identity as any).org.trim()||(identity as any).org.length>180)throw new HTTPException(400,{message:'交付身份需要非空的 task_id 和 org；具体格式由项目交付规则校验'});
-    context={delivery_identity:{task_id:(identity as any).task_id,org:(identity as any).org}};
+    if(!body||typeof body!=='object'||Array.isArray(body)||!Object.keys(body).length||Object.keys(body).some(key=>!['delivery_identity','pilot_skip_optional'].includes(key)))throw new HTTPException(400,{message:'归档参数只允许 delivery_identity、pilot_skip_optional'});
+    const b=body as {delivery_identity?:unknown;pilot_skip_optional?:unknown};
+    if('pilot_skip_optional'in b&&b.pilot_skip_optional!==undefined&&typeof b.pilot_skip_optional!=='boolean')throw new HTTPException(400,{message:'pilot_skip_optional 须为布尔值'});
+    let parsedIdentity:{task_id:string;org:string}|undefined;
+    if('delivery_identity'in b&&b.delivery_identity!==undefined){
+     const identity=b.delivery_identity;
+     if(!identity||typeof identity!=='object'||Array.isArray(identity)||Object.keys(identity).some(key=>!['task_id','org'].includes(key))||typeof (identity as any).task_id!=='string'||!(identity as any).task_id.trim()||(identity as any).task_id.length>180||typeof (identity as any).org!=='string'||!(identity as any).org.trim()||(identity as any).org.length>180)throw new HTTPException(400,{message:'交付身份需要非空的 task_id 和 org；具体格式由项目交付规则校验'});
+     parsedIdentity={task_id:(identity as any).task_id,org:(identity as any).org};
+    }
+    if(parsedIdentity||b.pilot_skip_optional!==undefined){
+     context={...(parsedIdentity?{delivery_identity:parsedIdentity}:{}),...(b.pilot_skip_optional!==undefined?{pilot_skip_optional:b.pilot_skip_optional}:{})};
+    }
    }
   }
   const task=await dispatch(id,ordinal,context);

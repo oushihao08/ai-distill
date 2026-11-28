@@ -98,7 +98,8 @@ export async function readWorkflowAttempts(pool:Pool,id:string,content:boolean){
    WHERE s.workflow_id=$1 AND s.ordinal IN (5,6) AND (m->>'attempt_id'=a.id::text OR m->>'score_attempt_id'=a.id::text OR m->>'answer_attempt_id'=a.id::text))
  ) SELECT a.id,a.ordinal,a.status,a.error,a.started_at,a.finished_at,
   CASE WHEN $2 AND a.ordinal=6 THEN jsonb_build_object('context',jsonb_build_object('rubric',a.input#>'{context,rubric}','binding',jsonb_build_object('answer_attempt_id',a.input#>'{context,binding,answer_attempt_id}')))
-   WHEN a.ordinal=5 THEN jsonb_build_object('model_id',a.input->'model_id','model_name',a.input->'model_name') ELSE NULL END AS input,
+   WHEN a.ordinal=5 THEN jsonb_build_object('model_id',a.input->'model_id','model_name',a.input->'model_name')
+   WHEN a.ordinal=4 THEN jsonb_build_object('skill_path',a.input#>>'{project_prompt,skill_path}') ELSE NULL END AS input,
   NULL AS config,
   CASE WHEN a.ordinal=9 THEN jsonb_build_object('progress',a.result->'progress') WHEN a.ordinal=2 THEN jsonb_build_object('issues',a.result->'issues') WHEN a.ordinal=7 THEN jsonb_build_object('decision',a.result->'decision','model_scores',a.result->'model_scores','aggregate',a.result->'aggregate','reasons',a.result->'reasons')
    WHEN $2 AND a.ordinal=6 AND EXISTS (SELECT 1 FROM ai_distill.steps s CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.result->'models')='array' THEN s.result->'models' ELSE '[]'::jsonb END) m WHERE s.workflow_id=$1 AND s.ordinal=6 AND m->>'score_attempt_id'=a.id::text)

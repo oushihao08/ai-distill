@@ -339,15 +339,18 @@ export async function readPreparation(db:Db,id:string,includeContent=false){
  const s=await readPreparationSource(db,row.revision_id,row);return{...row,documents:materializePreparation(row.result as MaterialPreparationResult,preparationUnits(s.index))};
 }
 
-/** 按建题实际来源查找同项目优先的成功整理；整理缺失时返回undefined，不影响完整材料建题。 */
+/** 按建题实际来源查找兼容的成功整理：高经全卷项目兼容跨期 full_dossier 或零隐藏全局整理，避免误拦跨期整理或误放残缺整理。 */
 export async function findMatchingPreparation(db:Db,source:Pick<PreparationSource,'package_id'|'revision_id'|'redaction_id'|'extraction_job_id'>,projectId:string){
  if(!await preparationAvailable(db))return undefined;
  const row=(await db.query(`SELECT p.id,p.result,project.name,project.parent_name FROM ai_distill.library_preparations p
   JOIN ai_distill.projects project ON project.id=$5
   JOIN ai_distill.library_jobs j ON j.id=p.job_id AND j.status='succeeded'
   WHERE p.package_id=$1 AND p.revision_id=$2 AND p.redaction_id IS NOT DISTINCT FROM $3::uuid
-   AND p.extraction_job_id=$4 AND (p.project_id=$5 OR p.project_id IS NULL)
-  ORDER BY (p.project_id=$5) DESC NULLS LAST,p.created_at DESC,p.id DESC LIMIT 1`,[source.package_id,source.revision_id,source.redaction_id,source.extraction_job_id,projectId])).rows[0];
+   AND p.extraction_job_id=$4
+   AND (CASE WHEN COALESCE(project.parent_name,split_part(project.name,' - ',1)) IN ('豆包高经济价值','豆包高经济价值-返修')
+     THEN (j.input_snapshot->>'full_dossier'='true' OR NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(p.result->'documents','[]'::jsonb)) doc WHERE doc->>'visibility'='hidden'))
+     ELSE (p.project_id=$5 OR p.project_id IS NULL) END)
+  ORDER BY (p.project_id=$5) DESC NULLS LAST,(j.input_snapshot->>'full_dossier'='true') DESC NULLS LAST,p.created_at DESC,p.id DESC LIMIT 1`,[source.package_id,source.revision_id,source.redaction_id,source.extraction_job_id,projectId])).rows[0];
  if(!row||row.result?.format!=='material-preparation-v2')return undefined;
  const fullDossier=usesFullDossier(row);
  return{id:String(row.id),fullDossier,result:{...(fullDossier?retainDossierDocuments(row.result):row.result),summary_scope:'visible'} as MaterialPreparationResult};

@@ -7,7 +7,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `client.ts` | Antigravity 本地 CLI 客户端：构造 `stream-json` 输入与 `--json-schema` 参数、以 `AgyStreamSessionState`（`ingestAgyStreamLine`）演进 `init` / `step_update` / `result` 步进状态机（精确识别中途流中断后自愈完成与未恢复异常）、遇瞬时断网按原 `conversation_id`（`--conversation`）同目录自动续跑（最多 4 次，遵守总超时预算）、未建会话的冷启动重试、stdout 静默看门狗及超时后已落盘题包回收（见下文第 4–7 条）、过滤无关宿主全局 Skill，并支持 `_part_rubric.json` + 纯文本 `_part_*.txt`（兼容旧 `_part_*.json`）无损拼装三级结构化输出；底层子进程流控、临时沙箱与 `O_NOFOLLOW` 结果读取复用 [`../agent/cli-runtime.ts`](../agent/cli-runtime.ts)。 |
+| `client.ts` | Antigravity 本地 CLI 客户端：构造 `stream-json` 输入与 `--json-schema` 参数、支持 `cleanroom` 独立工作区与白名单 `skill_dirs` 子树只读隔离（从 `.agents/skills.json` 排除清单自动豁免显式绑定 Skill）、支持 `agy_options`（`--mode`/`--new-project`/`--settings`/`auto_resume`）及 `artifacts`/`observe` 模式、以 `AgyStreamSessionState`（`ingestAgyStreamLine`）演进 `init` / `step_update` / `result` 步进状态机（精确识别中途流中断后自愈完成与未恢复异常）、遇瞬时断网按原 `conversation_id`（`--conversation`）同目录自动续跑（最多 4 次，遵守总超时预算）、未建会话的冷启动重试、stdout 静默看门狗及超时后已落盘题包回收（见下文第 4–7 条），并支持 `_part_rubric.json` + 纯文本 `_part_*.txt`（兼容旧 `_part_*.json`）无损拼装三级结构化输出；底层子进程流控、临时沙箱与 `O_NOFOLLOW` 结果读取复用 [`../agent/cli-runtime.ts`](../agent/cli-runtime.ts)。 |
 | `models.ts` | 本机 Antigravity 模型目录与推理档位映射：提供带 `agy:` 命名空间的模型建议清单，并将 `(model, reasoning_effort)` 解析为 `agy` 实际接受的 `--model` 与 `--effort` 参数。 |
 | `client.test.ts` | 使用临时目录中的假 `agy` 子进程验证模型档位映射、流式步进状态机（中途流中断自愈、瞬时断流 `--conversation` 续跑 vs 未恢复失败）、纯文本与 JSON 分片组装、隔离沙箱全局 Skill 排除清单、普通出题文件交付、超时强杀、环境变量脱敏及未完成轮次拦截；不调用真实远端模型。 |
 

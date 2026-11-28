@@ -3,7 +3,8 @@
  * 验证边界：各档位（sample_3 / sample_5 / formal_8plus1 / custom）的 8+3 同发、两波回退、早停撤单、示范先过等待标定完结及首波全败自动补发第二波。
  */
 import { describe, expect, test } from 'bun:test';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -11,11 +12,19 @@ import {
   validateRepairEvaluationJson,
   type RecordedSubRun,
 } from '../../../server/custom-steps/contract';
+import { prepare as prepareAleArchive } from '../scripts/archive';
+import { sha256Hex } from '../scripts/contracts';
+import { deliverFromWorkbench } from '../scripts/delivery';
 import { verifyTaskDirectory } from '../scripts/verify-task';
-import { buildAleCalibrationRepairEvaluation, planAleCalibrationSubRuns, resolveAleCalibrationPolicy } from './calibrate-8plus1';
+import {
+  buildAleCalibrationRepairEvaluation,
+  executeAleCalibrationSubRun,
+  planAleCalibrationSubRuns,
+  resolveAleCalibrationPolicy,
+} from './calibrate-8plus1';
 import { ALE_CUSTOM_STEPS } from './index';
 import { runAlePreAuthoringLock } from './pre-authoring-lock';
-import { auditAleAntiSpoilerDesign, auditAleRubricGateBalance } from './verify-gate';
+import { auditAleAntiSpoilerDesign, auditAleRubricGateBalance, executeAleVerifyGate } from './verify-gate';
 
 function mockSubRun(
   subRunKey: string,
@@ -33,6 +42,7 @@ function mockSubRun(
         ? null
         : {
             run_success: runSuccess,
+            normalized_score: runSuccess ? 1.0 : 0.68,
             weighted_score: runSuccess ? 0.92 : 0.68,
             all_key_gates_passed: runSuccess,
           },
@@ -202,62 +212,63 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
     expect(goldilocks.action).toBe('succeeded');
   });
 
-  test('formal_8plus1 默认 8+3=11 并发同发，且支持 concurrent_demo_with_calibration=false 显式退回两波模式', () => {
+  test('默认策略切换为 Order v2 formal_5plus1（5+1=6 槽单波同发），移除旧版 formal_8plus1 并阻断非 Order v2 题包', async () => {
     const calStepDef = ALE_CUSTOM_STEPS.find((s) => s.step_key === 'ale_calibrate_8plus1');
     expect(calStepDef).toBeDefined();
-    expect(calStepDef!.max_parallel_subruns).toBeGreaterThanOrEqual(11);
     expect(calStepDef!.max_parallel_subruns).toBeLessThanOrEqual(MAX_ALLOWED_PARALLEL_SUBRUNS);
+    expect(calStepDef!.ui_presets?.some((p) => p.value === 'formal_8plus1')).toBe(false);
+    expect(calStepDef!.ui_presets?.[0]?.value).toBe('formal_5plus1');
 
     const defaultPolicy = resolveAleCalibrationPolicy();
     expect(defaultPolicy).toMatchObject({
-      preset: 'formal_8plus1',
-      calibration_runs: 8,
+      preset: 'formal_5plus1',
+      calibration_runs: 5,
       min_pass: 1,
       max_pass: 3,
       demo_required: 1,
-      demo_parallel: 3,
-      demo_max_attempts: 6,
+      demo_parallel: 1,
+      demo_max_attempts: 3,
+      reasoning_effort: 'xhigh',
       concurrent_demo_with_calibration: true,
+      is_formal_5plus1: true,
+      strict_reward_one: true,
     });
+    // 旧版 formal_8plus1 字符串自动回落至默认 formal_5plus1
+    expect(resolveAleCalibrationPolicy({ preset: 'formal_8plus1' }).preset).toBe('formal_5plus1');
 
-    // 默认首轮直接同发 cal_run_01..08 + demo_run_01..03 共 11 路
+    // 默认首轮直接同发 cal_run_01..05 + demo_run_01 共 6 路
     const initConcurrent = planAleCalibrationSubRuns({
       project_key: 'ALE',
-      workflow_id: 'wf-8p3',
-      source_digest: 'dig-8p3',
+      workflow_id: 'wf-5p1',
+      source_digest: 'dig-5p1',
       sub_runs: [],
-      options: { preset: 'formal_8plus1' },
+      options: {},
     });
     expect(initConcurrent.action).toBe('enqueue');
     if (initConcurrent.action === 'enqueue') {
-      expect(initConcurrent.next_sub_runs).toHaveLength(11);
+      expect(initConcurrent.next_sub_runs).toHaveLength(6);
       expect(initConcurrent.next_sub_runs.map((item) => item.sub_run_key)).toEqual([
         'cal_run_01',
         'cal_run_02',
         'cal_run_03',
         'cal_run_04',
         'cal_run_05',
-        'cal_run_06',
-        'cal_run_07',
-        'cal_run_08',
         'demo_run_01',
-        'demo_run_02',
-        'demo_run_03',
       ]);
       expect(initConcurrent.next_sub_runs[0]?.input).toMatchObject({
         phase: 'calibration',
         run_index: 1,
         model: 'gpt-6.1-sol',
       });
-      expect(initConcurrent.next_sub_runs[8]?.input).toMatchObject({
+      expect(initConcurrent.next_sub_runs[5]?.input).toMatchObject({
         phase: 'clean_trajectory',
         run_index: 1,
         model: 'gpt-5.6-sol',
       });
     }
 
-    // 显式传 concurrent_demo_with_calibration=false：退回「先 8 后 3」两波模式
-    const twoWaveOpts = { preset: 'formal_8plus1', concurrent_demo_with_calibration: false };
+    // 显式传 concurrent_demo_with_calibration=false：支持两波模式
+    const twoWaveOpts = { preset: 'formal_5plus1', concurrent_demo_with_calibration: false };
     expect(resolveAleCalibrationPolicy(twoWaveOpts).concurrent_demo_with_calibration).toBe(false);
 
     const initTwoWave = planAleCalibrationSubRuns({
@@ -275,13 +286,10 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
         'cal_run_03',
         'cal_run_04',
         'cal_run_05',
-        'cal_run_06',
-        'cal_run_07',
-        'cal_run_08',
       ]);
     }
 
-    const passedCalRuns = Array.from({ length: 8 }, (_, idx) =>
+    const passedCalRuns = Array.from({ length: 5 }, (_, idx) =>
       mockSubRun(`cal_run_0${idx + 1}`, 'succeeded', idx < 2, twoWaveOpts),
     );
     const wave2Demo = planAleCalibrationSubRuns({
@@ -293,25 +301,42 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
     });
     expect(wave2Demo.action).toBe('enqueue');
     if (wave2Demo.action === 'enqueue') {
-      expect(wave2Demo.next_sub_runs.map((item) => item.sub_run_key)).toEqual([
-        'demo_run_01',
-        'demo_run_02',
-        'demo_run_03',
-      ]);
+      expect(wave2Demo.next_sub_runs.map((item) => item.sub_run_key)).toEqual(['demo_run_01']);
+    }
+
+    // 验证非 Order v2 旧版目录直接阻断，不再回退已删除的 scripts/calibrate.ts
+    const legacyTmp = await mkdtemp(join(tmpdir(), 'ale-v1-retired-'));
+    try {
+      await mkdir(join(legacyTmp, 'staged', 'tasks', 'LEGACY-001'), { recursive: true });
+      await expect(
+        executeAleCalibrationSubRun({
+          project_key: 'ALE',
+          workflow_id: 'wf-legacy',
+          source_digest: 'dig-legacy',
+          sub_run_key: 'cal_run_01',
+          project_workflow_dir: legacyTmp,
+          run_config: {},
+          run_input: {},
+          question_draft: {} as any,
+          attachments: [],
+        } as any),
+      ).rejects.toThrow(/旧版 v1 本机标定已下线/);
+    } finally {
+      await rm(legacyTmp, { recursive: true, force: true });
     }
   });
 
-  test('formal_8plus1 早停与故障撤单闭环：基建失败、4 连过超上限、必败无望或 0/8 未过线均撤掉排队 cal_run 与 demo_run', () => {
+  test('formal_5plus1 早停与故障撤单闭环：基建失败、4 连过超上限、必败无望或 0/5 未过线均撤掉排队 cal_run 与 demo_run', () => {
     // 1. 基建故障（如 CLI 异常）-> 立即 early_stop_failed 且 cancel_waiting_sub_runs=true
     const infraCrash = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-err',
       source_digest: 'dig-err',
-      options: { preset: 'formal_8plus1' },
+      options: { preset: 'formal_5plus1' },
       sub_runs: [
-        mockSubRun('cal_run_01', 'failed', undefined, { preset: 'formal_8plus1' }),
-        mockSubRun('cal_run_02', 'waiting', undefined, { preset: 'formal_8plus1' }),
-        mockSubRun('demo_run_01', 'waiting', undefined, { preset: 'formal_8plus1' }),
+        mockSubRun('cal_run_01', 'failed', undefined, { preset: 'formal_5plus1' }),
+        mockSubRun('cal_run_02', 'waiting', undefined, { preset: 'formal_5plus1' }),
+        mockSubRun('demo_run_01', 'waiting', undefined, { preset: 'formal_5plus1' }),
       ],
     });
     expect(infraCrash.action).toBe('early_stop_failed');
@@ -320,21 +345,19 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
       expect(infraCrash.repair_evaluation?.verdict).toBe('manual_override');
     }
 
-    // 2. 4 连过超上限 -> 立即熔断并取消排队中的第 5..8 轮与 demo_run_01..03
+    // 2. 4 连过超上限 (max_pass=3) -> 立即熔断并取消排队中的第 5 轮与 demo_run_01
     const tooEasyEarlyStop = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf2',
       source_digest: 'dig2',
-      options: { preset: 'formal_8plus1' },
+      options: { preset: 'formal_5plus1' },
       sub_runs: [
-        mockSubRun('cal_run_01', 'succeeded', true, { preset: 'formal_8plus1' }),
-        mockSubRun('cal_run_02', 'succeeded', true, { preset: 'formal_8plus1' }),
-        mockSubRun('cal_run_03', 'succeeded', true, { preset: 'formal_8plus1' }),
-        mockSubRun('cal_run_04', 'succeeded', true, { preset: 'formal_8plus1' }),
-        mockSubRun('cal_run_05', 'waiting', undefined, { preset: 'formal_8plus1' }),
-        mockSubRun('cal_run_06', 'waiting', undefined, { preset: 'formal_8plus1' }),
-        mockSubRun('demo_run_01', 'running', undefined, { preset: 'formal_8plus1' }),
-        mockSubRun('demo_run_02', 'waiting', undefined, { preset: 'formal_8plus1' }),
+        mockSubRun('cal_run_01', 'succeeded', true, { preset: 'formal_5plus1' }),
+        mockSubRun('cal_run_02', 'succeeded', true, { preset: 'formal_5plus1' }),
+        mockSubRun('cal_run_03', 'succeeded', true, { preset: 'formal_5plus1' }),
+        mockSubRun('cal_run_04', 'succeeded', true, { preset: 'formal_5plus1' }),
+        mockSubRun('cal_run_05', 'waiting', undefined, { preset: 'formal_5plus1' }),
+        mockSubRun('demo_run_01', 'waiting', undefined, { preset: 'formal_5plus1' }),
       ],
     });
     expect(tooEasyEarlyStop.action).toBe('early_stop_failed');
@@ -343,15 +366,15 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
     }
 
     // 3. 显式开启 early_stop_impossible 且剩余轮次全对亦无望达到 min_pass=2 -> 提前止损撤单
-    const impossibleOpts = { preset: 'formal_8plus1', min_pass: 2, early_stop_impossible: true };
+    const impossibleOpts = { preset: 'formal_5plus1', min_pass: 2, early_stop_impossible: true };
     const impossibleStop = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-imp',
       source_digest: 'dig-imp',
       options: impossibleOpts,
       sub_runs: [
-        ...Array.from({ length: 7 }, (_, idx) => mockSubRun(`cal_run_0${idx + 1}`, 'succeeded', false, impossibleOpts)),
-        mockSubRun('cal_run_08', 'waiting', undefined, impossibleOpts),
+        ...Array.from({ length: 4 }, (_, idx) => mockSubRun(`cal_run_0${idx + 1}`, 'succeeded', false, impossibleOpts)),
+        mockSubRun('cal_run_05', 'waiting', undefined, impossibleOpts),
         mockSubRun('demo_run_01', 'waiting', undefined, impossibleOpts),
       ],
     });
@@ -360,30 +383,29 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
       expect(impossibleStop.cancel_waiting_sub_runs).toBe(true);
     }
 
-    // 4. 8 轮全部跑完但 0/8 未过线（并发示范仍在 waiting/running）-> 立即 early_stop_failed 并撤掉剩余 demo_run
-    const zeroOfEight = planAleCalibrationSubRuns({
+    // 4. 5 轮全部跑完但 0/5 未过线 -> 立即 early_stop_failed 并撤掉剩余 demo_run
+    const zeroOfFive = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-zero',
       source_digest: 'dig-zero',
-      options: { preset: 'formal_8plus1' },
+      options: { preset: 'formal_5plus1' },
       sub_runs: [
-        ...Array.from({ length: 8 }, (_, idx) =>
-          mockSubRun(`cal_run_0${idx + 1}`, 'succeeded', false, { preset: 'formal_8plus1' }),
+        ...Array.from({ length: 5 }, (_, idx) =>
+          mockSubRun(`cal_run_0${idx + 1}`, 'succeeded', false, { preset: 'formal_5plus1' }),
         ),
-        mockSubRun('demo_run_01', 'succeeded', true, { preset: 'formal_8plus1' }),
-        mockSubRun('demo_run_02', 'waiting', undefined, { preset: 'formal_8plus1' }),
+        mockSubRun('demo_run_01', 'waiting', undefined, { preset: 'formal_5plus1' }),
       ],
     });
-    expect(zeroOfEight.action).toBe('early_stop_failed');
-    if (zeroOfEight.action === 'early_stop_failed') {
-      expect(zeroOfEight.cancel_waiting_sub_runs).toBe(true);
+    expect(zeroOfFive.action).toBe('early_stop_failed');
+    if (zeroOfFive.action === 'early_stop_failed') {
+      expect(zeroOfFive.cancel_waiting_sub_runs).toBe(true);
     }
   });
 
-  test('formal_8plus1 并发顺序与补发闭环：demo_run 先过须等 8 轮标定完结才判成功；首波 3 路 demo 全败自动补发第二波直至耗尽', () => {
-    const opts = { preset: 'formal_8plus1' };
+  test('formal_5plus1 并发顺序与补发闭环：demo_run 先过须等 5 轮标定完结才判成功；首波 demo 失败自动补发直至耗尽', () => {
+    const opts = { preset: 'formal_5plus1' };
 
-    // 1. demo_run_01 已提前成功，但标定仅完成 5/8（3 路仍在 running）：绝不提前判 succeeded，返回 wait 且不再补发新 demo_run
+    // 1. demo_run_01 已提前成功，但标定仅完成 3/5（2 路仍在 running）：绝不提前判 succeeded，返回 wait 且不再补发新 demo_run
     const demoDoneFirst = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-order',
@@ -393,18 +415,15 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
         mockSubRun('cal_run_01', 'succeeded', true, opts),
         mockSubRun('cal_run_02', 'succeeded', false, opts),
         mockSubRun('cal_run_03', 'succeeded', true, opts),
-        mockSubRun('cal_run_04', 'succeeded', false, opts),
-        mockSubRun('cal_run_05', 'succeeded', false, opts),
-        mockSubRun('cal_run_06', 'running', undefined, opts),
-        mockSubRun('cal_run_07', 'running', undefined, opts),
-        mockSubRun('cal_run_08', 'running', undefined, opts),
+        mockSubRun('cal_run_04', 'running', undefined, opts),
+        mockSubRun('cal_run_05', 'running', undefined, opts),
         mockSubRun('demo_run_01', 'succeeded', true, opts),
       ],
     });
     expect(demoDoneFirst.action).toBe('wait');
 
-    // 一旦剩余标定完成且落在 [1, 3]（2/8），立即判定 succeeded 并取消排队中的多余 demo_run
-    const calRunsQualified = Array.from({ length: 8 }, (_, idx) =>
+    // 一旦剩余标定完成且落在 [1, 3]（2/5），立即判定 succeeded 并取消排队中的多余 demo_run
+    const calRunsQualified = Array.from({ length: 5 }, (_, idx) =>
       mockSubRun(`cal_run_0${idx + 1}`, 'succeeded', idx < 2, opts),
     );
     const allQualified = planAleCalibrationSubRuns({
@@ -422,59 +441,49 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
     if (allQualified.action === 'succeeded') {
       expect(allQualified.cancel_waiting_sub_runs).toBe(true);
       expect(allQualified.summary).toMatchObject({
-        mode: 'formal_8plus1',
+        mode: 'formal_5plus1',
         calibration_pass_count: 2,
         demo_pass_count: 1,
         qualification_status: 'formal_qualified',
       });
     }
 
-    // 2. 8 轮标定已过线（2/8），首波 demo_run_01 失败但 demo_run_02/03 仍在跑 -> 返回 wait 等待首波跑完，不抢跑第二波
+    // 2. 5 轮标定已过线（2/5），demo_run_01 仍在跑 -> 返回 wait 等待当前波跑完
     const wave1StillRunning = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-wave',
       source_digest: 'dig-wave',
       options: opts,
-      sub_runs: [
-        ...calRunsQualified,
-        mockSubRun('demo_run_01', 'succeeded', false, opts),
-        mockSubRun('demo_run_02', 'running', undefined, opts),
-        mockSubRun('demo_run_03', 'waiting', undefined, opts),
-      ],
+      sub_runs: [...calRunsQualified, mockSubRun('demo_run_01', 'running', undefined, opts)],
     });
     expect(wave1StillRunning.action).toBe('wait');
 
-    // 3. 首波 3 路 demo_run_01..03 全部未通过（0/3）-> 自动补发第二波 demo_run_04..06
-    const wave1Failed = [1, 2, 3].map((k) => mockSubRun(`demo_run_0${k}`, 'succeeded', false, opts));
+    // 3. 首波 demo_run_01 未通过 -> 自动补发 demo_run_02
     const enqueueWave2 = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-wave',
       source_digest: 'dig-wave',
       options: opts,
-      sub_runs: [...calRunsQualified, ...wave1Failed],
+      sub_runs: [...calRunsQualified, mockSubRun('demo_run_01', 'succeeded', false, opts)],
     });
     expect(enqueueWave2.action).toBe('enqueue');
     if (enqueueWave2.action === 'enqueue') {
-      expect(enqueueWave2.next_sub_runs.map((e) => e.sub_run_key)).toEqual([
-        'demo_run_04',
-        'demo_run_05',
-        'demo_run_06',
-      ]);
+      expect(enqueueWave2.next_sub_runs.map((e) => e.sub_run_key)).toEqual(['demo_run_02']);
     }
 
-    // 4. 若第二波 demo_run_04..06 也全部失败（耗尽 demo_max_attempts=6）-> 返回 failed 并附带诊断评价
-    const wave2Failed = [4, 5, 6].map((k) => mockSubRun(`demo_run_0${k}`, 'succeeded', false, opts));
+    // 4. 若 3 次尝试（demo_max_attempts=3）全部失败 -> 返回 failed 并附带诊断评价
+    const allDemoFailed = [1, 2, 3].map((k) => mockSubRun(`demo_run_0${k}`, 'succeeded', false, opts));
     const exhausted = planAleCalibrationSubRuns({
       project_key: 'ALE',
       workflow_id: 'wf-wave',
       source_digest: 'dig-wave',
       options: opts,
-      sub_runs: [...calRunsQualified, ...wave1Failed, ...wave2Failed],
+      sub_runs: [...calRunsQualified, ...allDemoFailed],
     });
     expect(exhausted.action).toBe('failed');
     if (exhausted.action === 'failed') {
-      expect(exhausted.reason).toMatch(/尝试 6 次仅成功 0 条/);
-      expect(exhausted.repair_evaluation?.action_items[0]).toMatch(/标定已达标（2\/8）/);
+      expect(exhausted.reason).toMatch(/尝试 3 次仅成功 0 条/);
+      expect(exhausted.repair_evaluation?.action_items[0]).toMatch(/标定已达标（2\/5）/);
     }
   });
 
@@ -657,6 +666,404 @@ describe('ALE 定制步骤单元验证 (T2)', () => {
       const dynPass = passRes.records.find((r) => r.check_id === 'CHK-05-DYNAMIC-QA');
       expect(dynPass?.status).toBe('PASS');
       expect(passRes.all_required_passed).toBe(true);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('默认 Order v2 标定超时为 90 分钟（抽测 75 分钟）、拦截键名内嵌说明括号并识别 ≥3 路同值全灭告警', () => {
+    const defPolicy = resolveAleCalibrationPolicy({});
+    expect(defPolicy.timeout_minutes).toBe(90);
+    expect(resolveAleCalibrationPolicy({ preset: 'sample_3plus1' }).timeout_minutes).toBe(75);
+
+    const badParen = auditAleAntiSpoilerDesign(
+      '请输出指标 `总费用差额（完整补正减核心精简）` 与 `配对样本量（例）`。',
+      { variants: [{ kind: 'shallow_decoy_trap' }] },
+    );
+    expect(badParen.passed).toBe(false);
+    expect(badParen.issues.some((i) => i.includes('尾部内嵌说明性括号'))).toBe(true);
+
+    const okUnitParen = auditAleAntiSpoilerDesign(
+      '请输出指标 `总费用差额` 与 `配对样本量（例）`。',
+      { variants: [{ kind: 'shallow_decoy_trap' }] },
+    );
+    expect(okUnitParen.passed).toBe(true);
+
+    const mkSameWrong = (k: string): RecordedSubRun => ({
+      id: crypto.randomUUID(),
+      sub_run_key: k,
+      status: 'succeeded',
+      config: {},
+      result: {
+        run_success: false,
+        weighted_score: 0.4,
+        all_key_gates_passed: false,
+        failed_items: [{ criterion_id: 'C01_spill', passed: false, observed: 190005.7 }],
+      },
+      error: null,
+      started_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+    });
+    const diag = buildAleCalibrationRepairEvaluation({
+      sub_runs: [mkSameWrong('cal_run_01'), mkSameWrong('cal_run_02'), mkSameWrong('cal_run_03')],
+      policy: defPolicy,
+    });
+    expect(diag.action_items.some((a) => a.includes('同值全灭熔断告警'))).toBe(true);
+  });
+
+  test('formal_5plus1（6 槽）与 sample_3plus1（4 槽）：严格 1 Agent = 1 槽位并发规划、>=3 超时判 unmeasured 与 ui_presets 声明完整', () => {
+    const calStepDef = ALE_CUSTOM_STEPS.find((s) => s.step_key === 'ale_calibrate_8plus1')!;
+    expect(calStepDef.ui_presets?.[0]).toMatchObject({
+      value: 'formal_5plus1',
+      default_parallel_slots: 6,
+      total_units: 6,
+    });
+
+    const p5p1 = resolveAleCalibrationPolicy({ preset: 'formal_5plus1' });
+    expect(p5p1).toMatchObject({
+      preset: 'formal_5plus1',
+      calibration_runs: 5,
+      min_pass: 1,
+      max_pass: 3,
+      demo_required: 1,
+      demo_parallel: 1,
+      demo_max_attempts: 3,
+      concurrent_demo_with_calibration: true,
+      reasoning_effort: 'xhigh',
+      timeout_minutes: 90,
+      is_formal_5plus1: true,
+      strict_reward_one: true,
+    });
+
+    const wave5p1 = planAleCalibrationSubRuns({
+      project_key: 'ALE',
+      workflow_id: 'wf-5p1',
+      source_digest: 'dig-5p1',
+      options: { preset: 'formal_5plus1' },
+      sub_runs: [],
+    });
+    expect(wave5p1.action).toBe('enqueue');
+    if (wave5p1.action === 'enqueue') {
+      expect(wave5p1.next_sub_runs).toHaveLength(6);
+      expect(wave5p1.next_sub_runs.map((r) => r.sub_run_key)).toEqual([
+        'cal_run_01',
+        'cal_run_02',
+        'cal_run_03',
+        'cal_run_04',
+        'cal_run_05',
+        'demo_run_01',
+      ]);
+    }
+
+    // >=3 轮超时判 unmeasured 立即早停
+    const mkTimeout = (k: string): RecordedSubRun => ({
+      id: crypto.randomUUID(),
+      sub_run_key: k,
+      status: 'succeeded',
+      config: { preset: 'formal_5plus1' },
+      result: { run_success: false, normalized_score: 0, termination_status: 'timeout' },
+      error: null,
+      started_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+    });
+    const unmeasured = planAleCalibrationSubRuns({
+      project_key: 'ALE',
+      workflow_id: 'wf-5p1',
+      source_digest: 'dig-5p1',
+      options: { preset: 'formal_5plus1' },
+      sub_runs: [mkTimeout('cal_run_01'), mkTimeout('cal_run_02'), mkTimeout('cal_run_03')],
+    });
+    expect(unmeasured.action).toBe('early_stop_failed');
+    if (unmeasured.action === 'early_stop_failed') {
+      expect(unmeasured.summary?.unmeasured).toBe(true);
+    }
+
+    // sample_3plus1 首轮严格规划 4 槽（3 标定 + 1 对照）
+    const wave3p1 = planAleCalibrationSubRuns({
+      project_key: 'ALE',
+      workflow_id: 'wf-3p1',
+      source_digest: 'dig-3p1',
+      options: { preset: 'sample_3plus1' },
+      sub_runs: [],
+    });
+    expect(wave3p1.action).toBe('enqueue');
+    if (wave3p1.action === 'enqueue') {
+      expect(wave3p1.next_sub_runs).toHaveLength(4);
+      expect(wave3p1.next_sub_runs.map((r) => r.sub_run_key)).toEqual([
+        'cal_run_01',
+        'cal_run_02',
+        'cal_run_03',
+        'demo_run_01',
+      ]);
+    }
+  });
+
+  test('staged/.source-digest.json 防串版、Order v2 第8步 trajectories/control_trajectories 同步与 regrade_only 超时保留', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'ale-v2-staged-archive-'));
+    try {
+      const inputText = '原始对账本金 500 万元，扣除折让 80 万元，核定净额 420 万元。\n';
+      const inputSha = sha256Hex(Buffer.from(inputText, 'utf8'));
+
+      const makeOrderV2Draft = (taskId: string, expectedNet: number, extraNote = '') => {
+        const gradePy = [
+          '#!/usr/bin/env python3',
+          'import argparse, json',
+          'from pathlib import Path',
+          'def check_c01(): return True',
+          'def check_c02(): return True',
+          'p = argparse.ArgumentParser()',
+          'p.add_argument("--artifacts-dir", required=True)',
+          'p.add_argument("--output", required=True)',
+          'p.add_argument("--input-dir", required=False, default="")',
+          'args = p.parse_args()',
+          'ans_file = Path(args.artifacts_dir) / "output" / "net.txt"',
+          'if not ans_file.is_file():',
+          '    Path(args.output).write_text(json.dumps({"normalized_score": 0.0, "reward": 0, "key_gates_passed": False, "success": False, "items": [{"criterion_id": "C01", "score": 0.0, "passed": False, "observed": "missing"}, {"criterion_id": "C02", "score": 0.0, "passed": False, "observed": "missing"}]}))',
+          '    raise SystemExit(0)',
+          'val = ans_file.read_text("utf-8").strip()',
+          `c1_ok = (val == "${expectedNet}")`,
+          'c2_ok = ("CONFIRMED" in val) or c1_ok',
+          'score = (0.7 if c1_ok else 0.0) + (0.3 if c2_ok else 0.0)',
+          'ok = c1_ok and abs(score - 1.0) <= 1e-6',
+          'Path(args.output).write_text(json.dumps({"normalized_score": score, "reward": 1 if ok else 0, "key_gates_passed": c1_ok, "success": ok, "items": [{"criterion_id": "C01", "score": 1.0 if c1_ok else 0.0, "passed": c1_ok, "observed": val}, {"criterion_id": "C02", "score": 1.0 if c2_ok else 0.0, "passed": c2_ok, "observed": val}]}))',
+          '',
+        ].join('\n');
+
+        const alePackage = {
+          task_card: {
+            task_id: taskId,
+            version: '1.0.0',
+            domain: 'business_finance',
+            sub_domain: 'audit',
+            task_family: 'reconciliation',
+            canary: `ALE-CANARY-${taskId}-99887766`,
+            network: { allow_internet: false },
+            inputs: [{ path: 'environment/input/附件1.txt', sha256: inputSha, required: true }],
+            deliverables_contract: [{ path: 'output/net.txt', format: 'txt', required: true }],
+          },
+          task_toml: `[metadata]\ntask_id = "${taskId}"\nversion = "1.0.0"\nowner = "ale"\ndata_pipeline = "ale-v2"\ntags = ["finance"]\n\n[agent]\ntimeout_sec = 5400\n`,
+          dockerfile: 'FROM ubuntu:22.04\nUSER root\nWORKDIR /workspace\nCOPY input/ /workspace/input/\nUSER user\n',
+          requirements_lock: 'openpyxl==3.1.5\n',
+          test_sh: '#!/usr/bin/env bash\nset -euo pipefail\npython3 -B "$(dirname "$0")/grade.py" --artifacts-dir "${1:-/workspace}" --output "${2:-/tmp/out.json}" --input-dir "${3:-/workspace/input}"\n',
+          instruction_md: `请根据 \`/workspace/input/附件1.txt\` 核定应付净额并写入 \`/workspace/output/net.txt\`。${extraNote}`,
+          env_spec: {
+            environment_id: 'env-v2',
+            visibility_isolation: { forbidden_in_agent_view: ['tests/', 'solution/'] },
+          },
+          reset_sh: '#!/usr/bin/env bash\nexit 0\n',
+          solve_sh: '#!/usr/bin/env bash\nexit 0\n',
+          rubric_spec: {
+            task_id: taskId,
+            scale: { normalization: 'weighted_mean', pass_threshold: 0.95, reference_target: { mode: 'deterministic' } },
+            criteria: [
+              {
+                criterion_id: 'C01',
+                prompt_basis: 'instruction.md',
+                source_locator: '附件1.txt',
+                observation_locator: 'output/net.txt',
+                condition: 'check_c01',
+                weight: 0.7,
+                tolerance: 'exact',
+                is_key_gate: true,
+                grader_mapping: 'check_c01',
+              },
+              {
+                criterion_id: 'C02',
+                prompt_basis: 'instruction.md',
+                source_locator: '附件1.txt',
+                observation_locator: 'output/net.txt',
+                condition: 'check_c02',
+                weight: 0.3,
+                tolerance: 'exact',
+                is_key_gate: false,
+                grader_mapping: 'check_c02',
+              },
+            ],
+          },
+          grade_py: gradePy,
+          reference_files: [{ path: 'output/net.txt', kind: 'text' as const, content: `${expectedNet}\n` }],
+          variant_fixtures: [
+            {
+              id: 'M10_shallow_decoy_trap',
+              kind: 'shallow_decoy_trap',
+              expect_task_fail: true,
+              files: [{ path: 'output/net.txt', kind: 'text' as const, content: '500 CONFIRMED\n' }],
+            },
+          ],
+        };
+
+        return {
+          question_version: 'qv1',
+          rubric_version: 'rv1',
+          task_name: 'Order v2 对账测试',
+          task_type: 'ale_task',
+          question: alePackage.instruction_md,
+          attachment_ids: ['11111111-1111-4111-8111-111111111111'],
+          rubric: [{ id: 'R1', points: 100, description: 'ALE v2', metadata: { ale_package: alePackage } }],
+          answer_approach: '扣除折让',
+          reference_answer: String(expectedNet),
+        };
+      };
+
+      const storageRoot = join(tmp, 'storage');
+      const wfId = 'wf-v2-sync';
+      const wfDir = join(storageRoot, wfId, 'custom-steps', 'ALE');
+      const att = [{ id: '11111111-1111-4111-8111-111111111111', name: '附件1.txt', sha256: inputSha, text: inputText }];
+
+      const draftV1 = makeOrderV2Draft('FIN-V2-001', 420);
+      const gateV1 = await executeAleVerifyGate({
+        project_key: 'ALE',
+        project_id: 'p-ale',
+        workflow_id: wfId,
+        step_key: 'ale_verify_gate',
+        sub_run_key: 'main',
+        source_digest: 'digest-v1',
+        sandbox_dir: join(tmp, 'sb-1'),
+        project_workflow_dir: wfDir,
+        question_draft: draftV1 as any,
+        attachments: att as any,
+        run_config: {},
+        run_input: {},
+        signal: new AbortController().signal,
+      });
+      expect(gateV1.passed).toBe(true);
+      const stampV1 = JSON.parse(await readFile(join(wfDir, 'staged', '.source-digest.json'), 'utf8'));
+      expect(stampV1.source_digest).toBe('digest-v1');
+      expect(stampV1.task_id).toBe('FIN-V2-001');
+
+      // 构造 5 条 Order v2 trajectories（其中 cal_run_03 为超时但留下了 420 产物！外加 1 个未提交无 metadata.json 的半截目录）+ 1 条 control_trajectories + evidence
+      const stagedTaskDir = String(gateV1.staged_task_dir);
+      for (let i = 1; i <= 5; i += 1) {
+        const rid = `cal_run_0${i}`;
+        const rDir = join(stagedTaskDir, 'trajectories', rid);
+        await mkdir(join(rDir, 'artifacts', 'output'), { recursive: true });
+        const isPass = i === 1;
+        const isTimeoutWithOutput = i === 3;
+        await writeFile(
+          join(rDir, 'artifacts', 'output', 'net.txt'),
+          isPass || isTimeoutWithOutput ? '420\n' : '500\n',
+          'utf8',
+        );
+        await writeFile(join(rDir, 'messages.json'), '[]\n', 'utf8');
+        await writeFile(
+          join(rDir, 'metadata.json'),
+          JSON.stringify(
+            {
+              schema_version: 'ale.order_v2.metadata.v1',
+              task_id: 'FIN-V2-001',
+              task_version: '1.0.0',
+              run_id: rid,
+              run_index: i,
+              model: 'gpt-6.1-sol',
+              reasoning_effort: 'xhigh',
+              harness: 'Codex',
+              timed_out: isTimeoutWithOutput,
+              termination_status: isTimeoutWithOutput ? 'timeout' : 'completed',
+              reward: isPass ? 1 : 0,
+              raw_score: isPass ? 1.0 : 0.0,
+              success: isPass,
+            },
+            null,
+            2,
+          ) + '\n',
+          'utf8',
+        );
+      }
+      // 未提交的并发早停残留目录（无 metadata.json）应被自动跳过
+      await mkdir(join(stagedTaskDir, 'trajectories', 'cal_run_aborted_partial'), { recursive: true });
+      await writeFile(join(stagedTaskDir, 'trajectories', 'cal_run_aborted_partial', 'raw.log'), 'partial\n', 'utf8');
+
+      const ctrlDir = join(stagedTaskDir, 'control_trajectories', 'demo_run_01');
+      await mkdir(join(ctrlDir, 'artifacts', 'output'), { recursive: true });
+      await writeFile(join(ctrlDir, 'artifacts', 'output', 'net.txt'), '420\n', 'utf8');
+      await writeFile(join(ctrlDir, 'messages.json'), '[]\n', 'utf8');
+      await writeFile(
+        join(ctrlDir, 'metadata.json'),
+        JSON.stringify({ run_id: 'demo_run_01', model: 'gpt-5.6-sol', timed_out: false, termination_status: 'completed', reward: 1, raw_score: 1.0, success: true }, null, 2) + '\n',
+        'utf8',
+      );
+      await mkdir(join(stagedTaskDir, 'evidence'), { recursive: true });
+      await writeFile(join(stagedTaskDir, 'evidence', 'calibration.json'), '{"total_runs":5,"success_count":1}\n', 'utf8');
+
+      // 1) 验证 regrade_only 绝不将已超时运行（cal_run_03，即使写出了正确 420 产物）洗白成通过！
+      const regradeTimedOut = await executeAleCalibrationSubRun({
+        project_key: 'ALE',
+        project_id: 'p-ale',
+        workflow_id: wfId,
+        step_key: 'ale_calibrate_8plus1',
+        sub_run_key: 'cal_run_03',
+        source_digest: 'digest-v1',
+        sandbox_dir: join(tmp, 'sb-regrade'),
+        project_workflow_dir: wfDir,
+        question_draft: draftV1 as any,
+        attachments: att as any,
+        run_config: { preset: 'formal_5plus1', regrade_only: true },
+        run_input: { regrade_only: true },
+        signal: new AbortController().signal,
+      });
+      expect(regradeTimedOut.normalized_score).toBe(1);
+      expect(regradeTimedOut.reward).toBe(0);
+      expect(regradeTimedOut.run_success).toBe(false);
+      expect(regradeTimedOut.termination_status).toBe('timeout');
+
+      // 2) 验证 archive.ts 在 source_digest 匹配时绑定 Order v2 staged，且 deliverFromWorkbench 完整同步 trajectories / control_trajectories / evidence 入包与 ZIP
+      const mockPool = {
+        query: async () => ({
+          rows: [{ id: '11111111-1111-4111-8111-111111111111', storage_path: null, sha256: inputSha, content: inputText }],
+        }),
+      } as any;
+      const deliveryInputV1: any = {
+        version: 1,
+        project_id: 'p-ale',
+        workflow_id: wfId,
+        title: 'Order v2 对账测试',
+        source_digest: 'digest-v1',
+        delivery_digest: 'deliv-v1',
+        question_version: 'qv1',
+        rubric_version: 'rv1',
+        question: draftV1,
+        acceptance: { decision: 'accepted' },
+        attachments: [],
+      };
+      await prepareAleArchive(deliveryInputV1, {
+        pool: mockPool,
+        workflowId: wfId,
+        storageRoot,
+        frozen: { material_origin: { kind: 'legacy' }, materials: [{ id: '11111111-1111-4111-8111-111111111111', sha256: inputSha }] },
+      });
+      expect(deliveryInputV1.ale_staged?.has_trajectories).toBe(true);
+      expect(deliveryInputV1.ale_staged?.has_control_trajectories).toBe(true);
+      expect(deliveryInputV1.ale_staged?.has_evidence).toBe(true);
+
+      const archiveOutV1 = join(tmp, 'out-v1');
+      await mkdir(archiveOutV1, { recursive: true });
+      await deliverFromWorkbench(deliveryInputV1, archiveOutV1);
+
+      expect(existsSync(join(archiveOutV1, 'tasks', 'FIN-V2-001', 'trajectories', 'cal_run_01', 'metadata.json'))).toBe(true);
+      expect(existsSync(join(archiveOutV1, 'tasks', 'FIN-V2-001', 'trajectories', 'cal_run_aborted_partial'))).toBe(false);
+      expect(existsSync(join(archiveOutV1, 'tasks', 'FIN-V2-001', 'control_trajectories', 'demo_run_01', 'metadata.json'))).toBe(true);
+      expect(existsSync(join(archiveOutV1, 'tasks', 'FIN-V2-001', 'evidence', 'calibration.json'))).toBe(true);
+      expect(existsSync(join(archiveOutV1, 'delivery_FIN-V2-001.zip'))).toBe(true);
+      const statusMd = await readFile(join(archiveOutV1, '交付状态与待办核验_FIN-V2-001.md'), 'utf8');
+      expect(statusMd).toContain('Order v2 5+1 隔离容器标定');
+      expect(statusMd).toContain('- [x] Order v2 5+1 隔离容器标定');
+
+      // 3) 验证重出题（digest-v2）后 archive.ts 自动忽略旧版 v1 staged，不发生跨版本污染
+      const draftV2 = makeOrderV2Draft('FIN-V2-001', 410, '（修订版 v2）');
+      const deliveryInputV2: any = {
+        ...deliveryInputV1,
+        source_digest: 'digest-v2',
+        question: draftV2,
+        attachments: [],
+      };
+      delete deliveryInputV2.ale_staged;
+      await prepareAleArchive(deliveryInputV2, {
+        pool: mockPool,
+        workflowId: wfId,
+        storageRoot,
+        frozen: { material_origin: { kind: 'legacy' }, materials: [{ id: '11111111-1111-4111-8111-111111111111', sha256: inputSha }] },
+      });
+      expect(deliveryInputV2.ale_staged).toBeUndefined();
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

@@ -69,6 +69,7 @@ async function readContext(db:PoolClient,projectId:string,redactionId:string):Pr
    AND a.result->>'question_version'=q.result->>'question_version' AND a.result->>'rubric_version'=q.result->>'rubric_version' ORDER BY a.attempt DESC LIMIT 1) a ON true
   WHERE s.project_id=$1 AND s.package_id=$2 ORDER BY w.id`,[projectId,redaction.package_id])).rows;
  for(const w of workflows){
+  if(w.snapshot_manifest?.version===4)throw conflict('材料包组合题目请通过组合包的 alias_overrides 维护跨包化名');
   if(w.redaction_id!==redactionId)throw conflict('题目冻结来源与当前库级结果不同，须逐题核对后修订');
   if(w.active||w.archived)throw conflict('题目有活动任务或已归档，不能生成可应用预览');
   if(!w.question||!w.source_attempt_id)throw conflict('缺少当前成功题包及冻结出题来源');

@@ -82,11 +82,18 @@ function unwrapItems(value:any):any[]{
  return Array.isArray(value)?value:Array.isArray(value?.items)?value.items:[];
 }
 
-export async function readPhaseProcessingMode(api:ApiClient,projectId:string,signal?:AbortSignal):Promise<'aliases'|'original'>{
+export async function readPhaseProcessingInfo(api:ApiClient,projectId:string,signal?:AbortSignal):Promise<{mode:'aliases'|'original';policy?:{require_prepared?:boolean;min_estimated_pages?:number|null}}>{
  const resp=await api.json(`/api/projects/${projectId}/material-processing`,'GET',undefined,signal);
  const mode=resp?.material_processing_mode;
  if(mode==='mask')throw new CliError('当前期次处于已退役的遮挡模式（mask），请先在期次设置切换为 aliases 或 original');
- return mode==='original'?'original':'aliases';
+ return{
+  mode:mode==='original'?'original':'aliases',
+  ...(resp?.material_load_policy&&typeof resp.material_load_policy==='object'?{policy:resp.material_load_policy}:{}),
+ };
+}
+
+export async function readPhaseProcessingMode(api:ApiClient,projectId:string,signal?:AbortSignal):Promise<'aliases'|'original'>{
+ return (await readPhaseProcessingInfo(api,projectId,signal)).mode;
 }
 
 export async function resolvePackageSourceForProject(
@@ -103,7 +110,10 @@ export async function resolvePackageSourceForProject(
   signal?:AbortSignal;
  }={}
 ):Promise<{ok:true;selection:PackageSourceSelection}|{ok:false;reason:string;package_name?:string}>{
- const mode=options.processingMode??await readPhaseProcessingMode(api,projectId,options.signal);
+ const phaseInfo=options.processingMode?{mode:options.processingMode}:await readPhaseProcessingInfo(api,projectId,options.signal);
+ const mode=phaseInfo.mode;
+ const effectiveRequirePrepared=Boolean(options.requirePrepared||phaseInfo.policy?.require_prepared);
+ const minPages=typeof phaseInfo.policy?.min_estimated_pages==='number'?phaseInfo.policy.min_estimated_pages:11;
  if(options.explicitRedactionId&&options.explicitRevisionId){
   throw new CliError('--redaction 与 --revision 不能同时指定');
  }
@@ -162,12 +172,12 @@ export async function resolvePackageSourceForProject(
 
  const loadEligible=selectedRedaction?.load_eligible??targetRev.load_eligible??null;
  const estimatedPages=selectedRedaction?.load_estimated_docx_pages??targetRev.load_estimated_docx_pages??null;
- if(!options.allowShort&&(loadEligible===false||(typeof estimatedPages==='number'&&estimatedPages<=10))){
-  return{ok:false,reason:`拼接材料DOCX估算仅 ${estimatedPages??'<=10'} 页（不足11页门槛）`,package_name:packageName};
+ if(!options.allowShort&&(typeof estimatedPages==='number'?estimatedPages<minPages:loadEligible===false)){
+  return{ok:false,reason:`拼接材料DOCX估算仅 ${estimatedPages??'<=10'} 页（不足${minPages}页门槛）`,package_name:packageName};
  }
 
  let preparationId:string|null=null;
- if(options.requirePrepared){
+ if(effectiveRequirePrepared){
   const params=new URLSearchParams({
    revision_id:String(targetRev.id),
    redaction_id:selectedRedaction?String(selectedRedaction.id):'',
@@ -193,7 +203,7 @@ export async function resolvePackageSourceForProject(
    extraction_job_id:extractionJobId,
    load_eligible:loadEligible===null?null:Boolean(loadEligible),
    load_estimated_docx_pages:typeof estimatedPages==='number'?estimatedPages:null,
-   ...(options.requirePrepared?{preparation_id:preparationId}:{}),
+   ...(effectiveRequirePrepared?{preparation_id:preparationId}:{}),
   },
  };
 }
@@ -233,6 +243,7 @@ export async function loadPackageIntoProject(
   package_id:packageId,
   ...(redactionId?{redaction_id:redactionId}:{revision_id:revisionId}),
   ...(options.reuseSourceWorkflowId?{reuse_source_workflow_id:options.reuseSourceWorkflowId,reuse_direction:options.reuseDirection}:{}),
+  ...(options.allowShort?{allow_short:true}:{}),
  },options.signal);
  if(!options.allowShort&&(loaded?.load_eligible===false||(typeof loaded?.load_estimated_docx_pages==='number'&&loaded.load_estimated_docx_pages<=10))){
   throw new CliError(`材料包估算仅 ${loaded.load_estimated_docx_pages??'<=10'} 页（不足11页门槛）；若确需保留低页数包请显式传 --allow-short`);
@@ -435,6 +446,7 @@ export async function onboardProjectMaterials(api:ApiClient,options:OnboardOptio
     package_id:spec.package_id,
     ...(sel.redaction_id?{redaction_id:sel.redaction_id}:{revision_id:sel.revision_id}),
     ...(spec.reuse_source_workflow_id?{reuse_source_workflow_id:spec.reuse_source_workflow_id,reuse_direction:direction}:{}),
+    ...(options.allowShort?{allow_short:true}:{}),
    },signal);
   }catch(error){
    row.state=options.mode==='count'&&(error instanceof CliError&&error.detail.http_status===409)?'skipped':'failed';

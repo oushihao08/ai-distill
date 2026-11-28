@@ -1,16 +1,17 @@
 /**
- * 职责：Codex CLI 客户端：组装 Codex 专属权限配置、登录检查与 NDJSON 事件解析；底层进程流控与沙箱管理委托给 `server/agent/cli-runtime.ts`。
+ * 职责：Codex CLI 客户端：组装 Codex 专属权限配置、登录检查、参数化上下文围栏（`cleanroom`/`direct`、Skill子树、只读挂载、动态MCP、独立`CODEX_HOME`原生会话）与 NDJSON 事件解析；底层进程流控与沙箱管理委托给 `server/agent/cli-runtime.ts`。
  * 核心入口：
- * - `codexLoginStatus()`：检查 ChatGPT 套餐登录状态（拒绝 API Key 计费模式）。
+ * - `codexLoginStatus()`：检查 ChatGPT 套餐或 API Key 登录状态。
  * - `configureCodexCredentialsHome()`：注册 `CODEX_HOME` 凭证目录读取器。
- * - `runCodex()`：按任务选择普通出题项目环境或仓库外受限沙箱执行，并校验返回结果。
+ * - `runCodex()`：按任务配置选择普通出题项目环境、独立干净工作区或受限沙箱执行，并校验返回结果与归一化遥测。
  * 不变量与修改禁区：
- * - 普通出题（`fresh_authoring`）在项目工作目录运行并保留完整桌面工具能力；其余任务固定在仓库外临时目录与 `distill_role` 沙箱执行。
- * - 独立评分固定启用 `SCORE_ISOLATION_CONFIG`，关闭宿主 skill、插件与外部搜索。
+ * - 普通出题默认模式（`fresh_authoring` + `workspace_mode='default'`）在项目工作目录运行并保留完整桌面工具能力。
+ * - `SCORE_ISOLATION_CONFIG` 参与历史评分绑定摘要 `scoreExecutionDigest()`，严禁增删或改动其任何键值。
  */
 import {existsSync} from 'node:fs';
-import {homedir} from 'node:os';
-import {dirname,join} from 'node:path';
+import {chmod,copyFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {homedir,tmpdir} from 'node:os';
+import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {classifyLogError,logEvent,withLogContext} from '../logging';
 import {
@@ -20,13 +21,18 @@ import {
  prepareCliWorkspace,
  readSafeCliResultText,
  runWithCliTimeoutBoundary,
+ unlockStagingPermissionsRecursive,
+ type AgentTelemetry,
+ type ArtifactsOutputPayload,
  type CliClientOptions,
  type CliRuntimeSpec,
+ type CollectedArtifactFile,
 } from '../agent/cli-runtime';
+import {findFirstRolloutJsonl,parseNativeCodexSessionRollout} from './trajectory';
 
 export type CodexOptions<T>=CliClientOptions<T>;
 
-/** 评分只使用本次输入；记忆在所有调用中统一关闭，评分还关闭其他宿主上下文入口。 */
+/** 评分只使用本次输入；记忆在所有调用中统一关闭，评分还关闭其他宿主上下文入口。（指纹锁死常量，严禁修改键值） */
 export const SCORE_ISOLATION_CONFIG={
  'features.skip_host_skill_discovery':true,
  'features.skill_search':false,'features.plugins':false,'features.apps':false,
@@ -52,8 +58,64 @@ export function configureCodexCredentialsHome(provider:()=>Promise<string|undefi
  credentialsHomeProvider=provider;
 }
 
-function codexEnvironment(credentialsHome?:string){
- return buildSafeCliEnvironment({extraKeys:['CODEX_HOME'],credentialEnvKey:'CODEX_HOME',credentialsHome});
+function codexEnvironment(credentialsHome?:string,options:{
+ allowApiKey?:boolean;
+ isolatedHomeEnv?:string;
+ scratchDir?:string;
+ extraPathDirs?:string[];
+}={}){
+ const extraKeys=['CODEX_HOME',...(options.allowApiKey?['OPENAI_API_KEY','CODEX_API_KEY']:[])];
+ const overrides:Record<string,string|undefined>={};
+ if(options.isolatedHomeEnv){
+  overrides.HOME=options.isolatedHomeEnv;
+ }
+ if(options.scratchDir){
+  overrides.TMPDIR=options.scratchDir;
+  overrides.PYTHONDONTWRITEBYTECODE='1';
+  overrides.PYTHONPYCACHEPREFIX=options.scratchDir;
+  overrides.PYTHONUTF8='1';
+ }
+ if(options.extraPathDirs?.length){
+  const curPath=process.env.PATH??'/usr/bin:/bin';
+  overrides.PATH=[...options.extraPathDirs,curPath].join(process.platform==='win32'?';':':');
+ }
+ return buildSafeCliEnvironment({
+  extraKeys,
+  credentialEnvKey:'CODEX_HOME',
+  credentialsHome,
+  overrides:Object.keys(overrides).length?overrides:undefined,
+ });
+}
+
+function formatTomlConfigValue(val:unknown):string{
+ if(typeof val==='number'&&Number.isFinite(val))return String(val);
+ if(typeof val==='boolean')return val?'true':'false';
+ return JSON.stringify(val);
+}
+
+function buildMcpConfigArgs(mcpServers:NonNullable<NonNullable<CodexOptions<any>['capabilities']>['mcp_servers']>):string[]{
+ const out:string[]=[];
+ for(const [rawName,srv] of Object.entries(mcpServers)){
+  if(!/^[A-Za-z0-9_-]{1,64}$/.test(rawName))throw new Error(`MCP服务名称无效: ${rawName}`);
+  if(!srv?.command?.trim())throw new Error(`MCP服务缺少启动命令: ${rawName}`);
+  out.push('-c',`mcp_servers.${rawName}.command=${JSON.stringify(srv.command)}`);
+  if(srv.args)out.push('-c',`mcp_servers.${rawName}.args=${JSON.stringify(srv.args)}`);
+  out.push('-c',`mcp_servers.${rawName}.enabled=${srv.enabled===false?'false':'true'}`);
+  out.push('-c',`mcp_servers.${rawName}.default_tools_approval_mode=${JSON.stringify(srv.approval_mode??'approve')}`);
+  if(typeof srv.startup_timeout_sec==='number'&&Number.isFinite(srv.startup_timeout_sec)){
+   out.push('-c',`mcp_servers.${rawName}.startup_timeout_sec=${Math.max(1,Math.trunc(srv.startup_timeout_sec))}`);
+  }
+  if(typeof srv.tool_timeout_sec==='number'&&Number.isFinite(srv.tool_timeout_sec)){
+   out.push('-c',`mcp_servers.${rawName}.tool_timeout_sec=${Math.max(1,Math.trunc(srv.tool_timeout_sec))}`);
+  }
+  if(srv.env){
+   for(const [ek,ev] of Object.entries(srv.env)){
+    if(!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(ek))throw new Error(`MCP环境变量名无效: ${ek}`);
+    out.push('-c',`mcp_servers.${rawName}.env.${ek}=${JSON.stringify(ev)}`);
+   }
+  }
+ }
+ return out;
 }
 
 export async function codexLoginStatus(
@@ -61,12 +123,13 @@ export async function codexLoginStatus(
  credentialsHome?:string,
  call_id?:string,
  onProcess?:(pid:number|null)=>void,
- signal?:AbortSignal
+ signal?:AbortSignal,
+ allowApiKey=false
 ):Promise<{status:'chatgpt'|'api_key'|'unavailable'}>{
  try{
   const result=await executeCliProcess(CODEX_SPEC,binary,['login','status'],{
    timeout:10000,
-   env:codexEnvironment(credentialsHome),
+   env:codexEnvironment(credentialsHome,{allowApiKey}),
    call_id,
    onProcess,
    signal,
@@ -79,18 +142,34 @@ export async function codexLoginStatus(
  }
 }
 
-export async function runCodex<T>(options:CodexOptions<T>):Promise<{result:T;session_id:string;usage:unknown;events_path:string;duration_ms:number}>{
+export interface CodexRunOutput<T> {
+ result:T;
+ session_id:string;
+ usage:unknown;
+ events_path:string;
+ duration_ms:number;
+ returned_model?:string|null;
+ artifacts?:CollectedArtifactFile[];
+ native_session_path?:string|null;
+ telemetry?:AgentTelemetry;
+}
+
+export async function runCodex<T>(options:CodexOptions<T>):Promise<CodexRunOutput<T>>{
  return runWithCliTimeoutBoundary(CODEX_SPEC,options,runCodexInternal);
 }
 
-async function runCodexInternal<T>(options:CodexOptions<T>):Promise<{result:T;session_id:string;usage:unknown;events_path:string;duration_ms:number}>{
+async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutput<T>>{
  if(options.signal?.aborted)throw new Error('Codex执行已取消');
- const fresh=options.execution_profile==='fresh_authoring';
+ const workspaceMode=options.workspace_mode??'default';
+ const fresh=options.execution_profile==='fresh_authoring'&&workspaceMode==='default';
  const projectDelivery=options.execution_profile==='project_delivery';
- if(fresh&&(!options.working_directory||options.isolate_context||options.developer_instructions||options.output_format==='text'||options.input_files?.length)){
+ const outputFormat=options.output_format??'json';
+ const observeMode=options.settle_mode==='observe';
+ if(fresh&&(!options.working_directory||options.isolate_context||options.developer_instructions||outputFormat==='text'||outputFormat==='artifacts'||options.input_files?.length||options.skill_dirs?.length||options.mounts?.length)){
   throw new Error('普通出题执行配置冲突');
  }
  const binary=options.binary??defaultBinary;
+ const allowApiKey=options.codex_options?.auth_policy==='allow_api_key';
  const call_id=options.call_id??randomUUID(),model=options.model,reasoning_effort=options.reasoning_effort,timeout_ms=options.timeout_ms??30*60*1000,startedAt=Date.now();
  await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('call.started',{level:'info',operation:'codex_exec',timeout_ms}));
  let credentialsHome:string|undefined;
@@ -101,104 +180,345 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<{result:T;se
   withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>logEvent('call.failed',{level:'error',operation:'codex_exec',reason_code:'credentials_lookup_failed',...classifyLogError(error)}));
   throw Object.assign(new Error('Codex执行准备失败'),{kind:'configuration',reason_code:'credentials_lookup_failed'});
  }
- const login=await codexLoginStatus(binary,credentialsHome,call_id,options.onProcess,options.signal);
+ const login=await codexLoginStatus(binary,credentialsHome,call_id,options.onProcess,options.signal,allowApiKey);
  if(options.signal?.aborted)throw options.signal.reason;
- await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('auth.checked',{level:login.status==='chatgpt'?'info':'error',operation:'codex_login',process_state:login.status==='chatgpt'?'authenticated':'unavailable'}));
- if(login.status!=='chatgpt'){
-  await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('call.failed',{level:'error',operation:'codex_exec',reason_code:'authentication_required',...classifyLogError(new Error('Codex需要有效的ChatGPT套餐登录'))}));
-  throw Object.assign(new Error('Codex需要有效的ChatGPT套餐登录'),{kind:'authentication',reason_code:'authentication_required'});
+ const isAuthenticated=allowApiKey?(login.status==='chatgpt'||login.status==='api_key'):login.status==='chatgpt';
+ await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('auth.checked',{level:isAuthenticated?'info':'error',operation:'codex_login',process_state:isAuthenticated?'authenticated':'unavailable'}));
+ if(!isAuthenticated){
+  const authMsg=allowApiKey?'Codex需要有效的登录凭证':'Codex需要有效的ChatGPT套餐登录';
+  await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('call.failed',{level:'error',operation:'codex_exec',reason_code:'authentication_required',...classifyLogError(new Error(authMsg))}));
+  throw Object.assign(new Error(authMsg),{kind:'authentication',reason_code:'authentication_required'});
  }
+
  const started=Date.now();
  const ws=await prepareCliWorkspace(CODEX_SPEC,options,call_id);
- const filesystem:Record<string,string>={':root':'deny',':minimal':'read',[ws.directory]:'read',[ws.output]:'write'};
- // :minimal不包含安装在用户目录中的PowerShell/Bun/Node，显式开放运行时只读，业务文件仍限于本次工作区。
- if(process.platform==='win32')for(const runtime of [process.execPath,Bun.which('pwsh.exe'),Bun.which('node.exe')])if(runtime)filesystem[dirname(runtime)]??='read';
- const table=`{${Object.entries(filesystem).map(([key,value])=>`${JSON.stringify(key)}=${JSON.stringify(value)}`).join(',')}}`;
- // Windows旧沙箱不能执行:root deny的分离读取权限；MXC保留同一目录/网络边界，能力不足时由CLI明确失败。
- const isolationArgs=[...(fresh?['-c','features.skip_host_skill_discovery=true','-c','features.skill_search=false']:[]),...(!fresh&&process.platform==='win32'?['-c','windows.sandbox="mxc"']:[]),...(options.isolate_context?Object.entries(SCORE_ISOLATION_CONFIG).flatMap(([key,value])=>['-c',`${key}=${JSON.stringify(value)}`]):[])];
- const args=['exec',...(fresh?['--dangerously-bypass-approvals-and-sandbox']:['--ignore-user-config','--ignore-rules']),'--ephemeral','--skip-git-repo-check','--cd',ws.directory,'--model',options.model,'--json','--color','never',...(fresh||options.output_format==='text'?[]:['--output-schema',ws.schemaPath]),'--output-last-message',ws.cliResultPath,...(fresh?[]:['-c','default_permissions="distill_role"','-c',`permissions.distill_role.filesystem=${table}`,'-c','permissions.distill_role.network.enabled=false','-c','approval_policy="never"']),...(projectDelivery?['-c','web_search="live"']:[]),'-c','features.memories=false','-c',`model_reasoning_effort=${JSON.stringify(options.reasoning_effort)}`,...isolationArgs,...(options.developer_instructions?['-c',`developer_instructions=${JSON.stringify(options.developer_instructions)}`]:[]),'-'];
- let eventBuffer='',session_id:string|undefined,completed:Record<string,any>|undefined,malformedEvent=false,failedEvent=false;
- const parseEvent=(line:string)=>{
-  if(!line.trim())return;
-  try{
-   const event=JSON.parse(line),type=event.type;
-   if(type==='thread.started'&&typeof event.thread_id==='string')session_id=event.thread_id;
-   else if(type==='turn.completed')completed=event;
-   else if(type==='turn.failed'||type==='error'&&!/^Reconnecting\.\.\./.test(event.message??''))failedEvent=true;
-   if(type==='thread.started')logEvent('codex.thread_started',{level:'info'});
-   else if(type==='turn.started')logEvent('codex.turn_started',{level:'info'});
-   else if(type==='turn.completed')logEvent('codex.turn_completed',{level:'info',token_usage:event.usage});
-   else if(type==='turn.failed'||type==='error')logEvent('codex.event_failed',{level:'warn',event_type:type});
-  }catch{
-   malformedEvent=true;
-   logEvent('codex.event_parse_failed',{level:'warn',event_type:'malformed'});
-  }
- };
- const onStdout=async(chunk:string)=>{
-  await ws.eventsFile.write(chunk);
-  eventBuffer+=chunk;
-  const lines=eventBuffer.split('\n');
-  eventBuffer=lines.pop()??'';
-  for(const line of lines)parseEvent(line);
- };
- let invocation;
+ let standaloneCodexHome='';
+ let isolatedCodexHome='';
+
  try{
-  await ws.writeRequestSnapshot({
-   argv:args,
-   configuration_home:credentialsHome??process.env.CODEX_HOME??join(homedir(),'.codex'),
-  });
-  invocation=await withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>executeCliProcess(CODEX_SPEC,binary,args,{
-   directory:ws.directory,
-   stdinText:options.prompt,
-   env:codexEnvironment(credentialsHome),
-   timeout:timeout_ms,
-   signal:options.signal,
-   onStdout,
-   captureStdout:false,
-   call_id,
-   onProcess:options.onProcess,
-  }));
-  if(eventBuffer)parseEvent(eventBuffer);
-  await ws.eventsFile.close();
-  await ws.persistOutput();
- }catch(error){
-  await ws.recordExecutionFailure(error,startedAt);
-  throw error;
- }
- await ws.cleanupStaging();
- if(invocation.code!==0){
-  await ws.recordNonZeroExit(invocation.code,invocation.stderr,startedAt);
- }
- try{
-  if(malformedEvent)throw createCliResultError('Codex','invalid_json');
-  if(typeof session_id!=='string'||!completed||failedEvent)throw createCliResultError('Codex','incomplete_turn');
-  const completedEvent=completed;
-  let value:unknown;
-  try{
-   const text=await readSafeCliResultText(ws.sourceOutput,ws.resultPath,fresh);
-   value=options.output_format==='text'?text:JSON.parse(text);
-  }catch(error){
-   const code=error&&typeof error==='object'&&'code'in error?(error as {code?:unknown}).code:undefined;
-   throw createCliResultError('Codex',code==='ENOENT'?'result_missing':code?'result_read_failed':'invalid_json');
+  if(!fresh&&options.codex_options?.session_mode==='isolated_home'){
+   if(ws.stagingRoot){
+    isolatedCodexHome=join(ws.stagingRoot,'codex_home');
+    await mkdir(isolatedCodexHome,{recursive:true,mode:0o700});
+   }else{
+    standaloneCodexHome=await realpath(await mkdtemp(join(tmpdir(),'ai-distill-codex-home-')));
+    isolatedCodexHome=standaloneCodexHome;
+   }
+   const hostCodexHome=credentialsHome??process.env.CODEX_HOME??join(homedir(),'.codex');
+   const hostAuth=join(hostCodexHome,'auth.json');
+   if(existsSync(hostAuth)){
+    const dstAuth=join(isolatedCodexHome,'auth.json');
+    await copyFile(hostAuth,dstAuth);
+    await chmod(dstAuth,0o600);
+   }
   }
-  withLogContext({call_id,provider:'codex',model,reasoning_effort,session_id},()=>logEvent('result.parsed',{level:'info'}));
-  let validated:T;
-  try{
-   validated=options.validate(value);
-  }catch(error){
-   const reason=error&&typeof error==='object'&&'reason_code'in error?(error as {reason_code?:unknown}).reason_code:undefined;
-   throw createCliResultError('Codex',typeof reason==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(reason)?reason:'result_validation_failed');
+
+  const filesystem:Record<string,string>={':root':'deny'};
+  if(options.codex_options?.omit_minimal_read!==true)filesystem[':minimal']='read';
+  for(const rtDir of options.capabilities?.runtime_read_dirs??[]){
+   if(rtDir)filesystem[rtDir]='read';
   }
-  const duration_ms=Date.now()-started;
-  withLogContext({call_id,provider:'codex',model,reasoning_effort,session_id},()=>{
-   logEvent('result.validated',{level:'info'});
-   logEvent('call.completed',{level:'info',operation:'codex_exec',elapsed_ms:duration_ms,token_usage:completedEvent.usage});
+  filesystem[ws.directory]='read';
+  for(const roDir of ws.directReadDirs)filesystem[roDir]='read';
+  if(options.codex_options?.host_output_writable!==false)filesystem[ws.output]='write';
+  if(ws.scratchDir)filesystem[ws.scratchDir]='write';
+  for(const rwDir of ws.directWriteDirs)filesystem[rwDir]='write';
+  if(isolatedCodexHome)filesystem[isolatedCodexHome]='write';
+  if(process.platform==='win32'){
+   for(const runtime of [process.execPath,Bun.which('pwsh.exe'),Bun.which('node.exe')]){
+    if(runtime)filesystem[dirname(runtime)]??='read';
+   }
+  }
+  const table=`{${Object.entries(filesystem).map(([key,value])=>`${JSON.stringify(key)}=${JSON.stringify(value)}`).join(',')}}`;
+
+  const caps=options.capabilities;
+  const allowNetwork=caps?.network===true;
+  const skillsMode=caps?.skills_mode??(ws.mountedSkills.length>0?'scoped':undefined);
+  const skipHostSkills=fresh||(skillsMode==='none'||skillsMode==='scoped');
+
+  const isolationArgs=[
+   ...(skipHostSkills&&!options.isolate_context?['-c','features.skip_host_skill_discovery=true','-c','features.skill_search=false']:[]),
+   ...(!fresh&&process.platform==='win32'?['-c','windows.sandbox="mxc"']:[]),
+   ...(options.isolate_context?Object.entries(SCORE_ISOLATION_CONFIG).flatMap(([key,value])=>['-c',`${key}=${JSON.stringify(value)}`]):[]),
+  ];
+
+  const capabilityOverrideArgs:string[]=[];
+  if(caps?.shell===false){
+   capabilityOverrideArgs.push('-c','features.shell_tool=false','-c','features.unified_exec=false');
+  }
+  if(caps?.web_search!==undefined){
+   const wsVal=caps.web_search===true?'live':caps.web_search===false?'disabled':caps.web_search;
+   capabilityOverrideArgs.push('-c',`web_search=${JSON.stringify(wsVal)}`);
+  }else if(projectDelivery){
+   capabilityOverrideArgs.push('-c','web_search="live"');
+  }
+  if(!fresh){
+   if(caps?.load_project_docs===true||ws.generatedAgentsMd){
+    capabilityOverrideArgs.push('-c','project_doc_max_bytes=32768');
+   }else if(caps?.load_project_docs===false&&!options.isolate_context){
+    capabilityOverrideArgs.push('-c','project_doc_max_bytes=0');
+   }
+  }
+  if(caps?.mcp_servers&&Object.keys(caps.mcp_servers).length>0){
+   capabilityOverrideArgs.push(...buildMcpConfigArgs(caps.mcp_servers));
+  }
+  if(options.codex_options?.config_overrides){
+   for(const [k,v] of Object.entries(options.codex_options.config_overrides)){
+    if(v!==undefined)capabilityOverrideArgs.push('-c',`${k}=${formatTomlConfigValue(v)}`);
+   }
+  }
+
+  const useEphemeral=!isolatedCodexHome;
+  const args=[
+   'exec',
+   ...(fresh?['--dangerously-bypass-approvals-and-sandbox']:['--ignore-user-config','--ignore-rules']),
+   ...(useEphemeral?['--ephemeral']:[]),
+   '--skip-git-repo-check',
+   '--cd',ws.directory,
+   '--model',options.model,
+   '--json',
+   '--color','never',
+   ...(fresh||outputFormat==='text'||outputFormat==='artifacts'?[]:['--output-schema',ws.schemaPath]),
+   '--output-last-message',ws.cliResultPath,
+   ...(fresh?[]:[
+    '-c','default_permissions="distill_role"',
+    '-c',`permissions.distill_role.filesystem=${table}`,
+    '-c',`permissions.distill_role.network.enabled=${allowNetwork?'true':'false'}`,
+    '-c','approval_policy="never"',
+   ]),
+   '-c','features.memories=false',
+   '-c',`model_reasoning_effort=${JSON.stringify(options.reasoning_effort)}`,
+   ...isolationArgs,
+   ...capabilityOverrideArgs,
+   ...(options.developer_instructions?['-c',`developer_instructions=${JSON.stringify(options.developer_instructions)}`]:[]),
+   ...(options.codex_options?.extra_args??[]),
+   '-',
+  ];
+
+  const skillGuidePrefix=
+   ws.mountedSkills.length>0&&!ws.mountedSkills.some(s=>options.prompt.includes(s.entry_rel_path))
+    ?`【绑定 Skill 入口】执行前请先读取当前工作区绑定的 Skill 规范：${ws.mountedSkills.map(s=>`\`${s.entry_rel_path}\``).join('、')}（内部相对引用均按各自目录解析）。\n\n`
+    :'';
+  const effectiveStdin=skillGuidePrefix+options.prompt;
+
+  let eventBuffer='',session_id:string|undefined,completed:Record<string,any>|undefined,malformedEvent=false,failedEvent=false;
+  let observedTurns=0,observedToolCalls=0;
+  let sumInTok=0,sumCachedTok=0,sumOutTok=0,sumReasonTok=0,sawTurnUsage=false;
+  const parseEvent=(line:string)=>{
+   if(!line.trim())return;
+   try{
+    const event=JSON.parse(line),type=event.type;
+    if(type==='thread.started'&&typeof event.thread_id==='string')session_id=event.thread_id;
+    else if(type==='item.completed'&&event.item&&typeof event.item==='object'){
+     const itType=String(event.item.type??'');
+     if(itType==='command_execution'||itType==='mcp_tool_call'||itType==='web_search'||itType==='file_change'){
+      observedToolCalls+=1;
+     }
+    }else if(type==='turn.completed'){
+     completed=event;
+     observedTurns+=1;
+     if(event.usage&&typeof event.usage==='object'){
+      sawTurnUsage=true;
+      sumInTok+=Number(event.usage.input_tokens??0);
+      sumCachedTok+=Number(event.usage.cached_input_tokens??0);
+      sumOutTok+=Number(event.usage.output_tokens??0);
+      sumReasonTok+=Number(event.usage.reasoning_output_tokens??0);
+     }
+    }else if(type==='turn.failed'||type==='error'&&!/^Reconnecting\.\.\./.test(event.message??''))failedEvent=true;
+    if(type==='thread.started')logEvent('codex.thread_started',{level:'info'});
+    else if(type==='turn.started')logEvent('codex.turn_started',{level:'info'});
+    else if(type==='turn.completed')logEvent('codex.turn_completed',{level:'info',token_usage:event.usage});
+    else if(type==='turn.failed'||type==='error')logEvent('codex.event_failed',{level:'warn',event_type:type});
+   }catch{
+    malformedEvent=true;
+    logEvent('codex.event_parse_failed',{level:'warn',event_type:'malformed'});
+   }
+  };
+  const onStdout=async(chunk:string)=>{
+   await ws.eventsFile.write(chunk);
+   eventBuffer+=chunk;
+   const lines=eventBuffer.split('\n');
+   eventBuffer=lines.pop()??'';
+   for(const line of lines)parseEvent(line);
+  };
+
+  const effectiveCredHome=isolatedCodexHome||credentialsHome;
+  const extraBinDirs=(caps?.runtime_read_dirs??[])
+   .map(d=>join(d,'bin'))
+   .filter(d=>existsSync(d));
+  const childEnv=codexEnvironment(effectiveCredHome,{
+   allowApiKey,
+   isolatedHomeEnv:isolatedCodexHome&&options.codex_options?.isolate_home_env!==false?isolatedCodexHome:undefined,
+   scratchDir:!fresh&&(workspaceMode!=='default'||outputFormat==='artifacts')?ws.scratchDir:undefined,
+   extraPathDirs:extraBinDirs.length?extraBinDirs:undefined,
   });
-  return{result:validated,session_id,usage:completedEvent.usage??null,events_path:ws.events_path,duration_ms};
- }catch(error){
-  const reason=error&&typeof error==='object'&&'reason_code'in error&&(error as {reason_code?:unknown}).reason_code;
-  const reason_code=typeof reason==='string'?reason:'result_invalid';
-  withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>logEvent('call.failed',{level:'error',operation:'codex_exec',reason_code,...classifyLogError(error)}));
-  throw Object.assign(new Error('Codex结果缺失、无效或执行未完整结束'),{kind:classifyLogError(error).error_kind,reason_code,retryable:false});
+
+  let invocation!:{stdout:string;stderr:string;code:number|null;stalled?:boolean;timedOut?:boolean};
+  let persisted:{files:CollectedArtifactFile[];symlinkRejected:boolean}={files:[],symlinkRejected:false};
+  let nativeSessionArchivedPath:string|null=null;
+  let nativeParsed:ReturnType<typeof parseNativeCodexSessionRollout>|undefined;
+
+  try{
+   const sanitizedArgv=args.map(arg=>/^mcp_servers\.[A-Za-z0-9_-]+\.env\.[A-Za-z_][A-Za-z0-9_]*=/.test(arg)?`${arg.split('=')[0]}="[REDACTED]"`:arg);
+   await ws.writeRequestSnapshot({
+    argv:sanitizedArgv,
+    configuration_home:effectiveCredHome??process.env.CODEX_HOME??join(homedir(),'.codex'),
+   });
+   invocation=await withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>executeCliProcess(CODEX_SPEC,binary,args,{
+    directory:ws.directory,
+    stdinText:effectiveStdin,
+    env:childEnv,
+    timeout:timeout_ms,
+    signal:options.signal,
+    onStdout,
+    captureStdout:false,
+    call_id,
+    onProcess:options.onProcess,
+    onKillCleanup:options.onKillCleanup,
+    observeNonFatalExit:observeMode,
+   }));
+   if(eventBuffer)parseEvent(eventBuffer);
+   await ws.eventsFile.close();
+   persisted=await ws.persistOutput();
+
+   if(isolatedCodexHome){
+    const rolloutPath=await findFirstRolloutJsonl(join(isolatedCodexHome,'sessions'));
+    if(rolloutPath){
+     const rawSession=await readFile(rolloutPath,'utf8');
+     const scrubWorkRoot=ws.stagingRoot||options.codex_options?.scrub_work_root||undefined;
+     const realScrubWorkRoot=scrubWorkRoot?await realpath(scrubWorkRoot).catch(()=>scrubWorkRoot):undefined;
+     nativeParsed=parseNativeCodexSessionRollout(rawSession,{
+      fallbackModel:model,
+      workspaceDir:ws.directory,
+      realWorkspaceDir:ws.directory,
+      workRoot:scrubWorkRoot,
+      realWorkRoot:realScrubWorkRoot,
+      hostHome:homedir(),
+      repoRoot:resolve(process.cwd()),
+     });
+     nativeSessionArchivedPath=join(ws.sourceOutput,'codex_session.jsonl');
+     await writeFile(nativeSessionArchivedPath,nativeParsed.sanitizedSessionJsonl,{mode:0o600});
+    }
+   }
+  }catch(error){
+   await ws.recordExecutionFailure(error,startedAt);
+   throw error;
+  }
+  await ws.cleanupStaging();
+
+  if(!observeMode&&invocation.code!==0){
+   await ws.recordNonZeroExit(invocation.code,invocation.stderr,startedAt);
+  }
+
+  try{
+   if(!observeMode){
+    if(malformedEvent)throw createCliResultError('Codex','invalid_json');
+    if(typeof session_id!=='string'||!completed||failedEvent)throw createCliResultError('Codex','incomplete_turn');
+    if(outputFormat==='artifacts'&&persisted.symlinkRejected)throw createCliResultError('Codex','symlink_rejected');
+   }
+
+   let value:unknown;
+   try{
+    if(outputFormat==='artifacts'){
+     const lastMessage=await readFile(ws.cliResultPath,'utf8').catch(()=>'');
+     const payload:ArtifactsOutputPayload={
+      output_dir:ws.sourceOutput,
+      last_message:lastMessage,
+      files:persisted.files,
+      ...(persisted.symlinkRejected?{symlink_rejected:true}:{}),
+     };
+     value=payload;
+    }else if(observeMode&&(invocation.timedOut||invocation.code!==0||!completed||failedEvent)){
+     const rawText=await readFile(ws.resultPath,'utf8').catch(()=>'');
+     value=outputFormat==='text'?rawText:(rawText?JSON.parse(rawText):null);
+    }else{
+     const text=await readSafeCliResultText(ws.sourceOutput,ws.resultPath,fresh);
+     value=outputFormat==='text'?text:JSON.parse(text);
+    }
+   }catch(error){
+    if(observeMode&&outputFormat!=='artifacts'){
+     value=outputFormat==='text'?'':null;
+    }else{
+     const code=error&&typeof error==='object'&&'code'in error?(error as {code?:unknown}).code:undefined;
+     throw createCliResultError('Codex',code==='ENOENT'?'result_missing':code?'result_read_failed':'invalid_json');
+    }
+   }
+
+   withLogContext({call_id,provider:'codex',model,reasoning_effort,session_id:session_id??''},()=>logEvent('result.parsed',{level:'info'}));
+   let validated:T;
+   try{
+    validated=options.validate(value);
+   }catch(error){
+    const reason=error&&typeof error==='object'&&'reason_code'in error?(error as {reason_code?:unknown}).reason_code:undefined;
+    throw createCliResultError('Codex',typeof reason==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(reason)?reason:'result_validation_failed');
+   }
+
+   const duration_ms=Date.now()-started;
+   const finalUsage=completed?.usage??(sawTurnUsage?{
+    input_tokens:sumInTok,
+    cached_input_tokens:sumCachedTok,
+    output_tokens:sumOutTok,
+    ...(sumReasonTok>0?{reasoning_output_tokens:sumReasonTok}:{}),
+    total_tokens:sumInTok+sumOutTok,
+   }:null);
+
+   const inTok=nativeParsed?.inputTokens??(sawTurnUsage?sumInTok:null);
+   const cachedTok=nativeParsed?.cachedInputTokens??(sawTurnUsage?sumCachedTok:null);
+   const outTok=nativeParsed?.outputTokens??(sawTurnUsage?sumOutTok:null);
+   const reasonTok=nativeParsed?.reasoningOutputTokens??(sawTurnUsage&&completed?.usage?.reasoning_output_tokens!==undefined?sumReasonTok:null);
+   const totTok=nativeParsed?.totalTokens??(inTok!==null&&outTok!==null?inTok+outTok:null);
+   const uncachedTok=nativeParsed?.uncachedInputTokens??(inTok!==null?Math.max(0,inTok-(cachedTok??0)):null);
+   const termStatus:AgentTelemetry['termination_status']=invocation.timedOut
+    ?'timeout'
+    :(invocation.code===0&&completed&&!failedEvent&&!malformedEvent?'completed':'process_failed');
+
+   const telemetry:AgentTelemetry={
+    termination_status:termStatus,
+    exit_code:invocation.code,
+    timed_out:Boolean(invocation.timedOut),
+    model_turns:nativeParsed?.modelTurns??observedTurns,
+    tool_calls:nativeParsed?.toolCalls??observedToolCalls,
+    input_tokens:inTok,
+    cached_input_tokens:cachedTok,
+    uncached_input_tokens:uncachedTok,
+    output_tokens:outTok,
+    reasoning_output_tokens:reasonTok,
+    total_tokens:totTok,
+    model_context_window:nativeParsed?.modelContextWindow??null,
+    effective_compaction_window:nativeParsed?.effectiveCompactionWindow??null,
+    peak_call_input_tokens:nativeParsed?.peakCallInputTokens??null,
+    resume_count:0,
+    ...(nativeParsed?.perTurnUsage?{per_turn_usage:nativeParsed.perTurnUsage}:{}),
+    ...(nativeParsed?.normalizedJsonl!==undefined?{normalized_trajectory_jsonl:nativeParsed.normalizedJsonl}:{}),
+    ...(invocation.stderr?{stderr:invocation.stderr}:{}),
+   };
+
+   const resolvedSessionId=session_id??'';
+   withLogContext({call_id,provider:'codex',model,reasoning_effort,...(resolvedSessionId?{session_id:resolvedSessionId}:{})},()=>{
+    logEvent('result.validated',{level:'info'});
+    logEvent('call.completed',{level:'info',operation:'codex_exec',elapsed_ms:duration_ms,token_usage:finalUsage});
+   });
+   return{
+    result:validated,
+    session_id:resolvedSessionId,
+    usage:finalUsage,
+    events_path:ws.events_path,
+    duration_ms,
+    returned_model:nativeParsed?.returnedModel??null,
+    ...(outputFormat==='artifacts'?{artifacts:persisted.files}:{}),
+    ...(nativeSessionArchivedPath?{native_session_path:nativeSessionArchivedPath}:{}),
+    telemetry,
+   };
+  }catch(error){
+   const reason=error&&typeof error==='object'&&'reason_code'in error&&(error as {reason_code?:unknown}).reason_code;
+   const reason_code=typeof reason==='string'?reason:'result_invalid';
+   withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>logEvent('call.failed',{level:'error',operation:'codex_exec',reason_code,...classifyLogError(error)}));
+   throw Object.assign(new Error('Codex结果缺失、无效或执行未完整结束'),{kind:classifyLogError(error).error_kind,reason_code,retryable:false});
+  }
+ }finally{
+  if(standaloneCodexHome){
+   await unlockStagingPermissionsRecursive(standaloneCodexHome);
+   await rm(standaloneCodexHome,{recursive:true,force:true}).catch(()=>{});
+  }
  }
 }

@@ -21,7 +21,7 @@ Skill Dependency 的出题后本地直交另由 `GET /api/workflows/:id/skill-de
 | `tasks.ts` | `enqueuePublication()`冻结达标/项目/脚本身份并持久派发（steps 5/6/7 封存期间按 step 4 成功与直交摘要派发）；`runNextPublication()`由worker领取、跟踪心跳/取消、执行项目交付及失败结算。 |
 | `tasks.test.ts` | 临时SQLite、SQL/执行器替身与独立随机端口HTTP核对202回执、活动任务复用、失败不误报成功。 |
 | `project-delivery.test.ts` | 临时Bun子进程核对有界私有诊断，不运行项目模型。 |
-| `jobs.ts` | `publishWorkflow()` 复核当前题目/答案/评分/达标的数据库版本绑定（steps 5/6/7 封存期间直接校验 step 4 成功并以 `author_only_sealed` 供交付脚本使用），执行项目交付并记录归档；`readSiriserArchive()` 下载当前有效 Work 五件套；撤回接口保留历史事件。 |
+| `jobs.ts` | `publishWorkflow()` 复核当前题目/答案/评分/达标的数据库版本绑定（steps 5/6/7 封存期间直接校验 step 4 成功并以 `author_only_sealed` 供交付脚本使用），执行项目交付并记录归档；`readSiriserArchive()` 下载当前有效 Work 五件套；`readChuniuArchive()` 下载当前有效初牛标准交付包 ZIP；撤回接口保留历史事件。 |
 | `feishu-records.ts` | 按稳定题目ID搜索并回读完整远端记录，供HTTP与本地CLI共用。 |
 | `project-delivery.ts` | `resolveProjectDelivery()` 解析主项目 `scripts/delivery.ts`（兼容旧根目录入口）；`runProjectDelivery()` 向独立子进程发送已验证快照；`DeliveryInput` 是交付脚本输入契约。无脚本时使用明确的空实现。 |
 | `work-simulation.ts` | 兼容转发旧导入路径；Work 标准成果准备实现位于 `projects/Work法律全场景/scripts/work-simulation.ts`，不在公共层维护项目规则。 |
@@ -45,7 +45,7 @@ Work 的 `input_files` 按题目冻结来源输出：脱敏模式继续由验证
 
 HTTP归档入口只持久派发并返回任务ID（202），通过attempt接口/CLI等待；不在HTTP请求内运行交付脚本。worker在项目交付（含无脚本空实现）完成后，仍可尝试生成来源模式对应的材料DOCX和单题Excel，通常位于 `assets/out/附件库/<主项目>/<期数>/<题目>/成果/`；完整项目 Excel 是 reporting 的独立操作。项目声明的准备或交付失败仍阻止归档；辅助材料DOCX或单题Excel失败只记录 `supplemental_exports.status=failed` 和安全日志，不改变已达标题目的归档资格。项目必需交付完成后重新核对达标依据，在同一业务事务提交原任务、当前步骤、可用辅助产物索引和归档事件。成果目录保存为 `delivery.output_path`，下载不依赖辅助工作簿存在；兼容旧的工作簿路径索引。输出文件仍不是数据库事务的一部分。单题 Excel 不代替五件套中的专业成果。
 
-`GET /api/workflows/:id/siriser-zip` 和 CLI `siriser download` 重新验证当前达标依据（步骤 5–7 封存期间按 `authorOnlySourceDigest` 校验最新成功出题版本）、题面/Rubric版本、已归档脚本摘要与包索引的一致性、路径及 ZIP 摘要；下载不重新计算当前交付脚本摘要，脚本变更应重新归档。它们只下载文件，不上传 Siriser。旧目录因期次改名仍按已保存归档路径定位，不搬动旧成果。
+`GET /api/workflows/:id/delivery-package`（配套能力探测 `GET /api/workflows/:id/delivery-package/meta` 与 CLI `workflow delivery-package download|meta`，详见 [`../project-cage/README.md`](../project-cage/README.md)）是跨 20+ 项目统一的归档交付包下载入口：优先读取项目 `scripts/delivery.ts` 写出的 `delivery-package.json`，并自动向下兼容 `初牛交付包.json` 与 `Siriser五件套.json`。历史专有路由 `GET /api/workflows/:id/siriser-zip`、`GET /api/workflows/:id/chuniu-zip` 与 CLI `siriser download` 继续保留兼容；所有下载接口均重新验证当前达标依据（步骤 5–7 封存期间按 `authorOnlySourceDigest` 校验最新成功出题版本）、题面/Rubric版本、路径防越界及 ZIP SHA-256 摘要，只下载本地文件，不上传外部平台。旧目录因期次改名仍按已保存归档路径定位，不搬动旧成果。
 
 独立 Work `delivery.ts` 保留旧 API 载荷的只读结构补全路径：使用同工作流、同脱敏 attempt 的现有 HTTP 索引，核对正文与结构摘要后补齐；新载荷已有结构时不再查询。该兼容路径不直连数据库、不修改归档资格。
 

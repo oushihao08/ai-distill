@@ -9,7 +9,7 @@
   - 穿透读卷、难度加压（三 SOTA 模型均分 ≤55%）与完整求解核验：[`skill/references/02-高强度实务设计与求解方法.md`](skill/references/02-高强度实务设计与求解方法.md)；
   - Rubric 设计（≥30 项、六档加减分、F1–F5 双锚点 ≥30%、无 Veto/无正话反说、`golden` 回测 >0.90）：[`skill/references/03-Work评分方案与加压验题.md`](skill/references/03-Work评分方案与加压验题.md)；
   - `work_legal_v1` 字段契约、必交 `法规案例检索轨迹.xlsx`、真实委托双口吻与退回红线终检：[`skill/references/04-五件套契约与交付规范.md`](skill/references/04-五件套契约与交付规范.md)、[`skill/references/05-饱满去模板与防剧透表达.md`](skill/references/05-饱满去模板与防剧透表达.md)、[`skill/assets/书面表达与交办组件库.md`](skill/assets/书面表达与交办组件库.md)、[`skill/assets/题目信息填写示例.md`](skill/assets/题目信息填写示例.md)、[`skill/assets/检索轨迹填写示例.tsv`](skill/assets/检索轨迹填写示例.tsv)。
-  - 注：`skill-c/` 为重构前的旧平铺原版备份，不作为工作台默认读取入口；历史 `materials/` 转录不是当前必读入口。若分期项目工作区下存在 `<期次>/skill/SKILL.md`，系统按 `server/rule-files.ts` 优先读取期次覆盖目录，派发前须核对实际生效路径。
+  - 注：重构前的旧平铺原版备份（原 `skill-c/`）已归档至 `unused/legacy-skill-backups/Work法律全场景__skill-c/`，不作为工作台默认读取入口；历史 `materials/` 转录不是当前必读入口。若分期项目工作区下存在 `<期次>/skill/SKILL.md`，系统按 `server/rule-files.ts` 优先读取期次覆盖目录，派发前须核对实际生效路径。
 - **代码字段结构**：出题步骤配置选择 `work_legal_v1`，评分步骤配置选择 `model_report_v1`。实际 Schema 与准入校验见 [`server/lifecycle/projects/work-contract.ts`](../../server/lifecycle/projects/work-contract.ts) 与 [`server/lifecycle/projects/work.ts`](../../server/lifecycle/projects/work.ts)（`server/authoring/work-contract.ts` 为旧导入兼容）。Skill 负责指导内容与专业难度设计，不擅自扩展程序字段。
 
 ## 二、钉钉官方最新核心规则（2026-11-17 / 10-28 核验）

@@ -14,7 +14,8 @@ import {createHash} from 'node:crypto';
 import {readFile,realpath,stat} from 'node:fs/promises';
 import {dirname,isAbsolute,join,resolve,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {questionResultDirectory} from '../materials/redacted-docx-export';
+import {questionResultDirectory,resolveWorkflowExportQuestionLabel} from '../materials/redacted-docx-export';
+import {assertBeforePublishCustomStepsReady,customStepRegistry} from '../custom-steps';
 import {acceptanceSourceDigest,readAcceptanceSnapshot,buildAcceptanceInput,buildConfiguredAcceptanceConfig} from '../decisions/jobs';
 import {decideAcceptance} from '../decisions/acceptance';
 import {answerModelSetDigest} from '../answer-models/model-set';
@@ -32,8 +33,8 @@ function archiveProvenance(projectId:string,workflowId:string,frozen:any,project
 async function readArchiveProvenance(db:any,projectId:string,workflowId:string,frozen:any,projectName?:string,workflowTitle?:string){
  const provenance=archiveProvenance(projectId,workflowId,frozen,projectName,workflowTitle);
  if(provenance.material_origin.kind==='library_v1'){
-  const row=(await db.query('SELECT s.snapshot_manifest,p.name AS package_name FROM ai_distill.question_library_sources s JOIN ai_distill.library_packages p ON p.id=s.package_id WHERE s.workflow_id=$1',[workflowId])).rows[0];
-  const source_files=Array.isArray(row?.snapshot_manifest?.files)?row.snapshot_manifest.files.map((file:any)=>({file_id:String(file.library_file_id),material_id:String(file.material_id),original_name:String(file.original_name),sha256:String(file.source_sha256)})):[];
+  const row=(await db.query("SELECT s.snapshot_manifest,COALESCE(p.name,s.snapshot_manifest#>>'{bundle,name}') AS package_name FROM ai_distill.question_library_sources s LEFT JOIN ai_distill.library_packages p ON p.id=s.package_id WHERE s.workflow_id=$1",[workflowId])).rows[0];
+  const source_files=Array.isArray(row?.snapshot_manifest?.files)?row.snapshot_manifest.files.map((file:any)=>({file_id:String(file.library_file_id),material_id:String(file.material_id),original_name:String(file.original_name),sha256:String(file.source_sha256),...(file.package_id?{package_id:String(file.package_id)}:{}),...(file.revision_id?{revision_id:String(file.revision_id)}:{})})):[];
   return{...provenance,standard_material_package_name:row?.package_name??null,source_files};
  }
  return provenance;
@@ -75,7 +76,7 @@ export async function readSiriserArchive(pool:Pool,workflowId:string,assetRoot:s
   directory=typeof archivedOutput==='string'?resolve(assetRoot,indexed):dirname(resolve(assetRoot,indexed));
   const root=await realpath(assetRoot),actual=await realpath(directory).catch(()=>null);
   if(!actual||!actual.startsWith(`${root}/`))throw new HTTPException(409,{message:'归档目录缺失或越界'});
- }else directory=await questionResultDirectory(assetRoot,row.parent_name,row.phase_name??'',row.phase_name?(row.source_key||row.title):row.title);
+ }else directory=await questionResultDirectory(assetRoot,row.parent_name,row.phase_name??'',await resolveWorkflowExportQuestionLabel(db,{id:workflowId,project_id:row.project_id,phase_name:row.phase_name,source_key:row.source_key,title:row.title}));
  try{
   const state=JSON.parse(await readFile(join(directory,'Siriser五件套.json'),'utf8'));
   if(state.workflow_id!==workflowId||state.source_digest!==digest||(currentQuestionVersion&&state.question_version!==currentQuestionVersion)||(currentRubricVersion&&state.rubric_version!==currentRubricVersion)||typeof state.zip_relative_path!=='string'||state.zip_relative_path.split('/').some((part:string)=>!part||part==='.'||part==='..')||!state.zip_relative_path.startsWith('Siriser五件套/'))throw new Error('invalid package binding');
@@ -85,6 +86,51 @@ export async function readSiriserArchive(pool:Pool,workflowId:string,assetRoot:s
   const bytes=await readFile(path);if(hash(bytes)!==state.zip_sha256||bytes.length!==state.zip_bytes)throw new Error('changed package');
   return{bytes,filename:String(state.filename)};
  }catch{throw new HTTPException(409,{message:'五件套文件缺失、版本或指纹不一致，请重新执行项目交付'});}
+ }finally{db.release();}
+}
+
+/** 下载当前归档有效的初牛标准交付包 ZIP；校验题目版本、归档摘要、路径边界与 ZIP SHA-256。 */
+export async function readChuniuArchive(pool:Pool,workflowId:string,assetRoot:string){
+ const db=await pool.connect();
+ try{
+  const row=(await db.query(`SELECT w.project_id,w.title,w.source_key,p.name AS project_name,p.parent_name,p.phase_name,s.result
+   FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL
+   JOIN ai_distill.steps s ON s.workflow_id=w.id AND s.ordinal=8 AND s.status='succeeded'
+   WHERE w.id=$1 AND w.deleted_at IS NULL`,[workflowId])).rows[0];
+  if(!row||row.parent_name!=='初牛')throw new HTTPException(404,{message:'该题尚无初牛交付包归档'});
+  let digest:string,currentQuestionVersion:string|undefined,currentRubricVersion:string|undefined;
+  if(isEvaluationPipelineSealed()){
+   const step4=(await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4',[workflowId])).rows[0];
+   const author=(await db.query("SELECT id,status,input,result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1",[workflowId])).rows[0];
+   if(step4?.status!=='succeeded'||author?.status!=='succeeded')throw new HTTPException(409,{message:'归档已不对应当前出题版本，请重新归档'});
+   digest=authorOnlySourceDigest(author);currentQuestionVersion=author.result?.question_version;currentRubricVersion=author.result?.rubric_version;
+  }else{
+   const models=await readWorkflowModelSet(db,row.project_id,workflowId);
+   const policy=(await db.query('SELECT config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=7',[row.project_id])).rows[0]?.config;
+   const snapshot=await readAcceptanceSnapshot(db,workflowId,buildConfiguredAcceptanceConfig(models,policy),answerModelSetDigest(models));
+   digest=acceptanceSourceDigest(snapshot);currentQuestionVersion=snapshot.question?.result?.question_version;currentRubricVersion=snapshot.question?.result?.rubric_version;
+   if(decideAcceptance(buildAcceptanceInput(snapshot)).decision!=='accepted')throw new HTTPException(409,{message:'归档已不对应当前达标版本，请重新归档'});
+  }
+  const archivedWorkbook=row.result?.archive_workbook?.archive_path;
+  const archivedOutput=row.result?.delivery?.output_path;
+  let directory:string;
+  if(typeof archivedOutput==='string'||typeof archivedWorkbook==='string'){
+   const indexed=typeof archivedOutput==='string'?archivedOutput:archivedWorkbook;
+   const parts=indexed.split('/');
+   if(isAbsolute(indexed)||parts.some((part:string)=>!part||part==='.'||part==='..'||part.includes('\\'))||parts[0]!=='附件库'||(typeof archivedOutput!=='string'&&parts.at(-1)!=='题目归档数据.xlsx'))throw new HTTPException(409,{message:'归档目录索引无效'});
+   directory=typeof archivedOutput==='string'?resolve(assetRoot,indexed):dirname(resolve(assetRoot,indexed));
+   const root=await realpath(assetRoot),actual=await realpath(directory).catch(()=>null);
+   if(!actual||!actual.startsWith(`${root}/`))throw new HTTPException(409,{message:'归档目录缺失或越界'});
+  }else directory=await questionResultDirectory(assetRoot,row.parent_name,row.phase_name??'',await resolveWorkflowExportQuestionLabel(db,{id:workflowId,project_id:row.project_id,phase_name:row.phase_name,source_key:row.source_key,title:row.title}));
+  try{
+   const state=JSON.parse(await readFile(join(directory,'初牛交付包.json'),'utf8'));
+   if(state.workflow_id!==workflowId||state.source_digest!==digest||(currentQuestionVersion&&state.question_version!==currentQuestionVersion)||(currentRubricVersion&&state.rubric_version!==currentRubricVersion)||typeof state.zip_relative_path!=='string'||!/^delivery_[A-Za-z0-9._-]{1,64}\.zip$/.test(state.zip_relative_path))throw new Error('invalid chuniu package binding');
+   const base=await realpath(directory),path=await realpath(resolve(directory,state.zip_relative_path));
+   if(!path.startsWith(`${base}/`))throw new Error('unsafe chuniu package path');
+   const info=await stat(path);if(!info.isFile()||info.size>200*1024*1024)throw new Error('invalid chuniu package file');
+   const bytes=await readFile(path);if(hash(bytes)!==state.zip_sha256||bytes.length!==state.zip_bytes)throw new Error('changed chuniu package');
+   return{bytes,filename:String(state.filename||state.zip_relative_path),sha256:String(state.zip_sha256),effectiveTier:String(state.effective_delivery_tier||'L3')};
+  }catch{throw new HTTPException(409,{message:'初牛交付包缺失、版本或哈希不一致，请重新执行项目交付'});}
  }finally{db.release();}
 }
 /**
@@ -98,6 +144,7 @@ export interface PublicationDependencies {
  attemptId?:string;
  expected?:PublicationBinding;
  signal?:AbortSignal;
+ pilotSkipOptional?:boolean;
  prepareArtifacts?:(binding:PublicationBinding)=>Promise<Record<string,unknown>>;
  deliver?:typeof runProjectDelivery;
  resolveDelivery?:typeof resolveProjectDelivery;
@@ -145,8 +192,10 @@ export async function publishWorkflow(pool:Pool,workflowId:string,root:string,de
    }
    frozen=snapshot.question!.input;acceptanceAttemptId=accepted.id;acceptancePayload=accepted.result;
   }
+  await assertBeforePublishCustomStepsReady(db,customStepRegistry,workflow.parent_name??workflow.project_name,workflowId,sealed?digest:undefined,{pilot_skip_optional:Boolean(dependencies.pilotSkipOptional)});
   const delivery=await resolveDelivery(workflow.parent_name);
-  const deliveryDir=delivery.mode==='noop'?root:await questionResultDirectory(dependencies.exportsRoot??fileURLToPath(new URL('../../assets/out/',import.meta.url)),workflow.parent_name||workflow.project_name,workflow.phase_name??'',workflow.phase_name?(workflow.source_key||workflow.title):workflow.title);
+  const questionLabel=delivery.mode==='noop'?workflow.title:await resolveWorkflowExportQuestionLabel(db,{id:workflowId,project_id:workflow.project_id,phase_name:workflow.phase_name,source_key:workflow.source_key,title:workflow.title});
+  const deliveryDir=delivery.mode==='noop'?root:await questionResultDirectory(dependencies.exportsRoot??fileURLToPath(new URL('../../assets/out/',import.meta.url)),workflow.parent_name||workflow.project_name,workflow.phase_name??'',questionLabel);
   const binding:PublicationBinding={project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:acceptanceAttemptId,source_digest:digest,delivery_digest:delivery.digest};
   if(dependencies.expected&&canonicalJson(binding)!==canonicalJson(dependencies.expected))throw new HTTPException(409,{message:'交付排队后来源、项目身份或脚本已变化，请核对后重新派发'});
   const deliveryIdentityDigest=hash(JSON.stringify(deliveryIdentity??null));
@@ -188,6 +237,7 @@ export async function publishWorkflow(pool:Pool,workflowId:string,root:string,de
     currentValid=Boolean(currentAccepted?.id===acceptanceAttemptId&&currentAccepted.status==='succeeded'&&currentAccepted.result?.decision==='accepted'&&decideAcceptance(buildAcceptanceInput(currentSnapshot)).decision==='accepted');
    }
    if(!currentValid)throw new HTTPException(409,{message:'生成期间题目、模型或交付依据发生变化，请重新归档'});
+   await assertBeforePublishCustomStepsReady(db,customStepRegistry,currentWorkflow.parent_name??currentWorkflow.project_name,workflowId,sealed?digest:undefined,{pilot_skip_optional:Boolean(dependencies.pilotSkipOptional)});
   const previous=(await db.query("SELECT id,input,result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=8 AND status='succeeded' AND input->>'source_digest'=$2 AND input->>'acceptance_attempt_id'=$3 AND input->>'delivery_digest'=$4 AND input->>'delivery_identity_digest'=$5 ORDER BY attempt DESC LIMIT 1",[workflowId,digest,acceptanceAttemptId,delivery.digest,deliveryIdentityDigest])).rows[0];
   if(previous&&!dependencies.attemptId){
    const latestEvent=(await db.query('SELECT event_type FROM ai_distill.workflow_publication_events WHERE workflow_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1',[workflowId])).rows[0];

@@ -40,9 +40,9 @@ export function createAnswerClient(env:NodeJS.ProcessEnv=process.env,request:(in
    if(typeof input.directory!=='string'||!input.directory.trim())throw new ModelApiError('configuration');
    const messages=answerMessages(input);await mkdir(resolve(input.directory),{recursive:true,mode:0o700});
    const started=Date.now();
-   const agent=await runAgent<string>({task_type:'model_answer',directory:input.directory,prompt:JSON.stringify({messages}),model:config.model,reasoning_effort:config.reasoning_effort,output_format:'text',timeout_ms:input.timeout_ms,signal:input.signal,call_id:input.call_id,validate(value){return typeof value==='string'?value:String(value??'');}});
+   const agent=await runAgent<string>({task_type:'model_answer',directory:input.directory,prompt:JSON.stringify({messages}),provider:config.provider,model:config.model,reasoning_effort:config.reasoning_effort,output_format:'text',timeout_ms:input.timeout_ms,signal:input.signal,call_id:input.call_id,validate(value){return typeof value==='string'?value:String(value??'');}});
    const finished=Date.now();
-   return{text:agent.result,requested_model:config.model,model:agent.returned_model??null,request_id:null,completion_id:agent.session_id,usage:agent.usage&&typeof agent.usage==='object'?agent.usage as Record<string,unknown>:null,reasoning_tokens:null,completed_tool_calls:0,started_at:new Date(started).toISOString(),finished_at:new Date(finished).toISOString(),duration_ms:agent.duration_ms,execution_mode:'agent',reasoning_effort:config.reasoning_effort,agent_session_id:agent.session_id};
+   return{text:agent.result,requested_model:config.model,model:agent.returned_model??null,request_id:null,completion_id:agent.session_id,usage:agent.usage&&typeof agent.usage==='object'?agent.usage as Record<string,unknown>:null,reasoning_tokens:agent.telemetry?.reasoning_output_tokens??null,completed_tool_calls:agent.telemetry?.tool_calls??0,started_at:new Date(started).toISOString(),finished_at:new Date(finished).toISOString(),duration_ms:agent.duration_ms,execution_mode:'agent',reasoning_effort:config.reasoning_effort,agent_session_id:agent.session_id};
   }
   const messages=answerMessages(input);
   if(config.server_tools?.length||config.local_tools?.length)messages[0]={...messages[0]!,content:messages[0]!.content+TOOL_SYSTEM_PROMPT};

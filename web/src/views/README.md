@@ -59,7 +59,7 @@ WorkflowDetail 的“达标判断 · 执行详情”展示本次判定快照中�
 
 WorkflowDetail.vue 的完整题目弹窗展示 Work 独立整题信息、成果、检索、能力及内容状态，Rubric展示原始判据与实际正负分/否决，兼容历史题目；此展示不是内容验收。
 
-Work归档页的Harbor身份改为成对选填；留空可生成Siriser五件套。归档成功后提供“下载五件套ZIP”，与通用Excel分开。填写Harbor身份不保证转换成功，状态以成果目录Harbor生成状态为准；Siriser上传仍在外部平台完成。
+Work归档页的Harbor身份改为成对选填；留空可生成Siriser五件套。第8步归档操作区通过 `GET /api/workflows/:id/delivery-package/meta` 动态探测当前项目的归档包状态与可选门禁豁免能力：任意写出 `delivery-package.json`（或兼容 `初牛交付包.json` / `Siriser五件套.json`）的项目在归档成功后自动渲染 `download_label` 统一下载按钮（链接 `/api/workflows/:id/delivery-package`），声明 `allow_explicit_pilot_skip` 的定制步骤自动渲染试归档按钮，无需在前端新增项目名称 `if/else` 分支。填写Harbor身份不保证转换成功，状态以成果目录Harbor生成状态为准；外部平台上传仍在平台端完成。
 
 材料库的 `MaterialLibraryView` 使用 `LibraryPackageCreateDialog` 选择本机材料文件夹并导入，页面管理各版本的入库/提取/脱敏历史和跨项目使用关系；不输入材料正文。
 

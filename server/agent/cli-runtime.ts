@@ -1,34 +1,178 @@
 /**
- * 职责：为多 CLI Agent 驱动（Codex、Antigravity 等）提供统一的子进程流控、环境净化、工作区沙箱隔离与安全产物读取底座。
+ * 职责：为多 CLI Agent 驱动（Codex、Antigravity 等）提供统一的子进程流控、环境净化、参数化上下文沙箱（独立文件夹/Skill子树/文件与目录挂载）与安全产物读取底座。
  * 核心入口：
- * - `executeCliProcess()`：带 64MiB/4MiB 流缓冲、进程组强杀、超时与取消控制的 CLI 子进程执行器。
- * - `prepareCliWorkspace()`：准备任务输出目录、仓库外临时沙箱拷贝、`schema.json`/`events.jsonl` 与清理钩子。
+ * - `executeCliProcess()`：带 64MiB/4MiB 流缓冲、进程组 `-pid SIGKILL` 强杀、超时/取消控制及可选非致命观测模式（`observeNonFatalExit`）的 CLI 子进程执行器。
+ * - `prepareCliWorkspace()`：准备默认沙箱、独立干净上下文工作区（`cleanroom`）或指定工作目录（`direct`），完成 `skill_dirs` 子树只读挂载、`mounts` 文件/目录挂载、多级/二进制 `input_files` 写入及防软链产物回收。
+ * - `copyRegularFilesRecursive()` / `assertNoSymlinksInTree()`：递归 `lstat` 拦截符号链接的安全文件拷贝与校验。
  * - `readSafeCliResultText()`：带 `O_NOFOLLOW` 与 32MiB 上限的产物文本安全读取。
  * - `runWithCliTimeoutBoundary()`：外层总超时控制与统一错误码包装。
  * 不变量与修改禁区：
- * - 子进程环境变量仅转发白名单与显式凭证目录，严禁透传 `DATABASE_URL` 或模型 API 密钥。
- * - `fresh_authoring` 下的结果读取必须保持 `O_NOFOLLOW` 与符号链接校验，防止越权读取宿主文件。
+ * - 子进程环境变量仅转发白名单与显式凭证目录，严禁透传 `DATABASE_URL` 或未授权模型 API 密钥。
+ * - `readSafeCliResultText(sourceOutput, resultPath, fresh)` 文件路径与函数签名不可变更（`authoring/executor.ts` 动态生成 `render-package.cjs` 直接引用）。
  */
 import {spawn} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
 import {constants} from 'node:fs';
-import {appendFile,cp,mkdir,mkdtemp,open,readdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {appendFile,chmod,cp,lstat,mkdir,mkdtemp,open,readdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {basename,dirname,isAbsolute,join,posix,resolve} from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
+import type {PerTurnContextUsage} from '../codex/trajectory';
 import {classifyLogError,logEvent,withLogContext} from '../logging';
+
+export type AgentWorkspaceMode='default'|'cleanroom'|'direct';
+export type AgentSettleMode='strict'|'observe';
+export type AgentSkillInput=string|{path:string;name?:string};
+
+export interface AgentMountSpec {
+ /** 宿主机源路径（文件或目录，支持绝对路径或相对当前仓库的工作路径）。 */
+ source:string;
+ /** 工作区内挂载相对路径（`copy_*` 模式必填，如 `'refs/ALE数据交付标准.md'` 或 `'input/raw'`；`direct_*` 模式可选）。 */
+ target?:string;
+ /**
+  * 挂载模式（默认 `'copy_ro'`）：
+  * - `'copy_ro'`：校验无符号链接后拷入工作区并设为只读（文件 `0o444` / 目录 `0o555`）；
+  * - `'copy_rw'`：校验无符号链接后拷入工作区并保持可读写；
+  * - `'direct_ro'`：原地只读白名单授权（Codex 写入 `permissions.distill_role.filesystem='read'`，大目录零拷贝；AGY 无内核只读锁时自动拷入或按需 `--add-dir`）；
+  * - `'direct_rw'`：原地可读写授权（如外置 `output` 或外置 `scratch` 目录）。
+  */
+ mode?:'copy_ro'|'copy_rw'|'direct_ro'|'direct_rw';
+}
+
+export interface AgentMcpServerSpec {
+ command:string;
+ args?:string[];
+ env?:Record<string,string>;
+ enabled?:boolean;
+ startup_timeout_sec?:number;
+ tool_timeout_sec?:number;
+ approval_mode?:'approve'|'prompt'|'deny';
+}
+
+export interface AgentCapabilities {
+ /** 是否启用本地 shell / 终端命令执行（默认 true）。 */
+ shell?:boolean;
+ /** 是否开启沙箱外网连接（受限模式默认 false）。 */
+ network?:boolean;
+ /** 内置网页搜索模式（`true`/`'live'` 开启实时检索，`false`/`'disabled'` 关闭）。 */
+ web_search?:boolean|'live'|'cached'|'disabled';
+ /** 是否允许加载工作区内 `AGENTS.md` 项目指令（受限模式默认 false；`cleanroom` 挂载了 `skill_dirs`/`mounts` 时默认生成导航并允许读取工作区内 `AGENTS.md`）。 */
+ load_project_docs?:boolean;
+ /** Skill 可见性控制：`'none'` 屏蔽一切宿主与工作区 Skill；`'scoped'` 仅开放本次 `skill_dirs` 并屏蔽全局宿主 Skill；`'host'` 允许宿主全局 Skill。 */
+ skills_mode?:'none'|'scoped'|'host';
+ /** 单次调用级动态注入的受控本地 Stdio MCP 服务表（不写全局配置）。 */
+ mcp_servers?:Record<string,AgentMcpServerSpec>;
+ /** 额外允许只读访问的本机运行时目录（如 `~/.pyenv`、`/opt/homebrew`）。 */
+ runtime_read_dirs?:string[];
+}
+
+export interface CodexDriverOptions {
+ /** 登录态校验策略：默认 `'chatgpt_only'`（拒绝 API Key 防误计费）；显式传 `'allow_api_key'` 允许 API Key 模式。 */
+ auth_policy?:'chatgpt_only'|'allow_api_key';
+ /** 会话持久化策略：默认 `'ephemeral'`；`'isolated_home'` 创建独立临时 `CODEX_HOME`（仅复制 `auth.json`），保存并归档原生 `sessions/rollout-*.jsonl`。 */
+ session_mode?:'ephemeral'|'isolated_home';
+ /** `isolated_home` 下是否将子进程 `HOME` 同步指向隔离目录以彻底物理屏蔽 `$HOME/.agents/skills`（默认 true）。 */
+ isolate_home_env?:boolean;
+ /** 是否在宿主机侧对 `ws.output` 授予写权限（默认 true；ALE Order v2 纯容器写入模式下可设 false 强制模型仅经容器 MCP 写产出）。 */
+ host_output_writable?:boolean;
+ /** 是否省略 `:minimal = "read"`（默认 false，保留系统最小基础库只读）。 */
+ omit_minimal_read?:boolean;
+ /** 额外追加的 Codex `-c key=value` 配置项（位于基础隔离参数之后，可精确覆盖如 `model_context_window`、`tool_output_token_limit`、`model_catalog_json` 等）。 */
+ config_overrides?:Record<string,unknown>;
+ /** `direct` 工作区模式下用于原生会话与轨迹路径脱敏的临时沙箱根目录。 */
+ scrub_work_root?:string;
+ /** 额外追加的 CLI 参数列表。 */
+ extra_args?:string[];
+}
+
+export interface AgyDriverOptions {
+ /** AGY 会话执行模式。 */
+ mode?:'accept-edits'|'auto'|'plan';
+ /** 会话级 `--settings` 覆盖（仅当次生效，永不写盘）。 */
+ settings?:Record<string,unknown>;
+ /** 是否传 `--new-project` 在当前工作目录建立独立项目会话。 */
+ new_project?:boolean;
+ /** 遇瞬时断网是否自动 `--conversation` 续跑（默认 true；严苛单次基准标定可传 false 禁用续传）。 */
+ auto_resume?:boolean;
+ /** 静默无输出看门狗超时毫秒数（默认 20 分钟）。 */
+ stall_timeout_ms?:number;
+ /** 是否对 `direct_ro` 目录使用 `--add-dir` 原地挂载（默认 false，默认拷入只读以防 `--dangerously-skip-permissions` 误改原件）。 */
+ allow_inplace_add_dir?:boolean;
+}
+
+export interface CliInputFile {
+ name:string;
+ text?:string;
+ bytes?:Uint8Array;
+ readonly?:boolean;
+}
+
+export interface CollectedArtifactFile {
+ path:string;
+ size_bytes:number;
+ sha256:string;
+}
+
+export interface ArtifactsOutputPayload {
+ output_dir:string;
+ last_message:string;
+ files:CollectedArtifactFile[];
+ symlink_rejected?:boolean;
+}
+
+export interface MountedSkillInfo {
+ name:string;
+ source_dir:string;
+ rel_dir:string;
+ entry_rel_path:string;
+}
+
+export interface AgentTelemetry {
+ termination_status:'completed'|'recovered_from_disk'|'healed_stream'|'timeout'|'cancelled'|'process_failed';
+ exit_code:number|null;
+ timed_out:boolean;
+ model_turns:number;
+ tool_calls:number;
+ input_tokens:number|null;
+ cached_input_tokens:number|null;
+ uncached_input_tokens:number|null;
+ output_tokens:number|null;
+ reasoning_output_tokens:number|null;
+ total_tokens:number|null;
+ model_context_window:number|null;
+ effective_compaction_window:number|null;
+ peak_call_input_tokens:number|null;
+ resume_count:number;
+ per_turn_usage?:PerTurnContextUsage[];
+ normalized_trajectory_jsonl?:string;
+ stderr?:string;
+}
 
 export interface CliClientOptions<T> {
  binary?:string;
  directory:string;
  execution_profile?:'fresh_authoring'|'project_delivery';
  working_directory?:string;
+ workspace_mode?:AgentWorkspaceMode;
+ /** `cleanroom` 或默认临时沙箱的父目录（默认 `os.tmpdir()`；macOS Colima 容器挂载可传 `$HOME/.cache/...`）。 */
+ sandbox_parent_dir?:string;
+ /** `cleanroom` 下是否拷贝 `directory` 内的既有输入文件（默认 false，仅通过 `mounts`/`skill_dirs`/`input_files` 显式注入）。 */
+ copy_source_directory?:boolean;
+ /** `direct` 模式下可显式指定独立输出目录与临时草稿目录。 */
+ output_directory?:string;
+ scratch_directory?:string;
  prompt:string;
  model:string;
  reasoning_effort:string;
  schema?:Record<string,unknown>;
- output_format?:'text';
- input_files?:{name:string;text:string}[];
+ output_format?:'json'|'text'|'artifacts';
+ settle_mode?:AgentSettleMode;
+ input_files?:CliInputFile[];
+ skill_dirs?:AgentSkillInput[];
+ mounts?:AgentMountSpec[];
+ capabilities?:AgentCapabilities;
+ codex_options?:CodexDriverOptions;
+ agy_options?:AgyDriverOptions;
  validate:(value:unknown)=>T;
  timeout_ms?:number;
  signal?:AbortSignal;
@@ -36,6 +180,7 @@ export interface CliClientOptions<T> {
  developer_instructions?:string;
  call_id?:string;
  onProcess?:(pid:number|null)=>void;
+ onKillCleanup?:()=>void;
  isolate_context?:boolean;
 }
 
@@ -63,17 +208,115 @@ export function buildSafeCliEnvironment(options:{
  extraKeys?:string[];
  credentialEnvKey?:string;
  credentialsHome?:string;
-}):NodeJS.ProcessEnv{
+ overrides?:Record<string,string|undefined>;
+}={}):NodeJS.ProcessEnv{
  const keys=[...BASE_ENV_KEYS,...(options.extraKeys??[])];
- const env=Object.fromEntries(keys.flatMap(key=>process.env[key]===undefined?[]:[[key,process.env[key]!]]));
+ const env:NodeJS.ProcessEnv=Object.fromEntries(keys.flatMap(key=>process.env[key]===undefined?[]:[[key,process.env[key]!]]));
  if(options.credentialEnvKey&&options.credentialsHome){
   env[options.credentialEnvKey]=options.credentialsHome;
+ }
+ if(options.overrides){
+  for(const [k,v] of Object.entries(options.overrides)){
+   if(v!==undefined)env[k]=v;
+  }
  }
  return env;
 }
 
 export function createCliResultError(label:string,reason_code:string){
  return Object.assign(new Error(`${label}结果无效`),{kind:'invalid_response' as const,reason_code});
+}
+
+function formatCancelMessage(label:string,signal?:AbortSignal):string{
+ const base=`${label}执行已取消`;
+ const reason=signal?.reason;
+ if(reason instanceof Error&&reason.name!=='AbortError'&&reason.message.trim()){
+  if(reason.message.startsWith(label))return reason.message;
+  return `${base}：${reason.message.trim()}`;
+ }
+ return base;
+}
+
+export function normalizeSafeRelativeSubpath(raw:string,forbidOutputRoot=true):string{
+ if(!raw||typeof raw!=='string'||raw.startsWith('/')||/[\\\x00-\x1f]/.test(raw)){
+  throw new Error('输入文件名无效');
+ }
+ const parts=raw.split('/');
+ if(parts.some(p=>!p||p==='.'||p==='..')){
+  throw new Error('输入文件名无效');
+ }
+ const normalized=posix.join(...parts);
+ if(forbidOutputRoot&&(normalized==='output'||normalized.startsWith('output/'))){
+  throw new Error('输入文件名无效');
+ }
+ return normalized;
+}
+
+export async function assertNoSymlinksInTree(targetPath:string):Promise<void>{
+ const info=await lstat(targetPath);
+ if(info.isSymbolicLink()){
+  throw new Error(`挂载路径包含禁止的符号链接: ${targetPath}`);
+ }
+ if(info.isDirectory()){
+  for(const entry of await readdir(targetPath)){
+   await assertNoSymlinksInTree(join(targetPath,entry));
+  }
+ }
+}
+
+export async function copyRegularFilesRecursive(
+ srcDir:string,
+ dstDir:string,
+ options:{readonly?:boolean;excludeNames?:Set<string>}={}
+):Promise<CollectedArtifactFile[]>{
+ const collected:CollectedArtifactFile[]=[];
+ const walk=async(curSrc:string,curDst:string,relPrefix:string):Promise<void>=>{
+  await mkdir(curDst,{recursive:true,mode:0o700});
+  const entries=(await readdir(curSrc)).sort((a:string,b:string)=>a.localeCompare(b));
+  for(const name of entries){
+   if(options.excludeNames?.has(name))continue;
+   const sPath=join(curSrc,name);
+   const dPath=join(curDst,name);
+   const rel=relPrefix?`${relPrefix}/${name}`:name;
+   const info=await lstat(sPath);
+   if(info.isSymbolicLink()){
+    throw new Error(`目录包含禁止的符号链接: ${rel}`);
+   }
+   if(info.isDirectory()){
+    await walk(sPath,dPath,rel);
+    if(options.readonly)await chmod(dPath,0o555);
+   }else if(info.isFile()){
+    const bytes=await readFile(sPath);
+    await writeFile(dPath,bytes,{mode:options.readonly?0o444:0o600});
+    if(options.readonly)await chmod(dPath,0o444);
+    collected.push({
+     path:rel,
+     size_bytes:bytes.byteLength,
+     sha256:createHash('sha256').update(bytes).digest('hex'),
+    });
+   }
+  }
+ };
+ await walk(srcDir,dstDir,'');
+ if(options.readonly)await chmod(dstDir,0o555);
+ return collected;
+}
+
+export async function unlockStagingPermissionsRecursive(targetPath:string):Promise<void>{
+ try{
+  const info=await lstat(targetPath);
+  if(info.isSymbolicLink())return;
+  if(info.isDirectory()){
+   await chmod(targetPath,0o700).catch(()=>{});
+   for(const name of await readdir(targetPath).catch(()=>[])){
+    await unlockStagingPermissionsRecursive(join(targetPath,name));
+   }
+  }else if(info.isFile()){
+   await chmod(targetPath,0o600).catch(()=>{});
+  }
+ }catch{
+  // 最佳努力恢复权限供清理删除
+ }
 }
 
 export async function executeCliProcess(
@@ -87,35 +330,39 @@ export async function executeCliProcess(
   timeout:number;
   signal?:AbortSignal;
   onStdout?:(chunk:string)=>void|Promise<void>;
+  onStderr?:(chunk:string)=>void|Promise<void>;
   captureStdout?:boolean;
   call_id?:string;
   onProcess?:(pid:number|null)=>void;
+  onKillCleanup?:()=>void;
   /** 可选：stdout连续静默超过该毫秒数即判定卡死，结束子进程并以 stalled=true 正常返回，交由调用方续传或回收结果。 */
   idleTimeout?:number;
+  /** 观测模式：超时不抛异常，杀死整个进程组后以 timedOut=true 正常返回，保留已生成的半成品供上层采集与判分。 */
+  observeNonFatalExit?:boolean;
  }
-):Promise<{stdout:string;stderr:string;code:number|null;stalled?:boolean}>{
+):Promise<{stdout:string;stderr:string;code:number|null;stalled?:boolean;timedOut?:boolean}>{
  const timeoutMsg=`${spec.label}执行超时`;
- const cancelMsg=`${spec.label}执行已取消`;
  const stallMsg=`${spec.label}输出静默卡死`;
  if(options.signal?.aborted){
   const isTimeout=options.signal.reason instanceof Error&&options.signal.reason.message.includes('超时');
-  throw new Error(isTimeout?timeoutMsg:cancelMsg);
+  throw new Error(isTimeout?timeoutMsg:formatCancelMessage(spec.label,options.signal));
  }
  try{
   const call_id=options.call_id??randomUUID(),started=performance.now(),startedAt=Date.now(),deadline=started+options.timeout;
-  return await withLogContext({call_id,provider:spec.provider},()=>new Promise<{stdout:string;stderr:string;code:number|null;stalled?:boolean}>((resolveResult,reject)=>{
+  return await withLogContext({call_id,provider:spec.provider},()=>new Promise<{stdout:string;stderr:string;code:number|null;stalled?:boolean;timedOut?:boolean}>((resolveResult,reject)=>{
    const child=spawn(binary,args,{cwd:options.directory,env:options.env,detached:process.platform!=='win32',stdio:['pipe','pipe','pipe']});
    let observed=false;
    const stdoutDecoder=new StringDecoder('utf8'),stderrDecoder=new StringDecoder('utf8');
-   let stdout='',stderr='',stdoutBytes=0,stderrBytes=0,stopped:string|undefined,outputTask=Promise.resolve();
+   let stdout='',stderr='',stdoutBytes=0,stderrBytes=0,stopped:string|undefined,timedOutFlag=false,outputTask=Promise.resolve(),stderrTask=Promise.resolve();
    if(typeof child.pid==='number'){
     try{options.onProcess?.(child.pid);observed=!!options.onProcess;}
     catch(error){logEvent('process.registration_failed',{level:'error',operation:spec.cliOperation,...classifyLogError(error)});}
    }
    logEvent('process.spawned',{level:'info',operation:spec.cliOperation,child_pid:child.pid,timeout_ms:options.timeout});
-   const stop=(reason:string)=>{
+   const stop=(reason:string,isTimeout=false)=>{
     if(stopped)return;
     stopped=reason;
+    if(isTimeout)timedOutFlag=true;
     const kind=reason.includes('超时')?'timeout':'cancelled';
     logEvent('process.kill_requested',{level:'warn',process_state:kind,elapsed_ms:Math.round(performance.now()-started)});
     try{
@@ -125,11 +372,12 @@ export async function executeCliProcess(
      logEvent('process.kill_failed',{level:'error',process_state:kind,...classifyLogError(error)});
      try{child.kill('SIGKILL');}catch(failure){logEvent('process.kill_failed',{level:'error',process_state:kind,...classifyLogError(failure)});}
     }
+    try{options.onKillCleanup?.();}catch{/* 忽略外部容器清理回调异常 */}
    };
    const timer=setTimeout(()=>{
     const fired=performance.now();
     logEvent('timeout.fired',{level:'error',timeout_ms:options.timeout,elapsed_ms:Math.round(fired-started),timer_lateness_ms:Math.max(0,Math.round(fired-deadline))});
-    stop(timeoutMsg);
+    stop(timeoutMsg,true);
    },options.timeout);
    let idleTimer:ReturnType<typeof setTimeout>|undefined;
    const armIdle=()=>{
@@ -142,9 +390,9 @@ export async function executeCliProcess(
    };
    armIdle();
    const cancel=()=>{
-    if(options.signal?.reason instanceof Error&&options.signal.reason.message.includes('超时')){stop(timeoutMsg);return;}
+    if(options.signal?.reason instanceof Error&&options.signal.reason.message.includes('超时')){stop(timeoutMsg,true);return;}
     logEvent('cancel.requested',{level:'warn',process_state:'cancelled',elapsed_ms:Math.round(performance.now()-started)});
-    stop(cancelMsg);
+    stop(formatCancelMessage(spec.label,options.signal));
    };
    options.signal?.addEventListener('abort',cancel,{once:true});
    if(options.signal?.aborted)cancel();
@@ -165,7 +413,11 @@ export async function executeCliProcess(
     const size=Buffer.byteLength(chunk);
     if(stderrBytes+size>4*1024*1024){stop(`${spec.label}错误输出超过限制`);return;}
     stderrBytes+=size;
-    stderr+=stderrDecoder.write(chunk);
+    const value=stderrDecoder.write(chunk);
+    stderr+=value;
+    if(options.onStderr){
+     stderrTask=stderrTask.then(()=>Promise.resolve(options.onStderr?.(value))).catch(()=>{});
+    }
    });
    child.stdin.on('error',()=>stop(`${spec.label}执行输入发送失败`));
    child.stdin.end(options.stdinText??'');
@@ -197,10 +449,16 @@ export async function executeCliProcess(
      try{await options.onStdout?.(tail);}
      catch{stop(`${spec.label}执行事件记录失败`);}
     }
-    stderr+=stderrDecoder.end();
+    const errTail=stderrDecoder.end();
+    if(errTail){
+     stderr+=errTail;
+     if(options.onStderr)stderrTask=stderrTask.then(()=>Promise.resolve(options.onStderr?.(errTail))).catch(()=>{});
+    }
+    await stderrTask;
     cleanup();
     logEvent('process.closed',{level:stopped||code!==0?'warn':'info',exit_code:code??undefined,signal:signal??undefined,process_state:exitRecorded?'exited':'unknown',elapsed_ms:Math.round(performance.now()-started),wall_elapsed_ms:Date.now()-startedAt});
     if(stopped===stallMsg)resolveResult({stdout,stderr:`${stderr}\n${stallMsg}`,code:null,stalled:true});
+    else if(timedOutFlag&&options.observeNonFatalExit)resolveResult({stdout,stderr,code,timedOut:true});
     else if(stopped)reject(new Error(stopped));
     else resolveResult({stdout,stderr,code});
    });
@@ -217,16 +475,19 @@ export async function runWithCliTimeoutBoundary<T extends CliClientOptions<any>,
  runner:(resolvedOptions:T&{call_id:string;timeout_ms:number;signal:AbortSignal})=>Promise<R>
 ):Promise<R>{
  const call_id=options.call_id??randomUUID(),timeout_ms=options.timeout_ms??30*60*1000,started=performance.now(),controller=new AbortController();
+ const observeMode=options.settle_mode==='observe';
+ // 观测模式下内层 executeCliProcess 按精确 timeout_ms 强杀并返回半成品，外层边界预留 30 秒用于落盘回收与轨迹解析。
+ const outerLimitMs=observeMode?timeout_ms+30_000:timeout_ms;
  const timeoutMsg=`${spec.label}执行超时`;
  const timer=setTimeout(()=>{
   withLogContext({call_id,provider:spec.provider,model:options.model,reasoning_effort:options.reasoning_effort},()=>logEvent('timeout.fired',{level:'error',timeout_ms,elapsed_ms:Math.round(performance.now()-started)}));
   controller.abort(new Error(timeoutMsg));
- },timeout_ms);
+ },outerLimitMs);
  const signal=options.signal?AbortSignal.any([options.signal,controller.signal]):controller.signal;
  try{
   return await runner({...options,call_id,timeout_ms,signal});
  }catch(error){
-  const cause=controller.signal.aborted?new Error(timeoutMsg):options.signal?.aborted?new Error(`${spec.label}执行已取消`):error;
+  const cause=controller.signal.aborted?new Error(timeoutMsg):options.signal?.aborted?new Error(formatCancelMessage(spec.label,options.signal)):error;
   const classified=classifyLogError(cause),rawReason=cause&&typeof cause==='object'&&'reason_code'in cause?(cause as {reason_code?:unknown}).reason_code:undefined;
   const reason_code=typeof rawReason==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(rawReason)?rawReason:`${spec.provider}_${classified.error_kind}`;
   throw Object.assign(new Error(cause instanceof Error?cause.message:`${spec.label}执行失败`),{
@@ -243,19 +504,61 @@ export async function runWithCliTimeoutBoundary<T extends CliClientOptions<any>,
 
 export interface PreparedCliWorkspace {
  fresh:boolean;
+ workspaceMode:AgentWorkspaceMode;
+ stagingRoot:string;
  directory:string;
  output:string;
+ scratchDir:string;
  sourceOutput:string;
  resultPath:string;
  cliResultPath:string;
  schemaPath:string;
  events_path:string;
  eventsFile:Awaited<ReturnType<typeof open>>;
- persistOutput:()=>Promise<void>;
+ mountedSkills:MountedSkillInfo[];
+ directReadDirs:string[];
+ directWriteDirs:string[];
+ generatedAgentsMd:boolean;
+ persistOutput:()=>Promise<{files:CollectedArtifactFile[];symlinkRejected:boolean}>;
  cleanupStaging:()=>Promise<void>;
  recordExecutionFailure:(error:unknown,startedAt:number)=>Promise<void>;
  recordNonZeroExit:(code:number|null,stderr:string,startedAt:number)=>Promise<never>;
  writeRequestSnapshot:(extra:Record<string,unknown>)=>Promise<void>;
+}
+
+function buildCleanroomAgentsGuide(params:{
+ skills:MountedSkillInfo[];
+ copiedMounts:Array<{target:string;readonly:boolean}>;
+ inputFileNames:string[];
+}):string{
+ const lines=[
+  '# Workspace Context Map',
+  '',
+  'Current directory (`.`) is an isolated task workspace. Operate strictly within `./` and do not inspect parent (`..`) or host user directories.',
+ ];
+ if(params.skills.length){
+  lines.push('','## Bound Skills (Read before executing)');
+  for(const s of params.skills){
+   lines.push(`- \`${s.entry_rel_path}\` (resolve relative links inside \`${s.rel_dir}/\`)`);
+  }
+ }
+ if(params.copiedMounts.length||params.inputFileNames.length){
+  lines.push('','## Mounted Inputs & References');
+  for(const m of params.copiedMounts){
+   lines.push(`- \`${m.target}\` (${m.readonly?'read-only':'read-write'})`);
+  }
+  for(const f of params.inputFileNames){
+   lines.push(`- \`${f}\``);
+  }
+ }
+ lines.push(
+  '',
+  '## Writable Directories',
+  '- `output/`: Final required deliverables only.',
+  '- `tmp/`: Intermediate scripts, caches, and verification scratch files.',
+  '',
+ );
+ return lines.join('\n');
 }
 
 export async function prepareCliWorkspace<T>(
@@ -263,9 +566,17 @@ export async function prepareCliWorkspace<T>(
  options:CliClientOptions<T>,
  call_id:string
 ):Promise<PreparedCliWorkspace>{
- const fresh=options.execution_profile==='fresh_authoring';
+ const workspaceMode:AgentWorkspaceMode=options.workspace_mode??'default';
+ const fresh=options.execution_profile==='fresh_authoring'&&workspaceMode==='default';
+ const outputFormat=options.output_format??'json';
  const {model,reasoning_effort}=options;
- let directory='',output='',resultPath='',cliResultPath='',schemaPath='',events_path='',sourceOutput='',stagingRoot='',eventsFile!:Awaited<ReturnType<typeof open>>;
+ let directory='',output='',scratchDir='',resultPath='',cliResultPath='',schemaPath='',events_path='',sourceOutput='',stagingRoot='',eventsFile!:Awaited<ReturnType<typeof open>>;
+ const mountedSkills:MountedSkillInfo[]=[];
+ const directReadDirs:string[]=[];
+ const directWriteDirs:string[]=[];
+ const copiedMounts:Array<{target:string;readonly:boolean}>=[];
+ let generatedAgentsMd=false;
+
  try{
   const sourceDirectory=await realpath(resolve(options.directory));
   sourceOutput=join(sourceDirectory,'output');
@@ -278,48 +589,196 @@ export async function prepareCliWorkspace<T>(
    if(/^_part_.*\.(?:json|txt)$/i.test(entry))await rm(join(sourceOutput,entry),{force:true});
   }
   if(fresh){
-    await rm(join(sourceOutput,'题目.md'),{force:true});
-    await rm(join(sourceOutput,'completion.txt'),{force:true});
+   await rm(join(sourceOutput,'题目.md'),{force:true});
+   await rm(join(sourceOutput,'completion.txt'),{force:true});
   }
   await rm(events_path,{force:true});
   await writeFile(events_path,'',{mode:0o600,flag:'wx'});
   eventsFile=await open(events_path,'a');
-  if(options.output_format!=='text'&&!options.schema)throw new Error('结构化任务缺少输出 schema');
+  if(outputFormat==='json'&&!options.schema)throw new Error('结构化任务缺少输出 schema');
   const schema=options.schema?JSON.stringify(options.schema):undefined;
   if(schema)await writeFile(join(sourceOutput,'schema.json'),schema,{mode:0o600});
-  // 普通出题正常加载项目上下文；其他任务在仓库外隔离，避免继承宿主规则。
+
+  const sandboxParent=options.sandbox_parent_dir?resolve(options.sandbox_parent_dir):tmpdir();
+  if(options.sandbox_parent_dir)await mkdir(sandboxParent,{recursive:true,mode:0o700});
+
   if(fresh){
    directory=await realpath(resolve(options.working_directory!));
+   output=sourceOutput;
+   scratchDir='';
+  }else if(workspaceMode==='direct'){
+   if(options.skill_dirs?.length)throw new Error('direct工作区模式不支持拷贝挂载skill_dirs，请使用cleanroom模式');
+   directory=await realpath(resolve(options.working_directory??options.directory));
+   output=options.output_directory
+    ?await realpath(resolve(options.output_directory))
+    :directory===sourceDirectory?sourceOutput:join(directory,'output');
+   await mkdir(output,{recursive:true,mode:0o700});
+   output=await realpath(output);
+   scratchDir=options.scratch_directory
+    ?await realpath(resolve(options.scratch_directory))
+    :join(directory,'tmp');
+   await mkdir(scratchDir,{recursive:true,mode:0o700});
+   scratchDir=await realpath(scratchDir);
   }else{
-   stagingRoot=await realpath(await mkdtemp(join(tmpdir(),spec.tempPrefix)));
+   // default（非 fresh）与 cleanroom 均在宿主机 Git 仓库外的临时沙箱根下创建独立工作文件夹
+   stagingRoot=await realpath(await mkdtemp(join(sandboxParent,spec.tempPrefix)));
    directory=join(stagingRoot,'workspace');
-   await cp(sourceDirectory,directory,{recursive:true,filter:(path:string)=>resolve(path)!==sourceOutput});
+   await mkdir(directory,{recursive:true,mode:0o700});
+   const shouldCopySource=workspaceMode==='default'?options.copy_source_directory!==false:options.copy_source_directory===true;
+   if(shouldCopySource){
+    await cp(sourceDirectory,directory,{recursive:true,filter:(path:string)=>resolve(path)!==sourceOutput});
+   }
+   output=join(directory,'output');
+   scratchDir=join(directory,'tmp');
+   await mkdir(output,{recursive:true,mode:0o700});
+   await mkdir(scratchDir,{recursive:true,mode:0o700});
   }
-  for(const file of options.input_files??[]){
-   if(!file.name||file.name==='.'||file.name==='..'||/[\\/]/.test(file.name)||file.name==='output')throw new Error('输入文件名无效');
-   await writeFile(join(directory,file.name),file.text,{mode:0o600,flag:'wx'});
-  }
-  output=fresh?sourceOutput:join(directory,'output');
-  await mkdir(output,{recursive:true,mode:0o700});
+
   if(await realpath(output)!==output)throw new Error(`${spec.label}执行输出目录不能是外部链接`);
-  const resultName=options.output_format==='text'?'result.txt':'result.json';
+
+  // 1. 挂载指定的 Skill 子树（同时放入 skills/<slug> 与 .agents/skills/<slug>，支持 SKILL.md 内 references/ 与 assets/ 原生相对引用）
+  const seenSkillSlugs=new Set<string>();
+  for(const rawSkill of options.skill_dirs??[]){
+   if(fresh)throw new Error('fresh_authoring 原地工作区不支持覆盖挂载 skill_dirs，请使用 cleanroom 模式');
+   const specObj=typeof rawSkill==='string'?{path:rawSkill}:rawSkill;
+   const srcAbs=resolve(specObj.path);
+   await assertNoSymlinksInTree(srcAbs);
+   const srcInfo=await lstat(srcAbs);
+   if(!srcInfo.isDirectory())throw new Error(`Skill路径不是有效目录: ${specObj.path}`);
+   const skillMdPath=join(srcAbs,'SKILL.md');
+   const mdInfo=await lstat(skillMdPath).catch(()=>null);
+   if(!mdInfo||mdInfo.isSymbolicLink()||!mdInfo.isFile()){
+    throw new Error(`指定的 Skill 目录缺少有效 SKILL.md: ${specObj.path}`);
+   }
+   const slug=(specObj.name?.trim()||basename(srcAbs)).replace(/[^A-Za-z0-9._-]/g,'_');
+   if(!slug||seenSkillSlugs.has(slug))throw new Error(`Skill挂载名称冲突或无效: ${slug}`);
+   seenSkillSlugs.add(slug);
+   const relDir=`skills/${slug}`;
+   await copyRegularFilesRecursive(srcAbs,join(directory,'skills',slug),{readonly:true});
+   await copyRegularFilesRecursive(srcAbs,join(directory,'.agents','skills',slug),{readonly:true});
+   mountedSkills.push({
+    name:slug,
+    source_dir:await realpath(srcAbs),
+    rel_dir:relDir,
+    entry_rel_path:`${relDir}/SKILL.md`,
+   });
+  }
+
+  // 2. 处理附加文件与目录挂载（copy_ro / copy_rw / direct_ro / direct_rw）
+  for(const m of options.mounts??[]){
+   const mode=m.mode??'copy_ro';
+   const srcAbs=resolve(m.source);
+   const topStat=await lstat(srcAbs);
+   if(topStat.isSymbolicLink())throw new Error(`挂载源路径不能是符号链接: ${m.source}`);
+   if(mode==='direct_ro'||mode==='direct_rw'){
+    const realSrc=await realpath(srcAbs);
+    if(mode==='direct_ro')directReadDirs.push(realSrc);
+    else directWriteDirs.push(realSrc);
+   }else{
+    if(fresh)throw new Error('fresh_authoring 原地工作区不支持 copy 挂载');
+    if(!m.target)throw new Error(`copy挂载模式必须指定 target 相对路径: ${m.source}`);
+    const allowOutputTarget=mode==='copy_rw'&&(m.target==='output'||m.target.startsWith('output/'));
+    const relTarget=normalizeSafeRelativeSubpath(m.target,!allowOutputTarget);
+    await assertNoSymlinksInTree(srcAbs);
+    const dstAbs=join(directory,relTarget);
+    const isReadonly=mode==='copy_ro';
+    if(topStat.isDirectory()){
+     await copyRegularFilesRecursive(srcAbs,dstAbs,{readonly:isReadonly});
+    }else if(topStat.isFile()){
+     await mkdir(dirname(dstAbs),{recursive:true,mode:0o700});
+     const bytes=await readFile(srcAbs);
+     await writeFile(dstAbs,bytes,{mode:isReadonly?0o444:0o600});
+     if(isReadonly)await chmod(dstAbs,0o444);
+    }
+    copiedMounts.push({target:relTarget,readonly:isReadonly});
+   }
+  }
+
+  // 3. 写入内联文本或二进制 input_files（支持安全多级相对路径）
+  const writtenInputNames:string[]=[];
+  for(const file of options.input_files??[]){
+   const relName=normalizeSafeRelativeSubpath(file.name,true);
+   const dstFile=join(directory,relName);
+   await mkdir(dirname(dstFile),{recursive:true,mode:0o700});
+   const payload=file.bytes!==undefined?file.bytes:(file.text??'');
+   await writeFile(dstFile,payload,{mode:file.readonly?0o444:0o600,flag:'wx'});
+   if(file.readonly)await chmod(dstFile,0o444);
+   writtenInputNames.push(relName);
+  }
+
+  // 4. cleanroom 模式下若挂载了 skill_dirs 或 mounts 且未禁止项目文档，生成极简确定性 AGENTS.md 工作区导航
+  if(
+   workspaceMode==='cleanroom'&&
+   options.capabilities?.load_project_docs!==false&&
+   (mountedSkills.length>0||copiedMounts.length>0)&&
+   !writtenInputNames.includes('AGENTS.md')&&
+   !copiedMounts.some(m=>m.target==='AGENTS.md')
+  ){
+   const agentsGuide=buildCleanroomAgentsGuide({
+    skills:mountedSkills,
+    copiedMounts,
+    inputFileNames:writtenInputNames,
+   });
+   await writeFile(join(directory,'AGENTS.md'),agentsGuide,{mode:0o444});
+   generatedAgentsMd=true;
+  }
+
+  const resultName=outputFormat==='text'?'result.txt':'result.json';
   resultPath=join(sourceOutput,resultName);
-  cliResultPath=join(output,fresh?'completion.txt':resultName);
-  schemaPath=join(output,'schema.json');
-  if(schema)await writeFile(schemaPath,schema,{mode:0o600});
+  cliResultPath=outputFormat==='artifacts'
+   ?join(scratchDir||sourceOutput,'last_message.txt')
+   :join(output,fresh?'completion.txt':resultName);
+  schemaPath=join(outputFormat==='artifacts'?sourceOutput:output,'schema.json');
+  if(schema&&outputFormat!=='artifacts')await writeFile(schemaPath,schema,{mode:0o600});
  }catch(error){
   try{await eventsFile?.close();}catch(closeError){withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent(`${spec.provider}.events_close_failed`,{level:'error',...classifyLogError(closeError)}));}
-  try{if(stagingRoot)await rm(stagingRoot,{recursive:true,force:true});}catch(cleanupError){withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent(`${spec.provider}.workspace_cleanup_failed`,{level:'error',...classifyLogError(cleanupError)}));}
+  try{
+   if(stagingRoot){
+    await unlockStagingPermissionsRecursive(stagingRoot);
+    await rm(stagingRoot,{recursive:true,force:true});
+   }
+  }catch(cleanupError){withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent(`${spec.provider}.workspace_cleanup_failed`,{level:'error',...classifyLogError(cleanupError)}));}
   withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent('call.failed',{level:'error',operation:spec.execOperation,reason_code:'workspace_setup_failed',...classifyLogError(error)}));
-  throw Object.assign(new Error(`${spec.label}执行准备失败`),{kind:'configuration',reason_code:'workspace_setup_failed'});
+  throw Object.assign(new Error(`${spec.label}执行准备失败`),{kind:'configuration',reason_code:'workspace_setup_failed',cause:error});
  }
 
- const persistOutput=async()=>{
-  if(!fresh)await cp(output,sourceOutput,{recursive:true,force:true});
+ const persistOutput=async():Promise<{files:CollectedArtifactFile[];symlinkRejected:boolean}>=>{
+  if(fresh)return{files:[],symlinkRejected:false};
+  if(outputFormat==='artifacts'){
+   if(resolve(output)===resolve(sourceOutput)){
+    try{
+     await assertNoSymlinksInTree(sourceOutput);
+     const allFiles=await copyRegularFilesRecursive(sourceOutput,join(scratchDir,'_verify_sink'),{
+      excludeNames:new Set(['events.jsonl','request.json','last_message.txt','codex_session.jsonl','schema.json']),
+     });
+     await rm(join(scratchDir,'_verify_sink'),{recursive:true,force:true}).catch(()=>{});
+     return{files:allFiles,symlinkRejected:false};
+    }catch{
+     return{files:[],symlinkRejected:true};
+    }
+   }
+   try{
+    const files=await copyRegularFilesRecursive(output,sourceOutput,{
+     excludeNames:new Set(['schema.json']),
+    });
+    return{files,symlinkRejected:false};
+   }catch{
+    return{files:[],symlinkRejected:true};
+   }
+  }
+  if(resolve(output)!==resolve(sourceOutput)){
+   await assertNoSymlinksInTree(output);
+   await cp(output,sourceOutput,{recursive:true,force:true});
+  }
+  return{files:[],symlinkRejected:false};
  };
  const cleanupStaging=async()=>{
-  try{if(stagingRoot)await rm(stagingRoot,{recursive:true,force:true});}
-  catch(cleanupError){withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent(`${spec.provider}.workspace_cleanup_failed`,{level:'error',...classifyLogError(cleanupError)}));}
+  try{
+   if(stagingRoot){
+    await unlockStagingPermissionsRecursive(stagingRoot);
+    await rm(stagingRoot,{recursive:true,force:true});
+   }
+  }catch(cleanupError){withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent(`${spec.provider}.workspace_cleanup_failed`,{level:'error',...classifyLogError(cleanupError)}));}
  };
  const recordExecutionFailure=async(error:unknown,startedAt:number)=>{
   try{
@@ -347,15 +806,21 @@ export async function prepareCliWorkspace<T>(
    try{input_manifest=JSON.parse(await readFile(join(options.directory,'input/input.json'),'utf8'));}
    catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
   }
-  if(options.isolate_context||fresh){
+  if(options.isolate_context||fresh||workspaceMode!=='default'||options.skill_dirs?.length||options.mounts?.length){
+   const sanitizedMcp=options.capabilities?.mcp_servers
+    ?Object.fromEntries(Object.entries(options.capabilities.mcp_servers).map(([k,v])=>[k,{...v,env:v.env?Object.keys(v.env):undefined}]))
+    :undefined;
    await writeFile(join(sourceOutput,'request.json'),JSON.stringify({
     ...extra,
     stdin:options.prompt,
     cwd:directory,
+    workspace_mode:workspaceMode,
     execution_profile:options.execution_profile,
     model,
     reasoning_effort,
     input_manifest,
+    mounted_skills:mountedSkills.map(s=>({name:s.name,entry:s.entry_rel_path})),
+    ...(sanitizedMcp?{mcp_servers:sanitizedMcp}:{}),
     developer_instructions:options.developer_instructions,
     schema:options.schema,
     output_format:options.output_format,
@@ -365,14 +830,21 @@ export async function prepareCliWorkspace<T>(
 
  return{
   fresh,
+  workspaceMode,
+  stagingRoot,
   directory,
   output,
+  scratchDir,
   sourceOutput,
   resultPath,
   cliResultPath,
   schemaPath,
   events_path,
   eventsFile,
+  mountedSkills,
+  directReadDirs,
+  directWriteDirs,
+  generatedAgentsMd,
   persistOutput,
   cleanupStaging,
   recordExecutionFailure,

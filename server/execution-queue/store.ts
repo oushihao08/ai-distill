@@ -19,6 +19,14 @@ export class QueueCapacityError extends Error {
 export interface StepFailure {status:'failed'|'skipped';message:string;result:unknown}
 export interface LibraryFailure {status:'failed'|'cancelled';code:string;message:string;lease_token:string}
 export class InvalidLocalCheckpoint extends Error {}
+const batchAgentThrottleSql=` AND NOT EXISTS(
+   SELECT 1 FROM dispatch_tasks t JOIN dispatch_batches b ON b.id=t.batch
+   WHERE (t.job=jobs.id OR EXISTS(SELECT 1 FROM dispatch_task_jobs dtj WHERE dtj.batch=t.batch AND dtj.task=t.id AND dtj.job=jobs.id))
+   AND t.state IN ('dispatching','submitted') AND b.agent_limit IS NOT NULL AND jobs.lane='agent'
+   AND (SELECT count(DISTINCT j.id) FROM jobs j
+    WHERE j.state='running' AND j.lane='agent'
+    AND (EXISTS(SELECT 1 FROM dispatch_tasks other WHERE other.batch=t.batch AND other.job=j.id)
+     OR EXISTS(SELECT 1 FROM dispatch_task_jobs dtj2 WHERE dtj2.batch=t.batch AND dtj2.job=j.id)))>=b.agent_limit)`;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function assertJobId(id:string){if(!uuid.test(id))throw new Error('执行任务ID必须是UUID');}
 export class LocalQueue {
@@ -42,7 +50,9 @@ export class LocalQueue {
   if(!deviceToken){const home=join(homedir(),'.local','share','ai-distill');mkdirSync(home,{recursive:true,mode:0o700});const tokenPath=join(home,'device-id');const temporary=join(home,`.device-${randomUUID()}`);try{writeFileSync(temporary,randomUUID(),{flag:'wx',mode:0o600});try{linkSync(temporary,tokenPath);}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}}finally{try{unlinkSync(temporary);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}deviceToken=readFileSync(tokenPath,'utf8').trim();if(!uuid.test(deviceToken))throw new Error('本机设备标记无效，请核实运行目录而非重置活动队列');}
   this.db.exec(batchSchema);
   this.db.exec(`CREATE TRIGGER IF NOT EXISTS dispatch_queue_transition AFTER UPDATE OF state ON jobs WHEN OLD.state<>NEW.state
-   BEGIN INSERT INTO dispatch_events(batch,task,state,at) SELECT batch,id,NEW.state,NEW.updated_at FROM dispatch_tasks WHERE job=NEW.id; END;`);
+   BEGIN INSERT INTO dispatch_events(batch,task,state,at) SELECT batch,id,NEW.state,NEW.updated_at FROM dispatch_tasks WHERE job=NEW.id; END;
+   CREATE TRIGGER IF NOT EXISTS dispatch_child_queue_transition AFTER UPDATE OF state ON jobs WHEN OLD.state<>NEW.state
+   BEGIN INSERT INTO dispatch_events(batch,task,state,at) SELECT dtj.batch,dtj.task,NEW.state,NEW.updated_at FROM dispatch_task_jobs dtj WHERE dtj.job=NEW.id AND NOT EXISTS(SELECT 1 FROM dispatch_tasks t WHERE t.batch=dtj.batch AND t.id=dtj.task AND t.job=NEW.id); END;`);
   const digest=createHash('sha256').update(deviceToken).digest('hex');
   this.db.query('INSERT OR IGNORE INTO identity VALUES(1,?,?)').run(randomUUID(),digest);
   const identity=this.db.query('SELECT executor_id,device_digest FROM identity WHERE id=1').get() as {executor_id:string;device_digest:string};
@@ -69,7 +79,7 @@ export class LocalQueue {
   }).immediate();
  }
  capacity(lane:Lane,limit:number){
-  if(!Number.isSafeInteger(limit)||limit<1||limit>32)throw new Error('本机队列容量配置无效');
+  if(!Number.isSafeInteger(limit)||limit<1||limit>256)throw new Error('本机队列容量配置无效');
   const row=this.db.query("SELECT COALESCE(sum(state='running'),0) AS running,COALESCE(sum(state='queued' AND cancel_requested=0),0) AS queued,COALESCE(sum(state='pending_registration' AND cancel_requested=0 AND EXISTS(SELECT 1 FROM admissions a WHERE a.job_id=jobs.id)),0) AS reserved FROM jobs WHERE lane=? AND state IN ('running','queued','pending_registration')").get(lane) as {running:number;queued:number;reserved:number};
   const waiting=row.queued+row.reserved;return{lane,limit,...row,waiting,available:Math.max(0,limit-waiting)};
  }
@@ -87,19 +97,14 @@ export class LocalQueue {
   const page=read(after);return page.length||!after?page:read();
  }
 
- pending(lane:Lane){return this.db.query("SELECT * FROM jobs WHERE lane=? AND cancel_requested=0 AND (state='queued' OR (state='result_pending_commit' AND updated_at<?)) ORDER BY created_at,id").all(lane,Date.now()-5000) as QueueJob[];}
+ pending(lane:Lane){return this.db.query(`SELECT * FROM jobs WHERE lane=? AND cancel_requested=0 AND (state='queued' OR (state='result_pending_commit' AND updated_at<?))${batchAgentThrottleSql} ORDER BY created_at,id`).all(lane,Date.now()-5000) as QueueJob[];}
  confirm(id:string,limit?:number){return this.db.transaction(()=>{
   const row=this.get(id);if(!row||row.state!=='pending_registration')return false;
   if(!row.cancel_requested&&limit!==undefined){const capacity=this.capacity(row.lane,limit),reserved=Boolean(this.db.query('SELECT 1 FROM admissions WHERE job_id=?').get(id));if(capacity.waiting+(reserved?0:1)>limit)return false;}
   this.db.query("UPDATE jobs SET state=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'queued' END,updated_at=? WHERE id=? AND state='pending_registration'").run(Date.now(),id);
   this.db.query('DELETE FROM admissions WHERE job_id=?').run(id);return true;
  }).immediate();}
- claim(lane:Lane,allowedIds?:string[]){if(allowedIds?.length===0)return null;for(const id of allowedIds??[])assertJobId(id);return this.db.transaction(()=>{const row=this.db.query("SELECT * FROM jobs WHERE lane=? AND (state='queued' OR (state='result_pending_commit' AND updated_at<?)) AND cancel_requested=0"+(allowedIds?` AND id IN (${allowedIds.map(()=>'?').join(',')})`:'')+` AND NOT EXISTS(
-   SELECT 1 FROM dispatch_tasks t JOIN dispatch_batches b ON b.id=t.batch
-   WHERE t.job=jobs.id AND t.state IN ('dispatching','submitted') AND b.agent_limit IS NOT NULL AND jobs.lane='agent'
-   AND (SELECT count(DISTINCT j.id) FROM dispatch_tasks other JOIN jobs j ON j.id=other.job
-    WHERE other.batch=t.batch AND j.state='running' AND j.lane='agent')>=b.agent_limit)
-   ORDER BY created_at,id LIMIT 1`).get(lane,Date.now()-5000,...(allowedIds??[])) as QueueJob|null;if(!row)return null;const lease=randomUUID();this.db.query("UPDATE jobs SET state='running',lease=?,pid=?,updated_at=? WHERE id=?").run(lease,process.pid,Date.now(),row.id);return this.get(row.id);}).immediate();}
+ claim(lane:Lane,allowedIds?:string[]){if(allowedIds?.length===0)return null;for(const id of allowedIds??[])assertJobId(id);return this.db.transaction(()=>{const row=this.db.query("SELECT * FROM jobs WHERE lane=? AND (state='queued' OR (state='result_pending_commit' AND updated_at<?)) AND cancel_requested=0"+(allowedIds?` AND id IN (${allowedIds.map(()=>'?').join(',')})`:'')+`${batchAgentThrottleSql} ORDER BY created_at,id LIMIT 1`).get(lane,Date.now()-5000,...(allowedIds??[])) as QueueJob|null;if(!row)return null;const lease=randomUUID();this.db.query("UPDATE jobs SET state='running',lease=?,pid=?,updated_at=? WHERE id=?").run(lease,process.pid,Date.now(),row.id);return this.get(row.id);}).immediate();}
  heartbeat(id:string,lease:string){return this.db.query("UPDATE jobs SET updated_at=? WHERE id=? AND lease=? AND state='running' AND cancel_requested=0").run(Date.now(),id,lease).changes>0;}
  finish(id:string,lease:string,state:QueueState,error:string|null=null){return this.db.query('UPDATE jobs SET state=?,error=?,lease=NULL,pid=NULL,updated_at=? WHERE id=? AND lease=?').run(state,error,Date.now(),id,lease).changes>0;}
  cancel(id:string){this.db.query("UPDATE jobs SET cancel_requested=1,cancel_synced=0,state=CASE WHEN state IN ('pending_registration','queued','result_pending_commit') THEN 'cancelled' ELSE state END,updated_at=? WHERE id=? AND state NOT IN ('committed','failed','cancelled','stale')").run(Date.now(),id);}

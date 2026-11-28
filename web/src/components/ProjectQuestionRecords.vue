@@ -7,7 +7,7 @@
 import { api } from '../api/client';
 import {dispatchWorkflowBatch} from '../api/batch-dispatch';
 import { dateLabel } from '../utils/format';
-import { statusLabels, type ProjectWorkflowStatus, type Workflow, type WorkflowDetail } from '../types/api';
+import { statusLabels, type ProjectSkillOption, type ProjectWorkflowStatus, type Workflow, type WorkflowDetail } from '../types/api';
 import {workflowStepDisplay,batchStepIssue,type WorkflowStatusView} from '../utils/workflow-status';
 import WorkflowAttemptHistory from './WorkflowAttemptHistory.vue';
 import AcceptedQuestionDetail from './AcceptedQuestionDetail.vue';
@@ -43,6 +43,27 @@ const detailErrors=shallowRef<Record<string,string>>({});
 const detailLoadingByWorkflow=shallowRef<Record<string,boolean>>({});
 const runningAction=shallowRef<string|null>(null);
 const batchOrdinal=shallowRef<number|null>(null),batchMessage=shallowRef(''),batchIssues=shallowRef<{id:string;title:string;reason:string}[]>([]);
+const projectSkills=shallowRef<ProjectSkillOption[]>([]);
+const selectedSkillPath=shallowRef<string>('');
+let skillsLoadToken=0;
+const skillSelectItems=computed(()=>[{label:'沿用题目上次 / 项目默认',relative_path:''},...projectSkills.value]);
+const selectedSkillShortLabel=computed(()=>{
+ if(projectSkills.value.length<=1||!selectedSkillPath.value)return '';
+ const hit=projectSkills.value.find(item=>item.relative_path===selectedSkillPath.value);
+ if(!hit)return '';
+ return hit.is_default?'默认':hit.relative_path.split('/').at(-1)??hit.name;
+});
+async function loadProjectSkills(){
+ const token=++skillsLoadToken;
+ try{
+  const result=await api<{default_skill_path:string;items:ProjectSkillOption[]}>(`/projects/${props.projectId}/skills`);
+  if(token!==skillsLoadToken)return;
+  projectSkills.value=result.items??[];
+  if(selectedSkillPath.value&&!projectSkills.value.some(item=>item.relative_path===selectedSkillPath.value)){
+   selectedSkillPath.value='';
+  }
+ }catch{if(token===skillsLoadToken){projectSkills.value=[];selectedSkillPath.value='';}}
+}
 const actionMessages=shallowRef<Record<string,string>>({});
 const history=shallowRef<{workflowId:string;title:string;ordinal:number;stepName:string}|null>(null);
 const selectedQuestion=shallowRef<Workflow|null>(null);
@@ -126,12 +147,13 @@ function actionsFor(flow:Workflow):RowAction[]{
  const active=(ordinals:number[])=>ordinals.some(ordinal=>detail.steps.find(step=>step.ordinal===ordinal)?.active===true);
  const hasAuthored=detail.attempt_summary?.has_authored??detail.attempts?.some(attempt=>attempt.ordinal===4&&attempt.status==='succeeded')??false;
  const actions:RowAction[]=[];
- const libraryQuestion=Boolean(flow.library_package_id);
+ const libraryQuestion=Boolean(flow.library_package_id||flow.library_bundle_id);
  if(!flow.source_workflow_id&&!libraryQuestion){
   if(status(1)!=='succeeded')actions.push({ordinal:1,path:'/intake',label:'入库',disabled:!ready(1)||active([1,2])});
   actions.push({ordinal:9,path:'/redact',label:'脱敏',disabled:!ready(9)||active([9])});
  }
- actions.push({ordinal:4,path:'/author',label:hasAuthored?'重新生成题目':'生成题目',disabled:!(ready(4)||(status(4)==='succeeded'&&(Boolean(flow.source_workflow_id)||libraryQuestion||status(9)==='succeeded')))||active([4])});
+ const authorSuffix=selectedSkillShortLabel.value?`（${selectedSkillShortLabel.value}）`:'';
+ actions.push({ordinal:4,path:'/author',label:(hasAuthored?'重新生成题目':'生成题目')+authorSuffix,disabled:!(ready(4)||(status(4)==='succeeded'&&(Boolean(flow.source_workflow_id)||libraryQuestion||status(9)==='succeeded')))||active([4])});
  actions.push({ordinal:8,path:'/publish',label:status(8)==='succeeded'?'重新执行项目交付':'交付归档',disabled:!(ready(8)||(status(8)==='succeeded'&&status(4)==='succeeded'))||active([8])});
  return actions;
 }
@@ -141,7 +163,8 @@ async function runAction(flow:Workflow,action:RowAction){
  try{
   runningAction.value=key;
   actionMessages.value={...actionMessages.value,[flow.id]:''};
-  await api(`/workflows/${flow.id}${action.path}`,{method:'POST'});
+  const init=action.ordinal===4&&selectedSkillPath.value?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({skill_path:selectedSkillPath.value})}:{method:'POST'};
+  await api(`/workflows/${flow.id}${action.path}`,init);
   actionMessages.value={...actionMessages.value,[flow.id]:`${action.label}已提交`};
   emit('refresh');
  }catch(cause){actionMessages.value={...actionMessages.value,[flow.id]:cause instanceof Error?cause.message:`${action.label}提交失败`};}
@@ -154,7 +177,7 @@ async function runBatch(ordinal:number){
   batchOrdinal.value=ordinal;batchMessage.value='';batchIssues.value=[];
   const result=await dispatchWorkflowBatch(props.projectId,ordinal,selected.map(flow=>flow.id),(receipts,total)=>{
    batchMessage.value=`${name}正在派发：已取得 ${receipts.length}/${total} 道题回执。`;
-  });
+  },ordinal===4&&selectedSkillPath.value?{skill_path:selectedSkillPath.value}:undefined);
   const counts:Record<string,number>={};for(const item of result.results)counts[item.status]=(counts[item.status]??0)+1;
   batchIssues.value=result.results.filter(item=>batchStepIssue(item)!==null).map(item=>({id:item.workflow_id,title:selected.find(flow=>flow.id===item.workflow_id)?.title??item.workflow_id,reason:batchStepIssue(item)!}));
   batchMessage.value=`${name}：匹配 ${selected.length} 道，排队 ${counts.queued??0}，已完成 ${counts.succeeded??0}，已归档跳过 ${counts.already_archived??0}，未就绪 ${counts.not_ready??0}，容量不足未派发 ${counts.capacity_exceeded??0}，失败 ${(counts.failed??0)+(counts.not_found??0)}。`;
@@ -162,9 +185,10 @@ async function runBatch(ordinal:number){
  }catch(cause){batchMessage.value=cause instanceof Error?cause.message:`批量${name}失败`;await refreshDetails();}
  finally{batchOrdinal.value=null;}
 }
-onMounted(syncDetailsFromProject);
+onMounted(()=>{syncDetailsFromProject();void loadProjectSkills();});
 onBeforeUnmount(()=>{detailsDisposed=true;refreshRequestedAgain=false;detailsController?.abort();});
 watch([()=>props.workflows,()=>props.workflowStatus,()=>props.projectId],syncDetailsFromProject);
+watch(()=>props.projectId,()=>{void loadProjectSkills();});
 watch([search,selectedTag,authorStatus,deliveryStatus],()=>{
  page.value=1;
  if(hasActiveFilter.value&&props.hasMore&&!props.loadingMore)emit('load-all');
@@ -185,7 +209,7 @@ watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
   </Row>
   <p v-if="statusLoading" class="text-xs text-muted" role="status">正在读取全部题目状态…</p>
   <v-alert v-if="Object.keys(detailErrors).length" type="error" density="compact">部分题目状态读取失败，请刷新后重试。</v-alert>
-  <Row wrap y="center" :gap="6"><span class="text-xs text-muted mr-4">筛选结果批量操作</span><v-btn v-for="stage in stageColumns" :key="stage.ordinal" size="small" variant="outlined" title="执行全部筛选结果，不限当前页" :loading="batchOrdinal===stage.ordinal" :disabled="statusLoading||!filteredWorkflows.length||runningAction!==null||batchOrdinal!==null" @click="runBatch(stage.ordinal)">批量{{ stage.name }}</v-btn></Row>
+  <Row wrap y="center" :gap="8"><span class="text-xs text-muted">筛选结果批量操作</span><v-select v-if="projectSkills.length>1" v-model="selectedSkillPath" :items="skillSelectItems" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择出题 Skill" hide-details class="min-w-220px max-w-320px" /><v-btn v-for="stage in stageColumns" :key="stage.ordinal" size="small" variant="outlined" title="执行全部筛选结果，不限当前页" :loading="batchOrdinal===stage.ordinal" :disabled="statusLoading||!filteredWorkflows.length||runningAction!==null||batchOrdinal!==null" @click="runBatch(stage.ordinal)">批量{{ stage.name }}</v-btn></Row>
   <v-alert v-if="batchMessage" type="info" density="compact" role="status"><Column :gap="4"><span>{{ batchMessage }}</span><details v-if="batchIssues.length"><summary class="cursor-pointer">查看未完成原因</summary><ul class="my-0 pl-20"><li v-for="item in batchIssues" :key="item.id">{{ item.title }}：{{ item.reason }}</li></ul></details></Column></v-alert>
   <p v-if="!visibleWorkflows.length&&!statusLoading&&!props.loadingMore" class="text-sm text-muted">{{ !props.workflows.length?(props.materialPackagesEnabled?'暂无已创建题目。请在“本期材料”中选择材料包并设置题目名称、场景、角色、等级、方向和标签。':'暂无题目。将材料放入题目子文件夹后同步目录。'):'没有符合条件的题目' }}</p>
   <Column v-else class="w-full overflow-x-auto">
@@ -195,7 +219,7 @@ watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
      <tr v-for="flow in visibleWorkflows" :key="flow.id">
       <td class="max-w-260px"><Column :gap="4"><Row wrap y="center" :gap="4"><button type="button" class="link-text cursor-pointer border-none bg-transparent p-0 text-left font-medium line-clamp-2" :title="`查看题目详情：${flow.title}`" @click="selectedQuestion=flow">{{ flow.title }}</button><v-chip v-if="flow.load_eligible===false" size="x-small" color="warning" variant="tonal">材料≤10页（约 {{ flow.load_estimated_docx_pages }} 页）</v-chip><Row v-if="displayTags(flow).length" wrap :gap="4"><v-chip v-for="tag in displayTags(flow)" :key="tag" size="small">{{ tag }}</v-chip></Row></Row></Column></td>
       <td class="whitespace-nowrap">{{ authoringModelLabel(flow) }}</td>
-      <td class="max-w-220px"><RouterLink v-if="flow.library_package_id" :to="`/materials/${flow.library_package_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><RouterLink v-else-if="flow.source_workflow_id" :to="`/workflows/${flow.source_workflow_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else class="text-muted">旧题目目录</span></td>
+      <td class="max-w-220px"><RouterLink v-if="flow.library_package_id" :to="`/materials/${flow.library_package_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else-if="flow.library_bundle_id" class="font-medium line-clamp-2" :title="sourceName(flow)">组合 · {{ sourceName(flow) }}</span><RouterLink v-else-if="flow.source_workflow_id" :to="`/workflows/${flow.source_workflow_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else class="text-muted">旧题目目录</span></td>
       <td class="whitespace-nowrap"><v-btn variant="text" :disabled="!flow.material_count" @click="openMaterials(flow)">查看附件 · {{ flow.material_count??0 }} 份</v-btn></td>
       <td v-for="stage in stageColumns" :key="stage.ordinal" class="whitespace-nowrap"><v-btn size="small" variant="text" :color="stepState(flow,stage.ordinal).color" :title="stepHint(flow,stage.ordinal)" @click="openHistory(flow,stage.ordinal,stage.name)">{{ stepState(flow,stage.ordinal).label }}</v-btn></td>
       <td class="whitespace-nowrap"><Row :gap="4"><v-menu><template #activator="{ props: menuProps }"><v-btn v-bind="menuProps" size="small" variant="text" color="primary" :disabled="!actionsFor(flow).length||detailLoadingByWorkflow[flow.id]">步骤操作</v-btn></template><v-list density="compact"><v-list-item v-for="action in actionsFor(flow)" :key="action.ordinal" :title="action.label" :disabled="action.disabled||runningAction!==null" @click="runAction(flow,action)" /></v-list></v-menu><span v-if="runningAction?.startsWith(flow.id+':')" class="text-xs text-muted">提交中…</span><span v-if="detailLoadingByWorkflow[flow.id]&&!details[flow.id]&&!detailErrors[flow.id]" class="text-xs text-muted">读取中…</span></Row><span v-if="detailErrors[flow.id]" class="text-xs text-danger" :title="detailErrors[flow.id]">读取失败</span><span v-else-if="actionMessages[flow.id]" class="text-xs text-muted" :title="actionMessages[flow.id]">{{ actionMessages[flow.id] }}</span><span v-else-if="!actionsFor(flow).length&&!detailLoadingByWorkflow[flow.id]" class="text-xs text-muted" :title="nextAction(flow)">{{ currentState(flow) }}</span></td>

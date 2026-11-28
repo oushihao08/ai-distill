@@ -40,7 +40,8 @@ import {listAnswerModels,registerAnswerModel,setAnswerModelEnabled,readProjectMo
 import {mergeAnswerGenerationPolicyIntoStepConfig,parseAnswerGenerationPolicyMinutes,readAnswerGenerationPolicyFromStepConfig,serializeAnswerGenerationPolicyMinutes} from './answer-models/generation-policy';
 import {mergeAnswerToolPolicyIntoStepConfig,parseAnswerToolPolicy,readAnswerToolPolicyFromStepConfig} from './answer-models/tool-policy';
 import {runAcceptance} from './decisions/jobs';
-import {readPublicationHistory,readSiriserArchive,withdrawPublication} from './publishing/jobs';
+import {readChuniuArchive,readPublicationHistory,readSiriserArchive,withdrawPublication} from './publishing/jobs';
+import {inspectDeliveryPackageMeta,readStandardDeliveryArchive} from './project-cage';
 import {buildSkillDependencyPackage} from '../projects/Skill Dependency/scripts/direct-package';
 import {buildProjectExport,verifyProjectAuthoringRules,workbookSha256,withProjectExportLock} from './reporting/export';
 import {enqueuePublication} from './publishing/tasks';
@@ -50,7 +51,7 @@ import {readArchivedWorkflowWorkbook} from './reporting/archive-workbook';
 import {exportCurrentMaterialDocx,exportRedactedDocx,readCurrentMaterialDocx,buildCurrentMaterialImageDocx} from './materials/redacted-docx-export';
 import { enqueueExtraction } from './materials/jobs';
 import {createQuestionFromMaterialPackage,listMaterialPackageVersions} from './material-package-questions';
-import { readProjectRules,editProjectRuleFile,adoptProjectSkill,invalidateProjectRuleOutputs } from './rules';
+import { readProjectRules,readProjectSkills,editProjectRuleFile,adoptProjectSkill,invalidateProjectRuleOutputs } from './rules';
 import { readRuleFile,resolveEffectiveProjectSkill } from './rule-files';
 import {createHash,randomUUID} from 'node:crypto';
 import { uuid, text, questionTags, sourceKey, validateFile, MAX_BATCH, requestBodyLimit } from './validation';
@@ -111,7 +112,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   'patch:/api/projects/:id/loaded-materials/:linkId':{operation:'project.material_package.update',fields:['redaction_id','position']},
   'delete:/api/projects/:id/loaded-materials/:linkId':{operation:'project.material_package.remove',fields:[]},
   'post:/api/projects/:id/loaded-materials/:linkId/questions':{operation:'project.library_question.create',fields:['request_key','redaction_id','title','scenario','role_perspective','target_level','authoring_direction','question_tags']},
-  'post:/api/projects/:id/direct-raw-questions':{operation:'project.direct_raw_question.create',fields:['request_key','title','package_name','scenario','role_perspective','target_level','authoring_direction','question_tags','auto_author']},
+  'post:/api/projects/:id/direct-raw-questions':{operation:'project.direct_raw_question.create',fields:['request_key','title','package_name','scenario','role_perspective','target_level','authoring_direction','question_tags','auto_author','skill_path','source_dir','file_paths']},
   'patch:/api/projects/:id':{operation:'project.update',fields:['name','description','material_root','local_skill_path','workspace_path']},
   'delete:/api/projects/:id':{operation:'project.delete',fields:[]},
   'post:/api/answer-models':{operation:'answer_model.register',fields:['provider','model','reasoning_effort','server_tools','max_tool_calls']},
@@ -394,8 +395,9 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    EXISTS(SELECT 1 FROM ai_distill.project_exports e WHERE e.project_id=matched.project_id AND e.status='succeeded' AND matched.workflow_id=ANY(e.workflow_ids)) AS exported
    FROM (
     SELECT w.id AS workflow_id,w.project_id,p.name AS project_name,w.title,w.source_key,w.source_workflow_id,source_package.title AS source_material_package_title,
-     library_source.package_id AS library_package_id,library_package.name AS library_package_name,
-     load_check.estimated_page_count AS load_estimated_docx_pages,load_check.load_eligible,w.created_at,
+     library_source.package_id AS library_package_id,COALESCE(library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') AS library_package_name,
+     COALESCE(to_jsonb(library_source)->>'bundle_id',library_source.snapshot_manifest#>>'{origin,bundle_id}') AS library_bundle_id,
+     COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible,w.created_at,
      CASE WHEN acceptance.id IS NOT NULL THEN jsonb_build_object('decision',acceptance.result->'decision','model_scores',acceptance.result->'model_scores','aggregate',acceptance.result->'aggregate') ELSE NULL END AS acceptance_result,
      ${sealed?'COALESCE(publication.finished_at,authored.finished_at)':'acceptance.finished_at'} AS acceptance_finished_at,publication.status AS publication_status
     FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL
@@ -408,7 +410,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
        LEFT JOIN ai_distill.steps acceptance ON acceptance.workflow_id=w.id AND acceptance.ordinal=7 AND acceptance.status='succeeded' AND acceptance.result->>'decision'='accepted'`
      :`JOIN ai_distill.steps acceptance ON acceptance.workflow_id=w.id AND acceptance.ordinal=7 AND acceptance.status='succeeded' AND acceptance.result->>'decision'='accepted'`}
     LEFT JOIN ai_distill.steps publication ON publication.workflow_id=w.id AND publication.ordinal=8
-    WHERE w.deleted_at IS NULL AND ($1::text='' OR concat_ws(' ',p.name,w.title,w.source_key,source_package.title,library_package.name) ILIKE '%'||$1||'%')
+    WHERE w.deleted_at IS NULL AND ($1::text='' OR concat_ws(' ',p.name,w.title,w.source_key,source_package.title,library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') ILIKE '%'||$1||'%')
     AND ($2::text='all' OR ($2='archived' AND publication.status='succeeded') OR ($2='pending' AND publication.status IS DISTINCT FROM 'succeeded'))
     ORDER BY ${sealed?'COALESCE(publication.finished_at,authored.finished_at)':'acceptance.finished_at'} DESC NULLS LAST,w.id ${paged?'LIMIT $3 OFFSET $4':''}
    ) matched
@@ -490,7 +492,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4
    ) SELECT w.*,q.status AS authoring_status,q.result->>'question_version' AS question_version,
     a.result->>'decision' AS current_decision,r.status AS publication_status,
-    load_check.estimated_page_count AS load_estimated_docx_pages,load_check.load_eligible
+    COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible
    FROM selected w LEFT JOIN ai_distill.steps q ON q.workflow_id=w.id AND q.ordinal=4
    LEFT JOIN ai_distill.steps a ON a.workflow_id=w.id AND a.ordinal=7
    LEFT JOIN ai_distill.steps r ON r.workflow_id=w.id AND r.ordinal=8
@@ -551,8 +553,9 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     projectPromise,
     readProjectWorkflowList(pool,`SELECT w.id,w.project_id,w.title,w.created_at,w.status,w.source_key,w.workflow_kind,w.source_workflow_id,
      w.source_redaction_attempt_id,w.source_redaction_sha256,w.scenario,w.role_perspective,w.target_level,w.question_tags,w.authoring_direction,
-     library_source.package_id AS library_package_id,library_package.name AS library_package_name,
-     load_check.estimated_page_count AS load_estimated_docx_pages,load_check.load_eligible,
+     library_source.package_id AS library_package_id,COALESCE(library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') AS library_package_name,
+     COALESCE(to_jsonb(library_source)->>'bundle_id',library_source.snapshot_manifest#>>'{origin,bundle_id}') AS library_bundle_id,
+     COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible,
      (SELECT count(*)::int FROM ai_distill.materials m WHERE m.workflow_id=w.id AND m.deleted_at IS NULL) AS material_count,
      (SELECT status FROM ai_distill.steps ms WHERE ms.workflow_id=w.id AND ms.ordinal=9) AS material_redaction_status,
      COALESCE((SELECT CASE s.ordinal WHEN 1 THEN 1 WHEN 9 THEN 2 WHEN 4 THEN 3 WHEN 5 THEN 4 WHEN 6 THEN 5 WHEN 7 THEN 6 WHEN 8 THEN 7 END FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal NOT IN (${hiddenStepFilter}) AND (s.status NOT IN ('succeeded','skipped') OR (s.ordinal=7 AND s.result->>'decision'='repair')) ORDER BY s.display_position LIMIT 1),7) AS current_ordinal,
@@ -769,6 +772,13 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
       FROM ai_distill.library_packages package WHERE link.package_id=package.id AND link.project_id=$1 AND link.removed_at IS NULL AND package.deleted_at IS NULL`,[id]);
      await db.query(`DELETE FROM ai_distill.project_library_packages link USING ai_distill.library_packages package
       WHERE link.package_id=package.id AND link.project_id=$1 AND package.deleted_at IS NOT NULL`,[id]);
+     const bundleSchema=(await db.query("SELECT to_regclass('ai_distill.project_library_bundles') IS NOT NULL AS available")).rows[0]?.available===true;
+     if(bundleSchema){
+      await db.query(`UPDATE ai_distill.project_library_bundles link SET removed_at=COALESCE(link.removed_at,now()),lock_version=link.lock_version+1,updated_at=now()
+       FROM ai_distill.library_bundles bundle WHERE link.bundle_id=bundle.id AND link.project_id=$1 AND link.removed_at IS NULL AND bundle.deleted_at IS NULL`,[id]);
+      await db.query(`DELETE FROM ai_distill.project_library_bundles link USING ai_distill.library_bundles bundle
+       WHERE link.bundle_id=bundle.id AND link.project_id=$1 AND bundle.deleted_at IS NOT NULL`,[id]);
+     }
     }
     await db.query('UPDATE ai_distill.projects SET deleted_at=now() WHERE id=$1',[id]);
     await db.query("UPDATE ai_distill.step_attempts a SET status='skipped',error='项目已删除',finished_at=now() FROM ai_distill.workflows w WHERE a.workflow_id=w.id AND w.project_id=$1 AND a.status IN ('waiting','running')",[id]);
@@ -857,6 +867,9 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
  app.get('/api/projects/:id/rules',async c=>{
    try{return c.json(await readProjectRules(pool,uuid(c.req.param('id'))));}catch(error){throw error;}
  });
+ app.get('/api/projects/:id/skills',async c=>{
+   try{return c.json(await readProjectSkills(pool,uuid(c.req.param('id'))));}catch(error){throw error;}
+ });
  app.post('/api/projects/:id/skill/generate',async c=>{
    try{const body=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交Codex模型设置JSON'});});return c.json(await enqueueProjectSkill(pool,uuid(c.req.param('id')),body),202);}catch(error){throw error;}
  });
@@ -922,8 +935,10 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
         : Promise.resolve({rows:[]}),
        readPublicationHistory(pool,id),
        workflowData.workflow_kind==='question'
-        ? pool.query(`SELECT COALESCE(to_jsonb(s)->>'material_mode',s.snapshot_manifest#>>'{origin,material_mode}','redacted') AS material_mode,s.package_id,s.revision_id,s.redaction_id,s.snapshot_digest,
-          load_check.estimated_page_count AS load_estimated_docx_pages,load_check.load_eligible
+        ? pool.query(`SELECT COALESCE(to_jsonb(s)->>'material_mode',s.snapshot_manifest#>>'{origin,material_mode}','redacted') AS material_mode,
+          COALESCE(to_jsonb(s)->>'bundle_id',s.snapshot_manifest#>>'{origin,bundle_id}') AS bundle_id,
+          s.package_id,s.revision_id,s.redaction_id,s.snapshot_digest,
+          COALESCE(load_check.estimated_page_count,(s.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible
           FROM ai_distill.question_library_sources s
           ${libraryLoadEligibilityLateralSql('load_check','s.revision_id','s.redaction_id')}
           WHERE s.workflow_id=$1`,[id])
@@ -937,7 +952,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      const workflowStates=new Map<number,WorkflowStepState>(visibleSteps.map(step=>[step.ordinal,{ordinal:step.ordinal,status:step.status,result:step.result,enabled:Boolean(step.enabled),workflow_kind:workflowData.workflow_kind,source_workflow_id:workflowData.source_workflow_id,library_source:Boolean(questionMaterialOrigin.rows.length),revision_advice_ready:revisionAdviceReady.get(id)??false,active:attempts.rows.some(attempt=>attempt.ordinal===step.ordinal&&['waiting','running'].includes(attempt.status))||(step.ordinal===1&&hasPdf&&attempts.rows.some(attempt=>attempt.ordinal===2&&['waiting','running'].includes(attempt.status)))}]));
      const stepsWithReadiness=visibleSteps.map(step=>{const eligibility=workflowStepReadiness(step.ordinal,workflowStates);const {execution_attempts,...state}=step;return{...state,executions:projectStepExecutions(execution_attempts),ready:eligibility.ready,ready_reason:eligibility.ready?null:eligibility.reason};});
      const source=questionMaterialOrigin.rows[0];
-     const materialOrigin=source?{kind:'library_v1',material_mode:source.material_mode==='original'?'original':'redacted',package_id:String(source.package_id),revision_id:String(source.revision_id),redaction_id:source.redaction_id===null?null:String(source.redaction_id),snapshot_digest:String(source.snapshot_digest),load_estimated_docx_pages:source.load_estimated_docx_pages==null?null:Number(source.load_estimated_docx_pages),load_eligible:source.load_eligible??null}:null;
+     const materialOrigin=source?{kind:'library_v1',material_mode:source.material_mode==='original'?'original':'redacted',...(source.bundle_id?{bundle_id:String(source.bundle_id)}:{}),package_id:source.package_id===null?null:String(source.package_id),revision_id:source.revision_id===null?null:String(source.revision_id),redaction_id:source.redaction_id===null?null:String(source.redaction_id),snapshot_digest:String(source.snapshot_digest),load_estimated_docx_pages:source.load_estimated_docx_pages==null?null:Number(source.load_estimated_docx_pages),load_eligible:source.load_eligible??null}:null;
      return c.json({ artifacts: artifacts.rows, workflow: workflowData, project, materials: materials.rows.map(m => ({ ...m, size_bytes: Number(m.size_bytes) })), steps: stepsWithReadiness, attempts: attempts.rows, material_package_questions: materialPackageQuestions.rows,source_material_package:sourceMaterialPackage.rows[0]??null,publication_history:publicationHistory,question_material_origin:materialOrigin });
    } catch (error) { throw error; }
  });
@@ -1106,7 +1121,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     let index:any;
     try{index=JSON.parse(indexContent);}catch{throw new HTTPException(500,{message:'题目冻结脱敏索引格式异常'});}
     const markdownRef=manifest?.material_markdown as {sha256?:unknown}|undefined;
-    if(index?.format!=='redacted-index-v2'||typeof markdownRef?.sha256!=='string'||index.redacted_sha256!==markdownRef.sha256||!Array.isArray(index.materials))throw new HTTPException(409,{message:'题目冻结脱敏索引与正文不匹配'});
+    if(index?.format!=='redacted-index-v2'||(manifest as any)?.version!==4&&(typeof markdownRef?.sha256!=='string'||index.redacted_sha256!==markdownRef.sha256)||!Array.isArray(index.materials))throw new HTTPException(409,{message:'题目冻结脱敏索引与正文不匹配'});
     const entry=index.materials.find((item:any)=>item?.material_id===materialId);
     const document=entry?.document;
     if(typeof entry?.markdown!=='string'||document?.format!=='redacted-structure-v1'||!Array.isArray(document.pages)||typeof entry.structure_sha256!=='string'||createHash('sha256').update(JSON.stringify(document)).digest('hex')!==entry.structure_sha256)throw new HTTPException(409,{message:'题目冻结脱敏附件结构校验失败'});
@@ -1200,7 +1215,8 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    const projectId=uuid(c.req.param('id'));
    const ids=[...new Set((c.req.query('ids')??'').split(',').filter(Boolean).map(value=>uuid(value)))];
    if(!ids.length||ids.length>100)throw new HTTPException(400,{message:'须明确指定1至100道已删除题目'});
-   const result=await pool.query(`SELECT w.id,w.title,w.deleted_at,q.package_id,q.revision_id,q.redaction_id
+   const result=await pool.query(`SELECT w.id,w.title,w.deleted_at,q.package_id,q.revision_id,q.redaction_id,
+    COALESCE(to_jsonb(q)->>'bundle_id',q.snapshot_manifest#>>'{origin,bundle_id}') AS bundle_id
     FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL
     JOIN ai_distill.question_library_sources q ON q.workflow_id=w.id
     WHERE w.project_id=$1 AND w.id=ANY($2::uuid[]) AND w.deleted_at IS NOT NULL AND w.workflow_kind='question'`,[projectId,ids]);
@@ -1235,14 +1251,14 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      return new Response(file, { headers: { 'Content-Type': materialMime(result.rows[0].original_name), 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(result.rows[0].original_name)}`, 'Cache-Control': 'no-store' } });
    } catch (error) { throw error; }
  });
- const workflowStepHandlers=(workflowId:string,deliveryIdentity?:{task_id:string;org:string},webSettings?:WebAgentSettings,authoringSettings?:AuthoringDispatchOptions):WorkflowStepHandlers<StepDispatchTask>=>({
+ const workflowStepHandlers=(workflowId:string,deliveryIdentity?:{task_id:string;org:string},webSettings?:WebAgentSettings,authoringSettings?:AuthoringDispatchOptions,pilotSkipOptional?:boolean):WorkflowStepHandlers<StepDispatchTask>=>({
   1:()=>enqueueIngestion(pool,workflowId),
   2:()=>enqueueExtraction(pool,workflowId),
   4:()=>enqueueAuthoring(pool,workflowId,{...(webSettings?{web:webSettings}:{}),...(authoringSettings??{})}),
   5:()=>enqueueAnswer(pool,workflowId,storageRoot),
   6:()=>enqueueScore(pool,workflowId),
   7:()=>runAcceptance(pool,workflowId),
-  8:()=>enqueuePublication(pool,workflowId,storageRoot,deliveryIdentity,assetExportRoot),
+  8:()=>enqueuePublication(pool,workflowId,storageRoot,deliveryIdentity||pilotSkipOptional?{...(deliveryIdentity??{}),...(pilotSkipOptional!==undefined?{pilot_skip_optional:pilotSkipOptional}:{})}:undefined,assetExportRoot),
   9:()=>enqueueRedaction(pool,workflowId),
  });
  app.get('/api/workflows/:id/archive-xlsx',async c=>{
@@ -1252,6 +1268,17 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
  app.get('/api/workflows/:id/siriser-zip',async c=>{
   const {bytes,filename}=await readSiriserArchive(pool,uuid(c.req.param('id')),assetExportRoot);
   return new Response(Uint8Array.from(bytes).buffer,{headers:{'Content-Type':'application/zip','Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,'Cache-Control':'no-store'}});
+ });
+ app.get('/api/workflows/:id/chuniu-zip',async c=>{
+  const {bytes,filename,sha256,effectiveTier}=await readChuniuArchive(pool,uuid(c.req.param('id')),assetExportRoot);
+  return new Response(Uint8Array.from(bytes).buffer,{headers:{'Content-Type':'application/zip','Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,'Cache-Control':'no-store','X-Content-SHA256':sha256,'X-Chuniu-Effective-Tier':effectiveTier}});
+ });
+ app.get('/api/workflows/:id/delivery-package/meta',async c=>{
+  return c.json(await inspectDeliveryPackageMeta(pool,uuid(c.req.param('id')),assetExportRoot,customStepRegistry));
+ });
+ app.get('/api/workflows/:id/delivery-package',async c=>{
+  const {bytes,filename,contentType,sha256,effectiveTier}=await readStandardDeliveryArchive(pool,uuid(c.req.param('id')),assetExportRoot);
+  return new Response(Uint8Array.from(bytes).buffer,{headers:{'Content-Type':contentType,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,'Cache-Control':'no-store','X-Content-SHA256':sha256,...(effectiveTier?{'X-Effective-Delivery-Tier':effectiveTier}:{})}});
  });
  app.get('/api/workflows/:id/skill-dependency-package',async c=>{
   const {bytes,filename,sha256}=await buildSkillDependencyPackage(pool,uuid(c.req.param('id')),storageRoot);
@@ -1268,7 +1295,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    if(identity.workflow_kind==='material_package'&&![1,2,9].includes(ordinal))throw new HTTPException(409,{message:'材料包只执行入库和脱敏'});
    if(identity.source_workflow_id&&[1,2,9].includes(ordinal))throw new HTTPException(409,{message:'派生题目使用已冻结的材料快照'});
    if(isStepSealed(ordinal))throw new HTTPException(409,{message:'作答、评分与达标判断步骤已暂时封存，出题后可直接进入交付'});
-   return dispatchWorkflowStep(ordinal,workflowStepHandlers(workflowId,context?.delivery_identity,context?.web_settings,context?.authoring_settings));
+   return dispatchWorkflowStep(ordinal,workflowStepHandlers(workflowId,context?.delivery_identity,context?.web_settings,context?.authoring_settings,context?.pilot_skip_optional));
   },
  });
  registerRemoteMaterialRoutes(app,pool,storageRoot);

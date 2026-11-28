@@ -59,6 +59,35 @@ function safeLabel(value:string,fallback:string){
  let label='';for(const character of normalized){if(Buffer.byteLength(label+character)>190)break;label+=character;}label||=fallback;
  return label;
 }
+/** 同期内仅当 >= 2 道无 source_key 活动题碰撞出完全相同的 safeLabel 时，对后建题追加 8 位短 ID 消歧；单题或首题保持原目录名不变。 */
+export async function resolveWorkflowExportQuestionLabel(
+ db:{query(sql:string,values?:any[]):Promise<{rows?:any[]}>},
+ workflow:{id:string;project_id:string;phase_name?:string|null;source_key?:string|null;title:string},
+):Promise<string>{
+ const raw=workflow.phase_name?(workflow.source_key||workflow.title):workflow.title;
+ if(typeof workflow.source_key==='string'&&workflow.source_key.trim().length>0)return raw;
+ const targetLabel=safeLabel(raw,'题目');
+ let rows:Array<{id?:unknown;title?:unknown;source_key?:unknown}>=[];
+ try{
+  const res=await db.query('SELECT id, title, source_key FROM ai_distill.workflows WHERE project_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC',[workflow.project_id]);
+  rows=Array.isArray(res?.rows)?res.rows:[];
+ }catch{
+  return raw;
+ }
+ const matching=rows.filter(r=>{
+  if(!r||typeof r.id!=='string'||typeof r.title!=='string')return false;
+  const otherKey=typeof r.source_key==='string'&&r.source_key.trim()?r.source_key:'';
+  const otherRaw=workflow.phase_name?(otherKey||r.title):r.title;
+  return safeLabel(otherRaw,'题目')===targetLabel;
+ });
+ if(matching.length<2||String(matching[0]!.id)===workflow.id)return raw;
+ const suffix=` [${workflow.id.slice(0,8)}]`;
+ let trimmedBase=targetLabel;
+ while(Buffer.byteLength(trimmedBase+suffix)>190&&trimmedBase.length>1){
+  trimmedBase=trimmedBase.slice(0,-1).trimEnd();
+ }
+ return `${trimmedBase}${suffix}`;
+}
 /** 无整理分册时：原文模式去掉源扩展名；脱敏模式严禁回退未脱敏original_name，仅取脱敏标题或通用标签。 */
 function fallbackSectionTitle(material:Original,document:RedactedDocumentStructure,materialMode:'redacted'|'original'){
  if(materialMode==='original')return basename(material.original_name).replace(/\.(?:pdf|docx?|ofd|txt|md)$/i,'').trim()||'原文材料';
@@ -115,7 +144,7 @@ export async function verifyLibraryOriginalManifest(db:Pool|PoolClient,workflowI
   a.id AS artifact_id,a.sha256 AS artifact_sha256,a.kind AS artifact_kind,a.size_bytes
   FROM ai_distill.question_library_sources s CROSS JOIN LATERAL jsonb_array_elements(s.snapshot_manifest->'files') f
   LEFT JOIN ai_distill.artifacts a ON a.id=(f->>'source_artifact_id')::uuid AND a.workflow_id=s.workflow_id
-  LEFT JOIN ai_distill.library_files lf ON lf.id=(f->>'library_file_id')::uuid AND lf.revision_id=s.revision_id
+  LEFT JOIN ai_distill.library_files lf ON lf.id=(f->>'library_file_id')::uuid AND lf.revision_id=COALESCE(s.revision_id,(f->>'revision_id')::uuid)
   LEFT JOIN ai_distill.library_blobs b ON b.id=lf.blob_id
   WHERE s.workflow_id=$1`,[workflowId])).rows;
  // 先比较完整冻结清单，不能让JOIN丢行后把缺关联误报成附件数量变化。
@@ -206,7 +235,9 @@ export async function readCurrentRedactionForDocx(db:Pool|PoolClient,workflowId:
    const sources=snapshotManifest.files.map((file:any)=>String(file.material_id));
    if(sources.some((id:string)=>!materialDocuments.has(id)))throw new HTTPException(409,{message:'材料库原文索引缺少附件结构'});
    const projection=preparationDocxProjection(snapshotManifest,index);
-   return{question_materials:source,attempt_id:null,redacted_sha256:source.attachments[0]?.sha256??'',markdown:source.attachments[0]?.content??'',materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'original' as const,...projection};
+   const combinedSha=source.attachments.length<=1?(source.attachments[0]?.sha256??''):digest(source.attachments.map(a=>a.sha256).join('|'));
+   const combinedMd=source.attachments.map(a=>a.content).join('\n\n===\n\n');
+   return{question_materials:source,attempt_id:null,redacted_sha256:combinedSha,markdown:combinedMd,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'original' as const,...projection};
   }
   let index=source.parsed_index;
   if(!index){
@@ -229,8 +260,13 @@ export async function readCurrentRedactionForDocx(db:Pool|PoolClient,workflowId:
   const sources=snapshotManifest.files.map((file:any)=>({material_id:String(file.material_id),source_sha256:String(file.source_sha256)}));
   if(sources.length!==index.materials.length||sources.some((item:any)=>!materialMarkdown.has(item.material_id)||!materialDocuments.has(item.material_id)))throw new HTTPException(409,{message:'材料库脱敏索引缺少附件或文档结构'});
   const projection=preparationDocxProjection(snapshotManifest,index);
-  const prepared_documents=projection.applied?projection.prepared_documents:projectPreparedDocuments(index.prepared_documents);
-  return{question_materials:source,attempt_id:null,redacted_sha256:source.attachments[0]!.sha256,markdown:source.attachments[0]!.content,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'redacted' as const,preparation_applied:projection.applied,prepared_documents};
+  const bundleVisibleDocs=snapshotManifest?.version===4&&source.model_attachments?.length
+   ?projectPreparedDocuments(source.model_attachments.flatMap(att=>att.prepared_documents??[]))
+   :undefined;
+  const prepared_documents=projection.applied?projection.prepared_documents:(bundleVisibleDocs??projectPreparedDocuments(index.prepared_documents));
+  const combinedSha=source.attachments.length<=1?source.attachments[0]!.sha256:digest(source.attachments.map(a=>a.sha256).join('|'));
+  const combinedMd=source.attachments.map(a=>a.content).join('\n\n===\n\n');
+  return{question_materials:source,attempt_id:null,redacted_sha256:combinedSha,markdown:combinedMd,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'redacted' as const,preparation_applied:projection.applied,prepared_documents};
  }
  const step=(await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=9',[workflowId])).rows[0];
  const row=(await db.query("SELECT a.id,a.status,a.input,a.result,ar.id AS artifact_id,ar.content,ar.sha256 FROM ai_distill.step_attempts a JOIN ai_distill.artifacts ar ON ar.workflow_id=a.workflow_id AND ar.attempt_id=a.id AND ar.kind='redacted_markdown' WHERE a.workflow_id=$1 AND a.ordinal=9 ORDER BY a.attempt DESC LIMIT 1",[workflowId])).rows[0];
@@ -354,7 +390,8 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
   }
   const materialMode=context.material_mode??'redacted',artifactKind=materialMode==='original'?'original_docx':'redacted_docx';
   if(expectedMode&&materialMode!==expectedMode)throw new HTTPException(409,{message:expectedMode==='redacted'?'当前题目冻结为未脱敏材料，请使用材料 DOCX 导出入口':'当前题目冻结为脱敏材料，不能按原文 DOCX 导出'});
-  const location=await archiveLocation(projectExportsRoot,context.parent_name||context.project_name,context.phase_name??'',context.phase_name?(context.source_key||context.title):context.title,materialMode);
+  const questionLabel=await resolveWorkflowExportQuestionLabel(db,{id:workflowId,project_id:context.project_id,phase_name:context.phase_name,source_key:context.source_key,title:context.title});
+  const location=await archiveLocation(projectExportsRoot,context.parent_name||context.project_name,context.phase_name??'',questionLabel,materialMode);
   const prior=(await db.query("SELECT id,material_id,attempt_id,sha256,storage_path FROM ai_distill.artifacts WHERE workflow_id=$1 AND kind=$2 ORDER BY created_at DESC,id DESC FOR UPDATE",[workflowId,artifactKind])).rows;
   const priorManifestRows=(await db.query("SELECT id,attempt_id,sha256,storage_path,content FROM ai_distill.artifacts WHERE workflow_id=$1 AND kind='redacted_docx_manifest' ORDER BY created_at DESC,id DESC FOR UPDATE",[workflowId])).rows;
   let priorManifest:DocxManifest|undefined;

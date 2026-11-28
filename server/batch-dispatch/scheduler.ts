@@ -1,7 +1,7 @@
 // Worker 内的批次调度循环。持久状态决定后继，通知仅用于缩短等待。
 import { HTTPException } from 'hono/http-exception';
 import { isTransientCommitFailure } from '../execution-queue/runtime';
-import { channel, dependency } from './manifest';
+import { channel, dependency, type Task, type TaskLane } from './manifest';
 import { BatchStore, type Entry, type Result } from './store';
 export class DeliveryReceiptError extends Error {
   constructor(
@@ -13,31 +13,54 @@ export class DeliveryReceiptError extends Error {
   }
 }
 export interface BatchBackend {
-  capacity(): { agent: number; waiting: number; delivery: number };
-  start(e: Entry, parent?: Result): Promise<{ id: string }>;
+  capacity(): { agent: number; waiting: number; delivery: number; internal?: number };
+  start(e: Entry, parent?: Result): Promise<{ id: string; jobs?: string[] }>;
   check(
     e: Entry
   ): Promise<{ state: 'working' | 'succeeded' | 'failed' | 'unknown'; result?: Result; error?: string }>;
   deliver(e: Entry, parent?: Result): Promise<Result>;
   queued(e: Entry): boolean;
+  taskLane?(t: Task): TaskLane;
+  activeUnits?(e: Entry): number;
+  waitingUnits?(e: Entry): number;
 }
 type Batch = ReturnType<BatchStore['show']>;
-function score(e: Entry, b: Batch, now: number, slots: number) {
+function expectedTaskUnits(t: Task): number {
+  return t.type === 'custom_step' ? Math.max(1, t.input.max_parallel_subruns ?? 1) : 1;
+}
+function score(
+  e: Entry,
+  b: Batch,
+  byId: ReadonlyMap<string, Entry>,
+  now: number,
+  slots: number,
+  resolveLane: (t: Task) => TaskLane,
+  unitOf: (r: Entry) => number
+) {
+  const targetLane = resolveLane(e.task);
   const loads = new Map<string, number>();
   let total = 0,
     occupied = 0;
   for (const r of b.items) {
     if (
-      channel(r.task) !== channel(e.task) ||
+      resolveLane(r.task) !== targetLane ||
       !['pending', 'dispatching', 'submitted', 'delivering'].includes(r.state)
     )
       continue;
+    if (r.state === 'pending') {
+      const dep = dependency(r.task);
+      if (dep && byId.get(dep)?.state !== 'succeeded') continue;
+    }
     const runStart = r.task.type === 'deliver' ? r.started : r.running_at;
     const elapsed = runStart ? Math.max(0, now - runStart) / 60000 : 0;
-    const work = r.task.weight * Math.max(r.task.expected_minutes * 0.05, r.task.expected_minutes - elapsed);
+    const units =
+      r.task.type === 'custom_step'
+        ? Math.max(expectedTaskUnits(r.task), r.state === 'pending' ? 1 : unitOf(r))
+        : 1;
+    const work = r.task.weight * units * Math.max(r.task.expected_minutes * 0.05, r.task.expected_minutes - elapsed);
     total += work;
     loads.set(r.task.type, (loads.get(r.task.type) ?? 0) + work);
-    if (r.task.type === e.task.type && r.state !== 'pending') occupied++;
+    if (r.task.type === e.task.type && r.state !== 'pending') occupied += unitOf(r);
   }
   return (slots * (loads.get(e.task.type) ?? 0)) / (total || 1) - occupied;
 }
@@ -96,16 +119,21 @@ export class BatchScheduler {
         if (s.state !== 'working') this.store.update(e, s.state, { result: s.result, error: s.error });
       }
     }
+    const fullLanes = new Set<TaskLane>();
     while (!this.signal?.aborted) {
       const capacity = this.backend.capacity(),
-        candidate: { e: Entry; b: Batch; deficit: number; parent?: Result }[] = [];
+        internalCap = capacity.internal ?? 4,
+        candidate: { e: Entry; b: Batch; byId: Map<string, Entry>; lane: TaskLane; deficit: number; parent?: Result }[] = [];
       let changed = false;
       for (const { id } of batches) {
         const b = this.store.show(id),
           byId = new Map(b.items.map((t) => [t.id, t]));
         const occupied = b.items.filter((r) => ['dispatching', 'submitted', 'delivering'].includes(r.state));
-        const activeAgent = occupied.filter((r) => channel(r.task) === 'agent');
-        const waitingAgent = activeAgent.filter((r) => this.backend.queued(r)).length;
+        const activeAgent = occupied.filter((r) => this.resolveLane(r.task) === 'agent');
+        const activeInternal = occupied.filter((r) => this.resolveLane(r.task) === 'internal');
+        const activeDelivery = occupied.filter((r) => this.resolveLane(r.task) === 'delivery');
+        const activeAgentSlots = activeAgent.reduce((sum, r) => sum + this.taskUnits(r).active, 0);
+        const waitingAgentSlots = activeAgent.reduce((sum, r) => sum + this.taskUnits(r).waiting, 0);
         const newlyReady: Entry[] = [];
         for (const e of b.items) {
           if (e.state !== 'pending') continue;
@@ -121,18 +149,27 @@ export class BatchScheduler {
             newlyReady.push(e);
           }
           if (b.state !== 'active') continue;
-          const delivery = e.task.type === 'deliver',
-            slots = delivery
-              ? Math.min(capacity.delivery, b.limits.delivery)
-              : Math.min(capacity.agent, b.limits.agent ?? capacity.agent);
+          const lane = this.resolveLane(e.task);
+          if (fullLanes.has(lane)) continue;
+          const customGroup = e.task.type === 'custom_step',
+            slots =
+              lane === 'delivery'
+                ? Math.min(capacity.delivery, b.limits.delivery)
+                : lane === 'internal'
+                  ? internalCap
+                  : Math.min(capacity.agent, b.limits.agent ?? capacity.agent);
           const waiting = b.limits.waiting ?? slots;
           if (
-            delivery
-              ? this.deliveries.size >= capacity.delivery || occupied.length - activeAgent.length >= slots
-              : capacity.waiting <= 0 || activeAgent.length >= slots + waiting || waitingAgent >= waiting
+            lane === 'delivery'
+              ? this.deliveries.size >= capacity.delivery || activeDelivery.length >= slots
+              : lane === 'internal'
+                ? activeInternal.length >= internalCap
+                : customGroup
+                  ? activeAgentSlots >= slots + waiting || waitingAgentSlots >= Math.max(waiting, 1)
+                  : capacity.waiting <= 0 || activeAgentSlots >= slots + waiting || waitingAgentSlots >= waiting
           )
             continue;
-          candidate.push({ e, b, deficit: 0, parent: parent?.result ?? undefined });
+          candidate.push({ e, b, byId, lane, deficit: 0, parent: parent?.result ?? undefined });
         }
         if (newlyReady.length) {
           this.store.db
@@ -145,33 +182,42 @@ export class BatchScheduler {
             .immediate();
         }
       }
-      // 同一阶段的缺口只计算一次；阶段内先取权重高与先就绪项。
+      // 同一通道与阶段的缺口只计算一次；0 槽 internal 硬筛优先于 Agent，阶段内先取权重高与先就绪项。
       const scores = new Map<string, number>();
       for (const c of candidate) {
-        const key = c.b.id + ':' + c.e.task.type;
+        const key = c.b.id + ':' + c.lane + ':' + c.e.task.type;
         if (!scores.has(key))
           scores.set(
             key,
             score(
               c.e,
               c.b,
+              c.byId,
               Date.now(),
-              channel(c.e.task) === 'agent'
+              c.lane === 'agent'
                 ? Math.min(capacity.agent, c.b.limits.agent ?? capacity.agent)
-                : Math.min(capacity.delivery, c.b.limits.delivery)
+                : c.lane === 'internal'
+                  ? internalCap
+                  : Math.min(capacity.delivery, c.b.limits.delivery),
+              (t) => this.resolveLane(t),
+              (r) => this.taskUnits(r).active
             )
           );
         c.deficit = scores.get(key)!;
       }
       candidate.sort(
-        (a, b) => b.deficit - a.deficit || b.e.task.weight - a.e.task.weight || a.e.ready! - b.e.ready!
+        (a, b) =>
+          (b.lane === 'internal' ? 1 : 0) - (a.lane === 'internal' ? 1 : 0) ||
+          b.deficit - a.deficit ||
+          b.e.task.weight - a.e.task.weight ||
+          a.e.ready! - b.e.ready!
       );
       const next = candidate[0];
       if (!next) {
         if (changed) continue;
         break;
       }
-      const { e, parent } = next;
+      const { e, lane, parent } = next;
       if (e.task.type === 'deliver') {
         if (!this.store.update(e, 'delivering')) continue;
         const row = { ...e, state: 'delivering' as const };
@@ -206,10 +252,39 @@ export class BatchScheduler {
         this.deliveries.set(e.token, work);
       } else {
         if (!this.store.update(e, 'dispatching', { job: e.token })) continue;
-        if (!(await this.submit({ ...e, state: 'dispatching', job: e.token }, parent))) break;
+        if (!(await this.submit({ ...e, state: 'dispatching', job: e.token }, parent))) {
+          fullLanes.add(lane);
+          continue;
+        }
       }
     }
     for (const b of batches) this.store.settle(b.id);
+  }
+  private resolveLane(t: Task): TaskLane {
+    return this.backend.taskLane ? this.backend.taskLane(t) : channel(t);
+  }
+  private taskUnits(e: Entry): { active: number; waiting: number } {
+    if (this.backend.activeUnits || this.backend.waitingUnits) {
+      return {
+        active: this.backend.activeUnits ? this.backend.activeUnits(e) : 1,
+        waiting: this.backend.waitingUnits ? this.backend.waitingUnits(e) : this.backend.queued(e) ? 1 : 0
+      };
+    }
+    const rows = this.store.db
+      .query(
+        'SELECT j.state, j.cancel_requested FROM dispatch_task_jobs dtj JOIN jobs j ON j.id=dtj.job WHERE dtj.batch=? AND dtj.task=?'
+      )
+      .all(e.batch, e.id) as { state: string; cancel_requested: number }[];
+    if (!rows.length) return { active: 1, waiting: this.backend.queued(e) ? 1 : 0 };
+    const active = rows.filter(
+      (r) =>
+        r.state === 'running' ||
+        (!r.cancel_requested && ['queued', 'pending_registration', 'result_pending_commit'].includes(r.state))
+    ).length;
+    const waiting = rows.filter(
+      (r) => !r.cancel_requested && ['queued', 'pending_registration'].includes(r.state)
+    ).length;
+    return { active: Math.max(1, active), waiting };
   }
   private parent(e: Entry) {
     const id = dependency(e.task);
@@ -219,6 +294,7 @@ export class BatchScheduler {
     try {
       const job = await this.backend.start(e, parent);
       this.retryAfter.delete(e.token);
+      if (job.jobs?.length) this.store.bindJobs(e.batch, e.id, job.jobs);
       this.store.update(e, 'submitted', { job: job.id });
       this.wakeWorkers();
       return true;

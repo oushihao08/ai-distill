@@ -3,13 +3,14 @@
  * 关键方法与用途：`enqueueAuthoring()` 创建冻结输入任务；`runNextAuthoring()` 消费任务并提交当前版本结果。
  * 使用场景：`app.ts` 负责用户派发，`worker.ts` 负责后台消费和结果提交；新输入不向 Codex 暴露原始附件路径。
  */
-import {resolveProjectPath} from '../paths';
+import {resolveProjectPath,storageDirectory} from '../paths';
 import {emitProjectLifecycle as emitLifecycle} from '../lifecycle';
 import {resolveStepProjectKey} from '../lifecycle/steps';
 import {customStepRegistry,invalidateDownstreamCustomSteps,readLatestCustomRepairEvaluation,runBeforeAnchorGates} from '../custom-steps';
+import {ensureCageToolsSyncedForAuthoring} from '../project-cage/cage-tools-sync';
 import {startAttemptHeartbeat} from '../attempt-heartbeat';
 import {assertWorkflowNotArchived} from '../workflow-archive-guard';
-import {notifyLocalBusinessCommit,localQueueEnabled,supersedeForeignPending,releaseRolledBackRegistrations,forgetLocalRegistrations,registerLocalJob,localClaimSql,localWaitingSql,deferLocalPublication,cachedExternalCall,resumeStepFailure,readStepFailure,saveStepFailure,RecordedStepFailure} from '../execution-queue/runtime';
+import {notifyLocalBusinessCommit,localQueueEnabled,supersedeForeignPending,releaseRolledBackRegistrations,confirmCommittedLocalRegistrations,currentLocalQueueRoot,forgetLocalRegistrations,registerLocalJob,localClaimSql,localWaitingSql,deferLocalPublication,cachedExternalCall,resumeStepFailure,readStepFailure,saveStepFailure,RecordedStepFailure} from '../execution-queue/runtime';
 import {frozenRevisionAdvice,validFrozenAdvice,assertRepairStepAllowed,type FrozenAdvice} from '../revision-advice/jobs';
 import {watchTaskCancellation} from '../task-signal';
 import type {Pool,PoolClient} from 'pg';
@@ -25,7 +26,7 @@ import {dirname,join,relative,resolve} from 'node:path';
 import {validateStepConfigForExecution} from '../project-folders';
 import {validateWebAgentSettings,type WebAgentSettings} from '../../shared/web-agent';
 import {webAuthoringExecutor} from '../web-executors/authoring';
-import {readRuleFile,readProjectPrompt,resolveEffectiveProjectSkill,scanProjectPrompt,verifyRuleSnapshot,type ProjectPromptSnapshot} from '../rule-files';
+import {readRuleFile,readProjectPrompt,resolveAuthoringProjectSkill,scanProjectPrompt,verifyRuleSnapshot,type ProjectPromptSnapshot} from '../rule-files';
 import {freezeStageHooks,recoverInterruptedStageHooks,executeWithStageHooks,prepareCommittedStageHooks,runCommittedStageHooks,StageHookError,type FrozenStageHooks} from '../lifecycle/scripts';
 import {canonicalJson,validateWorkflowConfig,type ScoringPolicy} from '../../shared/workflow-config';
 import {readCurrentRedactionForDocx,readOriginalFilesForDelivery} from '../materials/redacted-docx-export';
@@ -71,14 +72,15 @@ import type {QuestionMaterialOrigin} from '../../shared/material-library';
 import {readQuestionMaterials,type QuestionMaterials} from '../question-materials';
 import {syncWorkflowMaterialScope} from '../material-library/preparation';
 import type {MaterialScopeContext} from '../../shared/material-preparation-result';
+import type {AuthoringMaterialBundleContext} from '../../shared/material-bundle';
 import {renderPublicQuestionPackage,runAuthoring,FRESH_AUTHORING_CONTRACT,type AuthoringResult,type AuthoringRule} from './executor';
 import {readAnswerToolPolicyFromStepConfig,type AnswerToolPolicy} from '../answer-models/tool-policy';
 
 const hash=(value:Uint8Array|string)=>createHash('sha256').update(value).digest('hex');
 const stableDesignContext=(context:NonNullable<FrozenInput['design_context']>)=>({...('scenario'in context?{scenario:context.scenario}:{}),...('role_perspective'in context?{role_perspective:context.role_perspective}:{}),...('target_level'in context?{target_level:context.target_level}:{}),...('question_tags'in context?{question_tags:context.question_tags}:{})});
 const workflowSql="SELECT w.*,p.name AS project_name,p.local_skill_path,p.material_root,p.workspace_path,p.parent_name,p.material_backend,EXISTS(SELECT 1 FROM ai_distill.question_library_sources qls WHERE qls.workflow_id=w.id) AS has_library_snapshot,s1.status AS ingestion_status,s9.status AS redaction_status\n FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL\n LEFT JOIN ai_distill.steps s1 ON s1.workflow_id=w.id AND s1.ordinal=1 LEFT JOIN ai_distill.steps s9 ON s9.workflow_id=w.id AND s9.ordinal=9\n WHERE w.id=$1 AND w.deleted_at IS NULL FOR UPDATE OF w";
-interface FrozenInput {revision_advice?:FrozenAdvice;content_contract?:'work_legal_v1';hooks?:FrozenStageHooks;custom_before_gates?:Record<string,Record<string,unknown>>;scoring_policy?:ScoringPolicy;system_authoring_prompt?:string;project_name?:string;answer_capabilities?:AnswerToolPolicy;authoring_contract?:string;title:string;authoring_direction?:string;material_scope?:MaterialScopeContext;batch_context?:Record<string,unknown>;design_context?:{scenario?:string;role_perspective?:string;target_level?:string;question_tags?:string[]};question_id?:string;source_files?:{name:string;path:string}[];project_prompt?:ProjectPromptSnapshot;rule_version_id?:string;rule_attempt_id?:string;rule_source_digest?:string;rule_snapshot_path?:string;rule_files?:{path:string;sha256:string;size_bytes:number}[];redaction_attempt_id?:string;material_origin?:QuestionMaterialOrigin;materials:{id:string;sha256:string}[];model_materials?:{id:string;sha256:string}[];digest:string}
-const materialIdentity=(input:Pick<FrozenInput,'redaction_attempt_id'|'material_origin'>)=>input.material_origin?.kind==='library_v1'?{material_origin:{kind:input.material_origin.kind,material_mode:input.material_origin.material_mode,...(input.material_origin.material_processing_mode?{material_processing_mode:input.material_origin.material_processing_mode}:{}),package_id:input.material_origin.package_id,revision_id:input.material_origin.revision_id,redaction_id:input.material_origin.redaction_id,snapshot_digest:input.material_origin.snapshot_digest}}:{redaction_attempt_id:input.material_origin?.kind==='legacy'?input.material_origin.redaction_attempt_id:input.redaction_attempt_id};
+interface FrozenInput {revision_advice?:FrozenAdvice;content_contract?:'work_legal_v1';hooks?:FrozenStageHooks;custom_before_gates?:Record<string,Record<string,unknown>>;scoring_policy?:ScoringPolicy;system_authoring_prompt?:string;project_name?:string;answer_capabilities?:AnswerToolPolicy;authoring_contract?:string;title:string;authoring_direction?:string;material_scope?:MaterialScopeContext;material_bundle?:AuthoringMaterialBundleContext;batch_context?:Record<string,unknown>;design_context?:{scenario?:string;role_perspective?:string;target_level?:string;question_tags?:string[]};question_id?:string;source_files?:{name:string;path:string}[];project_prompt?:ProjectPromptSnapshot;rule_version_id?:string;rule_attempt_id?:string;rule_source_digest?:string;rule_snapshot_path?:string;rule_files?:{path:string;sha256:string;size_bytes:number}[];redaction_attempt_id?:string;material_origin?:QuestionMaterialOrigin;materials:{id:string;sha256:string}[];model_materials?:{id:string;sha256:string}[];digest:string}
+const materialIdentity=(input:Pick<FrozenInput,'redaction_attempt_id'|'material_origin'>)=>input.material_origin?.kind==='library_v1'?{material_origin:{kind:input.material_origin.kind,material_mode:input.material_origin.material_mode,...(input.material_origin.material_processing_mode?{material_processing_mode:input.material_origin.material_processing_mode}:{}),...(input.material_origin.bundle_id?{bundle_id:input.material_origin.bundle_id}:{}),package_id:input.material_origin.package_id,revision_id:input.material_origin.revision_id,redaction_id:input.material_origin.redaction_id,snapshot_digest:input.material_origin.snapshot_digest}}:{redaction_attempt_id:input.material_origin?.kind==='legacy'?input.material_origin.redaction_attempt_id:input.redaction_attempt_id};
 const designContext=(workflow:any)=>{const context={...(workflow.scenario?{scenario:String(workflow.scenario)}:{}),...(workflow.role_perspective?{role_perspective:String(workflow.role_perspective)}:{}),...(workflow.target_level?{target_level:String(workflow.target_level)}:{}),...(Array.isArray(workflow.question_tags)&&workflow.question_tags.length?{question_tags:workflow.question_tags.map(String)}:{})};return Object.keys(context).length?context:undefined;};
 const sourceFiles=(workflow:any):{name:string;path:string}[]=>Array.isArray(workflow.source_manifest)?workflow.source_manifest.filter((file:any)=>typeof file?.name==='string'&&typeof file?.path==='string').map((file:any)=>({name:file.name,path:file.path})):[];
 const questionId=(workflow:any)=>typeof workflow.source_key==='string'&&workflow.source_key.trim()?workflow.source_key:workflow.title;
@@ -104,6 +106,7 @@ const inputDigestSuffix=(input:Omit<FrozenInput,'digest'>)=>({
  materials:input.materials.map(item=>({id:item.id,sha256:item.sha256})),
  ...(input.model_materials?{model_materials:input.model_materials.map(item=>({id:item.id,sha256:item.sha256}))}:{}),
  ...(input.material_scope?{material_scope:JSON.parse(canonicalJson(input.material_scope))}:{}),
+ ...(input.material_bundle?{material_bundle:JSON.parse(canonicalJson(input.material_bundle))}:{}),
  ...(input.batch_context?{batch_context:JSON.parse(canonicalJson({...input.batch_context,captured_at:undefined}))}:{}),
  ...(input.authoring_contract?{authoring_contract:input.authoring_contract}:{}),
  ...(input.scoring_policy?{scoring_policy:JSON.parse(canonicalJson(input.scoring_policy))}:{}),
@@ -147,7 +150,7 @@ async function basePrerequisites(db:PoolClient,id:string){
   const source=await readQuestionMaterials(db,id);
   if(source.origin.kind!=='library_v1')throw new HTTPException(409,{message:'共享材料题目来源类型无效'});
   if(source.model_attachments&&!source.model_attachments.length)throw new HTTPException(409,{message:'材料整理结果中没有可供模型读取的文书正文'});
-  return{workflow,redaction:null,origin:source.origin,loaded_materials:source,material_scope:source.material_scope,materials:source.attachments.map(({id,sha256})=>({id,sha256})),...(source.model_attachments?{model_materials:source.model_attachments.map(({id,sha256})=>({id,sha256}))}:{}),source_files:sourceFiles(workflow)};
+  return{workflow,redaction:null,origin:source.origin,loaded_materials:source,material_scope:source.material_scope,material_bundle:source.material_bundle,materials:source.attachments.map(({id,sha256})=>({id,sha256})),...(source.model_attachments?{model_materials:source.model_attachments.map(({id,sha256})=>({id,sha256}))}:{}),source_files:sourceFiles(workflow)};
  }
  if(workflow.ingestion_status!=='succeeded'||workflow.redaction_status!=='succeeded')throw new HTTPException(409,{message:'请先完成当前附件入库与脱敏'});
  const redaction=(await db.query("SELECT id FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=9 AND status='succeeded' ORDER BY attempt DESC LIMIT 1",[id])).rows[0];
@@ -156,11 +159,24 @@ async function basePrerequisites(db:PoolClient,id:string){
  if(!artifacts.rowCount||artifacts.rows.some(row=>typeof row.sha256!=='string'||! /^[a-f0-9]{64}$/.test(row.sha256)))throw new HTTPException(409,{message:'当前版本没有可用于出题的脱敏文本'});
  return {workflow,redaction,origin:{kind:'legacy',redaction_attempt_id:String(redaction.id)} as QuestionMaterialOrigin,materials:artifacts.rows as {id:string;sha256:string}[]};
 }
-async function prerequisites(db:PoolClient,id:string){
+async function prerequisites(db:PoolClient,id:string,skillPath?:string){
  const source=await basePrerequisites(db,id),workflow=source.workflow;
- const skill=await resolveEffectiveProjectSkill(workflow);
- const project_prompt=await scanProjectPrompt(workflow.workspace_path??dirname(workflow.material_root??skill.path),skill.path);
- return{...source,skill_path:skill.path,project_prompt};
+ const explicit=skillPath?.trim()||undefined;
+ let inherited=explicit;
+ if(!inherited){
+  const prev=(await db.query("SELECT input->'project_prompt'->>'skill_path' AS skill_path FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1",[id])).rows[0]?.skill_path;
+  if(typeof prev==='string'&&prev.trim())inherited=prev.trim();
+ }
+ let skill:Awaited<ReturnType<typeof resolveAuthoringProjectSkill>>;
+ try{
+  skill=await resolveAuthoringProjectSkill(workflow,inherited);
+ }catch(err){
+  if(explicit)throw err;
+  skill=await resolveAuthoringProjectSkill(workflow);
+ }
+ await ensureCageToolsSyncedForAuthoring(skill.hooks_root);
+ const project_prompt=await scanProjectPrompt(workflow.workspace_path??(workflow.material_root?dirname(workflow.material_root):skill.hooks_root),skill.path);
+ return{...source,skill_path:skill.path,hooks_root:skill.hooks_root,project_prompt};
 }
 async function legacyRules(db:PoolClient,id:string,workflow:any){
  const rules=(await db.query("SELECT id,result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=3 AND status='succeeded' ORDER BY attempt DESC LIMIT 1",[id])).rows[0];
@@ -226,9 +242,10 @@ export interface AuthoringDispatchOptions {
  prompt?: string;
  timeout_ms?: number;
  skip_repair_evaluation?: boolean;
+ skill_path?: string;
 }
 /** options.web：仅本次派发改用网页Agent出题；options.provider/model/reasoning_effort：显式覆盖出题执行后端，避免读取数据库默认配置。 */
-export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDispatchOptions,batch?:{attempt:string;project:string;source?:{package_id?:string;revision_id?:string;redaction_id?:string|null;preparation_id?:string}}){
+export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDispatchOptions,batch?:{attempt:string;project:string;source?:{package_id?:string|null;revision_id?:string|null;redaction_id?:string|null;preparation_id?:string;bundle_id?:string}}){
  const db=await pool.connect();
  try{
   await db.query('BEGIN');
@@ -236,11 +253,11 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
    const replay=await db.query('SELECT id FROM ai_distill.step_attempts WHERE id=$1 AND workflow_id=$2 AND ordinal=4',[batch.attempt,id]);
    if(replay.rowCount){await db.query('COMMIT');return{id:batch.attempt,reused:true};}
   }
-  await assertWorkflowNotArchived(db,id);await assertRepairStepAllowed(db,id,4);await syncWorkflowMaterialScope(db,id);const source=await prerequisites(db,id);
+  await assertWorkflowNotArchived(db,id);await assertRepairStepAllowed(db,id,4);await syncWorkflowMaterialScope(db,id);const source=await prerequisites(db,id,options?.skill_path);
   if(batch){
    const expected=batch.source,origin=source.origin;
    if(source.workflow.project_id!==batch.project||expected&&(origin.kind!=='library_v1'||
-    (['package_id','revision_id','redaction_id'] as const).some(k=>expected[k]!==undefined&&expected[k]!==origin[k])||
+    (['package_id','revision_id','redaction_id','bundle_id'] as const).some(k=>expected[k]!==undefined&&expected[k]!==(origin[k]??undefined))||
     expected.preparation_id!==undefined&&expected.preparation_id!==('loaded_materials' in source?source.loaded_materials?.material_scope?.preparation_id:undefined)))
     throw new HTTPException(409,{message:'批次指定的期次、材料来源或整理结果与题目快照不一致'});
   }
@@ -283,21 +300,22 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   const scoringPolicy:ScoringPolicy|undefined=scoreWorkflow?.contract==='model_report_v1'?{contract:scoreWorkflow.contract,rules_text:scoreWorkflow.rules_text,reference_answer:scoreWorkflow.reference_answer}:undefined;
   if(batch&&config.provider==='web')throw new HTTPException(409,{message:'本批使用 Agent 槽，请指定 Agent 出题模型'});
   if(config.provider==='web'&&!localQueueEnabled())throw new HTTPException(409,{message:'网页Agent出题需要本机独立队列（EXECUTION_QUEUE_MODE=local）'});
-  const hooks=await freezeStageHooks(dirname(source.skill_path),config.workflow);
+  const hooks=await freezeStageHooks(source.hooks_root,config.workflow);
   const loggingConfig=(config.provider==='web'?{model:`web:${config.web.provider}`,provider:'web'}:{model:config.model,reasoning_effort:config.reasoning_effort,provider:config.provider}) as {model?:string;reasoning_effort?:string;provider?:string};
   const advice=await frozenRevisionAdvice(db,id);
   const materialScope=await freezeMaterialScope(db,source.workflow.project_id,id,'loaded_materials' in source?source.loaded_materials?.material_scope:undefined);
   const projectKey=resolveStepProjectKey({parent_name:source.workflow.parent_name,project_name:source.workflow.project_name});
   const loadedMaterials='loaded_materials'in source?source.loaded_materials:undefined;
-  const structuredDocx=loadedMaterials?await readCurrentRedactionForDocx(db,id).catch(()=>undefined):undefined;
-  const preparedDocs=structuredDocx&&'prepared_documents'in structuredDocx&&Array.isArray(structuredDocx.prepared_documents)?structuredDocx.prepared_documents:undefined;
-  const gateMaterials=loadedMaterials?loadedMaterials.attachments.map(att=>({id:att.id,sha256:att.sha256,text:att.content,source_names:att.source_names,...(preparedDocs?{prepared_documents:preparedDocs}:{})})) : source.materials;
-  const gateModelMaterials=loadedMaterials?.model_attachments?loadedMaterials.model_attachments.map(att=>({id:att.id,sha256:att.sha256,text:att.content,source_names:att.source_names,...(preparedDocs?{prepared_documents:preparedDocs}:{})})) : ('model_materials'in source?source.model_materials:undefined);
+  const fallbackDocx=loadedMaterials&&loadedMaterials.attachments.length===1&&!loadedMaterials.attachments[0]?.prepared_documents?await readCurrentRedactionForDocx(db,id).catch(()=>undefined):undefined;
+  const fallbackPreparedDocs=fallbackDocx&&'prepared_documents'in fallbackDocx&&Array.isArray(fallbackDocx.prepared_documents)?fallbackDocx.prepared_documents:undefined;
+  const gateMaterials=loadedMaterials?loadedMaterials.attachments.map(att=>{const docs=att.prepared_documents??fallbackPreparedDocs;return{id:att.id,sha256:att.sha256,text:att.content,source_names:att.source_names,...(docs?{prepared_documents:docs}:{})};}) : source.materials;
+  const gateModelMaterials=loadedMaterials?.model_attachments?loadedMaterials.model_attachments.map(att=>{const docs=att.prepared_documents??fallbackPreparedDocs;return{id:att.id,sha256:att.sha256,text:att.content,source_names:att.source_names,...(docs?{prepared_documents:docs}:{})};}) : ('model_materials'in source?source.model_materials:undefined);
   const rawMeta=source.origin.kind==='library_v1'&&source.origin.material_mode==='original'?await readRawPassthroughMeta(db,id):undefined;
   const baseBeforeGates=await runBeforeAnchorGates(customStepRegistry,projectKey,4,{project_id:String(source.workflow.project_id),workflow_id:id,materials:gateMaterials,model_materials:gateModelMaterials,...(rawMeta?{raw_files:rawMeta.gateRawFiles}:{}),authoring_direction:typeof source.workflow.authoring_direction==='string'?source.workflow.authoring_direction:null});
   const latestRepairEvaluation=options?.skip_repair_evaluation===true?null:await readLatestCustomRepairEvaluation(db,customStepRegistry,projectKey,id);
   const customBeforeGates=baseBeforeGates||latestRepairEvaluation?{...(baseBeforeGates??{}),...(latestRepairEvaluation?{repair_evaluation:latestRepairEvaluation as unknown as Record<string,unknown>}:{})}:undefined;
-  const frozen:Omit<FrozenInput,'digest'>={...(advice?{revision_advice:advice}:{}),...(config.workflow?.content_contract?{content_contract:config.workflow.content_contract}:{}),...(hooks?{hooks}:{}),...(customBeforeGates?{custom_before_gates:customBeforeGates}:{}),...(scoringPolicy?{scoring_policy:scoringPolicy}:{}),system_authoring_prompt:AUTHORING_FIXED_PROMPT,project_name:source.workflow.project_name,answer_capabilities:answerCapabilities,authoring_contract:FRESH_AUTHORING_CONTRACT,title:source.workflow.title,...(designContext(source.workflow)?{design_context:designContext(source.workflow)}:{}),...(source.workflow.authoring_direction?{authoring_direction:source.workflow.authoring_direction}:{}),...(materialScope?{material_scope:materialScope}:{}),question_id:questionId(source.workflow),source_files:'source_files'in source?source.source_files:sourceFiles(source.workflow),project_prompt:source.project_prompt,...materialIdentity({material_origin:source.origin}),materials:source.materials,...('model_materials'in source&&source.model_materials?{model_materials:source.model_materials}:{})};
+  const materialBundle='material_bundle'in source?source.material_bundle:undefined;
+  const frozen:Omit<FrozenInput,'digest'>={...(advice?{revision_advice:advice}:{}),...(config.workflow?.content_contract?{content_contract:config.workflow.content_contract}:{}),...(hooks?{hooks}:{}),...(customBeforeGates?{custom_before_gates:customBeforeGates}:{}),...(scoringPolicy?{scoring_policy:scoringPolicy}:{}),system_authoring_prompt:AUTHORING_FIXED_PROMPT,project_name:source.workflow.project_name,answer_capabilities:answerCapabilities,authoring_contract:FRESH_AUTHORING_CONTRACT,title:source.workflow.title,...(designContext(source.workflow)?{design_context:designContext(source.workflow)}:{}),...(source.workflow.authoring_direction?{authoring_direction:source.workflow.authoring_direction}:{}),...(materialScope?{material_scope:materialScope}:{}),...(materialBundle?{material_bundle:materialBundle}:{}),question_id:questionId(source.workflow),source_files:'source_files'in source?source.source_files:sourceFiles(source.workflow),project_prompt:source.project_prompt,...materialIdentity({material_origin:source.origin}),materials:source.materials,...('model_materials'in source&&source.model_materials?{model_materials:source.model_materials}:{})};
   const input:FrozenInput={...frozen,digest:inputDigest(frozen)};
   await supersedeForeignPending(db,{kind:'step',id,ordinal:4});
   const previous=(await db.query("SELECT id FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 AND input->>'digest'=$2 AND config=$3::jsonb AND status IN ('waiting','running') ORDER BY attempt DESC LIMIT 1",[id,input.digest,JSON.stringify(config)])).rows[0];
@@ -310,10 +328,10 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   await db.query("UPDATE ai_distill.steps SET implemented=true,status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal=4",[id]);
   await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal>4 AND ordinal<=8",[id]);
   await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='题目更新，后续任务失效',finished_at=now() WHERE workflow_id=$1 AND ordinal>4 AND ordinal<=8 AND status IN ('waiting','running')",[id]);
-  await invalidateDownstreamCustomSteps(db,undefined,customStepRegistry,projectKey,id,4);
+  await invalidateDownstreamCustomSteps(db,currentLocalQueueRoot()??storageDirectory(),customStepRegistry,projectKey,id,4);
   await db.query("UPDATE ai_distill.workflows SET status='waiting' WHERE id=$1",[id]);
   await db.query("UPDATE ai_distill.project_exports SET status='stale',error='题目或评分标准更新',finished_at=now() WHERE project_id=$1 AND status IN ('running','succeeded')",[source.workflow.project_id]);
-  await db.query('COMMIT');forgetLocalRegistrations(db);withLogContext({component:'authoring',workflow_id:id,project_id:source.workflow.project_id,ordinal:4,attempt_id:attempt,operation:'authoring_enqueue',provider:loggingConfig.provider??'codex',model:loggingConfig.model,reasoning_effort:loggingConfig.reasoning_effort},()=>logEvent('attempt.enqueued',{level:'info',state:'waiting',material_count:input.materials.length}));return{id:attempt,reused:false};
+  await db.query('COMMIT');confirmCommittedLocalRegistrations(db);withLogContext({component:'authoring',workflow_id:id,project_id:source.workflow.project_id,ordinal:4,attempt_id:attempt,operation:'authoring_enqueue',provider:loggingConfig.provider??'codex',model:loggingConfig.model,reasoning_effort:loggingConfig.reasoning_effort},()=>logEvent('attempt.enqueued',{level:'info',state:'waiting',material_count:input.materials.length}));return{id:attempt,reused:false};
  }catch(error){await db.query('ROLLBACK');await releaseRolledBackRegistrations(db);throw error;}finally{db.release();}
 }
 
@@ -329,7 +347,7 @@ async function readMaterials(pool:Pool,_root:string,job:any,loaded?:Awaited<Retu
  const result=[];
  if(job.input.material_origin?.kind==='library_v1'){
   const source=loaded??await readQuestionMaterials(pool,job.workflow_id);
-  for(const key of ['package_id','revision_id','redaction_id'] as const)if((source.origin as any)[key]!==job.input.material_origin[key])throw new Error('材料来源ID不匹配');
+  for(const key of ['package_id','revision_id','redaction_id','bundle_id'] as const)if(((source.origin as any)[key]??null)!==(job.input.material_origin[key]??null))throw new Error('材料来源ID不匹配');
   const selected=job.input.model_materials??job.input.materials,available=job.input.model_materials?source.model_attachments:source.attachments;
   for(const item of selected){
    const attachment=available?.find(file=>file.id===item.id);
@@ -514,6 +532,7 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
                         scoring_policy: job.input.scoring_policy
                     } : {}),
                     ...(job.input.material_scope?{material_scope:job.input.material_scope}:{}),
+                    ...(job.input.material_bundle?{material_bundle:job.input.material_bundle}:{}),
                     workspace_path: resolveProjectPath(job.input.project_prompt.workspace_path),
                     root: join(directory, 'private'),
                     project_name: job.input.project_name,
