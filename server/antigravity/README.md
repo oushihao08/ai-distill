@@ -23,9 +23,9 @@
    - 不启用 `--sandbox` 或 `--settings '{}'`，完整保留工作区 `AGENTS.md`、任务提示词指定的项目 `SKILL.md`、文件读写、Shell/计算、网络检索及已配置 MCP 工具；通过 `--disable-slash-commands` 与边界指令屏蔽非交互模式下的斜杠命令/无关宿主全局 Skill 扩展。
    - 长文本落盘采用 `_part_rubric.json` + 纯文本 `_part_approach.txt` / `_part_ref_*.txt`（兼容 `_part_question.txt` 及旧 `_part_*.json`），由脚本或 `assembleAgyChunkedOutput()` 无损合并为 `output/result.json`（校验普通文件、非外部软链、$\le 32\text{ MiB}$），聊天末条回复保存至 `output/completion.txt`。
 
-3. **受限与盲评隔离任务（含脱敏、材料整理、独立评分、盲作答）**
+3. **受限沙箱隔离任务（含脱敏、材料整理及各项目定制步骤子任务）**
    - 复制输入至系统临时目录 `/tmp/ai-distill-agy-*`（脱离宿主仓库 `AGENTS.md` 与 `.agents/`），在临时工作区 `.agents/skills.json` 与 `.agents/plugins.json` 写入全局 `~/.gemini/config/` 与 `~/.agents/skills` 的 `exclude` 清单（不触碰真实用户目录、不随 `output/` 考回），并附加 `--sandbox --disable-slash-commands --dangerously-skip-permissions --settings '{}'`。
-   - 结构化任务传入 `--json-schema <schemaPath>`，提取 `result.structured_output` 落盘至 `output/result.json`；文本任务（如独立评分、盲作答）将 `result.response` 落盘至 `output/result.txt`，并将 `output/` 同步回源目录。
+   - 结构化任务传入 `--json-schema <schemaPath>`，提取 `result.structured_output` 落盘至 `output/result.json`；纯文本任务将 `result.response` 落盘至 `output/result.txt`，并将 `output/` 同步回源目录。
 
 4. **瞬时断网同会话续跑**
    - 若会话已建立 `conversation_id`（非模型名无效、未授权、配额耗尽等永久性错误）而遭遇流中断或非零退出，且总预算仍有剩余时，在同一工作区（保留磁盘已有分片/进度文件）使用 `--conversation <conversation_id>` 自动续跑最多 4 次并累加用量。

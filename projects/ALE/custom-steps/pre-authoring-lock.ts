@@ -1,5 +1,5 @@
 /**
- * 职责：ALE 出题前（before:4）内联校验关卡：核验 `ale_grader_lib.py` 多副本零漂移、材料非空，并锁定挂载进 `environment/input/` 的精确文件名与 SHA-256（委托 `server/project-cage/pre-authoring-lock.ts`）。
+ * 职责：ALE 出题前（before:4）内联校验关卡：核验 `ale_grader_lib.py` 多副本零漂移、材料非空，并锁定挂载进 `environment/data/` 的精确文件名与 SHA-256（委托 `server/project-cage/pre-authoring-lock.ts`）。
  * 主要公开入口：`assertAleGraderLibCopiesSynced()`、`runAlePreAuthoringLock(ctx)`。
  */
 import { dirname, join } from 'node:path';
@@ -25,12 +25,15 @@ export async function runAlePreAuthoringLock(ctx: InlineBeforeGateContext): Prom
   return runCagedPreAuthoringLock(ctx, {
     projectRoot: ALE_ROOT_DIR,
     projectLabel: 'ALE',
-    mountDir: 'environment/input',
+    mountDir: 'environment/data',
     mountPathField: 'environment_input_path',
     lockedArrayKey: 'locked_environment_inputs',
     syncedGraderLibFilename: 'ale_grader_lib.py',
     includeDocxSourceNames: true,
     includeRedactedInputMode: false,
+    splitPreparedDocumentsByTitle: true,
+    enablePreparedPdfHybridByDirection: true,
+    enableImagePdfByDirection: true,
     emptyDocxErrorLabel: '构建 ALE 输入 DOCX 失败：材料正文为空',
   });
 }

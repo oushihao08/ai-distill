@@ -13,7 +13,7 @@ export class DeliveryReceiptError extends Error {
   }
 }
 export interface BatchBackend {
-  capacity(): { agent: number; waiting: number; delivery: number; internal?: number };
+  capacity(): { agent: number; waiting: number; delivery: number; internal?: number; api?: number; apiWaiting?: number };
   start(e: Entry, parent?: Result): Promise<{ id: string; jobs?: string[] }>;
   check(
     e: Entry
@@ -124,16 +124,32 @@ export class BatchScheduler {
       const capacity = this.backend.capacity(),
         internalCap = capacity.internal ?? 4,
         candidate: { e: Entry; b: Batch; byId: Map<string, Entry>; lane: TaskLane; deficit: number; parent?: Result }[] = [];
-      let changed = false;
-      for (const { id } of batches) {
+      let changed = false,
+        globalActiveAgentSlots = 0,
+        globalWaitingAgentSlots = 0,
+        globalActiveInternal = 0, globalActiveApi = 0;
+      const snapshots = batches.map(({ id }) => {
         const b = this.store.show(id),
-          byId = new Map(b.items.map((t) => [t.id, t]));
-        const occupied = b.items.filter((r) => ['dispatching', 'submitted', 'delivering'].includes(r.state));
-        const activeAgent = occupied.filter((r) => this.resolveLane(r.task) === 'agent');
-        const activeInternal = occupied.filter((r) => this.resolveLane(r.task) === 'internal');
-        const activeDelivery = occupied.filter((r) => this.resolveLane(r.task) === 'delivery');
-        const activeAgentSlots = activeAgent.reduce((sum, r) => sum + this.taskUnits(r).active, 0);
-        const waitingAgentSlots = activeAgent.reduce((sum, r) => sum + this.taskUnits(r).waiting, 0);
+          byId = new Map(b.items.map((t) => [t.id, t])),
+          occupied = b.items.filter((r) => ['dispatching', 'submitted', 'delivering'].includes(r.state)),
+          activeAgent = occupied.filter((r) => this.resolveLane(r.task) === 'agent'),
+          activeInternal = occupied.filter((r) => this.resolveLane(r.task) === 'internal'),
+          activeDelivery = occupied.filter((r) => this.resolveLane(r.task) === 'delivery'),
+          activeAgentSlots = activeAgent.reduce((sum, r) => sum + this.taskUnits(r).active, 0),
+          waitingAgentSlots = activeAgent.reduce((sum, r) => sum + this.taskUnits(r).waiting, 0);
+        globalActiveAgentSlots += activeAgentSlots;
+        globalWaitingAgentSlots += waitingAgentSlots;
+        globalActiveInternal += activeInternal.length;
+        globalActiveApi += occupied.filter(r => this.resolveLane(r.task) === 'api').length;
+        return { b, byId, activeInternal, activeDelivery, activeAgentSlots, waitingAgentSlots };
+      });
+      const globalWaitingCap = Math.max(
+        capacity.agent,
+        ...snapshots
+          .filter((s) => s.b.state === 'active')
+          .map((s) => s.b.limits.waiting ?? Math.min(capacity.agent, s.b.limits.agent ?? capacity.agent))
+      );
+      for (const { b, byId, activeDelivery, activeAgentSlots, waitingAgentSlots } of snapshots) {
         const newlyReady: Entry[] = [];
         for (const e of b.items) {
           if (e.state !== 'pending') continue;
@@ -155,18 +171,28 @@ export class BatchScheduler {
             slots =
               lane === 'delivery'
                 ? Math.min(capacity.delivery, b.limits.delivery)
+                : lane === 'api'
+                  ? capacity.api ?? 0
                 : lane === 'internal'
                   ? internalCap
                   : Math.min(capacity.agent, b.limits.agent ?? capacity.agent);
           const waiting = b.limits.waiting ?? slots;
+          const globalAgentFull = customGroup
+            ? globalActiveAgentSlots >= capacity.agent + globalWaitingCap ||
+              globalWaitingAgentSlots >= Math.max(globalWaitingCap, 1)
+            : capacity.waiting <= 0 ||
+              globalActiveAgentSlots >= capacity.agent + globalWaitingCap ||
+              globalWaitingAgentSlots >= globalWaitingCap;
           if (
             lane === 'delivery'
               ? this.deliveries.size >= capacity.delivery || activeDelivery.length >= slots
+              : lane === 'api'
+                ? globalActiveApi >= (capacity.api ?? 0) * 2 || (capacity.apiWaiting ?? 0) <= 0
               : lane === 'internal'
-                ? activeInternal.length >= internalCap
+                ? globalActiveInternal >= internalCap
                 : customGroup
-                  ? activeAgentSlots >= slots + waiting || waitingAgentSlots >= Math.max(waiting, 1)
-                  : capacity.waiting <= 0 || activeAgentSlots >= slots + waiting || waitingAgentSlots >= waiting
+                  ? globalAgentFull || activeAgentSlots >= slots + waiting || waitingAgentSlots >= Math.max(waiting, 1)
+                  : globalAgentFull || activeAgentSlots >= slots + waiting || waitingAgentSlots >= waiting
           )
             continue;
           candidate.push({ e, b, byId, lane, deficit: 0, parent: parent?.result ?? undefined });
@@ -196,6 +222,8 @@ export class BatchScheduler {
               Date.now(),
               c.lane === 'agent'
                 ? Math.min(capacity.agent, c.b.limits.agent ?? capacity.agent)
+                : c.lane === 'api'
+                  ? capacity.api ?? 0
                 : c.lane === 'internal'
                   ? internalCap
                   : Math.min(capacity.delivery, c.b.limits.delivery),

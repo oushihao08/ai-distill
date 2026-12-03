@@ -1,6 +1,6 @@
 /**
- * 文件职责：验证 Step 4 出题端对【材料包组合】的强制感知契约、附件顺序归一、内部黑话拦截及 Step 5 下游单向隔离。
- * 验证边界：确认作者沙盒写入并最终清理 `input/material-bundle.json`，提示词包含 `<材料包组合出题契约>`，摘要感知蓝图变更，公开题面禁现内部组合词，且被测模型输入零泄露。
+ * 文件职责：验证 Step 4 出题端对【材料包组合】的强制感知契约、附件顺序归一及内部黑话拦截。
+ * 验证边界：确认作者沙盒写入并最终清理 `input/material-bundle.json`，提示词包含 `<材料包组合出题契约>`，摘要感知蓝图变更，公开题面禁现内部组合词。
  */
 
 import { expect, test } from 'bun:test';
@@ -8,13 +8,12 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildAnswerInput } from '../answer-models/input';
 import { runAuthoring } from './executor';
 import { inputDigest } from './jobs';
 
 const sha = (v: string) => createHash('sha256').update(v).digest('hex');
 
-test('runAuthoring injects material-bundle.json & prompt contract, normalizes attachment_ids, blocks leaked bundle jargon, and isolates Step 5', async () => {
+test('runAuthoring injects material-bundle.json & prompt contract, normalizes attachment_ids, and blocks leaked bundle jargon', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bundle-author-exec-'));
   try {
     const att1Text = '甲项目结算核减明细：本金 200 万元。';
@@ -123,33 +122,8 @@ test('runAuthoring injects material-bundle.json & prompt contract, normalizes at
     await expect(stat(join(capturedAuthorDir, 'input', 'material-bundle.json'))).rejects.toThrow();
     // attachment_ids 已被强制归一为冻结附件顺序 [id1, id2]
     expect(authored.draft.attachment_ids).toEqual([id1, id2]);
-
-    // 3. 验证下游 Step 5 作答组装（单向隔离）：只看到自然题面与 附件1、附件2，零内部组合字段泄露！
-    const step5Input = buildAnswerInput(
-      {
-        question_version: authored.question_version,
-        question: authored.draft.question,
-        attachment_ids: authored.draft.attachment_ids,
-        answer_requirements: authored.draft.answer_requirements,
-        material_origin: {
-          kind: 'library_v1',
-          material_mode: 'redacted',
-          bundle_id: '88888888-8888-4888-8888-888888888888',
-          package_id: null,
-          revision_id: null,
-          redaction_id: null,
-          snapshot_digest: 'f'.repeat(64),
-        },
-      },
-      [
-        { id: id1, kind: 'redacted_markdown', sha256: sha(att1Text), text: att1Text },
-        { id: id2, kind: 'redacted_markdown', sha256: sha(att2Text), text: att2Text },
-      ],
-    );
-    expect(step5Input.materials.map((m) => m.name)).toEqual(['附件1', '附件2']);
-    expect(JSON.stringify(step5Input.materials)).not.toContain('投决会风控负责人');
-    expect(JSON.stringify(step5Input)).not.toContain('material-bundle');
-    expect(JSON.stringify(step5Input)).not.toContain('budget_pool_competition');
+    expect(authored.draft.question).not.toContain('material-bundle');
+    expect(authored.draft.question).not.toContain('budget_pool_competition');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

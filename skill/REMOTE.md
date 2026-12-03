@@ -1,6 +1,6 @@
 # 远程 CLI 操作流程
 
-用于将**旧目录/旧项目内材料包工作流**的入库/兼容脱敏或**题目模型作答**经 SSH 隧道交由远程服务器执行。全局材料库（`library_v1`）不使用 `remote material`。
+用于将**旧目录/旧项目内材料包工作流**的入库或兼容脱敏经 SSH 隧道交由远程服务器执行。全局材料库（`library_v1`）不使用 `remote material`。
 
 ## 1. 前置条件（未确认前先只读核实）
 
@@ -22,12 +22,9 @@ ssh -N -L 13700:127.0.0.1:37900 <user>@<server-host>
 bun run ai-distill remote material run --workflow <工作流UUID> --mode intake|redact|intake-redact --request-key <请求UUID> --json
 bun run ai-distill remote material status --workflow <工作流UUID> --request-key <原请求UUID> --json
 bun run ai-distill remote material sync --workflow <工作流UUID> --request-key <原请求UUID> --json
-
-# 远程服务器模型作答（仅无步骤钩子题目；status 不含答案正文）
-bun run ai-distill remote answer run|start|status --workflow <题目UUID> --request-key <请求UUID> --json
 ```
 
 ## 3. 能力边界
 
-- **远程可执行**：旧工作流入库、PDF/DOCX 提取、`declared_redacted` 兼容处理、无钩子 `execution_target=server` 模型作答。
-- **仅本机执行**：全局材料库本地 blob 任务、Agent 出题、独立评分、达标判定、归档导出与飞书交付。详见 [MAP.md](MAP.md#cli-工具地图) 与 [cli/README.md](../cli/README.md)。
+- **远程可执行**：旧工作流入库、PDF/DOCX 提取、`declared_redacted` 兼容处理。
+- **仅本机执行**：全局材料库本地 blob 任务、Agent 出题、项目定制步骤、归档导出与飞书交付。详见 [MAP.md](MAP.md#cli-工具地图) 与 [cli/README.md](../cli/README.md)。

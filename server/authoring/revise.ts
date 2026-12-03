@@ -22,7 +22,7 @@ export async function reviseQuestionOpening(pool:Pool,workflowId:string,raw:unkn
   // 同步与修订共用事务锁，防止外部写入期间题目变化。
   if(!(await db.query("SELECT pg_try_advisory_xact_lock(hashtext('feishu-workflow-v2'),hashtext($1)) AS locked",[workflowId])).rows[0]?.locked)throw new HTTPException(409,{message:'题目正在同步'});
   if((await db.query("SELECT 1 FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=8 AND status='succeeded'",[workflowId])).rowCount)throw new HTTPException(409,{message:'已归档题目须先撤回归档'});
-  if((await db.query("SELECT 1 FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal BETWEEN 4 AND 8 AND status IN ('waiting','running')",[workflowId])).rowCount)throw new HTTPException(409,{message:'题目仍有活动尝试，请先核实并结束原任务'});
+  if((await db.query("SELECT 1 FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal IN (4,8) AND status IN ('waiting','running')",[workflowId])).rowCount)throw new HTTPException(409,{message:'题目仍有活动尝试，请先核实并结束原任务'});
   const q=(await db.query("SELECT result FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded' FOR UPDATE",[workflowId])).rows[0]?.result;
   if(!q||q.question_version!==v.expected_question_version||q.rubric_version!==v.expected_rubric_version)throw new HTTPException(409,{message:'题目版本已变化'});
   if(typeof q.question!=='string'||!q.question.startsWith(String(v.opening_before)))throw new HTTPException(409,{message:'原开头不匹配'});
@@ -36,11 +36,11 @@ export async function reviseQuestionOpening(pool:Pool,workflowId:string,raw:unkn
   const content=renderPublicQuestionPackage({question:w.title,project_name:'豆包高经济价值',source_files:source.input.source_files??[]},result);
   await db.query(`INSERT INTO ai_distill.artifacts(id,workflow_id,attempt_id,kind,storage_path,sha256,size_bytes,content) VALUES($1,$2,$3,'authored_question',$4,$5,$6,$7)`,[randomUUID(),workflowId,id,`${workflowId}/${id}/authored_question.md`,createHash('sha256').update(content).digest('hex'),Buffer.byteLength(content),content]);
   await db.query("UPDATE ai_distill.steps SET result=$2,error=NULL,finished_at=now() WHERE workflow_id=$1 AND ordinal=4",[workflowId,JSON.stringify(result)]);
-  await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal BETWEEN 5 AND 8",[workflowId]);
+  await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal=8",[workflowId]);
   await db.query("UPDATE ai_distill.workflows SET status='waiting' WHERE id=$1",[workflowId]);
   await db.query("UPDATE ai_distill.project_exports SET status='stale',error='题目已显式修订',finished_at=now() WHERE project_id=$1 AND (status='running' OR (status='succeeded' AND $2::uuid=ANY(workflow_ids)))",[w.project_id,workflowId]);
   await db.query('COMMIT');logEvent('authoring.revised',{level:'info',workflow_id:workflowId,attempt_id:id,operation:'revise_opening'});
-  return{changed:true,attempt_id:id,question_version:version,rubric_version:q.rubric_version,invalidated_ordinals:[5,6,7,8]};
+  return{changed:true,attempt_id:id,question_version:version,rubric_version:q.rubric_version,invalidated_ordinals:[8]};
  }catch(error){await db.query('ROLLBACK');throw error;}finally{db.release();}
 }
 

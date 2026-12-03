@@ -5,6 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 
 export interface AsyncCmdOptions {
   cwd?: string;
@@ -23,8 +24,42 @@ export interface AsyncCmdResult {
   aborted: boolean;
 }
 
+function createBoundedUtf8Collector(maxBufferBytes: number) {
+  const decoder = new StringDecoder('utf8');
+  const keepChars = Math.max(16 * 1024, Math.floor(maxBufferBytes / 2));
+  let text = '';
+  let byteCount = 0;
+
+  const appendDecoded = (decoded: string, deltaBytes: number) => {
+    if (!decoded) return;
+    text += decoded;
+    byteCount += deltaBytes;
+    if (byteCount > maxBufferBytes) {
+      text = text.slice(-keepChars);
+      byteCount = Buffer.byteLength(text, 'utf8');
+    }
+  };
+
+  return {
+    push(chunk: Buffer | string) {
+      if (typeof chunk === 'string') {
+        appendDecoded(chunk, Buffer.byteLength(chunk, 'utf8'));
+      } else {
+        appendDecoded(decoder.write(chunk), chunk.byteLength);
+      }
+    },
+    end(): string {
+      const trailing = decoder.end();
+      if (trailing) {
+        appendDecoded(trailing, Buffer.byteLength(trailing, 'utf8'));
+      }
+      return text;
+    },
+  };
+}
+
 /**
- * 异步非阻塞子进程执行器（detached 进程组强杀，带超时、AbortSignal 与有界输出缓冲，绝不阻塞 Worker 事件循环）。
+ * 异步非阻塞子进程执行器（detached 进程组强杀，带超时、AbortSignal、StringDecoder 与 O(1) 有界输出缓冲，绝不阻塞 Worker 事件循环）。
  */
 export function runAsyncCmd(
   cmd: string,
@@ -46,11 +81,13 @@ export function runAsyncCmd(
 
   return new Promise<AsyncCmdResult>((resolveProc) => {
     let settled = false;
+    let exited = false;
     let timedOut = false;
     let aborted = false;
-    let stdout = '';
-    let stderr = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+    const stdoutCollector = createBoundedUtf8Collector(maxBuffer);
+    const stderrCollector = createBoundedUtf8Collector(maxBuffer);
 
     const child = spawn(cmd, [...args], {
       cwd: options.cwd,
@@ -60,6 +97,7 @@ export function runAsyncCmd(
     });
 
     const killTree = (sig: NodeJS.Signals) => {
+      if (exited) return;
       if (child.pid && process.platform !== 'win32') {
         try {
           process.kill(-child.pid, sig);
@@ -75,24 +113,40 @@ export function runAsyncCmd(
       }
     };
 
-    const appendBounded = (prev: string, chunk: Buffer | string): string => {
-      const next = prev + (typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
-      if (Buffer.byteLength(next, 'utf8') <= maxBuffer) return next;
-      return next.slice(-Math.floor(maxBuffer / 2));
+    const scheduleSigkill = (delayMs: number) => {
+      if (exited || sigkillTimer) return;
+      sigkillTimer = setTimeout(() => {
+        sigkillTimer = undefined;
+        if (!exited) killTree('SIGKILL');
+      }, delayMs);
+      sigkillTimer.unref();
     };
 
     const onAbort = () => {
       aborted = true;
       killTree('SIGTERM');
-      setTimeout(() => killTree('SIGKILL'), 1500).unref();
+      scheduleSigkill(1500);
     };
 
     const finish = (status: number | null) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (sigkillTimer) {
+        clearTimeout(sigkillTimer);
+        sigkillTimer = undefined;
+      }
       options.signal?.removeEventListener('abort', onAbort);
-      resolveProc({ status, stdout, stderr, timedOut, aborted });
+      resolveProc({
+        status,
+        stdout: stdoutCollector.end(),
+        stderr: stderrCollector.end(),
+        timedOut,
+        aborted,
+      });
     };
 
     if (options.signal) {
@@ -107,21 +161,26 @@ export function runAsyncCmd(
       timer = setTimeout(() => {
         timedOut = true;
         killTree('SIGTERM');
-        setTimeout(() => killTree('SIGKILL'), 2000).unref();
+        scheduleSigkill(2000);
       }, options.timeoutMs);
     }
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdout = appendBounded(stdout, chunk);
+      stdoutCollector.push(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderr = appendBounded(stderr, chunk);
+      stderrCollector.push(chunk);
+    });
+    child.on('exit', () => {
+      exited = true;
     });
     child.on('error', (err: Error) => {
-      stderr = appendBounded(stderr, `\n${err.message}`);
+      exited = true;
+      stderrCollector.push(`\n${err.message}`);
       finish(null);
     });
     child.on('close', (code: number | null) => {
+      exited = true;
       finish(timedOut ? 124 : aborted ? null : code);
     });
 
@@ -205,19 +264,6 @@ export function isGitLfsPointer(bytes: Uint8Array): boolean {
   if (bytes.byteLength > 1024) return false;
   const head = Buffer.from(bytes.subarray(0, Math.min(bytes.byteLength, 256))).toString('utf8');
   return head.startsWith('version https://git-lfs.github.com/spec/v1') && head.includes('oid sha256:');
-}
-
-/** 规范第 1 节：检测明显的空占位或过期外链标记 */
-export function detectPlaceholderIssue(text: string): string | null {
-  const trimmed = text.trim();
-  if (!trimmed) return '文件内容为空';
-  if (/^(?:TODO|TBD|PLACEHOLDER|COMING_SOON)\b/i.test(trimmed) && trimmed.length < 120) {
-    return '文件仅为未完成占位符';
-  }
-  if (/https?:\/\/[^\s"'<>]+(?:expired|placeholder\.invalid|example\.com\/download)/i.test(trimmed)) {
-    return '包含占位或已失效下载链接';
-  }
-  return null;
 }
 
 /**

@@ -4,10 +4,10 @@
  */
 import { HTTPException } from 'hono/http-exception';
 import { validateFeishuTarget } from '../publishing/feishu-targets';
-export const stages = ['redact', 'prepare', 'author', 'custom_step', 'deliver'] as const;
+export const stages = ['intake', 'extract', 'redact', 'prepare', 'author', 'custom_step', 'deliver'] as const;
 export type Stage = (typeof stages)[number];
-export type Channel = 'agent' | 'delivery';
-export type TaskLane = 'agent' | 'internal' | 'delivery';
+export type Channel = 'agent' | 'api' | 'internal' | 'delivery';
+export type TaskLane = Channel;
 export type Task = {
   id: string;
   type: Stage;
@@ -15,7 +15,7 @@ export type Task = {
   expected_minutes: number;
   owner?: string;
   input: {
-    project_id: string;
+    project_id?: string;
     package_id?: string;
     revision_id?: string;
     extraction_job_id?: string;
@@ -43,6 +43,13 @@ export type Task = {
     provider?: string;
     model?: string;
     reasoning_effort?: string;
+    timeout_ms?: number | null;
+    no_timeout?: boolean;
+    skip_repair_evaluation?: boolean;
+    skip_existing_success?: boolean;
+    require_current_revision?: boolean;
+    extraction_lane?: 'api' | 'internal';
+    expected_material_mode?: 'original' | 'aliases';
     step_key?: string;
     preset?: string;
     max_parallel_subruns?: number;
@@ -76,8 +83,21 @@ function bounded(v: unknown, max: number, label: string, integer = false) {
   return v;
 }
 const fields: Record<Stage, string[]> = {
-  redact: ['package_id', 'revision_id', 'extraction_job_id', 'previous_job_id', 'model', 'reasoning_effort'],
+  intake: ['package_id', 'revision_id', 'require_current_revision'],
+  extract: ['extraction_lane', 'package_id', 'revision_id', 'require_current_revision', 'timeout_ms', 'no_timeout'],
+  redact: [
+    'require_current_revision', 'expected_material_mode',
+    'package_id',
+    'revision_id',
+    'extraction_job_id',
+    'previous_job_id',
+    'model',
+    'reasoning_effort',
+    'timeout_ms',
+    'no_timeout'
+  ],
   prepare: [
+    'require_current_revision', 'expected_material_mode',
     'package_id',
     'revision_id',
     'extraction_job_id',
@@ -85,7 +105,9 @@ const fields: Record<Stage, string[]> = {
     'redaction_from',
     'force',
     'model',
-    'reasoning_effort'
+    'reasoning_effort',
+    'timeout_ms',
+    'no_timeout'
   ],
   author: [
     'load_package_id',
@@ -106,7 +128,11 @@ const fields: Record<Stage, string[]> = {
     'revision_id',
     'provider',
     'model',
-    'reasoning_effort'
+    'reasoning_effort',
+    'timeout_ms',
+    'no_timeout',
+    'skip_repair_evaluation',
+    'skip_existing_success'
   ],
   custom_step: [
     'workflow_id',
@@ -115,6 +141,8 @@ const fields: Record<Stage, string[]> = {
     'step_key',
     'preset',
     'max_parallel_subruns',
+    'timeout_ms',
+    'no_timeout',
     'options'
   ],
   deliver: [
@@ -134,7 +162,7 @@ export function dependency(t: Task) {
   return t.input.redaction_from ?? t.input.material_from ?? t.input.step_from ?? t.input.author_from;
 }
 export function channel(t: Task): Channel {
-  return t.type === 'deliver' ? 'delivery' : 'agent';
+  return t.type === 'deliver' ? 'delivery' : t.type === 'intake' ? 'internal' : t.type === 'extract' ? t.input.extraction_lane ?? 'api' : 'agent';
 }
 export function validateLimits(raw: unknown): Manifest['limits'] {
   const limits = object(raw, ['agent', 'waiting', 'delivery'], 'limits');
@@ -160,13 +188,22 @@ export function validateManifest(raw: unknown): Manifest {
     const need = (keys: string[]) => {
       for (const k of keys) if (i[k] === undefined) invalid(t.id + ' 缺少 ' + k);
     };
-    need(['project_id']);
+    if (['author', 'custom_step', 'deliver'].includes(type)) need(['project_id']);
     for (const [k, v] of Object.entries(i)) {
       if (k.endsWith('_id') && k !== 'table_id' && k !== 'record_id') {
         if (typeof v !== 'string' || !uuid.test(v)) invalid(t.id + ' ' + k + ' 应为 UUID');
         i[k] = v.toLowerCase();
-      } else if (k === 'force' || k === 'select_source' || k === 'pilot_skip_optional') {
+      } else if (
+        k === 'force' ||
+        k === 'select_source' ||
+        k === 'pilot_skip_optional' ||
+        k === 'no_timeout' ||
+        k === 'skip_repair_evaluation' || k === 'skip_existing_success' || k === 'require_current_revision'
+      ) {
         if (typeof v !== 'boolean') invalid(k + ' 应为布尔值');
+      } else if (k === 'timeout_ms') {
+        if (v !== null && v !== 0 && (!Number.isSafeInteger(v) || v < 1000 || v > 2147483647))
+          invalid(t.id + ' timeout_ms 应为 0/null（不超时）或 1000 至 2147483647 毫秒');
       } else if (k === 'link_version') bounded(v, Number.MAX_SAFE_INTEGER, k, true);
       else if (k === 'max_parallel_subruns') bounded(v, 12, k, true);
       else if (k === 'options') {
@@ -177,6 +214,9 @@ export function validateManifest(raw: unknown): Manifest {
     if ((i.model === undefined) !== (i.reasoning_effort === undefined))
       invalid(t.id + ' 模型与推理强度须成对指定');
     if (i.target_level && !['L2', 'L3', 'L4', 'L5'].includes(i.target_level)) invalid('target_level 无效');
+    if (i.extraction_lane && !['api', 'internal'].includes(i.extraction_lane)) invalid('提取通道无效');
+    if (i.expected_material_mode && !['original', 'aliases'].includes(i.expected_material_mode)) invalid('材料模式无效');
+    if (type === 'intake' || type === 'extract') need(['package_id', 'revision_id']);
     if (type === 'redact') need(['package_id', 'revision_id', 'extraction_job_id']);
     if (type === 'prepare') {
       need(['package_id', 'revision_id']);
@@ -252,7 +292,7 @@ export function validateManifest(raw: unknown): Manifest {
       }
     }
     const unique =
-      type === 'redact'
+      ['intake', 'extract', 'redact'].includes(type)
         ? i.revision_id
         : type === 'prepare'
           ? [i.project_id, i.revision_id, i.redaction_from ?? i.redaction_id ?? i.extraction_job_id]
@@ -274,7 +314,7 @@ export function validateManifest(raw: unknown): Manifest {
       input: { ...i },
       weight: bounded(t.weight ?? 1, 1000, 'weight'),
       expected_minutes: bounded(
-        t.expected_minutes ?? { redact: 16, prepare: 6, author: 17, custom_step: 25, deliver: 1 }[type],
+        t.expected_minutes ?? { intake: 1, extract: 10, redact: 16, prepare: 6, author: 17, custom_step: 25, deliver: 1 }[type],
         1440,
         'expected_minutes'
       )

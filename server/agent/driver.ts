@@ -7,7 +7,7 @@
  * - `readAgentDriverCatalogs()` / `readMergedAgentModelCatalog()`：汇总各驱动可选模型与推理强度。
  * 不变量与修改禁区：
  * - 默认 `codex` 驱动不可卸载；未带前缀且未命中其他驱动 `matchesModel` 的模型名固定回退到 `codex`。
- * - 独立评分、模型作答、返修建议、材料整理默认开启 `isolate_context` 隔离宿主上下文；新任务亦可通过 `capabilities` 精细调整受控能力。
+ * - 材料整理默认开启 `isolate_context` 隔离宿主上下文；新任务亦可通过 `capabilities` 精细调整受控能力。
  */
 import {runCodex} from '../codex/client';
 import {readCodexModelCatalog,type AdvertisedModel} from '../codex/models';
@@ -44,7 +44,7 @@ export interface AgentDriverCatalog {
 function isIsolatedTask(task:AgentTask<any>):boolean{
  if(task.capabilities?.skills_mode==='host')return false;
  if(task.capabilities?.skills_mode==='none'&&!task.execution_profile)return true;
- return task.task_type==='independent_scoring'||task.task_type==='model_answer'||task.task_type==='revision_advice'||task.task_type==='material_preparation';
+ return task.task_type==='material_preparation';
 }
 
 async function executeCliDriverTask<T>(

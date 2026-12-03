@@ -22,7 +22,7 @@ export function webAuthoringExecutor(settings:WebAgentSettings,injected?:WebChat
     const bundle=bundleForUpload(entries,WEB_UPLOAD_MAX_FILES[settings.provider]);
     const prompt=`${task.prompt}\n\n【网页对话交付方式】你没有本地文件系统、shell、render命令或项目工作目录。上文中凡要求读取 input/ 下路径的文件，均已作为上传文件完整提供，请按下面的对照表阅读（合并文件内以 <<<<< FILE: 路径 >>>>> 为边界）；凡要求运行命令或保存文件之处，改为：完成全部阅读、核对与自检后，在回复中只输出一个\`\`\`json代码块，内容就是完整的 result.json（字段严格符合 delivery.json 中的 schema），块外不写任何说明，也不要输出其他JSON；输出过长被截断时按宿主要求从中断处继续。法源与计算按你实际能做到的方式核验，没有核验的不要写成已核验。\n\n${renderUploadManifest(bundle.manifest)}`;
     const chat=await runWebJsonChat({
-      transport,settings,label:task.task_type,timeout_ms:task.timeout_ms??1800000,signal:task.signal,onRound:roundRecorder(task.directory),first:{prompt,files:bundle.files},
+      transport,settings,label:task.task_type,timeout_ms:task.timeout_ms===null?0:(task.timeout_ms??1800000),signal:task.signal,onRound:roundRecorder(task.directory),first:{prompt,files:bundle.files},
       check:value=>{assertMatchesSchema(value,task.schema);return task.validate(value);},
     });
     return webAgentResult(task,settings,started,chat,chat.value);

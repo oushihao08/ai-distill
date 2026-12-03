@@ -70,9 +70,10 @@ function parseJson(text:string,truncated:boolean){
 
 /** 单个对话内最多 max_corrections 次修正；同一回复内容重复出现即停止，避免无进展循环。 */
 export async function runWebJsonChat<T>(options:WebJsonChatOptions<T>):Promise<WebJsonChatResult<T>>{
-  const deadline=Date.now()+options.timeout_ms,rounds:WebChatRoundLog[]=[];
+  const noTimeout=options.timeout_ms<=0;
+  const deadline=noTimeout?Infinity:Date.now()+options.timeout_ms,rounds:WebChatRoundLog[]=[];
   const maxCorrections=options.max_corrections??3,maxContinuations=options.max_continuations??8;
-  const remaining=()=>{const left=Math.floor(deadline-Date.now());if(left<=0)throw new WebAgentError('web_timeout','网页对话达到本次执行预算');return left;};
+  const remaining=()=>{if(noTimeout)return 2147483647;const left=Math.floor(deadline-Date.now());if(left<=0)throw new WebAgentError('web_timeout','网页对话达到本次执行预算');return Math.min(2147483647,left);};
   const session=await options.transport.open(options.settings.provider,{signal:options.signal,thinking:options.settings.thinking,model_label:options.settings.model_label,...(options.label?{label:options.label}:{})});
   const ask=async(turn:WebChatTurn,kind:WebChatRoundLog['kind']):Promise<WebChatReply>=>{
     if(options.signal?.aborted)throw new WebAgentError('web_cancelled','网页任务已取消');

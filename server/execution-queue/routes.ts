@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import type {JobKind,Lane} from './store';
 import {uuid} from '../validation';
 import {sanitizeLogRecord} from '../logging';
-import {readActiveWorkflowTasks,readActiveRevisionAdviceTasks,readMaterialLibraryQueue} from '../monitoring/worker-monitor';
+import {readActiveWorkflowTasks,readMaterialLibraryQueue} from '../monitoring/worker-monitor';
 
 /** 只接受本机worker日志中可核实的失败事件；扫描上限与诊断CLI一致，截断即拒绝。 */
 async function verifiedFailureEvent(root:string,attemptId:string,eventId:string,instanceId:string){
@@ -34,14 +34,13 @@ export function registerExecutionQueueRoutes(app:Hono,pool:Pool,root:string){
   const includeHistory=c.req.query('include_history')==='true';
   const q=localQueue(root),limits=localQueueLimits(q),active=q.monitorJobs(),jobs=includeHistory?q.list():active;
   // 只为活动ID读取冻结身份；历史行不触发全库配置读取，租约令牌仍不公开。
-  const [steps,advice,library]=await Promise.all([
+  const [steps,library]=await Promise.all([
    readActiveWorkflowTasks(pool,active.filter(j=>j.kind==='step').map(j=>j.id)).catch(()=>null),
-   readActiveRevisionAdviceTasks(pool,active.filter(j=>j.kind==='advice').map(j=>j.id)).catch(()=>null),
    readMaterialLibraryQueue(pool,active.filter(j=>j.kind==='library').map(j=>j.id)),
   ]);
-  const identities=new Map([...(steps??[]),...(advice??[])].map(j=>[j.attempt_id,j]));
+  const identities=new Map((steps??[]).map(j=>[j.attempt_id,j]));
   const materials=new Map(library.status==='known'?library.items.map(j=>[j.job_id,j]):[]);
-  const identityPartial=!steps||!advice||library.status==='unavailable';
+  const identityPartial=!steps||library.status==='unavailable';
   return c.json({mode:'local',executor_id:q.executorId,identity_status:identityPartial?'partial':'known',capacity:{agent:q.capacity('agent',limits.agent),api:q.capacity('api',limits.api),web:q.capacity('web',limits.web)},items:jobs.map(({pid,lease,error,...job})=>{
    const identity=identities.get(job.id)??materials.get(job.id);
    return{...job,executor_id:q.executorId,claimed_by_pid:job.state==='running'?pid:null,provider:identity?.provider??null,requested_model:identity?.requested_model??null,reasoning_effort:identity?.reasoning_effort??null};
@@ -50,21 +49,20 @@ export function registerExecutionQueueRoutes(app:Hono,pool:Pool,root:string){
  app.post('/api/system/execution-queue/adopt',async c=>{
   if(!localQueueEnabled())throw new HTTPException(409,{message:'尚未启用本机独立队列'});
   const body=await c.req.json<{jobs:{id:string;kind:JobKind}[]}>().catch(()=>{throw new HTTPException(400,{message:'认领参数须为JSON'});});
-  if(!body||!Array.isArray(body.jobs)||!body.jobs.length||body.jobs.length>100||body.jobs.some(j=>!j||typeof j.id!=='string'||!['step','skill','library','hook','remote','advice','custom_step'].includes(j.kind)))throw new HTTPException(400,{message:'必须明确指定1至100个旧任务，不能自动导入全库'});
+  if(!body||!Array.isArray(body.jobs)||!body.jobs.length||body.jobs.length>100||body.jobs.some(j=>!j||typeof j.id!=='string'||!['step','skill','library','hook','remote','custom_step'].includes(j.kind)))throw new HTTPException(400,{message:'必须明确指定1至100个旧任务，不能自动导入全库'});
   const q=localQueue(root),db=await pool.connect(),accepted:string[]=[],intents:{id:string;kind:JobKind;lane:Lane;route:string}[]=[];
   try{await db.query('BEGIN');for(const input of body.jobs){
-   uuid(input.id);const table=({step:'step_attempts',skill:'project_skill_attempts',library:'library_jobs',hook:'hook_runs',remote:'remote_material_operations',advice:'revision_advice_attempts',custom_step:'custom_step_runs'} as const)[input.kind];if(!table)throw new HTTPException(400,{message:'任务类型无效'});
+   uuid(input.id);const table=({step:'step_attempts',skill:'project_skill_attempts',library:'library_jobs',hook:'hook_runs',remote:'remote_material_operations',custom_step:'custom_step_runs'} as const)[input.kind];if(!table)throw new HTTPException(400,{message:'任务类型无效'});
    const j=(await db.query(`SELECT to_jsonb(j) AS job FROM ai_distill.${table} j WHERE id=$1 FOR UPDATE`,[input.id])).rows[0]?.job;
    if(!j||!['waiting','queued'].includes(j.status))throw new HTTPException(409,{message:'只能认领明确指定的未开始任务'});
    const owner=(await db.query('SELECT executor_id FROM ai_distill.execution_dispatches WHERE job_id=$1',[input.id])).rows[0];if(owner&&owner.executor_id!==q.executorId)throw new HTTPException(409,{message:'任务已归属另一台电脑，不自动迁移'});
    let route:string,lane:Lane;
    if(input.kind==='library'){route=`library:${j.kind}`;lane=j.executor_kind;}
-   else if(input.kind==='advice'){route='advice';lane='agent';}
    else if(input.kind==='custom_step'){route='custom_step';lane=j.lane;}
    else if(input.kind==='skill'){route='skill';lane='agent';}
    else if(input.kind==='hook'){if(j.mode!=='async')throw new HTTPException(409,{message:'同步钩子属于原主任务'});route='hook';lane='hook';}
    else if(input.kind==='remote'){route='remote';lane='remote';}
-   else{route=({1:'intake',2:'extract',4:'authoring',5:'answer',6:'score',8:'publish',9:'redact'} as Record<number,string>)[j.ordinal];if(!route)throw new HTTPException(409,{message:'该步骤不属于后台执行队列'});lane=j.ordinal===1||j.ordinal===8?'internal':j.ordinal===2?'api':j.ordinal===4?(j.config?.provider==='web'?'web':'agent'):j.config?.provider==='codex'||j.ordinal===6&&j.config?.provider!=='api'?'agent':'api';}
+   else{route=({1:'intake',2:'extract',4:'authoring',8:'publish',9:'redact'} as Record<number,string>)[j.ordinal];if(!route)throw new HTTPException(409,{message:'该步骤不属于后台执行队列'});lane=j.ordinal===1||j.ordinal===8?'internal':j.ordinal===2?'api':j.ordinal===4?(j.config?.provider==='web'?'web':'agent'):j.config?.provider==='codex'?'agent':'api';}
    intents.push({id:input.id,kind:input.kind,lane,route});accepted.push(input.id);
   }await registerLocalJobs(db,intents);await db.query('COMMIT');forgetLocalRegistrations(db);return c.json({executor_id:q.executorId,ids:accepted});
   }catch(error){await db.query('ROLLBACK');await releaseRolledBackRegistrations(db);throw error;}finally{db.release();}

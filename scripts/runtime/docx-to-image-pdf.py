@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch DOCX -> image-only PDF; --workflow first uses the shared material DOCX API. Writes PDFs and a result manifest, never uploads files."""
+"""Batch DOCX -> image-only PDF with automatic blank-page & excessive-whitespace trimming; --workflow first uses the shared material DOCX API. Writes PDFs and a result manifest, never uploads files."""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -7,17 +7,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
 import urllib.parse
+import urllib.request
 import uuid
-import re
 from zipfile import ZipFile
 
 import pypdfium2 as pdfium
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pdf_whitespace_trim import trim_pil_pages  # noqa: E402
 
 
 def command(*args, env=None, timeout=600):
@@ -56,30 +59,37 @@ def verify_chinese_fonts(source, font_report):
         raise RuntimeError("Chinese text has no embedded CJK font in the converted PDF; refusing to publish")
 
 
-def _render_pdf_chunk(intermediate_path, start_index, end_index, dpi, output_path):
+def _render_pdf_chunk(intermediate_path, start_index, end_index, dpi, output_path, keep_at_least_one=True):
     document = pdfium.PdfDocument(intermediate_path)
-    images = []
+    raw_images = []
+    trimmed_images = []
     try:
         scale = dpi / 72
         for index in range(start_index, end_index):
             page = document[index]
             try:
-                images.append(page.render(scale=scale).to_pil().convert("RGB"))
+                raw_images.append(page.render(scale=scale).to_pil().convert("RGB"))
             finally:
                 page.close()
-        if not images:
+        if not raw_images:
             raise RuntimeError("Empty PDF chunk")
-        images[0].save(
+        trimmed_images = trim_pil_pages(raw_images, dpi, keep_at_least_one=keep_at_least_one)
+        if not trimmed_images:
+            return 0
+        trimmed_images[0].save(
             output_path,
             "PDF",
             resolution=dpi,
             quality=90,
             title="",
             save_all=True,
-            append_images=images[1:],
+            append_images=trimmed_images[1:],
         )
+        return len(trimmed_images)
     finally:
-        for image in images:
+        for image in raw_images:
+            image.close()
+        for image in trimmed_images:
             image.close()
         document.close()
 
@@ -99,7 +109,7 @@ def convert(source, destination, dpi, soffice):
         if "NotoSansLisu" in fonts or "LastResort" in fonts:
             raise RuntimeError("Chinese font fallback failed; refusing to publish")
         verify_chinese_fonts(source, fonts)
-        # Rasterize only after font validation. Multi-page documents parallelize across CPU cores by contiguous chunks.
+        # Rasterize & trim whitespace only after font validation. Multi-page documents parallelize across CPU cores.
         probe = pdfium.PdfDocument(str(intermediate))
         page_count = len(probe)
         probe.close()
@@ -108,7 +118,7 @@ def convert(source, destination, dpi, soffice):
         temporary_output = destination.with_suffix(".partial.pdf")
         try:
             if page_count <= 6:
-                _render_pdf_chunk(str(intermediate), 0, page_count, dpi, str(temporary_output))
+                expected_count = _render_pdf_chunk(str(intermediate), 0, page_count, dpi, str(temporary_output), True)
             else:
                 workers = min(os.cpu_count() or 4, 6, (page_count + 3) // 4)
                 chunk_size = (page_count + workers - 1) // workers
@@ -118,17 +128,27 @@ def convert(source, destination, dpi, soffice):
                 ]
                 with ProcessPoolExecutor(max_workers=len(ranges)) as pool:
                     futures = [
-                        pool.submit(_render_pdf_chunk, str(intermediate), start, end, dpi, str(chunk_path))
+                        (chunk_path, pool.submit(_render_pdf_chunk, str(intermediate), start, end, dpi, str(chunk_path), False))
                         for start, end, chunk_path in ranges
                     ]
-                    for future in futures:
-                        future.result()
-                command("pdfunite", *(str(chunk_path) for _, _, chunk_path in ranges), str(temporary_output), timeout=1800)
+                    written_chunks = []
+                    expected_count = 0
+                    for chunk_path, future in futures:
+                        cnt = future.result()
+                        if cnt > 0 and chunk_path.is_file():
+                            written_chunks.append(chunk_path)
+                            expected_count += cnt
+                if not written_chunks:
+                    expected_count = _render_pdf_chunk(str(intermediate), 0, 1, dpi, str(temporary_output), True)
+                elif len(written_chunks) == 1:
+                    shutil.copyfile(written_chunks[0], temporary_output)
+                else:
+                    command("pdfunite", *(str(p) for p in written_chunks), str(temporary_output), timeout=1800)
             result = pdfium.PdfDocument(str(temporary_output))
             count = len(result)
             result.close()
-            if count != page_count:
-                raise RuntimeError("Page count changed during image conversion")
+            if count != expected_count or count <= 0:
+                raise RuntimeError("Page count mismatch during image conversion")
             if command("pdftotext", str(temporary_output), "-").strip():
                 raise RuntimeError("Output contains extractable text")
             temporary_output.replace(destination)
@@ -147,6 +167,7 @@ def main():
     parser.add_argument("--preview-preparation-id", help="Use this matching preparation for one image workflow without changing its frozen snapshot")
     parser.add_argument("--api-url", default="http://127.0.0.1:3700")
     parser.add_argument("--asset-root", type=Path, default=Path("assets/out"))
+    parser.add_argument("--result-file", type=Path, default=None, help="Optional file path to atomically write JSON result array")
     parser.add_argument("files", nargs="*", type=Path)
     args = parser.parse_args()
     if not args.files and not args.workflow:
@@ -208,7 +229,7 @@ def main():
         with source.open("rb") as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b""):
                 content_hash.update(chunk)
-        identity = hashlib.sha256(b"cjk-font-guard-v2\0" + str(source.resolve()).encode()).hexdigest()[:8] + content_hash.hexdigest()[:8]
+        identity = hashlib.sha256(b"cjk-font-guard-v3-trim\0" + str(source.resolve()).encode()).hexdigest()[:8] + content_hash.hexdigest()[:8]
         target = args.output / (source.stem + "-" + identity + ".pdf")
         if target.exists():
             if command("pdftotext", str(target), "-").strip():
@@ -224,8 +245,12 @@ def main():
         except Exception as exc:
             results.append({"source": str(source.resolve()), "status": "failed", "error": str(exc)})
     manifest = args.output / "results.json"
-    manifest.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+    serialized = json.dumps(results, ensure_ascii=False, indent=2) + "\n"
+    manifest.write_text(serialized, encoding="utf-8")
+    if args.result_file is not None:
+        args.result_file.parent.mkdir(parents=True, exist_ok=True)
+        args.result_file.write_text(serialized, encoding="utf-8")
+    print(serialized, end="")
     if downloaded:
         downloaded.cleanup()
     return 1 if any(item["status"] == "failed" for item in results) else 0

@@ -1,6 +1,6 @@
 # 独立大模型 API 调用
 
-与 `server/agent/` 并列。统一管理大模型 API 的配置、端点、凭证选择、文字/JSON 请求、完整响应、用量、安全错误、超时与取消。由模型作答、API独立评分及项目钩子复用；不依赖 Agent 或作答模块，不管理业务队列、文件目录和产物发布。
+与 `server/agent/` 并列。统一管理大模型 API 的配置、端点、凭证选择、文字/JSON 请求、完整响应、用量、安全错误、超时与取消。由材料库显式 API 脱敏/整理及项目钩子复用；不依赖 Agent 模块，不管理业务队列、文件目录和产物发布。
 
 NVIDIA NIM 使用`provider:nvidia`、`base_url:https://integrate.api.nvidia.com/v1`和服务进程环境变量`NVIDIA_API_KEY`；完整的`/v1/chat/completions`地址也会归一化为API根地址。模型名保留供应商前缀，例如`deepseek-ai/deepseek-v4.1-flash`或`minimaxai/minimax-m3.1-flash`。密钥不进入任务配置或持久化快照。供应商请求成功只证明接口可用，材料脱敏和整理仍须经各自的业务校验后发布。
 
@@ -52,16 +52,15 @@ Qwen 原生使用 `QWEN_API_KEY` 或 `DASHSCOPE_API_KEY`，Kimi 使用 `KIMI_API
 
 ## 调用方与边界
 
-- `answer-models/dispatch.ts` 只将已校验题面和允许附件转成消息。旧 Qwen/Domestic 客户端是兼容门面，没有独立 HTTP 实现。
-- `scoring/executor.ts`使用纯文字API完成独立评分；`workflow-hooks.ts`复用同一客户端执行明确配置的API增强。
-- 材料库化名共用执行位于`material-library/agent-redaction.ts`，默认Agent，可由`material-library/api-redaction.ts`适配显式API任务；`materials/redaction.ts`仅渲染正文和索引，不发模型请求。
-- `agent/` 继续提供本地 Codex 任务执行，没有 API 适配器，也不依赖本模块。
-- 不自动改供应商/模型、不自动重试收费请求。队列和返修调用账本继续由业务模块管理。
-- 未启用工具时，非流式与SSE分支仍拒绝未执行的 `tool_calls`、`function_call` 和 refusal；它们不返回客户端工具循环。显式 OpenRouter 服务端工具改走 Responses，由供应商在请求内执行，客户端只接收完整正文与可审计元数据。所有路径均不把 reasoning 正文拼进答案，安全日志不记录请求／响应正文或密钥。
+- `workflow-hooks.ts` 复用本客户端执行明确配置的 API 增强。
+- 材料库化名与整理共用执行位于 `material-library/agent-redaction.ts` 与 `material-library/preparation.ts`，默认 Agent，可由 `material-library/api-redaction.ts` 等适配显式 API 任务；`materials/redaction.ts` 仅渲染正文和索引，不发模型请求。
+- `agent/` 继续提供本地 CLI 任务执行，没有 API 适配器，也不依赖本模块。
+- 不自动改供应商/模型、不自动重试收费请求。队列与业务账本继续由业务模块管理。
+- 未启用工具时，非流式与SSE分支仍拒绝未执行的 `tool_calls`、`function_call` 和 refusal；它们不返回客户端工具循环。显式 OpenRouter 服务端工具改走 Responses，由供应商在请求内执行，客户端只接收完整正文与可审计元数据。所有路径均不把 reasoning 正文拼进输出，安全日志不记录请求／响应正文或密钥。
 
 当前支持纯文字非流式调用、SSE 完整收集，以及显式 OpenRouter 工具的非流式 Responses 调用；未启用工具的 OpenRouter 与 SiliconFlow 仍默认使用 SSE。各路径均拒绝截断正文；长文仍受模型上下文与最大输出长度限制。本模块不重试收费请求。真实 API、模型输出质量和浏览器操作需另外取得证据。
 
-调用开始日志记录实际超时；JSON 解析失败使用 `invalid_json`，业务校验失败沿用调用方的安全原因码。共用错误分类保留 HTTP 状态和安全原因码，不记录原始供应商说明或响应正文。作答失败时，作答任务将安全 `reason_code` 保存在失败结果中；工作流只读投影仅暴露该码，详情页显示对应的响应校验原因。历史失败没有原始响应或原因码的，仍无法追溯具体字段。
+调用开始日志记录实际超时；JSON 解析失败使用 `invalid_json`，业务校验失败沿用调用方的安全原因码。共用错误分类保留 HTTP 状态和安全原因码，不记录原始供应商说明或响应正文。
 
 ## 普通调用与项目钩子的本机并发
 
@@ -80,8 +79,8 @@ OpenRouter 与 SiliconFlow 请求默认使用 SSE 流式传输并请求 usage，
 
 `readModelApiCatalog()`读取enabled系统模型并过滤Codex条目，只解析API配置；非法API配置仍明确报错，不静默跳过。端点身份去重只比较provider/base_url/model，不比较思考参数或路由。
 
-SSE收到stop并取得正文即可接受，不强制存在[DONE]。推理活动时序只记录可识别推理字段的首末时间、事件数和最大间隔；单独出现任何一个字段都不证明供应商仍在生成。作答层仅在本地截止且同时满足持续跨度、事件数、最大间隔、末次活动新鲜度和时间戳自洽检查时，才使用该证据认定合格长生成；任务心跳和数据库状态不参与认定。`request_id`只保留UUID形态；供应商其他格式ID可能显示为空，不能解释成供应商没返回ID。
+SSE收到stop并取得正文即可接受，不强制存在[DONE]。推理活动时序只记录可识别推理字段的首末时间、事件数和最大间隔；单独出现任何一个字段都不证明供应商仍在生成。`request_id`只保留UUID形态；供应商其他格式ID可能显示为空，不能解释成供应商没返回ID。
 
-`concurrency.test.ts`覆盖本机槽位共享/等待/取消等边界；兼容客户端响应测试位于answer-models的qwen/domestic测试。替身传输跳过真实SQLite槽位与网络，不证明真实供应商或跨机并发。
+`concurrency.test.ts`覆盖本机槽位共享/等待/取消等边界。替身传输跳过真实SQLite槽位与网络，不证明真实供应商或跨机并发。
 
-`client.test.ts`以合成HTTP响应对照JSON/SSE的工具调用与拒绝字段、跨事件异常和reader清理，不调用供应商或生产槽位；已有供应商兼容测试仍位于作答模块。
+`client.test.ts`以合成HTTP响应对照JSON/SSE的工具调用与拒绝字段、跨事件异常和reader清理，不调用供应商或生产槽位。

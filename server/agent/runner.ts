@@ -1,7 +1,7 @@
 /**
  * 职责：提供独立 Agent 执行任务的公共契约与单次调用入口。
  * 关键方法：`runAgent()` 将明确任务交给所选执行适配器或按模型标识路由至对应 CLI 驱动（默认支持 `codex` 与 `agy`，可通过驱动注册表扩展）。
- * 使用场景：出题、脱敏、整理、盲作答、多路标定、独立评分及各项目定制步骤统一从此处调用 Agent，无需手写底层 CLI 子进程管理。
+ * 使用场景：出题、脱敏、材料整理及各项目定制步骤（如 ALE 多槽标定、初牛 3 模型 L4 盲跑）统一从此处调用 Agent，无需手写底层 CLI 子进程管理。
  */
 import {AGENT_DEVELOPER_INSTRUCTIONS} from './system-instructions';
 export {SCORE_ISOLATION_CONFIG} from '../codex/client';
@@ -58,7 +58,8 @@ export interface AgentTask<T=unknown>{
  /** Antigravity 驱动专属精细参数（执行模式、会话级 `--settings`、新建项目、断流续跑控制等）。 */
  agy_options?:AgyDriverOptions;
  validate:(value:unknown)=>T;
- timeout_ms?:number;
+ /** 总执行时限（毫秒）；传 `0` 或 `null` 表示不超时。 */
+ timeout_ms?:number|null;
  signal?:AbortSignal;
  onKillCleanup?:()=>void;
  call_id?:string;
@@ -90,12 +91,12 @@ let configuredAdapter:AgentAdapter<any>=runDriverRegistryAdapter;
 /** 后端选择集中在模块装配处，业务调用始终使用相同任务契约。 */
 export function configureAgentAdapter(adapter:AgentAdapter<any>|null){configuredAdapter=adapter??runDriverRegistryAdapter;}
 
-/** 显式传入 `system_prompt` 时优先采用；未传时评分、模型作答与普通出题保持空开发者指令，其余业务任务注入通用边界指令。 */
+/** 显式传入 `system_prompt` 时优先采用；未传时普通出题保持空开发者指令，其余业务任务注入通用边界指令。 */
 export async function runAgent<T>(task:AgentTask<T>,adapter:AgentAdapter<T>=configuredAdapter as AgentAdapter<T>):Promise<AgentResult<T>>{
  if(!task.task_type.trim()||!task.prompt.trim()||!task.directory.trim()||!task.model.trim()||!task.reasoning_effort.trim())throw new Error('Agent任务配置无效');
  if(task.execution_profile==='fresh_authoring'&&(task.task_type!=='question_authoring'||((task.workspace_mode??'default')==='default'&&!task.working_directory?.trim())))throw new Error('普通出题执行配置无效');
  if(task.execution_profile==='project_delivery'&&task.task_type!=='project_delivery')throw new Error('项目交付执行配置无效');
- const defaultDevInstructions=task.task_type==='independent_scoring'||task.task_type==='model_answer'||task.execution_profile==='fresh_authoring'?'':AGENT_DEVELOPER_INSTRUCTIONS;
+ const defaultDevInstructions=task.execution_profile==='fresh_authoring'?'':AGENT_DEVELOPER_INSTRUCTIONS;
  const developer_instructions=task.system_prompt!==undefined?task.system_prompt:defaultDevInstructions;
  const result=await adapter({...task,developer_instructions});
  return {...result,requested_model:task.model,returned_model:result.returned_model??null};

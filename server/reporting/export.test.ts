@@ -1,6 +1,6 @@
 /**
- * 验证达标题目 Excel 的数据边界：读取当前题目包、达标判定及判定引用的答案模型名称，并映射当前脱敏 DOCX 地址。
- * 主要验证：只读取达标题目的模型名与分数，不展开答案、评分或返修正文，标答附件列保持空值。
+ * 验证已出题 Excel 的数据边界：读取当前题目包并映射当前脱敏 DOCX 地址。
+ * 主要验证：只读取有效出题记录，标答附件列保持空值，并核对冻结 skill 指纹与逻辑分册完整性。
  */
 import {afterEach,test,expect} from 'bun:test';
 import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
@@ -15,7 +15,6 @@ const question={
  id:'q1',workflow_id:'w1',ordinal:4,attempt:1,status:'succeeded',input:{redaction_attempt_id:'redaction'},
  result:{task_name:'付款核对',task_type:'合同审查',question:'核对合同付款节点',question_version:'qv1',rubric_version:'rv1',attachment_ids:['redacted-attachment'],rubric:[{id:'R1',criterion:'说明付款节点',max_score:10}],answer_approach:'按合同条款核对',reference_answer:'合同约定分三期付款'},
 };
-const accepted={id:'decision',workflow_id:'w1',ordinal:7,attempt:1,status:'succeeded',result:{decision:'accepted',model_scores:{'model-id':{status:'passed',score:8,max_score:10,percentage:80}},evaluation_records:[{model_id:'model-id',answer_attempt_id:'answer-id'}]}};
 const roots:string[]=[];
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 
@@ -32,10 +31,9 @@ async function exportFixture(options:{workflowId?:string;materialCount?:number;a
   if(sql.startsWith('SELECT ar.id,ar.workflow_id')&&sql.includes("ar.kind IN ('redacted_docx','original_docx')"))return{rows:rows.map((row:any)=>({...row,kind:'redacted_docx'}))};
   if(sql.startsWith('SELECT material_root,local_skill_path'))return{rows:[{material_root:join(root,'questions'),local_skill_path:skill}]};
   if(sql.includes('FROM ai_distill.projects'))return{rows:[{id:'project',name:'项目',material_root:join(root,'questions'),local_skill_path:skill}]};
-  if(sql.startsWith('SELECT DISTINCT ON (workflow_id)'))return{rows:[{workflow_id:workflowId,id:questionId,status:'succeeded',input:{project_prompt:options.withoutPrompt?undefined:projectPrompt}}]};
-  if(sql.includes('FROM ai_distill.workflows w LEFT JOIN'))return{rows:[{id:workflowId,source_key:'题目1',title:'项目名-题目1',authoring_status:options.accepted===false?'waiting':'succeeded',acceptance_status:options.accepted===false?'waiting':'succeeded'}]};
-  if(sql.includes('ordinal IN (4,7)'))return{rows:[{...question,id:questionId,workflow_id:workflowId,input:{redaction_attempt_id:'redaction',...(!options.withoutPrompt?{project_prompt:projectPrompt}:{})}},{...accepted,workflow_id:workflowId,result:{...accepted.result}}]};
-  if(sql.includes("COALESCE(result->>'model_name',input->>'model_name')"))return{rows:[{id:'answer-id',model_name:'Qwen 3.8'}]};
+  if(sql.startsWith('SELECT DISTINCT ON (workflow_id)')&&sql.includes("CASE WHEN input ? 'project_prompt'"))return{rows:[{workflow_id:workflowId,id:questionId,status:'succeeded',input:{project_prompt:options.withoutPrompt?undefined:projectPrompt}}]};
+  if(sql.startsWith('SELECT DISTINCT ON (workflow_id)'))return{rows:[{...question,id:questionId,workflow_id:workflowId,input:{redaction_attempt_id:'redaction',...(!options.withoutPrompt?{project_prompt:projectPrompt}:{})}}]};
+  if(sql.includes('FROM ai_distill.workflows w LEFT JOIN'))return{rows:[{id:workflowId,source_key:'题目1',title:'项目名-题目1',authoring_status:options.accepted===false?'waiting':'succeeded'}]};
   if(sql.includes("docx.kind IN ('redacted_docx','original_docx')"))return{rows:rows.map((row:any)=>({...row,kind:'redacted_docx'}))};
   if(sql.startsWith('SELECT ar.id,ar.workflow_id'))return{rows:[{id:'docx-artifact',workflow_id:workflowId,attempt_id:'redaction',storage_path:storagePath,sha256:sha(docx),material_id:materialId,source_key:'题目1',material_root:join(root,'project','questions')}]};
   if(sql.includes('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=9'))return{rows:[{status:'succeeded'}]};
@@ -48,26 +46,14 @@ async function exportFixture(options:{workflowId?:string;materialCount?:number;a
  return{pool,root,attachmentRoot,async cleanup(){await rm(root,{recursive:true,force:true});}};
 }
 
-test('collects current question package and acceptance-linked model scores without loading answer bodies',async()=>{
+test('collects current question package and verified DOCX paths using minimal attempt projection',async()=>{
  const f=await exportFixture(),statements:string[]=[];const query=f.pool.query;f.pool.query=async(sql:string,values?:unknown[])=>{statements.push(sql);return query(sql,values);};
  const result=await collectProjectResults(f.pool,'project',undefined,f.attachmentRoot);
- expect(result.records[0]).toMatchObject({title:'项目名-题目1',accepted:true,task_name:'付款核对',task_type:'合同审查',question:'核对合同付款节点',rubric:question.result.rubric,model_scores:[{model_id:'model-id',name:'Qwen 3.8',score:8,max_score:10,percentage:80}],answer_approach:'按合同条款核对',reference_answer:'合同约定分三期付款',reference_answer_attachment:''});
- const attemptsQuery=statements.find(sql=>sql.includes('ordinal IN (4,7)'))??'';
- expect(attemptsQuery).not.toContain('ordinal IN (4,5,6');
- expect(attemptsQuery).toContain('SELECT DISTINCT ON (workflow_id,ordinal)');
- expect(attemptsQuery).toContain("jsonb_build_object('material_origin',input->'material_origin','redaction_attempt_id',input->'redaction_attempt_id') AS input");
- expect(statements.some(sql=>sql.includes("COALESCE(result->>'model_name',input->>'model_name')"))).toBe(true);
+ expect(result.records[0]).toMatchObject({title:'项目名-题目1',accepted:true,task_name:'付款核对',task_type:'合同审查',question:'核对合同付款节点',rubric:question.result.rubric,answer_approach:'按合同条款核对',reference_answer:'合同约定分三期付款',reference_answer_attachment:''});
+ const attemptsQuery=statements.find(sql=>sql.includes("jsonb_build_object('material_origin'"))??'';
+ expect(attemptsQuery).toContain('ordinal=4');
+ expect(attemptsQuery).toContain('SELECT DISTINCT ON (workflow_id)');
  expect(result.records[0]?.input_attachments[0]).toContain('project-export-');
-});
-test('新项目导出收集保留模型原始分、独立否决和比较指标',async()=>{
- const f=await exportFixture();const query=f.pool.query;
- f.pool.query=async(sql:string,values?:unknown[])=>{
-  const result=await query(sql,values);
-  if(sql.includes('ordinal IN (4,7)'))return {...result,rows:result.rows.map((row:any)=>row.ordinal===7?{...row,result:{...row.result,model_scores:{'model-id':{status:'passed',score_contract:'model_report_v1',raw_score:-7,full_score:100,percentage:12,veto_triggered:true}}}}:row)};
-  return result;
- };
- const result=await collectProjectResults(f.pool,'project',undefined,f.attachmentRoot);
- expect(result.records[0]?.model_scores[0]).toMatchObject({score_contract:'model_report_v1',raw_score:-7,full_score:100,percentage:12,veto_triggered:true,score:null,max_score:null});
 });
 
 test('exports only accepted questions without requiring the separate archive step',async()=>{

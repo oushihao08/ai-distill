@@ -7,7 +7,6 @@ import {createHash} from 'node:crypto';
 import type {Pool} from 'pg';
 import {publishWorkflow,readPublicationHistory,withdrawPublication,readSiriserArchive} from './jobs';
 import {authorOnlySourceDigest} from './tasks';
-import {acceptanceSourceDigest} from '../decisions/jobs';
 import {scanProjectPrompt} from '../rule-files';
 import {getAgentConcurrencyGate,closeAgentConcurrencyGate,saveWorkerConcurrencySettings} from '../concurrency';
 import {canonicalJson} from '../../shared/workflow-config';
@@ -26,7 +25,7 @@ async function fixture(options:{withoutPrompt?:boolean;work?:boolean}={}){
  const s={id:'s1',answer_attempt_id:'a1',status:'succeeded',result:{binding:{answer_attempt_id:'a1',answer_sha256:hash(text),question_version:'qv1',rubric_version:'rv1',input_digest:a.result.input_digest,rubric_digest:hash(JSON.stringify(q.result.rubric))},validation:{valid:true},report:{total:4,max_score:10,disputes:[],items:[{id:'r1',score:4,reason:'有证据'}]}}};
  const snapshot={config,question:q,answers:[a],scores:[s]};
  const accepted={id:'accepted',status:'succeeded',input:{source_digest:authorOnlySourceDigest(q)},result:{decision:'accepted'}};
- const artifacts:{id:string|undefined;attempt_id:string|undefined;kind:string|undefined;storage_path:string|undefined;sha256:string;content?:string}[]=[];for(const [id,attempt,kind,body] of [['artifact-q','q1','authored_question','public question'],['artifact-a','a1','model_answer',text],['artifact-s','s1','score_report','public score'],['material','extract','redacted_markdown','脱敏材料']]){
+ const artifacts:{id:string|undefined;attempt_id:string|undefined;kind:string|undefined;storage_path:string|undefined;sha256:string;content?:string}[]=[];for(const [id,attempt,kind,body] of [['artifact-q','q1','authored_question','public question'],['material','extract','redacted_markdown','脱敏材料']]){
   await writeFile(join(root,id!),body!);artifacts.push({id,attempt_id:attempt,kind,storage_path:id,sha256:hash(body!)});
  }
  const libraryFiles=[{library_file_id:'library-file',material_id:'material',source_sha256:hash('原件'),document_sha256:hash('结构'),source_artifact_id:'source-file',pages_artifact_id:'pages-file',position:1,original_name:'附件.docx'}];
@@ -52,7 +51,7 @@ async function fixture(options:{withoutPrompt?:boolean;work?:boolean}={}){
   if(sql.startsWith('SELECT id,input,result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=8')&&sql.includes('FOR UPDATE'))return {rows:[{id:'published',input:{material_provenance:{project_id:'project',workflow_id:'workflow',material_origin:{kind:'legacy',redaction_attempt_id:'extract'},materials:[{artifact_id:'material',sha256:hash('脱敏材料')}]}},result:{}}],rowCount:1};
   if(sql.startsWith('SELECT event_type FROM ai_distill.workflow_publication_events'))return {rows:previous?[{event_type:latestEventType??'archived'}]:[],rowCount:previous?1:0};
   if(sql.includes('ordinal=8')&&sql.startsWith('SELECT'))return {rows:previous?[previous]:[],rowCount:previous?1:0};
-  if(sql.startsWith('SELECT a.id,a.status,a.input,a.result'))return {rows:[q],rowCount:1};
+  if(sql.includes('FROM ai_distill.steps s')&&sql.includes('JOIN ai_distill.step_attempts a'))return {rows:q.status==='succeeded'&&q.result.question_version?[q]:[],rowCount:q.status==='succeeded'&&q.result.question_version?1:0};
   if(sql.startsWith('SELECT DISTINCT ON'))return {rows:[a],rowCount:1};
   if(sql.startsWith("SELECT id,input->'context'"))return {rows:[s],rowCount:1};
   if(sql.startsWith('SELECT ar.id,ar.attempt_id'))return {rows:artifacts.filter(row=>row.kind==='redacted_markdown'),rowCount:1};
@@ -92,7 +91,7 @@ test('archive records the accepted version in the database without creating a pu
 test('archive provenance freezes project, library source version and redacted attachment identity',async()=>{
  const f=await fixture();try{
   (f.snapshot.question.input as any).material_origin={snapshot_digest:f.librarySnapshotDigest,redaction_id:'redact',revision_id:'rev',package_id:'pkg',material_mode:'redacted',kind:'library_v1'};
-  f.accepted.input.source_digest=acceptanceSourceDigest(f.snapshot);
+  f.accepted.input.source_digest=authorOnlySourceDigest(f.snapshot.question);
   const result=await publishWorkflow(f.pool,'workflow',f.root);expect(result.completed).toBe(true);
   const attempt=f.writes.find(row=>row.sql.startsWith('INSERT INTO ai_distill.step_attempts'))!;
   const frozen=JSON.parse(String(attempt.values[2]));
@@ -133,29 +132,11 @@ test.each(['changed_question','missing_version'])('archive blocks %s without mar
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 
-test('missing score report file is recoverable only from its valid database-bound score result',async()=>{
- const f=await fixture();
- try{
-  await rm(join(f.root,'artifact-s'));
-  const result=await publishWorkflow(f.pool,'workflow',f.root);
-  expect(result.completed).toBe(true);
-  expect(f.writes.some(row=>row.sql.startsWith('INSERT INTO ai_distill.workflow_publication_events'))).toBe(true);
- }finally{await rm(f.root,{recursive:true,force:true});}
-});
-
-test('valid database answer allows archive without a local answer copy',async()=>{
- const f=await fixture();
- try{
-  await rm(join(f.root,'artifact-a'));
-  expect((await publishWorkflow(f.pool,'workflow',f.root)).completed).toBe(true);
- }finally{await rm(f.root,{recursive:true,force:true});}
-});
-
 test('accepted database version archives without historical skill fingerprints or local material files',async()=>{
  const f=await fixture({withoutPrompt:true});try{await rm(join(f.root,'material'));f.artifacts.splice(0);let called=false;expect((await publishWorkflow(f.pool,'workflow',f.root,undefined,{prepareArtifacts:async()=>{called=true;throw new Error('optional export unavailable');}})).completed).toBe(true);expect(called).toBe(true);}finally{await rm(f.root,{recursive:true,force:true});}
 });
-test('historical Windows skill paths cannot block an otherwise valid accepted version',async()=>{
- const f=await fixture();try{f.snapshot.question.input.project_prompt!.workspace_path='D:\\codes\\work';f.snapshot.question.input.project_prompt!.skill_path='D:\\codes\\work\\skill';f.accepted.input.source_digest=acceptanceSourceDigest(f.snapshot);expect((await publishWorkflow(f.pool,'workflow',f.root)).completed).toBe(true);}finally{await rm(f.root,{recursive:true,force:true});}
+test('historical Windows skill paths cannot block an otherwise valid authored version',async()=>{
+ const f=await fixture();try{f.snapshot.question.input.project_prompt!.workspace_path='D:\\codes\\work';f.snapshot.question.input.project_prompt!.skill_path='D:\\codes\\work\\skill';f.accepted.input.source_digest=authorOnlySourceDigest(f.snapshot.question);expect((await publishWorkflow(f.pool,'workflow',f.root)).completed).toBe(true);}finally{await rm(f.root,{recursive:true,force:true});}
 });
 test('identical publication is reused instead of overwriting files or creating attempts',async()=>{
  const publish=await publisher(),f=await fixture();try{await writeFile(join(f.root,'published-file'),'published');f.artifacts.push({id:'published-file',attempt_id:'published',kind:'published_result',storage_path:'published-file',sha256:hash('published')});f.setPrevious({id:'published',result:{source_digest:authorOnlySourceDigest(f.snapshot.question),acceptance_attempt_id:'q1'}});const result=await publish(f.pool,'workflow',f.root);expect(result).toMatchObject({id:'published',reused:true,completed:true});expect(f.writes).toHaveLength(0);}finally{await rm(f.root,{recursive:true,force:true});}
@@ -179,18 +160,14 @@ test('archives database-backed authored content without requiring a local copy',
   expect((await publishWorkflow(f.pool,'workflow',f.root)).completed).toBe(true);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
-test('归档新格式负分与独立否决结果，完整规则绑定仍有效',async()=>{
+test('归档新格式负分与独立否决题包仍保留出题规则绑定',async()=>{
  const f=await fixture();
  try{
-  const q=f.snapshot.question as any,s=f.snapshot.scores[0] as any;
+  const q=f.snapshot.question as any;
   const policy={contract:'model_report_v1',rules_text:'完整加扣分规则，否决单独记录',reference_answer:'none'};
   q.result.rubric=[{id:'r1',criterion:'严重错误扣分',rule:'出现错误扣7分',metadata:{score:-7}},{id:'veto',criterion:'实务红线',rule:'触发即独立否决',metadata:{score:null}}];q.result.scoring_policy=policy;
-  const {scoreRubricBindingText}=await import('../scoring/validate');
-  s.result.binding.rubric_digest=hash(scoreRubricBindingText(q.result.rubric,policy as any));
-  s.result.report={contract:'model_report_v1',summary:{raw_score:-7,full_score:100,evaluation_percent:12,veto_triggered:true}};s.result.validation={valid:true,mode:'model_report_v1'};
-  f.accepted.input.source_digest=acceptanceSourceDigest(f.snapshot);
   expect((await publishWorkflow(f.pool,'workflow',f.root)).completed).toBe(true);
-  expect(q.result.rubric[0].metadata.score).toBe(-7);expect(s.result.report.summary.veto_triggered).toBe(true);
+  expect(q.result.rubric[0].metadata.score).toBe(-7);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 
@@ -199,7 +176,6 @@ const preparedWork:any={deliverable_type:'F1',deliverable_title:'业务成果',d
 test.each([true,false])('Work frozen=%s releases DB before preparation and only legacy waits for Agent',async(frozen)=>{
  const f=await fixture({work:true});saveWorkerConcurrencySettings(f.root,{agent:1,llmApi:8});
  if(frozen)(f.snapshot.question.result as any).content_contract='work_legal_v1';
- f.accepted.input.source_digest=acceptanceSourceDigest(f.snapshot);
  let release!:()=>void,occupied=false,called=false;const gate=getAgentConcurrencyGate(f.root,1);
  const held=gate.run(async()=>{occupied=true;await new Promise<void>(r=>{release=r;});});
  while(!occupied)await Bun.sleep(1);
@@ -212,7 +188,7 @@ test.each([true,false])('Work frozen=%s releases DB before preparation and only 
  }finally{release();await held;closeAgentConcurrencyGate(f.root);await rm(f.root,{recursive:true,force:true});}
 });
 test.each(['error','changed'])('Work generation %s never publishes stale results or leaks a connection',async(mode)=>{
- const f=await fixture({work:true});(f.snapshot.question.result as any).content_contract='work_legal_v1';f.accepted.input.source_digest=acceptanceSourceDigest(f.snapshot);
+ const f=await fixture({work:true});(f.snapshot.question.result as any).content_contract='work_legal_v1';
  try{
   await expect(publishWorkflow(f.pool,'workflow',f.root,undefined,{exportsRoot:f.root,resolveDelivery:async()=>({mode:'noop',digest:'delivery'}),prepare:workPreparation(async()=>{expect(f.connections.held).toBe(0);if(mode==='error')throw new Error('prepare failed');f.snapshot.question.result.question_version='changed';return preparedWork;})})).rejects.toThrow(mode==='error'?'prepare failed':'生成期间');
   expect(f.connections.held).toBe(0);expect(f.writes.some(row=>row.sql.startsWith('INSERT INTO ai_distill.workflow_publication_events'))).toBe(false);

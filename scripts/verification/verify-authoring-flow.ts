@@ -5,7 +5,6 @@ import {invalidateMaterialResults} from '../../server/materials/state';
 import {createPool} from '../../server/db';
 import {createApp} from '../../server/app';
 import {enqueueAuthoring,runNextAuthoring} from '../../server/authoring/jobs';
-import {enqueueAnswer} from '../../server/answer-models/jobs';
 import {createHash} from 'node:crypto';
 import {mkdtemp,readdir,writeFile,rm,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -49,9 +48,6 @@ try{
  check('private draft retains the complete reference answer',typeof draft.reference_answer==='string'&&draft.reference_answer.trim().length>0);
  const indexed=(await testPool.query('SELECT id,storage_path FROM ai_distill.artifacts WHERE attempt_id=$1',[first.id])).rows;
  check('private role files have no download index',indexed.length===1&&indexed[0].id===output.id&&!indexed[0].storage_path.includes('/private/')&&(await app.request(`/api/artifacts/${crypto.randomUUID()}/download`)).status===404);
- await testPool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,5,$2)",[project,JSON.stringify({provider:'qwen',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-plus'})]);
- const answer=await enqueueAnswer(testPool,workflow,root);const answerInput=(await testPool.query('SELECT input FROM ai_distill.step_attempts WHERE id=$1',[answer.id])).rows[0].input;
- check('step-five accepts the genuine step-four result without rubric/reference',answerInput.question===saved.result.question&&answerInput.attachments[0].id===attachment&&!('rubric' in answerInput)&&!('reference_answer' in answerInput));
  // Failure and late-result cases use injected execution; no extra model calls are made.
  const currentDraft=await Bun.file(join(root,workflow,first.id,'private','draft.json')).json();
  const makeAuthorResult=(draft:any,session_id:string)=>({question_id:saved.result.question_id,draft,question_version:saved.result.question_version,rubric_version:saved.result.rubric_version,package_text:'fixture',codex:{session_id,usage:null,duration_ms:1}});

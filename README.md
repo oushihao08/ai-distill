@@ -1,8 +1,8 @@
 # ai-distill
 
-本地出题与评测工作台。主项目（`project_groups`）拥有多个隔离期次（`projects`）；全局材料库保存原件、文件集合版本、提取与脱敏结果，期次显式加载所需版本后建题。主项目永久材料使用记录独立于题目，跨期防重，提交后可退回原期返修。
+本地出题与项目定制标定工作台。主项目（`project_groups`）拥有多个隔离期次（`projects`）；全局材料库保存原件、文件集合版本、提取与脱敏结果，期次显式加载所需版本后建题。主项目永久材料使用记录独立于题目，跨期防重，提交后可退回原期返修。
 
-归档按当前有效评分达标及版本绑定放行。项目独有的材料要求、交付规则和交付物由各自主项目目录的 `scripts/archive.ts`（可选准备）和 `scripts/delivery.ts` 负责；未配置项目要求时直接归档。材料 DOCX 和单题工作簿为辅助导出，失败不阻断归档。详见 [归档模块](server/publishing/README.md)。
+步骤 4 出题完成并通过项目注册的隔离定制步骤门控后即可执行第 8 步归档。项目独有的材料要求、定制标定（如 ALE、初牛）、交付规则和交付物由各自主项目目录的 `custom-steps/`、`scripts/archive.ts`（可选准备）和 `scripts/delivery.ts` 负责；未配置项目定制要求时出题完成即可直接归档。零大片留白的材料 DOCX 与 PDF（`image` 图像版 / `hybrid` 合册混合卷）在题目具备可用材料后即可于交付前任意阶段按需导出，亦供交付期复用，不阻断归档。详见 [材料导出](server/materials/README.md) 与 [归档模块](server/publishing/README.md)。
 
 ## 阅读入口
 
@@ -17,7 +17,7 @@
 | [共享契约](shared/README.md) | 稳定步骤身份、公开类型和输入输出契约 |
 | [材料库](server/material-library/README.md) | 全局材料、处理任务、期次加载、本地目录直通建题、题目来源快照和使用记录 |
 | [项目笼与统一交付](server/project-cage/README.md) | 20+ 项目入笼三大插座（`skill/` vs `skills/*`、DB 包 vs 本地目录、`custom-steps` 多槽位组、`delivery-package.json`） |
-| [定制步骤](server/custom-steps/README.md)、[事务运行组](server/run-group/README.md) | `1 Agent = 1 槽位` 多路并发标定（`5+1` 6 槽、`3+1` 4 槽、异构模型组）、整组屏障、早停撤单与秒级离线重评 |
+| [定制步骤](server/custom-steps/README.md)、[事务运行组](server/run-group/README.md) | `1 Agent = 1 槽位` 多路并发标定（ALE 默认 `formal_5` 5 槽、`sample_3` 3 槽，初牛 `formal_3models` 3 槽）、整组屏障、早停撤单与秒级离线重评 |
 | [项目工程目录](projects/README.md) | 项目资料、期次、工程工具、受保护哈希子树与业务输入的边界 |
 | [运行脚本](scripts/runtime/README.md)、[验证工具](scripts/verification/README.md) | 启动、部署及各项验证的具体影响与前置条件 |
 | [架构](docs/architecture.md) | 只读架构背景；不是当前运行行为或操作步骤的权威来源，具体行为以源码、API 与配置核实 |
@@ -33,8 +33,8 @@
 1. 新界面创建主项目下的 `library_v1` 期次。在全局材料库提交独立提取入库任务（054原子导入契约）。上传只建立任务与暂存文件，全部提取通过后才在一个事务写入正式包、版本、文件与正文；失败不新增正式材料数据。脱敏仍由用户单独派发。部署和兼容边界见材料库模块README。
 2. 每期的出题设置默认 `redacted`，也可显式使用 `original`。脱敏模式须选择成功可用的脱敏结果；原文模式须选择完整成功提取的版本。原文模式使用提取文字与结构，不把原始二进制直接交给模型。
 3. 本期材料加载关系保存选版与顺序；建题时可填写角色、场景、方向和标签。除从全局材料库选包建题外，期次还支持直接指定本机/仓库内材料目录或文件列表（`POST /api/projects/:id/direct-raw-questions` 的 `source_dir` / `file_paths` 或 CLI `project materials direct-question`）免云端提取秒级建题（`raw_passthrough`）。新题冻结所选来源与正文摘要，后续更换期次设置或材料版本不切换旧题来源。
-4. 题目按出题、可选项目定制步骤（如反例门禁与 `5+1` / `3+1` / 多模型标定组）、作答/独立评分/达标判断（未封存时）、归档推进。项目同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 及混合布局，单次或批量出题可通过 `skill_path` 指定垂类 Skill。出题使用本次附件和项目有效 Skill；作答只接收题面、允许附件、公开成果呈现约定和作答提示词。评分接收同版题面、Rubric、匿名答案、对应来源附件及评分提示词；不读取项目Skill或作答思路，普通评分不以思路/标答缺失阻断。标答仅在显式冻结的校准政策下要求并提供；API评分内联正文和计分数据，不发送本地脚本或其执行指令。
-5. 普通步骤由用户单步、批量或批次流水线（`dispatch pipeline` / `dispatch start`）派发；多路并发定制步骤遵循 **1 Agent = 1 槽位且同组单波全量齐发**（如 ALE `formal_5plus1` 一次齐发 6 槽、初牛 `formal_3models` 一次齐发 3 槽，严禁拆波分段串行等待；多题任务用 `dispatch pipeline --project <UUID> --all` 或 `run-batch` 一次填满空槽并跨阶段流水线推进），由 [`server/run-group/`](server/run-group/README.md) 统一管理事务屏障、早停撤单与 `regrade_only` 秒级重评。评分完成后程序计算达标，判据来自项目当前配置和冻结评分契约；不在文档硬编码模型数量或阈值。相同完整依据及当前结果的达标判断复用原记录，不使导出或归档状态失效。归档核对当前题面、答案、评分和达标依据的版本绑定。
+4. 题目按步骤 4 出题、可选项目隔离定制步骤（如反例门禁与 `formal_5` / `sample_3` / `formal_3models` 多模型标定组）、第 8 步归档推进。项目同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 及混合布局，单次或批量出题可通过 `skill_path` 指定垂类 Skill。出题使用本次冻结附件和项目有效 Skill；项目定制步骤中的被测 Agent 仅接收公开任务与工作区材料，绝不读取项目出题 Skill 或参考答案。
+5. 普通步骤由用户单步、批量或批次流水线（`dispatch pipeline` / `dispatch start`）派发；每次派发必须吃满实时队列可用空槽（任务不足空槽时一次派完），多路并发定制步骤遵循 **1 Agent = 1 槽位且同组单波全量齐发**（如 ALE 默认 `formal_5` 一次齐发 5 槽、初牛 `formal_3models` 一次齐发 3 槽，严禁拆波分段串行等待；多题任务用 `dispatch pipeline --project <UUID> --all` 一次填满空槽并跨阶段流水线推进），由 [`server/run-group/`](server/run-group/README.md) 统一管理事务屏障、早停撤单与 `regrade_only` 秒级重评。第 8 步归档严格核对当前题面、冻结附件与定制步骤门控的版本绑定。
 6. 归档、导出、上传平台与平台验收是不同状态。各项目 `scripts/delivery.ts` 写出标准回执 `delivery-package.json` 后，网页与 CLI 统一经 `GET /api/workflows/:id/delivery-package`（`workflow delivery-package download`）校验 SHA-256 下载交付包（自动兼容 Work `Siriser五件套.json` 与初牛 `初牛交付包.json`；专有路由 `siriser download` 等继续保留兼容）；下载命令不上传外部平台。Harbor 身份是可选的后续转换参数，缺失不阻止生成 Siriser 五件套。
 
 旧 `question_folders` 与旧项目内材料包继续使用兼容路径。它们的入库/提取/脱敏步骤不能机械套到共享材料快照题；步骤身份与适用集合来自 [step-registry.ts](shared/step-registry.ts)，持久化 ordinal 不能按界面顺序重编号。旧目录建题仍要求自己的脱敏材料。历史同步到全局库不修改旧题来源，也不把旧脱敏结果冒记为新成功。
@@ -56,9 +56,9 @@ bun run dev
 
 后台处理需要相应 worker。`WORKER_MODE` 决定领取队列，未配置时为 `all`；环境模板使用 `local`。Agent 与 API 并发逐项优先读取 `.env`／进程环境中的 `AGENT_CONCURRENCY`、`LLM_API_CONCURRENCY`，未配置或留空才读取持久配置，均缺失时默认 Agent 2、API 8；具体槽位、跨进程范围和重启要求见 [服务端说明](server/README.md)。不能用进程数量、`waiting` 或心跳单独判断任务正在执行。
 
-远程材料/作答仅通过已有 [远程 CLI](skill/REMOTE.md) 及 SSH 隧道使用；当前共享材料库 job 与旧远程组合操作是不同接口，不能用同一种 ID 混发。发布入口和副作用见 [运行脚本](scripts/runtime/README.md)，不会因阅读本文自动获准部署。
+远程材料仅通过已有 [远程 CLI](skill/REMOTE.md) 及 SSH 隧道使用；当前共享材料库 job 与旧远程组合操作是不同接口，不能用同一种 ID 混发。发布入口和副作用见 [运行脚本](scripts/runtime/README.md)，不会因阅读本文自动获准部署。
 
-PDF/DOCX/TXT/MD 的当前解析路径、供应商选择和异常保留见 [材料模块](server/materials/README.md)。API 供应商配置、服务端凭证引用及模型目录见 [llm-api](server/llm-api/README.md)；普通出题和盲作答/评分的工具边界见[Agent](server/agent/README.md)。模型调用分别记录请求与返回身份，返回标识未知时为null，不从请求配置推断。
+PDF/DOCX/TXT/MD 的当前解析路径、供应商选择和异常保留见 [材料模块](server/materials/README.md)。API 供应商配置、服务端凭证引用及模型目录见 [llm-api](server/llm-api/README.md)；Agent 驱动与隔离沙盒边界见 [Agent](server/agent/README.md)。模型调用分别记录请求与返回身份，返回标识未知时为null，不从请求配置推断。
 
 ## 根文件与存储
 
@@ -91,10 +91,14 @@ bun run build
 
 ## 项目生命周期扩展
 
-1—7公共步骤通过[生命周期策略门面](server/lifecycle/README.md#1—7项目策略执行点)传入主项目key，各项目在[独立注册目录](server/lifecycle/projects/README.md)维护专属策略和交付接入。事务、模型调用、来源处理、评分执行和达标计算保留通用实现；默认项目无需注册空流程。
+公共步骤通过[生命周期策略门面](server/lifecycle/README.md)传入主项目key，各项目在[独立注册目录](server/lifecycle/projects/README.md)维护专属策略和交付接入。事务、模型调用与来源处理保留通用实现；默认项目无需注册空流程。
 
 生命周期按顺序等待项目动作，必要实现失败沿原步骤报告，可选通知失败独立记录。新before/after脚本不另起后台任务；已登记的历史hook队列保留兼容消费。完整输入、失败及恢复边界以生命周期README为准。
 
 项目工作区与Skill配置使用仓库相对路径，例如`projects/豆包高经济价值/skill`，每台机器按自己的仓库根解析；历史绝对路径兼容和文件同步边界见[项目目录契约](server/README.md#项目目录与多机路径)。
 
 新材料先完成[原子提取入库](server/material-library/README.md#新材料处理顺序与可跳过步骤)。脱敏和Agent材料整理均可跳过：aliases来源需成功脱敏，原文来源直接使用提取结果；整理可基于任一来源生成摘要和支持范围，建题时有匹配结果才冻结给出题Agent参考。新加载、选版及恢复须通过[完整材料合并DOCX的快速估算门槛](server/material-library/README.md#拼接docx页数加载门槛)；估算10页及以下不得加载到任何项目期次。既有题目保持冻结来源。
+
+## 前端批量操作与持久任务
+
+工作台以查看状态和产物为主，材料库提供表格勾选、全筛选预览与批量提取/脱敏/整理，项目题目表提供勾选及全期批量出题。确认后统一提交 `/api/dispatch-batches`，关闭网页后 Worker 继续调度。入口、来源冻结和恢复说明见 [材料库](server/material-library/README.md) 与 [批次调度](server/batch-dispatch/README.md)。本轮工程验收见 [修改地图](执行观察/frontend-batch-unification-20261203/修改地图与验收清单.md)。

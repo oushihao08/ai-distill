@@ -77,7 +77,7 @@ test('workflow detail returns the frozen shared material source mode',async()=>{
  const response=await createApp(pool,'/tmp').request(`/api/workflows/${workflowId}`);
  expect(response.status).toBe(200);
  const body=await response.json() as {question_material_origin:{kind:string;material_mode:string;package_id:string;revision_id:string;redaction_id:string|null;snapshot_digest:string}|null};
- expect(body.question_material_origin).toEqual({kind:'library_v1',material_mode:'original',package_id:packageId,revision_id:'revision-1',redaction_id:null,snapshot_digest:'snapshot-digest'});
+ expect(body.question_material_origin).toMatchObject({kind:'library_v1',material_mode:'original',package_id:packageId,revision_id:'revision-1',redaction_id:null,snapshot_digest:'snapshot-digest'});
 });
 
 test('图片扩展名必须与PNG/JPEG文件签名一致',()=>{
@@ -293,26 +293,22 @@ test('project deletion remains compatible before the optional library schema is 
 });
 
 
-test('unscored timeout projections expose only aggregate evidence, never answer or reasoning text',async()=>{
+test('attempt projections expose only safe metadata, never private source or config bodies',async()=>{
  const projection=stepResultProjection('s',false);
- expect(projection).toContain("'outcome',m->'outcome'");
- expect(projection).toContain("'reason_code',m->'reason_code'");
- expect(projection).toContain("'generation_activity',m->'generation_activity'");
- expect(projection).not.toContain("m->'answer'");
- expect(projection).not.toContain("m->'reasoning_text'");
+ expect(projection).toContain("ordinal=9");
+ expect(projection).not.toContain("reference_answer");
  let sql='';
  await readWorkflowAttempts({query:async(query:string)=>{sql=query;return{rows:[],rowCount:0};}} as unknown as Pool,'workflow',false);
- expect(sql).toContain("a.result->'outcome'");
- expect(sql).toContain("a.result->'generation_activity'");
- expect(sql).not.toContain("a.result->'text'");
+ expect(sql).toContain("a.ordinal IN (1,2,4,8,9)");
+ expect(sql).not.toContain("a.result->'reference_answer'");
 });
 
-test('results library lists only current accepted workflows with safe summary fields',async()=>{
+test('results library lists current authored workflows with safe summary fields',async()=>{
  const root=await mkdtemp(join(tmpdir(),'results-library-api-'));directories.push(root);
  const logger=configureLogger({root,service:'api'});
- const row={workflow_id:'33333333-3333-4333-8333-333333333333',project_id:projectId,project_name:'示例项目',title:'示例题目',source_key:'题目1',created_at:'2026-10-10T00:00:00.000Z',current_question_version:'q1',current_rubric_version:'r1',acceptance_result:{decision:'accepted',model_scores:{}},answer_models:[],publication_status:'succeeded',exported:true};
+ const row={workflow_id:'33333333-3333-4333-8333-333333333333',project_id:projectId,project_name:'示例项目',title:'示例题目',source_key:'题目1',created_at:'2026-10-10T00:00:00.000Z',current_question_version:'q1',current_rubric_version:'r1',publication_status:'succeeded',exported:true};
  try{
-  const pool={query:async(sql:string)=>{expect(sql).toContain("acceptance.result->>'decision'='accepted'");return{rows:[row],rowCount:1};}} as unknown as Pool;
+  const pool={query:async(sql:string)=>{expect(sql).toContain("authored.ordinal=4 AND authored.status='succeeded'");return{rows:[row],rowCount:1};}} as unknown as Pool;
   const response=await createApp(pool,root).request('/api/results');
   expect(response.status).toBe(200);expect(await response.json()).toEqual([row]);
  }finally{await logger.close();}
@@ -428,7 +424,7 @@ test('Agent connection check respects the shared concurrency limit when all slot
  }finally{release();await Promise.all(occupied);closeAgentConcurrencyGate(root);holder.close();await logger.close();}
 });
 
-test('project batch dispatch accepts the decision step and chunks all project workflows by configuration',async()=>{
+test('project batch dispatch accepts the publish step and chunks all project workflows by configuration',async()=>{
  const root=await mkdtemp(join(tmpdir(),'project-batch-api-'));directories.push(root);
  const logger=configureLogger({root,service:'api'});
  const previousChunkSize=process.env.BATCH_DISPATCH_CHUNK_SIZE;process.env.BATCH_DISPATCH_CHUNK_SIZE='2';
@@ -438,53 +434,17 @@ test('project batch dispatch accepts the decision step and chunks all project wo
   const pool={query:async(sql:string,values?:unknown[])=>{
    if(sql.startsWith('SELECT id FROM ai_distill.projects'))return{rows:[{id:projectId}],rowCount:1};
    if(sql.startsWith('SELECT id,project_id FROM ai_distill.workflows WHERE project_id=$1'))return{rows:workflowIds.map(id=>({id,project_id:projectId})),rowCount:workflowIds.length};
-   if(sql.startsWith('SELECT COALESCE(jsonb_agg(jsonb_build_array(')){stateBatches.push(values?.[1] as string[]);return{rows:[],rowCount:0};}
+   if(sql.startsWith('SELECT COALESCE(jsonb_agg(jsonb_build_array(')){const ids=values?.[1] as string[];stateBatches.push(ids);return{rows:[{items:ids.map(id=>[id,'proj','question',null,false,[[4,'waiting',null,null,null,null,true,true,false,null,null,null,null,false,[]],[8,'waiting',null,null,null,null,true,true,false,null,null,null,null,false,[]]]])}],rowCount:1};}
    throw new Error(`Unexpected query: ${sql}`);
   },connect:async()=>{throw new Error('unexpected connection')}} as unknown as Pool;
   const app=createApp(pool,root);
-  const response=await app.request(`/api/projects/${projectId}/steps/7/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const response=await app.request(`/api/projects/${projectId}/steps/8/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   expect(response.status).toBe(202);
-  expect((await response.json()).results).toEqual(workflowIds.map(workflow_id=>({workflow_id,status:'not_ready',reason:'此题目缺少当前步骤记录'})));
+  expect((await response.json()).results).toEqual(workflowIds.map(workflow_id=>({workflow_id,status:'not_ready',reason:'前置步骤「出题」尚未完成'})));
   expect(stateBatches.map(batch=>batch.length)).toEqual([2,2,1]);
+  expect((await app.request(`/api/projects/${projectId}/steps/7/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status).toBe(400);
   expect((await app.request(`/api/projects/${projectId}/steps/10/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status).toBe(400);
  }finally{if(previousChunkSize===undefined)delete process.env.BATCH_DISPATCH_CHUNK_SIZE;else process.env.BATCH_DISPATCH_CHUNK_SIZE=previousChunkSize;await logger.close();}
-});
-
-test('answer generation policy GET is read-only and PUT preserves provider settings across step config updates',async()=>{
- const root=await mkdtemp(join(tmpdir(),'answer-generation-policy-api-'));directories.push(root);
- const logger=configureLogger({root,service:'api'});
- const policy={request_timeout_ms:3_600_000,reasoning_threshold_ms:2_700_000,skip_scoring_on_qualified_timeout:false};
- let config:Record<string,unknown>={provider:'qwen',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-plus',answer_generation_policy:policy};
- const calls:{sql:string;values?:unknown[]}[]=[];
- const query=async(sql:string,values?:unknown[])=>{
-  calls.push({sql,values});
-  if(['BEGIN','COMMIT','ROLLBACK'].includes(sql))return{rows:[],rowCount:1};
-  if(sql.startsWith('SELECT id FROM ai_distill.projects'))return{rows:[{id:projectId}],rowCount:1};
-  if(sql.includes('LEFT JOIN ai_distill.project_step_configs c ON c.project_id=p.id AND c.ordinal=5'))return{rows:[{id:projectId,config}],rowCount:1};
-  if(sql.startsWith('SELECT config FROM ai_distill.project_step_configs'))return{rows:[{config}],rowCount:1};
-  if(sql.startsWith('INSERT INTO ai_distill.project_step_configs')){
-   const incoming=JSON.parse(String(values?.[2])) as Record<string,unknown>;
-   config=Object.hasOwn(incoming,'answer_generation_policy')?incoming:sql.includes('answer_generation_policy')?{...incoming,...(config.answer_generation_policy?{answer_generation_policy:config.answer_generation_policy}:{})}:incoming;
-   return{rows:[{config}],rowCount:1};
-  }
-  throw new Error(`Unexpected query: ${sql}`);
- };
- const pool={query,connect:async()=>({query,release(){}})} as unknown as Pool;
- try{
-  const app=createApp(pool,root);
-  const initial=await app.request(`/api/projects/${projectId}/answer-generation-policy`);
-  expect(initial.status).toBe(200);expect(await initial.json()).toEqual({request_timeout_minutes:60,reasoning_threshold_minutes:45,skip_scoring_on_qualified_timeout:false,source:'project'});
-  expect(calls.some(call=>call.sql.startsWith('INSERT'))).toBe(false);
-  const enabled=await app.request(`/api/projects/${projectId}/answer-generation-policy`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_timeout_minutes:75,reasoning_threshold_minutes:45,skip_scoring_on_qualified_timeout:true})});
-  expect(enabled.status).toBe(200);expect(await enabled.json()).toMatchObject({request_timeout_minutes:75,reasoning_threshold_minutes:45,skip_scoring_on_qualified_timeout:true,source:'project'});expect(config).toMatchObject({answer_generation_policy:{skip_scoring_on_qualified_timeout:true}});
-  const saved=await app.request(`/api/projects/${projectId}/answer-generation-policy`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_timeout_minutes:75,reasoning_threshold_minutes:45,skip_scoring_on_qualified_timeout:false})});
-  const savedBody=await saved.json();expect({status:saved.status,body:savedBody,queries:calls.map(call=>call.sql)}).toMatchObject({status:200,body:{request_timeout_minutes:75,reasoning_threshold_minutes:45,skip_scoring_on_qualified_timeout:false,source:'project'}});
-  expect(config).toMatchObject({provider:'qwen',model:'qwen/qwen-plus',answer_generation_policy:{request_timeout_ms:4_500_000,reasoning_threshold_ms:2_700_000,skip_scoring_on_qualified_timeout:false}});
-  const providerUpdate=await app.request(`/api/projects/${projectId}/steps/5/config`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:'qwen',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-turbo'})});
-  expect(providerUpdate.status).toBe(200);expect(config).toMatchObject({model:'qwen/qwen-turbo',answer_generation_policy:{request_timeout_ms:4_500_000,skip_scoring_on_qualified_timeout:false}});
-  const invalid=await app.request(`/api/projects/${projectId}/answer-generation-policy`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_timeout_minutes:45,reasoning_threshold_minutes:45,skip_scoring_on_qualified_timeout:true})});
-  expect(invalid.status).toBe(400);expect(config).toMatchObject({answer_generation_policy:{request_timeout_ms:4_500_000,skip_scoring_on_qualified_timeout:false}});
- }finally{await logger.close();}
 });
 
 test('DOCX redaction declaration is SHA-bound and invalidates current downstream results',async()=>{
@@ -529,7 +489,7 @@ test('operation correlation survives failed writes and rejects arbitrary header 
   const pool={query:async()=>{throw new Error('fixture database unavailable');}} as unknown as Pool;
   const app=createApp(pool,root),id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   for(const supplied of [id,'private arbitrary text']){
-   const response=await app.request(`/api/projects/${projectId}/steps/6/run-batch`,{method:'POST',headers:{'X-Operation-ID':supplied,'Content-Type':'application/json'},body:'{}'});
+   const response=await app.request(`/api/projects/${projectId}/steps/4/run-batch`,{method:'POST',headers:{'X-Operation-ID':supplied,'Content-Type':'application/json'},body:'{}'});
    expect(response.status).toBe(500);expect(response.headers.get('X-Request-ID')).toBeTruthy();
    const actual=response.headers.get('X-Operation-ID');expect(actual).toMatch(/^[0-9a-f-]{36}$/i);expect(actual===supplied).toBe(supplied===id);
   }
@@ -543,11 +503,11 @@ test('operation correlation survives failed writes and rejects arbitrary header 
 test('custom local ports allow only their own loopback origin while retaining known development origins',async()=>{
  const {app,calls}=await setup();
  for(const [url,origin,status] of [
-  ['http://127.0.0.1:3811/api/projects/not-an-id/steps/6/run-batch','http://127.0.0.1:3811',400],
-  ['http://localhost:3711/api/projects/not-an-id/steps/6/run-batch','http://localhost:3711',400],
-  ['http://127.0.0.1:3711/api/projects/not-an-id/steps/6/run-batch','http://127.0.0.1:3811',403],
-  ['http://unrelated.example:3711/api/projects/not-an-id/steps/6/run-batch','http://unrelated.example:3711',403],
-  ['http://127.0.0.1:3711/api/projects/not-an-id/steps/6/run-batch','http://127.0.0.1:3800',400],
+  ['http://127.0.0.1:3811/api/projects/not-an-id/steps/4/run-batch','http://127.0.0.1:3811',400],
+  ['http://localhost:3711/api/projects/not-an-id/steps/4/run-batch','http://localhost:3711',400],
+  ['http://127.0.0.1:3711/api/projects/not-an-id/steps/4/run-batch','http://127.0.0.1:3811',403],
+  ['http://unrelated.example:3711/api/projects/not-an-id/steps/4/run-batch','http://unrelated.example:3711',403],
+  ['http://127.0.0.1:3711/api/projects/not-an-id/steps/4/run-batch','http://127.0.0.1:3800',400],
  ] as const){
   const response=await app.request(url,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'});
   expect(response.status).toBe(status);
@@ -585,7 +545,7 @@ test('project detail pushes pagination into inner workflows query and results sl
   if(sql.startsWith('SELECT p.*,system_config.model'))return{rows:[{id:projectId,name:'项目',material_backend:'library_v1',local_skill_path:dir,__system_codex_model:'gpt-test',__system_codex_reasoning_effort:'medium',__step_configs:[]}],rowCount:1};
   if(sql.includes('FROM (SELECT w.id,w.project_id,w.title'))return{rows:[{id:'w-1',project_id:projectId,title:'题1',created_at:'2026-11-18T00:00:00Z',status:'waiting',workflow_kind:'question'},{id:'w-2',project_id:projectId,title:'题2',created_at:'2026-11-18T00:00:00Z',status:'waiting',workflow_kind:'question'}],rowCount:2};
   if(sql.startsWith('SELECT COALESCE(jsonb_agg(jsonb_build_array('))return{rows:[{items:[['w-1','项目','question',null,true,[[4,'waiting',null,null,null,null,true,true,false,null,null,null,null,false,[]]]]]}],rowCount:1};
-  if(sql.startsWith('SELECT matched.workflow_id'))return{rows:[{workflow_id:'w-1',project_id:projectId,project_name:'项目',title:'题1',source_key:'题目1',created_at:'2026-11-18T00:00:00Z',acceptance_result:{decision:'accepted'},answer_models:[],publication_status:'succeeded',exported:false},{workflow_id:'w-2',project_id:projectId,project_name:'项目',title:'题2',source_key:'题目2',created_at:'2026-11-18T00:00:00Z',acceptance_result:{decision:'accepted'},answer_models:[],publication_status:'succeeded',exported:false}],rowCount:2};
+  if(sql.startsWith('SELECT matched.workflow_id'))return{rows:[{workflow_id:'w-1',project_id:projectId,project_name:'项目',title:'题1',source_key:'题目1',created_at:'2026-11-18T00:00:00Z',publication_status:'succeeded',exported:false},{workflow_id:'w-2',project_id:projectId,project_name:'项目',title:'题2',source_key:'题目2',created_at:'2026-11-18T00:00:00Z',publication_status:'succeeded',exported:false}],rowCount:2};
   return{rows:[],rowCount:0};
  }} as unknown as Pool;
  const app=createApp(pool,dir);

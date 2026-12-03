@@ -26,8 +26,9 @@ export async function resolveAleInputMaterials(
   attachments: ReadonlyArray<AleMaterialAttachmentInput>,
 ): Promise<Array<{ name: string; bytes?: Uint8Array; text?: string }>> {
   const resolved = await resolveCagedInputMaterials(declaredInputs, attachments, {
-    allowedPathPrefixes: ['environment/input/'],
+    allowedPathPrefixes: ['environment/data/', 'environment/input/'],
     allowUnhashedDocxFallback: false,
+    splitPreparedDocumentsByTitle: true,
     emptyErrorLabel: '构建 ALE 输入 DOCX 失败：材料正文为空',
   });
   return resolved.map(({ name, bytes, text }) => ({

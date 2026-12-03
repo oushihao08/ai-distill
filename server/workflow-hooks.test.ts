@@ -11,7 +11,7 @@ async function fixture(source:string){
  await writeFile(join(root,'hooks/main.ts'),source);
  return {root,action:{id:'check',script:'hooks/main.ts',files:['hooks/main.ts'],mode:'sync' as const,params:{value:7},timeout_ms:1000,idempotent:false}};
 }
-const payload={stage:'answer' as const,position:'after' as const,attempt_id:'attempt',workflow_id:'workflow',idempotency_key:'attempt:after:check',input:{question:'题面',materials:[{name:'附件1',text:'脱敏正文'}]},output:{text:'原始答案'}};
+const payload={stage:'authoring' as const,position:'after' as const,attempt_id:'attempt',workflow_id:'workflow',idempotency_key:'attempt:after:check',input:{question:'题面',materials:[{name:'附件1',text:'脱敏正文'}]},output:{text:'出题草稿'}};
 test('空钩子不执行子进程且保留明确空结果',async()=>{
  const m=await modulePromise;expect(typeof m?.runHookScript).toBe('function');
  expect(await m!.runHookScript(undefined,payload)).toEqual({notes:[],data:{}});
@@ -20,7 +20,7 @@ test('实际钩子仅接收白名单环境并返回附加结果',async()=>{
  const f=await fixture("const input=JSON.parse(await Bun.stdin.text()); console.log(JSON.stringify({notes:['检查完成'],data:{question:input.input.question,value:input.params.value,secret:process.env.DATABASE_URL??null,answer:input.output.text}}));");
  const m=(await modulePromise)!;const frozen=await m.freezeHookScript(f.root,f.action);
  const result=await m.runHookScript(frozen,payload);
- expect(result).toEqual({notes:['检查完成'],data:{question:'题面',value:7,secret:null,answer:'原始答案'}});
+ expect(result).toEqual({notes:['检查完成'],data:{question:'题面',value:7,secret:null,answer:'出题草稿'}});
 });
 test('入口和声明依赖一起冻结，变化或符号链接拒绝执行',async()=>{
  const f=await fixture("import {value} from './dep';console.log(JSON.stringify({data:{value}}));");
@@ -32,10 +32,10 @@ test('入口和声明依赖一起冻结，变化或符号链接拒绝执行',asy
  await symlink(join(f.root,'hooks/main.ts'),join(f.root,'hooks/link.ts'));
  await expect(m.freezeHookScript(f.root,{...f.action,script:'hooks/link.ts',files:['hooks/link.ts']})).rejects.toThrow('路径');
 });
-test.each(["throw new Error('PRIVATE BODY');","console.log('not json');","console.log(JSON.stringify({text:'改写答案'}));"] )('钩子错误或越权输出不改变主结果：%s',async source=>{
+test.each(["throw new Error('PRIVATE BODY');","console.log('not json');","console.log(JSON.stringify({text:'改写结果'}));"] )('钩子错误或越权输出不改变主结果：%s',async source=>{
  const f=await fixture(source),m=(await modulePromise)!;
  await expect(m.runHookScript(await m.freezeHookScript(f.root,f.action),payload)).rejects.toThrow('钩子');
- expect(payload.output.text).toBe('原始答案');
+ expect(payload.output.text).toBe('出题草稿');
 });
 test('超时和取消终止实际钩子进程',async()=>{
  const f=await fixture('await new Promise(()=>{});'),m=(await modulePromise)!;
@@ -44,12 +44,12 @@ test('超时和取消终止实际钩子进程',async()=>{
  const controller=new AbortController();controller.abort();
  await expect(m.runHookScript(frozen,payload,{signal:controller.signal})).rejects.toThrow('取消');
 });
-test('显式前置附加输入只能用于出题和评分，作答和异步不得注入',async()=>{
+test('显式前置附加输入只能用于同步出题阶段，后置和异步不得注入',async()=>{
  const f=await fixture("console.log(JSON.stringify({additions:[{purpose:'检查口径',text:'补充说明'}],artifacts:[{name:'检查.txt',text:'检查原文'}]}));"),m=(await modulePromise)!;
  const frozen=await m.freezeHookScript(f.root,{...f.action,input_purpose:'检查口径'} as any);
- const result=await m.runHookScript(frozen,{...payload,stage:'scoring',position:'before'});
+ const result=await m.runHookScript(frozen,{...payload,stage:'authoring',position:'before'});
  expect(result).toMatchObject({additions:[{purpose:'检查口径',text:'补充说明'}],artifacts:[{name:'检查.txt',text:'检查原文'}]});
- await expect(m.runHookScript(frozen,{...payload,position:'before'})).rejects.toThrow('附加输入');
+ await expect(m.runHookScript(frozen,{...payload,position:'after'})).rejects.toThrow('附加输入');
  await expect(m.runHookScript({...frozen,action:{...frozen.action,mode:'async'}},payload)).rejects.toThrow();
 });
 test('受控模型动作只用冻结声明和阶段白名单，保存调用信息，不向脚本注入密钥',async()=>{
@@ -59,7 +59,7 @@ test('受控模型动作只用冻结声明和阶段白名单，保存调用信�
  let request:any;
  const result=await m.runHookScript(frozen,payload,{complete:async(input:any)=>{request=input;return {provider:'deepseek',text:'复核意见',model:'deepseek-chat',requested_model:'deepseek-chat',request_id:null,completion_id:'fixture',usage:{total_tokens:3},duration_ms:1,started_at:'start',finished_at:'end'};}} as any);
  expect(request.config).toEqual(config);expect(request.messages[0].content).toBe('仅复核材料引用');
- expect(request.messages[1].content).toContain('原始答案');expect(request.messages[1].content).not.toContain('model_request');
+ expect(request.messages[1].content).toContain('出题草稿');expect(request.messages[1].content).not.toContain('model_request');
  expect(result).toMatchObject({model_result:{text:'复核意见',usage:{total_tokens:3}}});
  const unauthorized=await m.freezeHookScript(f.root,f.action);
  await expect(m.runHookScript(unauthorized,payload)).rejects.toThrow('模型');

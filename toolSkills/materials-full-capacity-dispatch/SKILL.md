@@ -28,6 +28,10 @@ description: 在 ai-distill 中执行已授权的批量材料提取、脱敏、�
 
 调度周期由调用该 Skill 的当前任务决定。周期变化不得削弱上述单轮闭环；每次触发都必须执行到满载或候选耗尽。
 
+## 共用材料批处理预览与持久运行
+
+仅执行一个已授权材料阶段时，调用 `bun run ai-distill library batch preview --file 请求.json --manifest-out 新清单.json --json`。请求包含稳定 `id`、`kind`、完整分页取得的 `package_ids`，整理须明确 `source`，期次模式约束通过可选 `project_id` 传入。预览返回冻结版本、跳过原因和 manifest，随后用 `dispatch start --file 新清单.json` 提交同一 ID。Worker 按 lane 持续接续，浏览器关闭不终止批次。提交超时先 `dispatch show` 按原 ID 对账，禁止换 ID 重发。提取任务区分 API 与本地解析 lane。
+
 ## 已授权的脱敏、整理批次
 
 若批次沿用第七期的 `task.json`、`sources.json`、`attempts/` 与单轮 `visit.py` 契约，且已授权续作、持续补位，运行 `python3 toolSkills/materials-full-capacity-dispatch/scripts/watch_preparation.py <批次目录>`。非默认存储根传 `--storage <实际目录>`。先核实该批次的 visit 只派发目标版本的脱敏和基于新脱敏结果的整理。

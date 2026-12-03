@@ -6,10 +6,10 @@
  * - `runCodex()`：按任务配置选择普通出题项目环境、独立干净工作区或受限沙箱执行，并校验返回结果与归一化遥测。
  * 不变量与修改禁区：
  * - 普通出题默认模式（`fresh_authoring` + `workspace_mode='default'`）在项目工作目录运行并保留完整桌面工具能力。
- * - `SCORE_ISOLATION_CONFIG` 参与历史评分绑定摘要 `scoreExecutionDigest()`，严禁增删或改动其任何键值。
+ * - `SCORE_ISOLATION_CONFIG` 控制受限隔离沙箱的 `codex` 配置项，严禁随意改动其键值。
  */
 import {existsSync} from 'node:fs';
-import {chmod,copyFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {appendFile,chmod,copyFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {homedir,tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -170,8 +170,9 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
  }
  const binary=options.binary??defaultBinary;
  const allowApiKey=options.codex_options?.auth_policy==='allow_api_key';
- const call_id=options.call_id??randomUUID(),model=options.model,reasoning_effort=options.reasoning_effort,timeout_ms=options.timeout_ms??30*60*1000,startedAt=Date.now();
- await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('call.started',{level:'info',operation:'codex_exec',timeout_ms}));
+ const noTimeout=options.timeout_ms===0||options.timeout_ms===null;
+ const call_id=options.call_id??randomUUID(),model=options.model,reasoning_effort=options.reasoning_effort,timeout_ms=noTimeout?0:(options.timeout_ms??30*60*1000),startedAt=Date.now();
+ await withLogContext({call_id,provider:'codex',model,reasoning_effort},async()=>logEvent('call.started',{level:'info',operation:'codex_exec',timeout_ms:noTimeout?null:timeout_ms}));
  let credentialsHome:string|undefined;
  try{
   credentialsHome=options.credentialsHome??await credentialsHomeProvider?.();
@@ -213,6 +214,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    }
   }
 
+  const disableHostTools=options.codex_options?.disable_host_tools===true;
   const filesystem:Record<string,string>={':root':'deny'};
   if(options.codex_options?.omit_minimal_read!==true)filesystem[':minimal']='read';
   for(const rtDir of options.capabilities?.runtime_read_dirs??[]){
@@ -220,9 +222,11 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   }
   filesystem[ws.directory]='read';
   for(const roDir of ws.directReadDirs)filesystem[roDir]='read';
-  if(options.codex_options?.host_output_writable!==false)filesystem[ws.output]='write';
-  if(ws.scratchDir)filesystem[ws.scratchDir]='write';
-  for(const rwDir of ws.directWriteDirs)filesystem[rwDir]='write';
+  if(!disableHostTools&&options.codex_options?.host_output_writable!==false)filesystem[ws.output]='write';
+  if(!disableHostTools&&ws.scratchDir)filesystem[ws.scratchDir]='write';
+  if(!disableHostTools){
+   for(const rwDir of ws.directWriteDirs)filesystem[rwDir]='write';
+  }
   if(isolatedCodexHome)filesystem[isolatedCodexHome]='write';
   if(process.platform==='win32'){
    for(const runtime of [process.execPath,Bun.which('pwsh.exe'),Bun.which('node.exe')]){
@@ -244,7 +248,22 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
 
   const capabilityOverrideArgs:string[]=[];
   if(caps?.shell===false){
-   capabilityOverrideArgs.push('-c','features.shell_tool=false','-c','features.unified_exec=false');
+   capabilityOverrideArgs.push('-c','features.shell_tool=false','-c','features.unified_exec=false','-c','features.unified_exec_tty=false');
+  }
+  if(disableHostTools){
+   capabilityOverrideArgs.push(
+    '-c','features.view_image=false',
+    '-c','features.image_generation=false',
+    '-c','features.sleep_tool=false',
+    '-c','features.goals=false',
+    '-c','features.plugins=false',
+    '-c','features.apps=false',
+    '-c','features.hooks=false',
+    '-c','features.multi_agent=false',
+    '-c','features.browser_use=false',
+    '-c','features.computer_use=false',
+    '-c','features.shell_snapshot=false',
+   );
   }
   if(caps?.web_search!==undefined){
    const wsVal=caps.web_search===true?'live':caps.web_search===false?'disabled':caps.web_search;
@@ -306,6 +325,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   let sumInTok=0,sumCachedTok=0,sumOutTok=0,sumReasonTok=0,sawTurnUsage=false;
   const parseEvent=(line:string)=>{
    if(!line.trim())return;
+   try{options.codex_options?.on_event_line?.(line);}catch{/* 忽略外部流式事件回调异常 */}
    try{
     const event=JSON.parse(line),type=event.type;
     if(type==='thread.started'&&typeof event.thread_id==='string')session_id=event.thread_id;
@@ -343,9 +363,13 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   };
 
   const effectiveCredHome=isolatedCodexHome||credentialsHome;
-  const extraBinDirs=(caps?.runtime_read_dirs??[])
-   .map(d=>join(d,'bin'))
-   .filter(d=>existsSync(d));
+  const bundledSiblingBinDir=resolve(dirname(binary),'../../../bin');
+  const extraBinDirs=[
+   ...(existsSync(bundledSiblingBinDir)?[bundledSiblingBinDir]:[]),
+   ...(caps?.runtime_read_dirs??[])
+    .map(d=>join(d,'bin'))
+    .filter(d=>existsSync(d)),
+  ];
   const childEnv=codexEnvironment(effectiveCredHome,{
    allowApiKey,
    isolatedHomeEnv:isolatedCodexHome&&options.codex_options?.isolate_home_env!==false?isolatedCodexHome:undefined,
@@ -359,16 +383,20 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   let nativeParsed:ReturnType<typeof parseNativeCodexSessionRollout>|undefined;
 
   try{
+   const rawStallMs=options.codex_options?.stall_timeout_ms??(noTimeout?0:35*60_000);
+   const idleTimeout=rawStallMs>0?(timeout_ms>0?Math.min(timeout_ms,rawStallMs):rawStallMs):undefined;
    const sanitizedArgv=args.map(arg=>/^mcp_servers\.[A-Za-z0-9_-]+\.env\.[A-Za-z_][A-Za-z0-9_]*=/.test(arg)?`${arg.split('=')[0]}="[REDACTED]"`:arg);
    await ws.writeRequestSnapshot({
     argv:sanitizedArgv,
     configuration_home:effectiveCredHome??process.env.CODEX_HOME??join(homedir(),'.codex'),
+    idle_timeout_ms:idleTimeout??null,
    });
    invocation=await withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>executeCliProcess(CODEX_SPEC,binary,args,{
     directory:ws.directory,
     stdinText:effectiveStdin,
     env:childEnv,
     timeout:timeout_ms,
+    idleTimeout,
     signal:options.signal,
     onStdout,
     captureStdout:false,
@@ -406,6 +434,11 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   }
   await ws.cleanupStaging();
 
+  if(!observeMode&&invocation.stalled){
+   try{await appendFile(ws.events_path,JSON.stringify({type:'distill.stalled',stderr:invocation.stderr.trim().slice(-4096)})+'\n');}catch{/* 忽略私有事件补写失败 */}
+   withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>logEvent('call.failed',{level:'error',operation:'codex_exec',reason_code:'codex_stalled',error_kind:'timeout',retryable:true,elapsed_ms:Date.now()-startedAt}));
+   throw Object.assign(new Error('Codex输出静默卡死超时'),{kind:'timeout',reason_code:'codex_stalled',retryable:true});
+  }
   if(!observeMode&&invocation.code!==0){
    await ws.recordNonZeroExit(invocation.code,invocation.stderr,startedAt);
   }
@@ -428,7 +461,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
       ...(persisted.symlinkRejected?{symlink_rejected:true}:{}),
      };
      value=payload;
-    }else if(observeMode&&(invocation.timedOut||invocation.code!==0||!completed||failedEvent)){
+    }else if(observeMode&&(invocation.timedOut||invocation.stalled||invocation.code!==0||!completed||failedEvent)){
      const rawText=await readFile(ws.resultPath,'utf8').catch(()=>'');
      value=outputFormat==='text'?rawText:(rawText?JSON.parse(rawText):null);
     }else{
@@ -468,14 +501,14 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    const reasonTok=nativeParsed?.reasoningOutputTokens??(sawTurnUsage&&completed?.usage?.reasoning_output_tokens!==undefined?sumReasonTok:null);
    const totTok=nativeParsed?.totalTokens??(inTok!==null&&outTok!==null?inTok+outTok:null);
    const uncachedTok=nativeParsed?.uncachedInputTokens??(inTok!==null?Math.max(0,inTok-(cachedTok??0)):null);
-   const termStatus:AgentTelemetry['termination_status']=invocation.timedOut
+   const termStatus:AgentTelemetry['termination_status']=invocation.timedOut||invocation.stalled
     ?'timeout'
     :(invocation.code===0&&completed&&!failedEvent&&!malformedEvent?'completed':'process_failed');
 
    const telemetry:AgentTelemetry={
     termination_status:termStatus,
     exit_code:invocation.code,
-    timed_out:Boolean(invocation.timedOut),
+    timed_out:Boolean(invocation.timedOut||invocation.stalled),
     model_turns:nativeParsed?.modelTurns??observedTurns,
     tool_calls:nativeParsed?.toolCalls??observedToolCalls,
     input_tokens:inTok,

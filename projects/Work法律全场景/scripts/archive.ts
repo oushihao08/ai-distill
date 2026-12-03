@@ -12,7 +12,7 @@ import {fileURLToPath} from 'node:url';
 import {canonicalJson} from '../../../shared/workflow-config';
 import type {DeliveryInput,ProjectArchiveContext} from '../../../server/publishing/project-delivery';
 import {readProjectAgentDefaults} from '../../../server/agent/config';
-import {questionResultDirectory,readCurrentRedactionForDocx,readOriginalFilesForDelivery} from '../../../server/materials/redacted-docx-export';
+import {questionResultDirectory,readCurrentRedactionForDocx,readOriginalFilesForDelivery,resolveWorkflowExportQuestionLabel} from '../../../server/materials/redacted-docx-export';
 import {readQuestionMaterials} from '../../../server/question-materials';
 import {getOrGenerateWorkSimulation} from './work-simulation';
 import {getAgentConcurrencyGate,readConcurrencySettings} from '../../../server/concurrency';
@@ -42,13 +42,14 @@ async function readMaterial(root:string,artifact:Material){
 
 async function readArchivedOriginalFallback(pool:Pick<Pool,'query'>,workflowId:string,expected:{material_id:string;original_name:string;sha256:string}[]){
  if(!expected.length)throw new Error('empty expected originals');
- const wf=(await pool.query('SELECT w.title,w.source_key,p.name AS project_name,p.parent_name,p.phase_name FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL WHERE w.id=$1 AND w.deleted_at IS NULL',[workflowId])).rows[0];
+ const wf=(await pool.query('SELECT w.project_id,w.title,w.source_key,p.name AS project_name,p.parent_name,p.phase_name FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL WHERE w.id=$1 AND w.deleted_at IS NULL',[workflowId])).rows[0];
  if(!wf)throw new Error('workflow not found');
  const rows=(await pool.query('SELECT id,original_name,sha256,size_bytes FROM ai_distill.materials WHERE workflow_id=$1 AND deleted_at IS NULL',[workflowId])).rows;
  const byId=new Map<string,any>(rows.map((m:any)=>[String(m.id),m]));
  if(rows.length!==expected.length||byId.size!==rows.length)throw new Error('material count mismatch');
  const exportsRoot=fileURLToPath(new URL('../../../assets/out/',import.meta.url));
- const resultDir=await questionResultDirectory(exportsRoot,wf.parent_name||wf.project_name,wf.phase_name??'',wf.phase_name?(wf.source_key||wf.title):wf.title);
+ const questionLabel=await resolveWorkflowExportQuestionLabel(pool,{id:workflowId,project_id:String(wf.project_id??''),phase_name:wf.phase_name??null,source_key:wf.source_key??null,title:String(wf.title)});
+ const resultDir=await questionResultDirectory(exportsRoot,wf.parent_name||wf.project_name,wf.phase_name??'',questionLabel);
  const questionDir=await realpath(dirname(resultDir));
  const beneath=(root:string,target:string)=>{const rel=relative(root,target);return rel!==''&&rel!=='..'&&!rel.startsWith(`..${sep}`)&&!isAbsolute(rel);};
  return Promise.all(expected.map(async file=>{

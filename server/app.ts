@@ -4,18 +4,17 @@
  * 使用场景：由 `index.ts` 创建本地服务实例；路由处理器调用各业务模块完成读写。
  */
 import {resolveProjectPath,projectPathReference,comparableProjectPath} from './paths';
-import {currentRevisionAdviceReadiness,enqueueRevisionAdvice,listRevisionAdvice} from './revision-advice/jobs';
 import {executionAttemptProjection,projectStepExecutions} from './execution-queue/status';
 import {registerExecutionQueueRoutes} from './execution-queue/routes';
 import {localQueueEnabled,localQueue,withLocalQueueRoot} from './execution-queue/runtime';
 import {QueueCapacityError} from './execution-queue/store';
-import {readProjectWorkflowList,answerModelSummaryProjection,stepResultProjection,readWorkflowAttempts,readProjectWorkflowViews,projectWorkflowViewsFromSnapshot,readWorkflowStepHistory} from './workflow-view';
+import {readProjectWorkflowList,stepResultProjection,readWorkflowAttempts,readProjectWorkflowViews,projectWorkflowViewsFromSnapshot,readWorkflowStepHistory} from './workflow-view';
 import {readModelApiCatalog} from './llm-api';
 import { Hono, type Context } from 'hono';
 import {runAgent} from './agent';
 import {AgentConcurrencyConfigurationError,getAgentConcurrencyGate,readConcurrencySettings,readSavedWorkerConcurrencySettings,saveWorkerConcurrencySettings,SAFE_WORKER_CONCURRENCY_LIMITS} from './concurrency';
 import {clearProjectAgentSettings,configureAgentCredentialHome,readAgentCredentialHome,readAgentDriverCatalogs,readAgentModelCatalog,readAgentSettings,readProjectAgentSettings,saveAgentSettings,saveProjectAgentSettings} from './agent/config';
-import {readActiveRevisionAdviceTasks,readActiveWorkflowTasks,readMaterialLibraryQueue,readWorkerMonitor} from './monitoring/worker-monitor';
+import {readActiveWorkflowTasks,readMaterialLibraryQueue,readWorkerMonitor} from './monitoring/worker-monitor';
 import {DEFAULT_CODEX_SETTINGS} from './codex/system-config';
 import { HTTPException } from 'hono/http-exception';
 import { bodyLimit } from 'hono/body-limit';
@@ -29,17 +28,10 @@ import { validateFolder, validateProjectFolder, scanProjectFolder, registerQuest
 import { enqueueIngestion } from './intake-jobs';
 import { enqueueRedaction } from './materials/redaction-jobs';
 import {clearGeneratedData} from './generated-data';
-import {enqueueScore} from './scoring/jobs';
-import {scoreExecutionInstructions} from './scoring/executor';
 import {enqueueAuthoring,type AuthoringDispatchOptions} from './authoring/jobs';
 import type {WebAgentSettings} from '../shared/web-agent';
 import {reviseQuestionOpening} from './authoring/revise';
 import {enqueueProjectSkill,listProjectSkillAttempts} from './skill-generation/jobs';
-import {enqueueAnswer} from './answer-models/jobs';
-import {listAnswerModels,registerAnswerModel,setAnswerModelEnabled,readProjectModelSet,saveProjectModelSet,initializeDefaultAnswerModel} from './answer-models/model-set';
-import {mergeAnswerGenerationPolicyIntoStepConfig,parseAnswerGenerationPolicyMinutes,readAnswerGenerationPolicyFromStepConfig,serializeAnswerGenerationPolicyMinutes} from './answer-models/generation-policy';
-import {mergeAnswerToolPolicyIntoStepConfig,parseAnswerToolPolicy,readAnswerToolPolicyFromStepConfig} from './answer-models/tool-policy';
-import {runAcceptance} from './decisions/jobs';
 import {readChuniuArchive,readPublicationHistory,readSiriserArchive,withdrawPublication} from './publishing/jobs';
 import {inspectDeliveryPackageMeta,readStandardDeliveryArchive} from './project-cage';
 import {buildSkillDependencyPackage} from '../projects/Skill Dependency/scripts/direct-package';
@@ -49,15 +41,15 @@ import {syncArchivedWorkflowToFeishu,syncAuthoredWorkflowToFeishu} from './publi
 import {registerFeishuTargetRoutes,validateFeishuTarget,validateFeishuAttachmentFormat} from './publishing/feishu-targets';
 import {readArchivedWorkflowWorkbook} from './reporting/archive-workbook';
 import {exportCurrentMaterialDocx,exportRedactedDocx,readCurrentMaterialDocx,buildCurrentMaterialImageDocx} from './materials/redacted-docx-export';
+import {exportCurrentMaterialPdf,readWorkflowExportedMaterialFile} from './materials/material-export-service';
 import { enqueueExtraction } from './materials/jobs';
 import {createQuestionFromMaterialPackage,listMaterialPackageVersions} from './material-package-questions';
 import { readProjectRules,readProjectSkills,editProjectRuleFile,adoptProjectSkill,invalidateProjectRuleOutputs } from './rules';
 import { readRuleFile,resolveEffectiveProjectSkill } from './rule-files';
 import {createHash,randomUUID} from 'node:crypto';
-import { uuid, text, questionTags, sourceKey, validateFile, MAX_BATCH, requestBodyLimit } from './validation';
+import { uuid, text, questionTags, sourceKey, MAX_BATCH, requestBodyLimit } from './validation';
 import {classifyLogError,logEvent,loggerHealth,withLogContext} from './logging';
 import {dispatchWorkflowStep,type StepDispatchTask,type WorkflowStepHandlers,type WorkflowStepOrdinal} from './step-dispatch';
-import {SEALED_STEP_ORDINALS,isStepSealed,isEvaluationPipelineSealed} from '../shared/step-registry';
 import {registerWorkflowHookRoutes} from './workflow-hook-routes';
 import {registerWorkflowExecutionRoutes} from './workflow-execution-routes';
 import {assertWorkflowNotArchived} from './workflow-archive-guard';
@@ -71,10 +63,11 @@ import {libraryLoadEligibilityLateralSql} from './material-library/load-eligibil
 import {recoverCreatedProject} from './project-creation-recovery';
 import {registerProjectGroupRoutes,resolveProjectGroup,validatePhaseNumber} from './project-groups';
 import {documentBlocksToText} from './materials/pdf';
-import {customStepRegistry,registerCustomStepRoutes} from './custom-steps';
+import {customStepRegistry,invalidateDownstreamCustomSteps,registerCustomStepRoutes} from './custom-steps';
+import {resolveStepProjectKey} from './lifecycle/steps';
 
 const repositoryRoot=resolve(fileURLToPath(new URL('../',import.meta.url)));
-// 钩子、手动建议与项目定制步骤结构按功能启用；缺少可选结构不阻断既有文字流程健康检查。
+// 钩子与项目定制步骤结构按功能启用；缺少可选结构不阻断既有文字流程健康检查。
 const requiredMigrations=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')&&name!=='033_workflow_hooks.sql'&&name!=='050_manual_revision_advice.sql'&&name!=='065_project_custom_steps.sql'&&(name!=='047_local_execution_dispatch.sql'||localQueueEnabled())).sort();
 const projectExportsRoot=resolve(repositoryRoot,'assets/out');
 const projectPhaseLabel=(parentName:string,phaseName:string)=>phaseName?`${parentName} - ${phaseName}`:parentName;
@@ -115,11 +108,6 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   'post:/api/projects/:id/direct-raw-questions':{operation:'project.direct_raw_question.create',fields:['request_key','title','package_name','scenario','role_perspective','target_level','authoring_direction','question_tags','auto_author','skill_path','source_dir','file_paths']},
   'patch:/api/projects/:id':{operation:'project.update',fields:['name','description','material_root','local_skill_path','workspace_path']},
   'delete:/api/projects/:id':{operation:'project.delete',fields:[]},
-  'post:/api/answer-models':{operation:'answer_model.register',fields:['provider','model','reasoning_effort','server_tools','max_tool_calls']},
-  'put:/api/answer-models/:id':{operation:'answer_model.update',fields:['enabled']},
-  'put:/api/projects/:id/answer-models':{operation:'project_answer_models.update',fields:['models']},
-  'put:/api/projects/:id/answer-generation-policy':{operation:'project_answer_generation_policy.update',fields:['request_timeout_minutes','reasoning_threshold_minutes','skip_scoring_on_qualified_timeout']},
-  'put:/api/projects/:id/answer-tools':{operation:'project_answer_tools.update',fields:['server_tools','local_tools','max_tool_calls']},
   'put:/api/projects/:id/steps/:ordinal/config':{operation:'project_step_config.update',fields:['config']},
   'put:/api/agent/projects/:id/steps/:ordinal/config':{operation:'agent_step_config.update',fields:['config']},
   'delete:/api/projects/:id/steps/:ordinal/config':{operation:'project_step_config.reset',fields:['config']},
@@ -129,7 +117,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   'post:/api/projects/:id/rules/file':{operation:'project_rule_file.upload',fields:['expected_sha256','path']},
   'delete:/api/projects/:id/rules/file':{operation:'project_rule_file.delete',fields:['expected_sha256','path']},
  };
- const requestErrorStatus=(error:unknown)=>error instanceof HTTPException?error.status:error&&typeof error==='object'&&'code'in error&&error.code==='23505'&&'constraint'in error&&['projects_local_skill_path','system_answer_models_provider_base_url_model_key'].includes(String(error.constraint))?409:500;
+ const requestErrorStatus=(error:unknown)=>error instanceof HTTPException?error.status:error&&typeof error==='object'&&'code'in error&&error.code==='23505'&&'constraint'in error&&String(error.constraint)==='projects_local_skill_path'?409:500;
  app.use('*',async(c,next)=>{
   const request_id=randomUUID(),started=performance.now();
   // 浏览器在写入前生成关联标识；即使响应丢失也可按原标识查日志，不是幂等或重试授权。
@@ -177,12 +165,10 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    if(status>=500)logEvent('request.error',{level:'error',...requestFields(c),status_code:status,...classifyLogError(error)});
    if (error instanceof HTTPException) return c.json({ error: error.message }, error.status);
    if ('code' in error && error.code==='23505' && 'constraint' in error && error.constraint==='projects_local_skill_path') return c.json({error:'此本地skill目录已被其他项目使用，请设置独立目录'},409);
-   if ('code' in error && error.code==='23505' && 'constraint' in error && error.constraint==='system_answer_models_provider_base_url_model_key') return c.json({error:'此供应商模型已登记，请从系统目录选择现有记录'},409);
    console.error('请求失败（已写入安全诊断日志；未输出数据库或材料内容）');
    return c.json({ error: '操作失败，请检查数据库连接或文件存储后重试' }, 500);
  });
  app.notFound(c => {logEvent('request.not_found',{level:'warn',component:'http',method:c.req.method,route:'unmatched',operation:`${c.req.method.toLowerCase()}_unmatched`,status_code:404});return c.json({ error: '接口不存在' }, 404);});
- app.get('/api/agent/scoring-instructions',c=>c.json(scoreExecutionInstructions()));
  app.get('/api/system/concurrency-settings',c=>c.json({settings:readSavedWorkerConcurrencySettings(storageRoot)??concurrency,active:concurrency,limits:SAFE_WORKER_CONCURRENCY_LIMITS}));
  app.put('/api/system/concurrency-settings',async c=>{
   const body=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交有效JSON'});});
@@ -269,10 +255,9 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   }
   const executionQueue=localQueueEnabled()?localQueue(storageRoot):null;
   const local_execution_queue=executionQueue?{executor_id:executionQueue.executorId,items:executionQueue.monitorJobs().map(({id,kind,lane,state,updated_at,cancel_requested,pid,generation})=>({id,kind,lane,state,updated_at,cancel_requested,executor_id:executionQueue.executorId,claimed_by_pid:state==='running'?pid:null,generation}))}:null;
-  const activeAdviceIds=local_execution_queue?.items.filter(job=>job.kind==='advice').map(job=>job.id)??[];
   const [monitor,active_workflow_tasks,material_library,logging]=await Promise.all([
    readWorkerMonitor(storageRoot),
-   readActiveWorkflowTasks(pool,local_execution_queue?.items.filter(job=>job.kind==='step').map(job=>job.id)).then(async items=>({status:'known' as const,items:[...items,...await readActiveRevisionAdviceTasks(pool,activeAdviceIds)]})).catch(error=>{logEvent('monitor.active_tasks_read_failed',{level:'error',component:'worker_monitor',...classifyLogError(error)});return{status:'unavailable' as const,items:[] as Awaited<ReturnType<typeof readActiveWorkflowTasks>>};}),
+   readActiveWorkflowTasks(pool,local_execution_queue?.items.filter(job=>job.kind==='step').map(job=>job.id)).then(items=>({status:'known' as const,items})).catch(error=>{logEvent('monitor.active_tasks_read_failed',{level:'error',component:'worker_monitor',...classifyLogError(error)});return{status:'unavailable' as const,items:[] as Awaited<ReturnType<typeof readActiveWorkflowTasks>>};}),
    readMaterialLibraryQueue(pool,local_execution_queue?.items.filter(job=>job.kind==='library').map(job=>job.id)),
    loggerHealth(),
   ]);
@@ -298,78 +283,6 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    }catch{return c.json({database:'unavailable',schema:'unavailable',phase:2},503);}
  });
  app.get('/api/llm-api/models',async c=>{try{return c.json(await readModelApiCatalog(pool));}catch(error){throw error;}});
- app.get('/api/answer-models',async c=>c.json(await listAnswerModels(pool)));
- app.post('/api/answer-models',async c=>{
-  const body=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交有效JSON'});});
-  return c.json(await registerAnswerModel(pool,body),201);
- });
- app.put('/api/answer-models/:id',async c=>{
-  const body=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交有效JSON'});});
-  return c.json(await setAnswerModelEnabled(pool,uuid(c.req.param('id')),body?.enabled));
- });
- app.get('/api/projects/:id/answer-models',async c=>{
-  const id=uuid(c.req.param('id'));
-  const project=await pool.query('SELECT id FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL',[id]);
-  if(!project.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-  return c.json(await readProjectModelSet(pool,id,false));
- });
- app.put('/api/projects/:id/answer-models',async c=>{
-  const body=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交有效JSON'});});
-  if(body?.future_only!==undefined&&typeof body.future_only!=='boolean')throw new HTTPException(400,{message:'future_only须为布尔值'});
-  return c.json({models:await saveProjectModelSet(pool,uuid(c.req.param('id')),body?.models,{futureOnly:body?.future_only===true})});
- });
- app.get('/api/projects/:id/answer-generation-policy',async c=>{
-  const id=uuid(c.req.param('id'));
-  const stored=await pool.query(`SELECT p.id,c.config FROM ai_distill.projects p
-   LEFT JOIN ai_distill.project_step_configs c ON c.project_id=p.id AND c.ordinal=5
-   WHERE p.id=$1 AND p.deleted_at IS NULL`,[id]);
-  if(!stored.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-  const config=stored.rows[0]?.config;
-  const policy=readAnswerGenerationPolicyFromStepConfig(config);
-  const source=config&&typeof config==='object'&&!Array.isArray(config)&&Object.hasOwn(config,'answer_generation_policy')?'project':'default';
-  return c.json(serializeAnswerGenerationPolicyMinutes(policy,source));
- });
- app.put('/api/projects/:id/answer-generation-policy',async c=>{
-  const id=uuid(c.req.param('id'));
-  const raw=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交有效JSON'});});
-  let policy;
-  try{policy=parseAnswerGenerationPolicyMinutes(raw);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'作答时长设置无效'});}
-  const db=await pool.connect();
-  try{
-   await db.query('BEGIN');
-   if(!(await db.query('SELECT id FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[id])).rowCount)throw new HTTPException(404,{message:'项目不存在'});
-   const current=await db.query('SELECT config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=5 FOR UPDATE',[id]);
-   const config=mergeAnswerGenerationPolicyIntoStepConfig(current.rows[0]?.config,policy);
-   const saved=await db.query(`INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now() RETURNING config`,[id,5,JSON.stringify(config)]);
-   if(!saved.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-   await db.query('COMMIT');return c.json(serializeAnswerGenerationPolicyMinutes(policy,'project'));
-  }catch(error){await db.query('ROLLBACK');throw error;}finally{db.release();}
- });
- app.get('/api/projects/:id/answer-tools',async c=>{
-  const id=uuid(c.req.param('id'));
-  const stored=await pool.query(`SELECT p.id,c.config FROM ai_distill.projects p
-   LEFT JOIN ai_distill.project_step_configs c ON c.project_id=p.id AND c.ordinal=5
-   WHERE p.id=$1 AND p.deleted_at IS NULL`,[id]);
-  if(!stored.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-  const policy=readAnswerToolPolicyFromStepConfig(stored.rows[0]?.config);
-  return c.json(policy?{...policy,source:'project'}:{server_tools:[],local_tools:[],source:'default'});
- });
- app.put('/api/projects/:id/answer-tools',async c=>{
-  const id=uuid(c.req.param('id'));
-  const raw=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'请提交有效JSON'});});
-  let policy;
-  try{policy=parseAnswerToolPolicy(raw);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'OpenRouter作答工具设置无效'});}
-  const db=await pool.connect();
-  try{
-   await db.query('BEGIN');
-   if(!(await db.query('SELECT id FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[id])).rowCount)throw new HTTPException(404,{message:'项目不存在'});
-   const current=await db.query('SELECT config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=5 FOR UPDATE',[id]);
-   const config=mergeAnswerToolPolicyIntoStepConfig(current.rows[0]?.config,policy);
-   const saved=await db.query(`INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now() RETURNING config`,[id,5,JSON.stringify(config)]);
-   if(!saved.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-   await db.query('COMMIT');return c.json({...policy,source:'project',applies_to:'new_attempts'});
-  }catch(error){await db.query('ROLLBACK');throw error;}finally{db.release();}
- });
  app.get('/api/projects', async c => {
    try { const result = await pool.query(`SELECT p.*, counts.workflow_count,counts.material_package_count,counts.question_count FROM ai_distill.projects p CROSS JOIN LATERAL (
     SELECT count(*)::int AS workflow_count,count(*) FILTER (WHERE w.workflow_kind='material_package')::int AS material_package_count,
@@ -386,11 +299,8 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   if(search.length>120||!['all','archived','pending'].includes(publicationFilter))throw new HTTPException(400,{message:'成果筛选参数无效'});
   const page=rawPage===undefined?1:Number(rawPage),pageSize=rawSize===undefined?100:Number(rawSize);
   if(paged&&(!Number.isSafeInteger(page)||page<1||!Number.isSafeInteger(pageSize)||pageSize<1||pageSize>500||!Number.isSafeInteger((page-1)*pageSize)))throw new HTTPException(400,{message:'成果分页参数无效'});
-  const sealed=isEvaluationPipelineSealed();
   const result=await pool.query(`SELECT matched.workflow_id,matched.project_id,matched.project_name,matched.title,matched.source_key,matched.source_workflow_id,matched.source_material_package_title,matched.library_package_id,matched.library_package_name,matched.load_estimated_docx_pages,matched.load_eligible,matched.created_at,
    question.result->>'question_version' AS current_question_version,question.result->>'rubric_version' AS current_rubric_version,
-   matched.acceptance_result,
-   COALESCE((SELECT jsonb_agg(jsonb_build_object('model_id',answer->>'model_id','name',answer->>'name')) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(answers.result->'models')='array' THEN answers.result->'models' ELSE '[]'::jsonb END) answer),'[]'::jsonb) AS answer_models,
    matched.publication_status,
    EXISTS(SELECT 1 FROM ai_distill.project_exports e WHERE e.project_id=matched.project_id AND e.status='succeeded' AND matched.workflow_id=ANY(e.workflow_ids)) AS exported
    FROM (
@@ -398,25 +308,20 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      library_source.package_id AS library_package_id,COALESCE(library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') AS library_package_name,
      COALESCE(to_jsonb(library_source)->>'bundle_id',library_source.snapshot_manifest#>>'{origin,bundle_id}') AS library_bundle_id,
      COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible,w.created_at,
-     CASE WHEN acceptance.id IS NOT NULL THEN jsonb_build_object('decision',acceptance.result->'decision','model_scores',acceptance.result->'model_scores','aggregate',acceptance.result->'aggregate') ELSE NULL END AS acceptance_result,
-     ${sealed?'COALESCE(publication.finished_at,authored.finished_at)':'acceptance.finished_at'} AS acceptance_finished_at,publication.status AS publication_status
+     COALESCE(publication.finished_at,authored.finished_at) AS completed_finished_at,publication.status AS publication_status
     FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL
     LEFT JOIN ai_distill.workflows source_package ON source_package.id=w.source_workflow_id AND source_package.workflow_kind='material_package' AND source_package.deleted_at IS NULL
     LEFT JOIN ai_distill.question_library_sources library_source ON library_source.workflow_id=w.id
     LEFT JOIN ai_distill.library_packages library_package ON library_package.id=library_source.package_id
     ${libraryLoadEligibilityLateralSql('load_check','library_source.revision_id','library_source.redaction_id')}
-    ${sealed
-     ?`JOIN ai_distill.steps authored ON authored.workflow_id=w.id AND authored.ordinal=4 AND authored.status='succeeded'
-       LEFT JOIN ai_distill.steps acceptance ON acceptance.workflow_id=w.id AND acceptance.ordinal=7 AND acceptance.status='succeeded' AND acceptance.result->>'decision'='accepted'`
-     :`JOIN ai_distill.steps acceptance ON acceptance.workflow_id=w.id AND acceptance.ordinal=7 AND acceptance.status='succeeded' AND acceptance.result->>'decision'='accepted'`}
+    JOIN ai_distill.steps authored ON authored.workflow_id=w.id AND authored.ordinal=4 AND authored.status='succeeded'
     LEFT JOIN ai_distill.steps publication ON publication.workflow_id=w.id AND publication.ordinal=8
     WHERE w.deleted_at IS NULL AND ($1::text='' OR concat_ws(' ',p.name,w.title,w.source_key,source_package.title,library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') ILIKE '%'||$1||'%')
     AND ($2::text='all' OR ($2='archived' AND publication.status='succeeded') OR ($2='pending' AND publication.status IS DISTINCT FROM 'succeeded'))
-    ORDER BY ${sealed?'COALESCE(publication.finished_at,authored.finished_at)':'acceptance.finished_at'} DESC NULLS LAST,w.id ${paged?'LIMIT $3 OFFSET $4':''}
+    ORDER BY COALESCE(publication.finished_at,authored.finished_at) DESC NULLS LAST,w.id ${paged?'LIMIT $3 OFFSET $4':''}
    ) matched
    LEFT JOIN ai_distill.steps question ON question.workflow_id=matched.workflow_id AND question.ordinal=4 AND question.status='succeeded'
-   LEFT JOIN ai_distill.steps answers ON answers.workflow_id=matched.workflow_id AND answers.ordinal=5 AND answers.status='succeeded'
-   ORDER BY matched.acceptance_finished_at DESC NULLS LAST,matched.workflow_id`,paged?[search,publicationFilter,pageSize+1,(page-1)*pageSize]:[search,publicationFilter]);
+   ORDER BY matched.completed_finished_at DESC NULLS LAST,matched.workflow_id`,paged?[search,publicationFilter,pageSize+1,(page-1)*pageSize]:[search,publicationFilter]);
   return c.json(paged?{items:result.rows.slice(0,pageSize),page,page_size:pageSize,has_more:result.rows.length>pageSize}:result.rows);
  });
  app.post('/api/projects/creation-receipt',async c=>{
@@ -458,10 +363,9 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     const prompts=await readSystemStepPrompts(db);
     const groupPrompts=await readProjectGroupPrompts(db,group.id);
     const authoringDefaults=body?.authoring_defaults===undefined?await readSystemAuthoringDefaults(db):validateAuthoringDefaults(body.authoring_defaults);
-    const promptOrdinals:readonly (4|5|6|9)[]=materialBackend==='library_v1'?[4,5,6]:[4,5,6,9];
+    const promptOrdinals:readonly (4|9)[]=materialBackend==='library_v1'?[4]:[4,9];
     const initialProcessingMode=materialBackend==='library_v1'&&parentName==='豆包高经济价值-医疗'?'original':'aliases';
-    for(const ordinal of promptOrdinals)await db.query('INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,$2,$3::jsonb)',[id,ordinal,JSON.stringify({prompt:ordinal===9?prompts[ordinal]:groupPrompts[ordinal]??prompts[ordinal],...(ordinal===4?{...authoringDefaults,material_processing_mode:initialProcessingMode,material_source_mode:initialProcessingMode==='original'?'original':'redacted'}:{})})]);
-    await initializeDefaultAnswerModel(db,id);
+    for(const ordinal of promptOrdinals)await db.query('INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,$2,$3::jsonb)',[id,ordinal,JSON.stringify({prompt:ordinal===9?prompts[9]:groupPrompts[4]??prompts[4],...(ordinal===4?{...authoringDefaults,material_processing_mode:initialProcessingMode,material_source_mode:initialProcessingMode==='original'?'original':'redacted'}:{})})]);
     if(materialRoot)await registerQuestionFolders(db,id,name,questions,materialMode);
     await db.query('COMMIT'); return c.json(result.rows[0],201);
    } catch(error) { await db.query('ROLLBACK'); if(error&&typeof error==='object'&&'code'in error&&error.code==='23505'){const constraint='constraint'in error?String(error.constraint):'';throw new HTTPException(409,{message:constraint==='projects_group_phase_no'?'该主项目已登记相同期号，请核对已有期次':constraint==='project_groups_name_key'?'主项目名称已存在，请选择已有主项目':'项目记录发生唯一性冲突，请刷新并核对已有记录'});}throw error; } finally { db.release(); }
@@ -490,11 +394,10 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     WHERE project_id=$1 AND deleted_at IS NULL AND workflow_kind='question'
       AND ($2::uuid[] IS NULL OR id=ANY($2::uuid[]))
     ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4
-   ) SELECT w.*,q.status AS authoring_status,q.result->>'question_version' AS question_version,
-    a.result->>'decision' AS current_decision,r.status AS publication_status,
+   ) SELECT w.*,library_source.package_id,library_source.bundle_id,q.status AS authoring_status,q.result->>'question_version' AS question_version,
+    r.status AS publication_status,
     COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible
    FROM selected w LEFT JOIN ai_distill.steps q ON q.workflow_id=w.id AND q.ordinal=4
-   LEFT JOIN ai_distill.steps a ON a.workflow_id=w.id AND a.ordinal=7
    LEFT JOIN ai_distill.steps r ON r.workflow_id=w.id AND r.ordinal=8
    LEFT JOIN ai_distill.question_library_sources library_source ON library_source.workflow_id=w.id
    ${libraryLoadEligibilityLateralSql('load_check','library_source.revision_id','library_source.redaction_id')}
@@ -548,7 +451,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     return{model:typeof row?.__system_codex_model==='string'?row.__system_codex_model:DEFAULT_CODEX_SETTINGS.model,reasoning_effort:typeof row?.__system_codex_reasoning_effort==='string'?row.__system_codex_reasoning_effort:DEFAULT_CODEX_SETTINGS.reasoning_effort,source:'system' as const};
    });
    const workflowRowsPromise=readProjectWorkflowStepRows(pool,id);
-   const hiddenStepFilter=isEvaluationPipelineSealed()?`2,3,10,${SEALED_STEP_ORDINALS.join(',')}`:'2,3,10';
+   const hiddenStepFilter='2,3,5,6,7,10';
    const [project,workflows,steps,workflowRows] = await Promise.all([
     projectPromise,
     readProjectWorkflowList(pool,`SELECT w.id,w.project_id,w.title,w.created_at,w.status,w.source_key,w.workflow_kind,w.source_workflow_id,
@@ -558,10 +461,8 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible,
      (SELECT count(*)::int FROM ai_distill.materials m WHERE m.workflow_id=w.id AND m.deleted_at IS NULL) AS material_count,
      (SELECT status FROM ai_distill.steps ms WHERE ms.workflow_id=w.id AND ms.ordinal=9) AS material_redaction_status,
-     COALESCE((SELECT CASE s.ordinal WHEN 1 THEN 1 WHEN 9 THEN 2 WHEN 4 THEN 3 WHEN 5 THEN 4 WHEN 6 THEN 5 WHEN 7 THEN 6 WHEN 8 THEN 7 END FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal NOT IN (${hiddenStepFilter}) AND (s.status NOT IN ('succeeded','skipped') OR (s.ordinal=7 AND s.result->>'decision'='repair')) ORDER BY s.display_position LIMIT 1),7) AS current_ordinal,
-     (SELECT status FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal NOT IN (${hiddenStepFilter}) AND (s.status NOT IN ('succeeded','skipped') OR (s.ordinal=7 AND s.result->>'decision'='repair')) ORDER BY display_position LIMIT 1) AS current_status,
-     (SELECT result->>'decision' FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=7) AS current_decision,
-     (SELECT jsonb_build_object('decision',s.result->'decision','model_scores',s.result->'model_scores','aggregate',s.result->'aggregate') FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=7 AND s.status='succeeded' AND s.result->>'decision'='accepted') AS acceptance_result,
+     COALESCE((SELECT CASE s.ordinal WHEN 1 THEN 1 WHEN 9 THEN 2 WHEN 4 THEN 3 WHEN 8 THEN 4 END FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal NOT IN (${hiddenStepFilter}) AND s.status NOT IN ('succeeded','skipped') ORDER BY s.display_position LIMIT 1),4) AS current_ordinal,
+     (SELECT status FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal NOT IN (${hiddenStepFilter}) AND s.status NOT IN ('succeeded','skipped') ORDER BY display_position LIMIT 1) AS current_status,
      (SELECT jsonb_build_object(
        'model',CASE WHEN a.config->>'provider'='web' THEN 'web:' || (a.config#>>'{web,provider}') ELSE a.config->>'model' END,
        'reasoning_effort',a.config->>'reasoning_effort')
@@ -570,7 +471,6 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      (SELECT s.result->>'task_name' FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=4) AS current_task_name,
      (SELECT s.result->>'question_version' FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=4) AS current_question_version,
      (SELECT s.result->>'rubric_version' FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=4) AS current_rubric_version,
-     (SELECT ${answerModelSummaryProjection('s')} FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=5) AS answer_models,
      (SELECT s.status FROM ai_distill.steps s WHERE s.workflow_id=w.id AND s.ordinal=8) AS publication_status,
      EXISTS(SELECT 1 FROM ai_distill.step_attempts authored WHERE authored.workflow_id=w.id AND authored.ordinal=4 AND authored.status='succeeded') AS has_authored,
      EXISTS(SELECT 1 FROM ai_distill.project_exports e WHERE e.project_id=w.project_id AND e.status='succeeded' AND w.id=ANY(e.workflow_ids)) AS exported
@@ -640,7 +540,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
  });
  app.get('/api/workflows/:id/steps/:ordinal/attempts',async c=>{
   const id=uuid(c.req.param('id')),ordinal=Number(c.req.param('ordinal')),offset=Number(c.req.query('offset')??0);
-  if(![1,4,5,6,7,8,9].includes(ordinal)||!Number.isSafeInteger(offset)||offset<0)throw new HTTPException(400,{message:'步骤或分页参数无效'});
+  if(![1,4,8,9].includes(ordinal)||!Number.isSafeInteger(offset)||offset<0)throw new HTTPException(400,{message:'步骤或分页参数无效'});
   const exists=await pool.query('SELECT 1 FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL WHERE w.id=$1 AND w.deleted_at IS NULL',[id]);
   if(!exists.rowCount)throw new HTTPException(404,{message:'工作流不存在'});
   return c.json(await readWorkflowStepHistory(pool,id,ordinal,offset));
@@ -813,52 +713,34 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
  });
  app.on('PUT',['/api/agent/projects/:id/steps/:ordinal/config','/api/projects/:id/steps/:ordinal/config'], async c => {
    const id = uuid(c.req.param('id')??''); const ordinal = Number(c.req.param('ordinal'));
-   if(c.req.path.startsWith('/api/agent/')&&![4,6,9].includes(ordinal))throw new HTTPException(404,{message:'此步骤不使用Agent配置'});
+   if(c.req.path.startsWith('/api/agent/')&&![4,9].includes(ordinal))throw new HTTPException(404,{message:'此步骤不使用Agent配置'});
    if(ordinal===9)throw new HTTPException(409,{message:'旧字段映射脱敏配置已退役，请使用材料库Agent化名设置'});
    const raw=await c.req.json().catch(() => { throw new HTTPException(400,{message:'请提交有效JSON'}); });
    const {expected_prompt:expectedPrompt,...configInput}=raw??{};
    const config=validateStepConfig(ordinal,configInput);
    const hasExplicitPrompt=typeof configInput?.prompt==='string';
-   if(ordinal!==7){
-    if(sharedPromptOrdinal(ordinal)&&!hasExplicitPrompt){
-     const saved=ordinal===5
-      ?await pool.query(`INSERT INTO ai_distill.project_step_configs AS current_config(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config || CASE WHEN current_config.config ? 'prompt' THEN jsonb_build_object('prompt',current_config.config->'prompt') ELSE '{}'::jsonb END || CASE WHEN current_config.config ? 'answer_generation_policy' THEN jsonb_build_object('answer_generation_policy',current_config.config->'answer_generation_policy') ELSE '{}'::jsonb END || CASE WHEN current_config.config ? 'preserve_answer_model_snapshots' THEN jsonb_build_object('preserve_answer_model_snapshots',current_config.config->'preserve_answer_model_snapshots','previous_answer_models',current_config.config->'previous_answer_models') ELSE '{}'::jsonb END,updated_at=now() RETURNING config`,[id,ordinal,JSON.stringify(config)])
-      :await pool.query(`INSERT INTO ai_distill.project_step_configs AS current_config(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config || CASE WHEN current_config.config ? 'prompt' THEN jsonb_build_object('prompt',current_config.config->'prompt') ELSE '{}'::jsonb END,updated_at=now() RETURNING config`,[id,ordinal,JSON.stringify(config)]);
-     if(!saved.rowCount)throw new HTTPException(404,{message:'项目不存在'});return c.json(saved.rows[0]);
-    }
-    const db=await pool.connect();try{
-     await db.query('BEGIN');
-     if(sharedPromptOrdinal(ordinal))await lockProjectPromptScope(db,id,ordinal,expectedPrompt);
-     const savedConfig=config;
-     const saved=ordinal===5
-      ?await db.query(`INSERT INTO ai_distill.project_step_configs AS current_config(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config || CASE WHEN current_config.config ? 'answer_generation_policy' THEN jsonb_build_object('answer_generation_policy',current_config.config->'answer_generation_policy') ELSE '{}'::jsonb END || CASE WHEN current_config.config ? 'preserve_answer_model_snapshots' THEN jsonb_build_object('preserve_answer_model_snapshots',current_config.config->'preserve_answer_model_snapshots','previous_answer_models',current_config.config->'previous_answer_models') ELSE '{}'::jsonb END,updated_at=now() RETURNING config`,[id,ordinal,JSON.stringify(savedConfig)])
-      :await db.query(`INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now() RETURNING config`,[id,ordinal,JSON.stringify(savedConfig)]);
-     if(!saved.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-     if(sharedPromptOrdinal(ordinal)&&hasExplicitPrompt)await propagateProjectGroupPrompt(db,id,ordinal,(savedConfig as {prompt:string}).prompt);
-     await db.query('COMMIT');return c.json(saved.rows[0]);
-    }catch(error){await db.query('ROLLBACK');throw error;}finally{db.release();}
+   if(sharedPromptOrdinal(ordinal)&&!hasExplicitPrompt){
+    const saved=await pool.query(`INSERT INTO ai_distill.project_step_configs AS current_config(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config || CASE WHEN current_config.config ? 'prompt' THEN jsonb_build_object('prompt',current_config.config->'prompt') ELSE '{}'::jsonb END,updated_at=now() RETURNING config`,[id,ordinal,JSON.stringify(config)]);
+    if(!saved.rowCount)throw new HTTPException(404,{message:'项目不存在'});return c.json(saved.rows[0]);
    }
    const db=await pool.connect();try{
     await db.query('BEGIN');
+    if(sharedPromptOrdinal(ordinal))await lockProjectPromptScope(db,id,ordinal,expectedPrompt);
     const saved=await db.query(`INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) SELECT id,$2,$3 FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now() RETURNING config`,[id,ordinal,JSON.stringify(config)]);
     if(!saved.rowCount)throw new HTTPException(404,{message:'项目不存在'});
-    if(ordinal===7){
-     await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE ordinal IN (7,8) AND workflow_id IN(SELECT id FROM ai_distill.workflows WHERE project_id=$1 AND deleted_at IS NULL)",[id]);
-     await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='达标规则更新，原判定失效',finished_at=now() WHERE ordinal=7 AND status IN('waiting','running') AND workflow_id IN(SELECT id FROM ai_distill.workflows WHERE project_id=$1)",[id]);
-     await db.query("UPDATE ai_distill.project_exports SET status='stale',error='项目达标规则已更新',finished_at=now() WHERE project_id=$1 AND status='succeeded'",[id]);
-    }
+    if(sharedPromptOrdinal(ordinal)&&hasExplicitPrompt)await propagateProjectGroupPrompt(db,id,ordinal,(config as {prompt:string}).prompt);
     await db.query('COMMIT');return c.json(saved.rows[0]);
    }catch(error){await db.query('ROLLBACK');throw error;}finally{db.release();}
  });
  app.on('DELETE',['/api/agent/projects/:id/steps/:ordinal/config','/api/projects/:id/steps/:ordinal/config'],async c=>{
   const id=uuid(c.req.param('id')??''),ordinal=Number(c.req.param('ordinal'));
-  if(c.req.path.startsWith('/api/agent/')&&![4,6,9].includes(ordinal))throw new HTTPException(404,{message:'此步骤不使用Agent配置'});
+  if(c.req.path.startsWith('/api/agent/')&&![4,9].includes(ordinal))throw new HTTPException(404,{message:'此步骤不使用Agent配置'});
   if(ordinal===9)throw new HTTPException(409,{message:'旧字段映射脱敏设置已退役，不再恢复旧API默认'});
-  if(![4,6].includes(ordinal))throw new HTTPException(400,{message:'此步骤不支持恢复默认'});
+  if(ordinal!==4)throw new HTTPException(400,{message:'此步骤不支持恢复默认'});
   const body=await c.req.json().catch(()=>({}));
   const db=await pool.connect();try{
    await db.query('BEGIN');
-   await lockProjectPromptScope(db,id,ordinal as 4|6,body?.expected_prompt);
+   await lockProjectPromptScope(db,id,4,body?.expected_prompt);
    const prompt=(await db.query("SELECT config->>'prompt' AS prompt FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=$2",[id,ordinal])).rows[0]?.prompt;
    await db.query('UPDATE ai_distill.project_step_configs SET config=jsonb_build_object(\'prompt\',$3::text),updated_at=now() WHERE project_id=$1 AND ordinal=$2',[id,ordinal,prompt]);
    await db.query('COMMIT');return c.json({reset:true});
@@ -926,7 +808,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
        pool.query("SELECT id,original_name,sha256,size_bytes,content_type,processing_status,redaction_mode,created_at FROM ai_distill.materials WHERE workflow_id=$1 AND deleted_at IS NULL ORDER BY created_at,id", [id]),
        pool.query(`SELECT ordinal,step_key,display_position,enabled,name,status,implemented,${stepResultProjection('s',content)} AS result,error,started_at,finished_at,${executionAttemptProjection('s')} AS execution_attempts FROM ai_distill.steps s WHERE workflow_id=$1 ORDER BY display_position NULLS LAST,ordinal`, [id]),
        readWorkflowAttempts(pool,id,content),
-       pool.query("SELECT ar.id,ar.kind,ar.attempt_id,ar.created_at,CASE WHEN ar.kind IN ('redacted_docx','original_docx','model_answer_file') THEN regexp_replace(ar.storage_path,'^.*/','') END AS filename,a.result->>'question_version' AS question_version FROM ai_distill.artifacts ar LEFT JOIN ai_distill.step_attempts a ON a.id=ar.attempt_id WHERE ar.workflow_id=$1 AND ar.kind IN ('source_markdown','source_index','redacted_markdown','redacted_index','redacted_docx','original_docx','authored_question','model_answer','model_answer_file','score_report','published_result') ORDER BY ar.created_at DESC,ar.id", [id]),
+       pool.query("SELECT ar.id,ar.kind,ar.attempt_id,ar.created_at,CASE WHEN ar.kind IN ('redacted_docx','original_docx') THEN regexp_replace(ar.storage_path,'^.*/','') END AS filename,a.result->>'question_version' AS question_version FROM ai_distill.artifacts ar LEFT JOIN ai_distill.step_attempts a ON a.id=ar.attempt_id WHERE ar.workflow_id=$1 AND ar.kind IN ('source_markdown','source_index','redacted_markdown','redacted_index','redacted_docx','original_docx','authored_question','published_result') ORDER BY ar.created_at DESC,ar.id", [id]),
        workflowData.workflow_kind==='material_package'
         ? pool.query("SELECT id,title,created_at,source_redaction_attempt_id,source_redaction_sha256 FROM ai_distill.workflows WHERE source_workflow_id=$1 AND deleted_at IS NULL ORDER BY created_at,id",[id])
         : Promise.resolve({rows:[]}),
@@ -946,10 +828,8 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      ]);
      const hasPdf=materials.rows.some(material=>/\.(pdf|docx)$/i.test(String(material.original_name)));
      const extraction=steps.rows.find(step=>step.ordinal===2);
-     const visibleSteps=steps.rows.filter(step=>![2,3,10].includes(step.ordinal)&&!isStepSealed(step.ordinal)).map(step=>step.ordinal===1&&hasPdf&&extraction&&extraction.status!=='skipped'?{...step,status:extraction.status,result:extraction.result??step.result,error:extraction.error??step.error,started_at:extraction.started_at??step.started_at,finished_at:extraction.finished_at??step.finished_at}:step).map((step,index)=>({...step,display_position:index+1,position:index+1}));
-     const needsRevisionAdvice=!isEvaluationPipelineSealed()&&workflowData.workflow_kind==='question'&&visibleSteps.some(step=>step.ordinal===7&&step.status==='succeeded'&&step.result?.decision==='repair');
-     const revisionAdviceReady=needsRevisionAdvice?await currentRevisionAdviceReadiness(pool,[id]):new Map<string,boolean>();
-     const workflowStates=new Map<number,WorkflowStepState>(visibleSteps.map(step=>[step.ordinal,{ordinal:step.ordinal,status:step.status,result:step.result,enabled:Boolean(step.enabled),workflow_kind:workflowData.workflow_kind,source_workflow_id:workflowData.source_workflow_id,library_source:Boolean(questionMaterialOrigin.rows.length),revision_advice_ready:revisionAdviceReady.get(id)??false,active:attempts.rows.some(attempt=>attempt.ordinal===step.ordinal&&['waiting','running'].includes(attempt.status))||(step.ordinal===1&&hasPdf&&attempts.rows.some(attempt=>attempt.ordinal===2&&['waiting','running'].includes(attempt.status)))}]));
+     const visibleSteps=steps.rows.filter(step=>![2,3,5,6,7,10].includes(step.ordinal)).map(step=>step.ordinal===1&&hasPdf&&extraction&&extraction.status!=='skipped'?{...step,status:extraction.status,result:extraction.result??step.result,error:extraction.error??step.error,started_at:extraction.started_at??step.started_at,finished_at:extraction.finished_at??step.finished_at}:step).map((step,index)=>({...step,display_position:index+1,position:index+1}));
+     const workflowStates=new Map<number,WorkflowStepState>(visibleSteps.map(step=>[step.ordinal,{ordinal:step.ordinal,status:step.status,result:step.result,enabled:Boolean(step.enabled),workflow_kind:workflowData.workflow_kind,source_workflow_id:workflowData.source_workflow_id,library_source:Boolean(questionMaterialOrigin.rows.length),active:attempts.rows.some(attempt=>attempt.ordinal===step.ordinal&&['waiting','running'].includes(attempt.status))||(step.ordinal===1&&hasPdf&&attempts.rows.some(attempt=>attempt.ordinal===2&&['waiting','running'].includes(attempt.status)))}]));
      const stepsWithReadiness=visibleSteps.map(step=>{const eligibility=workflowStepReadiness(step.ordinal,workflowStates);const {execution_attempts,...state}=step;return{...state,executions:projectStepExecutions(execution_attempts),ready:eligibility.ready,ready_reason:eligibility.ready?null:eligibility.reason};});
      const source=questionMaterialOrigin.rows[0];
      const materialOrigin=source?{kind:'library_v1',material_mode:source.material_mode==='original'?'original':'redacted',...(source.bundle_id?{bundle_id:String(source.bundle_id)}:{}),package_id:source.package_id===null?null:String(source.package_id),revision_id:source.revision_id===null?null:String(source.revision_id),redaction_id:source.redaction_id===null?null:String(source.redaction_id),snapshot_digest:String(source.snapshot_digest),load_estimated_docx_pages:source.load_estimated_docx_pages==null?null:Number(source.load_estimated_docx_pages),load_eligible:source.load_eligible??null}:null;
@@ -960,8 +840,6 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   let body:unknown;try{body=await c.req.json();}catch{throw new HTTPException(400,{message:'请求须为JSON'});}
   return c.json(await reviseQuestionOpening(pool,uuid(c.req.param('id')),body));
  });
- app.get('/api/workflows/:id/revision-advice',async c=>c.json(await listRevisionAdvice(pool,uuid(c.req.param('id')))));
- app.post('/api/workflows/:id/revision-advice',async c=>{if(isEvaluationPipelineSealed())throw new HTTPException(409,{message:'作答、评分与达标判断步骤已暂时封存，暂不生成返修建议'});return c.json(await enqueueRevisionAdvice(pool,uuid(c.req.param('id'))),202);});
  registerCustomStepRoutes(app,pool,storageRoot,customStepRegistry);
  app.patch('/api/workflows/:id/authoring-direction',async c=>{
   const id=uuid(c.req.param('id'));
@@ -994,10 +872,12 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    const role='role_perspective'in updates?updates.role_perspective:current.role_perspective;
    const changed=current.title!==nextTitle||current.authoring_direction!==direction||current.scenario!==scenario||current.role_perspective!==role;
    if(changed){
+    const projRow=(await db.query('SELECT name,parent_name FROM ai_distill.projects WHERE id=$1',[current.project_id])).rows[0];
     await db.query("UPDATE ai_distill.workflows SET title=$2,authoring_direction=$3,scenario=$4,role_perspective=$5,status='waiting' WHERE id=$1",[id,nextTitle,direction,scenario,role]);
-    await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='出题设置已更新，任务失效',finished_at=now() WHERE workflow_id=$1 AND ordinal BETWEEN 4 AND 8 AND status IN ('waiting','running')",[id]);
-    await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal BETWEEN 4 AND 8",[id]);
+    await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='出题设置已更新，任务失效',finished_at=now() WHERE workflow_id=$1 AND ordinal IN (4,8) AND status IN ('waiting','running')",[id]);
+    await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal IN (4,8)",[id]);
     await db.query("UPDATE ai_distill.project_exports SET status='stale',error='出题设置已更新',finished_at=now() WHERE project_id=$1 AND (status='running' OR (status='succeeded' AND $2::uuid=ANY(workflow_ids)))",[current.project_id,id]);
+    await invalidateDownstreamCustomSteps(db,storageRoot,customStepRegistry,resolveStepProjectKey({parent_name:projRow?.parent_name,project_name:projRow?.name}),id,4);
    }
    await db.query('COMMIT');return c.json({title:nextTitle,authoring_direction:direction,scenario,role_perspective:role,changed});
   }catch(error){await db.query('ROLLBACK');throw error;}finally{db.release();}
@@ -1032,8 +912,34 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
  });
  app.post('/api/workflows/:id/material-docx',async c=>{
   const workflowId=uuid(c.req.param('id'));
-  const result=await exportCurrentMaterialDocx(pool,workflowId,storageRoot,assetExportRoot);
+  const raw=await c.req.text();let combined=false;
+  if(raw.trim()){
+   let parsed:unknown;try{parsed=JSON.parse(raw);}catch{throw new HTTPException(400,{message:'请提交有效JSON对象'});}
+   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||Object.keys(parsed).some(k=>k!=='combined'))throw new HTTPException(400,{message:'只允许指定combined布尔参数'});
+   if((parsed as any).combined!==undefined&&typeof (parsed as any).combined!=='boolean')throw new HTTPException(400,{message:'combined须为布尔值'});
+   combined=(parsed as any).combined===true;
+  }
+  const result=await exportCurrentMaterialDocx(pool,workflowId,storageRoot,assetExportRoot,undefined,combined?{deliveryLayout:'combined'}:{});
   return c.json(result,result.reused?200:201);
+ });
+ app.post('/api/workflows/:id/material-pdf',async c=>{
+  const workflowId=uuid(c.req.param('id'));
+  const raw=await c.req.text();let body:Record<string,unknown>={};
+  if(raw.trim()){
+   try{const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new Error('invalid');body=parsed as Record<string,unknown>;}
+   catch{throw new HTTPException(400,{message:'请提交有效JSON对象'});}
+  }
+  if(Object.keys(body).some(k=>!['mode','combined'].includes(k)))throw new HTTPException(400,{message:'只允许指定mode与combined'});
+  const mode=body.mode===undefined?'image':body.mode;
+  if(mode!=='image'&&mode!=='hybrid')throw new HTTPException(400,{message:'mode须为image或hybrid'});
+  if(body.combined!==undefined&&typeof body.combined!=='boolean')throw new HTTPException(400,{message:'combined须为布尔值'});
+  const {files:_omitFiles,...payload}=await exportCurrentMaterialPdf(pool,workflowId,storageRoot,assetExportRoot,{mode,combined:body.combined===true});
+  return c.json(payload,payload.reused?200:201);
+ });
+ app.get('/api/workflows/:id/material-export-file',async c=>{
+  const filename=c.req.query('filename')??'';
+  const result=await readWorkflowExportedMaterialFile(pool,uuid(c.req.param('id')),assetExportRoot,filename);
+  return new Response(Uint8Array.from(result.bytes).buffer,{headers:{'Content-Type':result.contentType,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(result.filename)}`,'Cache-Control':'no-store'}});
  });
  app.get('/api/workflows/:id/material-image-docx',async c=>{
   const previewId=c.req.query('preview_preparation_id');
@@ -1083,8 +989,8 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    const changed=material.redaction_mode!==value.mode;
    if(changed){
     await db.query('UPDATE ai_distill.materials SET redaction_mode=$2 WHERE id=$1',[materialId,value.mode]);
-    await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='附件脱敏声明已更新，原任务失效',finished_at=now() WHERE workflow_id=$1 AND ordinal IN (4,5,6,7,8,9,10) AND status IN ('waiting','running')",[workflowId]);
-    await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal IN (4,5,6,7,8,9,10)",[workflowId]);
+    await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='附件脱敏声明已更新，原任务失效',finished_at=now() WHERE workflow_id=$1 AND ordinal IN (4,8,9,10) AND status IN ('waiting','running')",[workflowId]);
+    await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal IN (4,8,9,10)",[workflowId]);
     await db.query("UPDATE ai_distill.materials SET processing_status='text_extracted' WHERE workflow_id=$1 AND deleted_at IS NULL AND processing_status='redacted'",[workflowId]);
     await db.query("UPDATE ai_distill.workflows SET status='waiting' WHERE id=$1",[workflowId]);
     if(workflow.workflow_kind==='question')await db.query("UPDATE ai_distill.project_exports SET status='stale',error='附件脱敏声明已更新',finished_at=now() WHERE project_id=$1 AND status IN ('running','succeeded') AND $2::uuid=ANY(workflow_ids)",[workflow.project_id,workflowId]);
@@ -1251,15 +1157,12 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      return new Response(file, { headers: { 'Content-Type': materialMime(result.rows[0].original_name), 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(result.rows[0].original_name)}`, 'Cache-Control': 'no-store' } });
    } catch (error) { throw error; }
  });
- const workflowStepHandlers=(workflowId:string,deliveryIdentity?:{task_id:string;org:string},webSettings?:WebAgentSettings,authoringSettings?:AuthoringDispatchOptions,pilotSkipOptional?:boolean):WorkflowStepHandlers<StepDispatchTask>=>({
+ const workflowStepHandlers=(workflowId:string,deliveryIdentity?:{task_id:string;org:string},webSettings?:WebAgentSettings,authoringSettings?:AuthoringDispatchOptions,pilotSkipOptional?:boolean,stepTimeoutMs?:number|null):WorkflowStepHandlers<StepDispatchTask>=>({
   1:()=>enqueueIngestion(pool,workflowId),
   2:()=>enqueueExtraction(pool,workflowId),
   4:()=>enqueueAuthoring(pool,workflowId,{...(webSettings?{web:webSettings}:{}),...(authoringSettings??{})}),
-  5:()=>enqueueAnswer(pool,workflowId,storageRoot),
-  6:()=>enqueueScore(pool,workflowId),
-  7:()=>runAcceptance(pool,workflowId),
   8:()=>enqueuePublication(pool,workflowId,storageRoot,deliveryIdentity||pilotSkipOptional?{...(deliveryIdentity??{}),...(pilotSkipOptional!==undefined?{pilot_skip_optional:pilotSkipOptional}:{})}:undefined,assetExportRoot),
-  9:()=>enqueueRedaction(pool,workflowId),
+  9:()=>enqueueRedaction(pool,workflowId,'local',stepTimeoutMs!==undefined?{timeout_ms:stepTimeoutMs}:undefined),
  });
  app.get('/api/workflows/:id/archive-xlsx',async c=>{
   const {bytes,filename}=await readArchivedWorkflowWorkbook(pool,uuid(c.req.param('id')),assetExportRoot);
@@ -1294,8 +1197,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    if(!identity)throw new HTTPException(404,{message:'工作流不存在'});
    if(identity.workflow_kind==='material_package'&&![1,2,9].includes(ordinal))throw new HTTPException(409,{message:'材料包只执行入库和脱敏'});
    if(identity.source_workflow_id&&[1,2,9].includes(ordinal))throw new HTTPException(409,{message:'派生题目使用已冻结的材料快照'});
-   if(isStepSealed(ordinal))throw new HTTPException(409,{message:'作答、评分与达标判断步骤已暂时封存，出题后可直接进入交付'});
-   return dispatchWorkflowStep(ordinal,workflowStepHandlers(workflowId,context?.delivery_identity,context?.web_settings,context?.authoring_settings,context?.pilot_skip_optional));
+   return dispatchWorkflowStep(ordinal,workflowStepHandlers(workflowId,context?.delivery_identity,context?.web_settings,context?.authoring_settings,context?.pilot_skip_optional,context?.timeout_ms));
   },
  });
  registerRemoteMaterialRoutes(app,pool,storageRoot);
@@ -1310,7 +1212,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
  app.get('/api/artifacts/:id/download', async c => {
    try {
      const artifactId=uuid(c.req.param('id'));
-     const result = await pool.query("SELECT kind,storage_path,sha256,content FROM ai_distill.artifacts WHERE id=$1 AND kind IN ('source_markdown','source_index','redacted_markdown','redacted_index','model_answer','model_answer_file','score_report','authored_question','published_result','redacted_docx','original_docx')", [artifactId]);
+     const result = await pool.query("SELECT kind,storage_path,sha256,content FROM ai_distill.artifacts WHERE id=$1 AND kind IN ('source_markdown','source_index','redacted_markdown','redacted_index','authored_question','published_result','redacted_docx','original_docx')", [artifactId]);
      if(['redacted_docx','original_docx'].includes(result.rows[0]?.kind)){
       const docx=await readCurrentMaterialDocx(pool,artifactId,assetExportRoot);
       if(!docx)throw new HTTPException(404,{message:'产物不存在或不允许下载'});
@@ -1320,19 +1222,16 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
      if (!result.rowCount) throw new HTTPException(404, { message: '产物不存在或不允许下载' });
      const fileKind=result.rows[0].kind;
      logEvent('file.read.started',{level:'info',component:'artifacts',artifact_id:artifactId,file_kind:fileKind});
-     const storedName=String(result.rows[0].storage_path??'').split('/').at(-1)??'';
-     const binaryAnswerFile=fileKind==='model_answer_file'&&/\.(?:docx|xlsx)$/i.test(storedName);
-     if(typeof result.rows[0].content==='string'&&!binaryAnswerFile){
+     if(typeof result.rows[0].content==='string'){
       if(createHash('sha256').update(result.rows[0].content).digest('hex')!==result.rows[0].sha256){logEvent('file.read.failed',{level:'error',component:'artifacts',artifact_id:artifactId,file_kind:fileKind,reason_code:'digest_mismatch'});throw new HTTPException(404,{message:'产物内容指纹校验失败'});}
-      const filename=result.rows[0].kind==='model_answer_file'?result.rows[0].storage_path.split('/').at(-1):['redacted_markdown','source_markdown'].includes(result.rows[0].kind)?'materials.md':['redacted_index','source_index'].includes(result.rows[0].kind)?'pages.json':`${result.rows[0].kind}.txt`;
+      const filename=['redacted_markdown','source_markdown'].includes(result.rows[0].kind)?'materials.md':['redacted_index','source_index'].includes(result.rows[0].kind)?'pages.json':`${result.rows[0].kind}.txt`;
       logEvent('file.read.completed',{level:'info',component:'artifacts',artifact_id:artifactId,file_kind:fileKind,output_bytes:Buffer.byteLength(result.rows[0].content)});
       return new Response(result.rows[0].content,{headers:{'Content-Type':'text/plain; charset=utf-8','Content-Disposition':`attachment; filename="${filename}"`,'Cache-Control':'no-store'}});
      }
      const file = Bun.file(join(resolve(storageRoot), result.rows[0].storage_path));
      if (!await file.exists()) {logEvent('file.read.failed',{level:'error',component:'artifacts',artifact_id:artifactId,file_kind:fileKind,reason_code:'file_missing'});throw new HTTPException(404, { message: '产物文件缺失' });}
      logEvent('file.read.completed',{level:'info',component:'artifacts',artifact_id:artifactId,file_kind:fileKind,output_bytes:file.size});
-     const filename = result.rows[0].kind === 'model_answer_file'?storedName:result.rows[0].kind === 'published_result' ? 'published.json' : result.rows[0].kind === 'authored_question' ? 'authoring.txt' : result.rows[0].kind === 'score_report' ? 'score.json' : result.rows[0].kind === 'model_answer' ? 'answer.txt' : result.rows[0].kind === 'redacted_markdown' ? 'materials.md' : 'pages.json';
-     if(binaryAnswerFile){const bytes=Buffer.from(await file.arrayBuffer());if(createHash('sha256').update(bytes).digest('hex')!==result.rows[0].sha256)throw new HTTPException(404,{message:'产物内容指纹校验失败'});const contentType=filename.toLowerCase().endsWith('.docx')?'application/vnd.openxmlformats-officedocument.wordprocessingml.document':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';return new Response(Uint8Array.from(bytes).buffer,{headers:{'Content-Type':contentType,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,'Cache-Control':'no-store'}});}
+     const filename = result.rows[0].kind === 'published_result' ? 'published.json' : result.rows[0].kind === 'authored_question' ? 'authoring.txt' : result.rows[0].kind === 'redacted_markdown' ? 'materials.md' : 'pages.json';
      return new Response(file, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename="${filename}"`, 'Cache-Control': 'no-store' } });
    } catch (error) { throw error; }
  });

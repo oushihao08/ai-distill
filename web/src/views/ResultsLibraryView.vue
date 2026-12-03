@@ -1,5 +1,5 @@
 <!--
-职责：汇总展示跨项目当前有效的已达标题目。
+职责：汇总展示跨项目当前有效的出题成果。
 关键逻辑：读取 `/results` 安全摘要，支持项目／题目／材料包搜索、发布状态筛选和分页；题目与来源材料包可分别跳转详情。
 使用场景：工作台主导航“成果库”入口，不展示原始材料正文。
 -->
@@ -40,7 +40,7 @@ onUnmounted(()=>{generation++;if(searchTimer)clearTimeout(searchTimer);});
 <template>
  <Column :gap="16">
   <Row x="between" wrap y="center" :gap="12">
-   <Column :gap="6"><h1 class="text-2xl font-bold text-ink-heading">成果库</h1><p class="text-sm text-muted">跨项目查看已完成出题的可交付题目及归档状态。</p></Column>
+   <Column :gap="6"><h1 class="text-2xl font-bold text-ink-heading">成果库</h1><p class="text-sm text-muted">跨项目查看出题成果和归档状态，项目验收结果可进入题目详情查看。</p></Column>
    <Row wrap :gap="8">
     <v-text-field v-model="search" placeholder="搜索项目、题目或材料包" aria-label="搜索成果" hide-details clearable class="filter-field-compact" />
     <v-select v-model="publication" :items="['全部','待归档','已归档']" label="归档状态" hide-details class="filter-field-compact w-140px" />
@@ -50,7 +50,7 @@ onUnmounted(()=>{generation++;if(searchTimer)clearTimeout(searchTimer);});
   <v-alert v-if="error" type="error" role="alert">{{ error }}</v-alert>
   <p v-if="loading&&!data" class="text-sm text-muted">正在读取成果…</p>
   <section v-else-if="data" class="surface-card">
-   <v-empty-state v-if="!visible.length" :title="filtered.length?'没有符合筛选条件的成果':'暂无可交付题目'" :text="filtered.length?'调整搜索内容或归档状态后再试。':'题目出题完成后会汇总到这里，可直接进入交付归档。'" />
+   <v-empty-state v-if="!visible.length" :title="filtered.length?'没有符合筛选条件的成果':'暂无出题成果'" :text="filtered.length?'调整搜索内容或归档状态后再试。':'完成出题的当前版本会汇总到这里，归档须满足项目验收要求。'" />
    <Column v-else class="w-full overflow-x-auto">
     <v-table density="comfortable" class="min-w-920px">
      <thead><tr><th scope="col">项目 / 题目</th><th scope="col">所属材料包</th><th scope="col">版本</th><th scope="col">归档状态</th><th scope="col">创建时间</th><th scope="col">操作</th></tr></thead>

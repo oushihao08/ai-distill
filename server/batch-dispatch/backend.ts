@@ -13,6 +13,7 @@ import {
 } from '../custom-steps';
 import {
   localGroupQueueLimits,
+  localQueueLimits,
   withDeferredLocalConfirm,
   withLocalGroupAdmission,
   withLocalQueueRoot
@@ -27,12 +28,13 @@ import { createLibraryQuestion } from '../material-library/questions';
 import { loadLibraryPackage, updateLoadedLibraryPackage } from '../material-library/projects';
 import { exportCurrentMaterialDocx } from '../materials/redacted-docx-export';
 import { enqueueAuthoring } from '../authoring/jobs';
+import { readCurrentAuthoringResult } from '../authoring/current-result';
 import { syncAuthoredWorkflowToFeishu, syncArchivedWorkflowToFeishu } from '../publishing/feishu';
 import { publishWorkflow } from '../publishing/jobs';
 import { authorOnlySourceDigest } from '../publishing/tasks';
 import { writeArchivedWorkflowWorkbook } from '../reporting/archive-workbook';
-import { isEvaluationPipelineSealed } from '../../shared/step-registry';
-import { dependency } from './manifest';
+import { dependency, channel } from './manifest';
+import { readProjectMaterialProcessingMode } from '../material-library/processing-policy';
 import { DeliveryReceiptError, type BatchBackend } from './scheduler';
 import type { Entry, Result } from './store';
 const assets = fileURLToPath(new URL('../../assets/out/', import.meta.url));
@@ -61,7 +63,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
           : undefined);
     if (!workflow) {
       if (i.source_dir) {
-        const created = await createDirectRawQuestion(pool, q.root, i.project_id, {
+        const created = await createDirectRawQuestion(pool, q.root, i.project_id!, {
           request_key: e.token,
           title: i.title!,
           source_dir: i.source_dir,
@@ -76,7 +78,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
         let version = i.link_version!;
         let bundleId = i.load_bundle_id;
         if (i.load_bundle_id) {
-          const loaded = await loadLibraryBundle(pool, i.project_id, i.load_bundle_id);
+          const loaded = await loadLibraryBundle(pool, i.project_id!, i.load_bundle_id);
           bundleLinkId = String(loaded.id);
           version = Number(loaded.lock_version);
         } else {
@@ -90,7 +92,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
           bundleId = String(row.bundle_id);
         }
         workflow = (
-          await createLibraryBundleQuestion(pool, q.root, i.project_id, bundleLinkId!, {
+          await createLibraryBundleQuestion(pool, q.root, i.project_id!, bundleLinkId!, {
             expected_link_version: version,
             title: i.title,
             request_key: e.token,
@@ -109,7 +111,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
           if (parent && parent.package_id !== i.load_package_id) throw conflict('待加载的材料包与上游不同');
           const loaded = await loadLibraryPackage(
             pool,
-            i.project_id,
+            i.project_id!,
             i.load_package_id,
             origin.redaction_id,
             origin.revision_id,
@@ -131,12 +133,12 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
             link.selected_redaction_id === (parent.redaction_id ?? null) &&
             link.selected_revision_id === parent.revision_id;
           if (!matches && i.select_source) {
-            const updated = await updateLoadedLibraryPackage(pool, i.project_id, i.link_id!, version, origin);
+            const updated = await updateLoadedLibraryPackage(pool, i.project_id!, i.link_id!, version, origin);
             version = Number(updated.lock_version);
           } else if (matches && i.select_source && Number(link.lock_version) === version + 1) version++;
         }
         workflow = (
-          await createLibraryQuestion(pool, q.root, i.project_id, linkId!, {
+          await createLibraryQuestion(pool, q.root, i.project_id!, linkId!, {
             ...origin,
             expected_link_version: version,
             title: i.title,
@@ -154,13 +156,29 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
         model: i.model,
         provider: i.provider,
         reasoning_effort: i.reasoning_effort,
-        ...(i.skill_path ? { skill_path: i.skill_path } : {})
+        ...(i.skill_path ? { skill_path: i.skill_path } : {}),
+        ...(i.skip_repair_evaluation !== undefined ? { skip_repair_evaluation: i.skip_repair_evaluation } : {}),
+        ...(i.no_timeout === true
+          ? { timeout_ms: 0 }
+          : i.timeout_ms !== undefined
+            ? { timeout_ms: i.timeout_ms }
+            : {})
       },
-      { attempt: e.token, project: i.project_id, source }
+      { attempt: e.token, project: i.project_id!, source, skip_existing_success: i.skip_existing_success }
     );
   }
   const customStepWorkingCache = new Map<string, { sig: string; expiresAt: number }>();
   const customStepZeroCommitSince = new Map<string, number>();
+  const CUSTOM_STEP_CACHE_MAX = 1024;
+  function setBoundedCache<V>(map: Map<string, V>, key: string, value: V) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > CUSTOM_STEP_CACHE_MAX) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
 
   function bindTaskChildJobs(batch: string, task: string, jobIds: ReadonlyArray<string>) {
     if (!jobIds.length) return;
@@ -197,19 +215,37 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
       withLocalGroupAdmission(async () => {
         const i = e.task.input;
         const model = i.model ? { agent_settings: { model: i.model, reasoning_effort: i.reasoning_effort } } : {};
+        const timeoutOpt =
+          i.no_timeout === true
+            ? { no_timeout: true, execution_timeout_ms: 0 }
+            : i.timeout_ms !== undefined
+              ? { execution_timeout_ms: i.timeout_ms }
+              : {};
         if (e.task.type === 'author') return author(e, parent);
-        if (e.task.type === 'redact')
+        // 原请求已落库时先恢复其身份，当前版本/模式变化不得把已提交任务误判为新请求失败。
+        if (i.require_current_revision || i.expected_material_mode) {
+          const replay = (await pool.query('SELECT id FROM ai_distill.library_jobs WHERE package_id=$1 AND revision_id=$2 AND kind=$3 AND request_key=$4', [i.package_id, i.revision_id, e.task.type, e.token])).rows[0];
+          if (replay) return { id: String(replay.id), reused: true };
+        }
+        if (i.require_current_revision) {
+          const current = (await pool.query('SELECT current_revision_id FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NULL', [i.package_id])).rows[0];
+          if (current?.current_revision_id !== i.revision_id) throw conflict('材料当前版本已变化，请重新预览批次');
+        }
+        if (i.project_id && i.expected_material_mode && await readProjectMaterialProcessingMode(pool, i.project_id) !== i.expected_material_mode)
+          throw conflict('期次材料模式已变化，请重新预览批次');
+        if (['intake', 'extract', 'redact'].includes(e.task.type))
           return enqueueLibraryJob(
             pool,
             i.package_id!,
             i.revision_id!,
             {
               ...model,
-              kind: 'redact',
+              ...timeoutOpt,
+              kind: e.task.type,
               execution_target: 'local',
               request_key: e.token,
-              project_id: i.project_id,
-              extraction_job_id: i.extraction_job_id,
+              project_id: i.project_id!,
+              ...(i.extraction_job_id ? { extraction_job_id: i.extraction_job_id } : {}),
               ...(i.previous_job_id ? { previous_job_id: i.previous_job_id } : {})
             },
             q.root,
@@ -226,7 +262,8 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
           i.revision_id!,
           {
             ...model,
-            project_id: i.project_id,
+            ...timeoutOpt,
+            project_id: i.project_id!,
             request_key: e.token,
             ...(i.force ? { force: true } : {}),
             ...(parent?.redaction_id || i.redaction_id
@@ -242,14 +279,16 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
       agent,
       waiting: q.capacity('agent', localGroupQueueLimits(q).agent).available,
       delivery,
-      internal: 4
+      internal: localQueueLimits(q).internal,
+      api: localQueueLimits(q).api,
+      apiWaiting: q.capacity('api', localGroupQueueLimits(q).api).available
     }),
     taskLane: (t) =>
       t.type === 'deliver'
         ? 'delivery'
         : t.type === 'custom_step' && customStepRegistry.getByStepKey(t.input.step_key ?? '')?.lane === 'internal'
           ? 'internal'
-          : 'agent',
+          : channel(t),
     queued: (e) => {
       const childRows = q.db
         .query('SELECT j.state, j.cancel_requested FROM dispatch_task_jobs dtj JOIN jobs j ON j.id=dtj.job WHERE dtj.batch=? AND dtj.task=?')
@@ -264,16 +303,9 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
         const i = e.task.input;
         const wfId = parent?.workflow_id ?? i.workflow_id;
         if (!wfId) throw conflict('定制步骤未解析到有效题目 ID');
-        await projectWorkflow(wfId, i.project_id);
+        await projectWorkflow(wfId, i.project_id!);
         if (parent?.author_attempt_id) {
-          const latestAuthor = (
-            await pool.query(
-              `SELECT id FROM ai_distill.step_attempts
-               WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded'
-               ORDER BY attempt DESC LIMIT 1`,
-              [wfId]
-            )
-          ).rows[0];
+          const latestAuthor = await readCurrentAuthoringResult(pool, wfId);
           if (!latestAuthor || String(latestAuthor.id) !== parent.author_attempt_id) {
             throw conflict('定制步骤启动前出题版本已变更，与上游尝试不一致');
           }
@@ -281,7 +313,12 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
         const stepOptions: Record<string, unknown> = {
           ...(i.options ?? {}),
           ...(i.preset ? { preset: i.preset } : {}),
-          ...(i.max_parallel_subruns !== undefined ? { max_parallel_subruns: i.max_parallel_subruns } : {})
+          ...(i.max_parallel_subruns !== undefined ? { max_parallel_subruns: i.max_parallel_subruns } : {}),
+          ...(i.no_timeout === true
+            ? { no_timeout: true, timeout_ms: 0 }
+            : i.timeout_ms !== undefined
+              ? { timeout_ms: i.timeout_ms }
+              : {})
         };
         const enq = await withDeferredLocalConfirm(() =>
           enqueueCustomStep(pool, q.root, customStepRegistry, wfId, i.step_key!, stepOptions)
@@ -325,10 +362,12 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
             );
             if (allRunningZeroCommit) {
               const firstSeen = customStepZeroCommitSince.get(e.token) ?? now;
-              if (!customStepZeroCommitSince.has(e.token)) customStepZeroCommitSince.set(e.token, now);
+              if (!customStepZeroCommitSince.has(e.token)) setBoundedCache(customStepZeroCommitSince, e.token, now);
               if (now - firstSeen < 15_000) {
                 return { state: 'working' };
               }
+            } else {
+              customStepZeroCommitSince.delete(e.token);
             }
             const cached = customStepWorkingCache.get(e.token);
             if (cached && cached.sig === childSig && now < cached.expiresAt) {
@@ -360,17 +399,17 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
           ).rows[0];
           wfId = runRow?.workflow_id;
         }
-        if (!wfId) return { state: 'unknown', error: '定制步骤关联题目待核实' };
+        if (!wfId) {
+          customStepWorkingCache.delete(e.token);
+          customStepZeroCommitSince.delete(e.token);
+          return { state: 'unknown', error: '定制步骤关联题目待核实' };
+        }
 
-        const authorRow = (
-          await pool.query(
-            `SELECT id AS author_attempt_id, result->>'question_version' AS question_version
-             FROM ai_distill.step_attempts
-             WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded'
-             ORDER BY attempt DESC LIMIT 1`,
-            [wfId]
-          )
-        ).rows[0];
+        const currentAuthor = await readCurrentAuthoringResult(pool, wfId);
+        const authorRow = currentAuthor && {
+          author_attempt_id: currentAuthor.id,
+          question_version: currentAuthor.result.question_version,
+        };
         if (expectedAuthorAttemptId && authorRow?.author_attempt_id !== expectedAuthorAttemptId) {
           customStepWorkingCache.delete(e.token);
           customStepZeroCommitSince.delete(e.token);
@@ -386,8 +425,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
         }
         if (stepView.status === 'waiting' || stepView.status === 'running') {
           if (childSig !== null) {
-            customStepWorkingCache.set(e.token, { sig: childSig, expiresAt: now + 10_000 });
-            if (allRunningZeroCommit) customStepZeroCommitSince.set(e.token, now);
+            setBoundedCache(customStepWorkingCache, e.token, { sig: childSig, expiresAt: now + 10_000 });
           }
           return { state: 'working' };
         }
@@ -449,9 +487,9 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
               question_version: row.question_version
             }
           };
-        if (e.task.type === 'redact' ? row.redaction_id : e.task.type === 'prepare' && row.preparation_id) {
+        if (e.task.type === 'intake' || e.task.type === 'extract' || (e.task.type === 'redact' ? row.redaction_id : e.task.type === 'prepare' && row.preparation_id)) {
           const { status, error_code, error_message, ...result } = row;
-          return { state: 'succeeded', result };
+          return { state: 'succeeded', result: { ...result, ...(e.task.type === 'extract' ? { extraction_job_id: e.job! } : {}) } };
         }
         return { state: 'failed', error: '成功记录缺少匹配的业务产物' };
       }
@@ -465,7 +503,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
     async deliver(e, parent) {
       const i = e.task.input,
         w = parent?.workflow_id ?? i.workflow_id!;
-      await projectWorkflow(w, i.project_id);
+      await projectWorkflow(w, i.project_id!);
       if (i.mode === 'archive') {
         const expectedAttempt = parent?.author_attempt_id ?? i.author_attempt_id;
         const wfMeta = (
@@ -477,15 +515,7 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
             [w]
           )
         ).rows[0];
-        const authorRow = (
-          await pool.query(
-            `SELECT id, input, result
-             FROM ai_distill.step_attempts
-             WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded'
-             ORDER BY attempt DESC LIMIT 1`,
-            [w]
-          )
-        ).rows[0];
+        const authorRow = await readCurrentAuthoringResult(pool, w);
         if (!authorRow) throw conflict('题目尚未完成有效出题，不能执行归档交付');
         if (expectedAttempt && authorRow.id !== expectedAttempt)
           throw conflict('归档出题版本与上游或指定尝试不一致');
@@ -494,12 +524,13 @@ export function businessBackend(pool: Pool, q: LocalQueue, agent: number, delive
           customStepRegistry,
           wfMeta?.parent_name ?? null,
           w,
-          isEvaluationPipelineSealed() ? authorOnlySourceDigest(authorRow) : undefined,
+          authorOnlySourceDigest(authorRow),
           { pilot_skip_optional: Boolean(i.pilot_skip_optional) }
         );
         const pub = await publishWorkflow(pool, w, q.root, undefined, {
           exportsRoot: assets,
           pilotSkipOptional: Boolean(i.pilot_skip_optional),
+          signal: AbortSignal.timeout(300_000),
           prepareArtifacts: async () => {
             const docx = await exportCurrentMaterialDocx(pool, w, q.root, assets, undefined, {
               allowPublicationInProgress: true

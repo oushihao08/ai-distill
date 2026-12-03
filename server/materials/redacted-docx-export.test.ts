@@ -159,7 +159,7 @@ test.each([false,true])('library material validation does not depend on workflow
  const client={release(){},async query(sql:string){
   calls.push(sql);
   if(sql.startsWith('SELECT w.id AS workflow_id'))return{rows:[{workflow_id:workflowId,project_id:workflowId,material_backend:'library_v1',workflow_kind:'question',project_name:'合成项目',title:'合成题目'}],rowCount:1};
-  if(sql.startsWith('SELECT ordinal,status'))return{rows:[4,5,6,7,8].map(ordinal=>({ordinal,status:incomplete&&ordinal===6?'waiting':'succeeded'})),rowCount:5};
+  if(sql.startsWith('SELECT ordinal,status'))return{rows:[4,8].map(ordinal=>({ordinal,status:incomplete&&ordinal===8?'waiting':'succeeded'})),rowCount:2};
   if(sql.startsWith('SELECT id FROM ai_distill.step_attempts'))return{rows:[],rowCount:0};
   if(sql.startsWith('SELECT'))throw new Error('已进入材料读取边界');
   return{rows:[],rowCount:0};
@@ -175,7 +175,7 @@ test('legacy project library-package question validates frozen materials without
   calls.push(sql);
   if(['BEGIN','COMMIT','ROLLBACK'].includes(sql))return{rows:[],rowCount:0};
   if(sql.startsWith('SELECT w.id AS workflow_id'))return{rows:[{workflow_id:workflowId,project_id:workflowId,material_backend:'legacy',has_library_snapshot:true,project_name:'旧项目',title:'材料库题目'}],rowCount:1};
-  if(sql.includes('FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal NOT IN'))return{rows:[4,5,6,7,8].map(ordinal=>({ordinal,status:'succeeded'})),rowCount:5};
+  if(sql.includes('FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal NOT IN'))return{rows:[4,8].map(ordinal=>({ordinal,status:'succeeded'})),rowCount:2};
   if(sql.startsWith("SELECT id FROM ai_distill.step_attempts"))return{rows:[],rowCount:0};
   if(sql.startsWith('SELECT p.material_backend'))return{rows:[{material_backend:'legacy',has_library_snapshot:true}],rowCount:1};
   throw new Error('library snapshot material read reached');

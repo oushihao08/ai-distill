@@ -49,24 +49,19 @@ const rows = computed(() => props.workflows.map(flow => {
  const step = detail?.steps.find(item => item.ordinal === props.step.ordinal);
  const active = step?.active === true;
  const ready = step?.ready === true;
- const decision = String(step?.result?.decision ?? '');
- const decisionLabels: Record<string, string> = { accepted: '达标', repair: '未达标', waiting: '等待判定条件', quarantine: '隔离' };
  const state = failures.value[flow.id] ? '读取失败' : !detail ? '读取中' : !step ? '未进入' : step.executions&&(step.executions.length||step.status==='running') ? workflowStepDisplay(detail,props.step.ordinal).label
-  : props.step.ordinal===7&&decision==='waiting'&&ready ? '就绪'
-  : props.step.ordinal===7&&decision ? decisionLabels[decision]??decision
   : step.status === 'succeeded' ? '完成' : step.status === 'failed' ? '失败'
   : step.status === 'skipped' ? '跳过' : step.status === 'running' ? '处理中'
   : active ? '排队中' : ready ? '就绪' : '未进入';
  const issues = (Array.isArray(step?.result?.reasons) ? step.result.reasons.join('；') : '') || (Array.isArray(step?.result?.issues) && step.result.issues.length ? `${step.result.issues.length} 项处理问题，展开结果查看` : '');
  const summary = props.step.ordinal === 1 ? `${flow.material_count ?? 0} 份当前附件`
-  : props.step.ordinal === 7 && decision ? decisionLabels[decision] ?? decision
   : step?.status === 'succeeded' ? '已完成，可查看详情' : '以本步状态为准';
  const issueText=step?.error||issues||(state==='未进入'?step?.ready_reason??(step?.enabled===false?'本步骤未启用':'前置步骤尚未完成'):state==='就绪'?'等待执行':'—');
  return { flow, detail, step, state, summary, ready, active,
   issue: failures.value[flow.id] ?? issueText };
 }));
 const visibleRows = computed(() => rows.value.filter(row => row.flow.title.toLowerCase().includes((search.value ?? '').trim().toLowerCase()) && (filter.value === '全部' || row.state === filter.value)));
-function color(state: string) { return ['完成','达标'].includes(state) ? 'success' : state==='未达标'?'warning' : ['失败', '读取失败','隔离'].includes(state) ? 'error' : ['排队中', '处理中', '就绪'].includes(state) ? 'primary' : 'secondary'; }
+function color(state: string) { return state === '完成' ? 'success' : ['失败', '读取失败'].includes(state) ? 'error' : ['排队中', '处理中', '就绪'].includes(state) ? 'primary' : 'secondary'; }
 onMounted(refresh);
 onUnmounted(() => { controller?.abort(); });
 </script>
@@ -96,5 +91,5 @@ onUnmounted(() => { controller?.abort(); });
    </v-table>
   </Column>
  </Column>
- <AcceptedQuestionDetail v-if="selectedQuestion" :workflow-id="selectedQuestion.id" :title="selectedQuestion.title" :acceptance-result="selectedQuestion.acceptance_result" @close="selectedQuestion=null" />
+ <AcceptedQuestionDetail v-if="selectedQuestion" :workflow-id="selectedQuestion.id" :title="selectedQuestion.title" @close="selectedQuestion=null" />
 </template>

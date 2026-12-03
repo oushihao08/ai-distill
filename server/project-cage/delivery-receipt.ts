@@ -10,17 +10,7 @@ import { readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HTTPException } from 'hono/http-exception';
 import type { Pool } from 'pg';
-import { isEvaluationPipelineSealed } from '../../shared/step-registry';
-import { answerModelSetDigest } from '../answer-models/model-set';
-import { readWorkflowModelSet } from '../answer-models/workflow-models';
 import type { CustomStepRegistry } from '../custom-steps/registry';
-import { decideAcceptance } from '../decisions/acceptance';
-import {
-  acceptanceSourceDigest,
-  buildAcceptanceInput,
-  buildConfiguredAcceptanceConfig,
-  readAcceptanceSnapshot,
-} from '../decisions/jobs';
 import { resolveStepProjectKey } from '../lifecycle/steps';
 import { questionResultDirectory, resolveWorkflowExportQuestionLabel } from '../materials/redacted-docx-export';
 import { authorOnlySourceDigest } from '../publishing/tasks';
@@ -125,42 +115,19 @@ async function resolveArchivedDirectoryAndExpectedBinding(
     ).rows[0];
     if (!row) throw new HTTPException(404, { message: '该题目尚未完成归档交付' });
 
-    let digest: string;
-    let currentQuestionVersion: string | undefined;
-    let currentRubricVersion: string | undefined;
-
-    if (isEvaluationPipelineSealed()) {
-      const step4 = (await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4', [workflowId])).rows[0];
-      const author = (
-        await db.query(
-          'SELECT id, status, input, result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1',
-          [workflowId],
-        )
-      ).rows[0];
-      if (step4?.status !== 'succeeded' || author?.status !== 'succeeded') {
-        throw new HTTPException(409, { message: '归档已不对应当前出题版本，请重新归档' });
-      }
-      digest = authorOnlySourceDigest(author);
-      currentQuestionVersion = author.result?.question_version;
-      currentRubricVersion = author.result?.rubric_version;
-    } else {
-      const models = await readWorkflowModelSet(db, row.project_id, workflowId);
-      const policy = (
-        await db.query('SELECT config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=7', [row.project_id])
-      ).rows[0]?.config;
-      const snapshot = await readAcceptanceSnapshot(
-        db,
-        workflowId,
-        buildConfiguredAcceptanceConfig(models, policy),
-        answerModelSetDigest(models),
-      );
-      digest = acceptanceSourceDigest(snapshot);
-      currentQuestionVersion = snapshot.question?.result?.question_version;
-      currentRubricVersion = snapshot.question?.result?.rubric_version;
-      if (decideAcceptance(buildAcceptanceInput(snapshot)).decision !== 'accepted') {
-        throw new HTTPException(409, { message: '归档已不对应当前达标版本，请重新归档' });
-      }
+    const step4 = (await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4', [workflowId])).rows[0];
+    const author = (
+      await db.query(
+        'SELECT id, status, input, result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1',
+        [workflowId],
+      )
+    ).rows[0];
+    if (step4?.status !== 'succeeded' || author?.status !== 'succeeded') {
+      throw new HTTPException(409, { message: '归档已不对应当前出题版本，请重新归档' });
     }
+    const digest = authorOnlySourceDigest(author);
+    const currentQuestionVersion = author.result?.question_version;
+    const currentRubricVersion = author.result?.rubric_version;
 
     const archivedWorkbook = row.result?.archive_workbook?.archive_path;
     const archivedOutput = row.result?.delivery?.output_path;

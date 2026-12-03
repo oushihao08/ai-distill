@@ -11,11 +11,12 @@
  * - 任何项目定制步骤抛出的异常均捕获结算至 `custom_step_runs`，绝不篡改基础表 `steps` 或中断主 worker。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
 import { HTTPException } from 'hono/http-exception';
 import { join, relative, resolve, sep } from 'node:path';
 import type { Pool, PoolClient } from 'pg';
 import { canonicalJson } from '../../shared/workflow-config';
+import { readCurrentAuthoringResult } from '../authoring/current-result';
 import {
   confirmCommittedLocalRegistrations,
   forgetLocalRegistrations,
@@ -50,8 +51,11 @@ import type { CustomStepRegistry } from './registry';
 type Db = Pick<Pool | PoolClient, 'query'>;
 
 export function resolveParallelCap(def: CustomStepDefinition, config?: Record<string, unknown>): number {
-  const preset = typeof config?.preset === 'string' ? config.preset : undefined;
-  const declared = preset ? def.ui_presets?.find((p) => p.value === preset)?.default_parallel_slots : undefined;
+  const rawPreset = typeof config?.preset === 'string' ? config.preset.trim() : '';
+  const preset = rawPreset || undefined;
+  const declared = preset
+    ? def.ui_presets?.find((p) => p.value === preset)?.default_parallel_slots
+    : def.ui_presets?.[0]?.default_parallel_slots;
   const presetDefault =
     typeof declared === 'number'
       ? declared
@@ -217,7 +221,7 @@ function mapRecordedSubRuns(rows: any[]): RecordedSubRun[] {
   }));
 }
 
-function deriveStepSummary(
+export function deriveStepSummary(
   def: CustomStepDefinition,
   workflowId: string,
   sourceDigest: string,
@@ -290,7 +294,7 @@ function deriveStepSummary(
       def.buildRepairEvaluation?.({ sub_runs: orderedAsc, decision }) ??
       null;
     return {
-      status: 'failed',
+      status: decision.summary?.cancelled === true ? 'cancelled' : 'failed',
       progress_label: decision.progress_label,
       summary: decision.summary ?? null,
       repair_evaluation: repairEval,
@@ -298,10 +302,20 @@ function deriveStepSummary(
       decision,
     };
   }
+  const terminalCancelled = currentRuns.some(run => run.status === 'cancelled') &&
+    !currentRuns.some(run => run.status === 'running' || run.status === 'waiting');
+  if (terminalCancelled) {
+    return {status: 'cancelled', progress_label: '已取消', summary: decision.summary ?? null, repair_evaluation: persistedRepair, error: '本轮已取消'};
+  }
   const hasRunning = currentRuns.some((r) => r.status === 'running');
   const hasWaiting = currentRuns.some((r) => r.status === 'waiting');
   return {
-    status: hasRunning ? 'running' : hasWaiting ? 'waiting' : 'not_started',
+    status:
+      hasRunning
+        ? 'running'
+        : hasWaiting || (currentRuns.length > 0 && decision.action === 'enqueue')
+          ? 'waiting'
+          : 'not_started',
     progress_label: decision.progress_label,
     summary: decision.summary ?? null,
     repair_evaluation: persistedRepair,
@@ -333,24 +347,9 @@ export async function listWorkflowCustomSteps(
   }
 
   const tableReady = await customStepsTableAvailable(db);
-  const authorRes = await db.query(
-    `SELECT a.id, a.status, a.input, a.result, s.status AS step_status
-     FROM ai_distill.steps s
-     LEFT JOIN LATERAL (
-       SELECT id, status, input, result
-       FROM ai_distill.step_attempts
-       WHERE workflow_id = s.workflow_id AND ordinal = 4
-       ORDER BY attempt DESC LIMIT 1
-     ) a ON TRUE
-     WHERE s.workflow_id = $1 AND s.ordinal = 4`,
-    [workflowId],
-  );
-  const authorRow = authorRes.rows[0];
-  const authorReady =
-    authorRow?.step_status === 'succeeded' &&
-    authorRow?.status === 'succeeded' &&
-    Boolean(authorRow?.result?.question_version);
-  const currentDigest = authorReady ? computeAuthoringSourceDigest(authorRow) : null;
+  const authorRow = await readCurrentAuthoringResult(db, workflowId);
+  const authorReady = Boolean(authorRow);
+  const currentDigest = authorRow ? computeAuthoringSourceDigest(authorRow) : null;
 
   const allRuns: any[] =
     tableReady && currentDigest
@@ -447,12 +446,7 @@ export async function assertBeforePublishCustomStepsReady(
 
   let effectiveDigest = currentSourceDigest;
   if (!effectiveDigest) {
-    const author = (
-      await db.query(
-        "SELECT id, status, input, result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1",
-        [workflowId],
-      )
-    ).rows[0];
+    const author = await readCurrentAuthoringResult(db, workflowId);
     if (!author || author.status !== 'succeeded') {
       throw new HTTPException(409, { message: '归档前尚未找到有效出题版本' });
     }
@@ -492,6 +486,53 @@ export async function assertBeforePublishCustomStepsReady(
   }
 }
 
+const STAGED_TASK_RUN_SUBDIRS = ['runs', 'jobs', 'trajectories', 'control_trajectories', 'evidence'] as const;
+
+async function cleanStagedTaskRunArtifacts(
+  storageRoot: string,
+  workflowId: string,
+  projectKey: string,
+): Promise<void> {
+  const realRoot = await realpath(resolve(storageRoot)).catch(() => null);
+  if (!realRoot) return;
+  const wfSeg = safeSegment(workflowId, 'workflow_id');
+  const projSeg = safeSegment(projectKey, 'project_key');
+  const stagedTasksCandidate = join(realRoot, wfSeg, 'custom-steps', projSeg, 'staged', 'tasks');
+  const tasksInfo = await lstat(stagedTasksCandidate).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!tasksInfo) return;
+  if (tasksInfo.isSymbolicLink() || !tasksInfo.isDirectory()) {
+    throw new Error('定制步骤 staged/tasks 目录无效或包含符号链接');
+  }
+  const realStagedTasks = await realpath(stagedTasksCandidate);
+  const relTasks = relative(realRoot, realStagedTasks);
+  if (!relTasks || relTasks === '..' || relTasks.startsWith(`..${sep}`)) {
+    throw new Error('定制步骤 staged/tasks 目录检测到符号链接越界');
+  }
+  for (const entry of await readdir(realStagedTasks, { withFileTypes: true })) {
+    const taskCandidate = join(realStagedTasks, entry.name);
+    const info = await lstat(taskCandidate).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!info) continue;
+    if (info.isSymbolicLink()) {
+      throw new Error('定制步骤 staged/tasks 子目录不能包含符号链接');
+    }
+    if (!info.isDirectory()) continue;
+    const realTaskDir = await realpath(taskCandidate);
+    const relTask = relative(realStagedTasks, realTaskDir);
+    if (!relTask || relTask === '..' || relTask.startsWith(`..${sep}`)) {
+      throw new Error('定制步骤 staged 任务目录检测到符号链接越界');
+    }
+    await Promise.all(
+      STAGED_TASK_RUN_SUBDIRS.map((sub) => rm(join(realTaskDir, sub), { recursive: true, force: true })),
+    );
+  }
+}
+
 async function insertQueuedSubRuns(
   db: PoolClient,
   def: CustomStepDefinition,
@@ -499,6 +540,7 @@ async function insertQueuedSubRuns(
   projectId: string,
   sourceDigest: string,
   specs: Array<{ sub_run_key: string; input?: Record<string, unknown>; config?: Record<string, unknown> }>,
+  options?: { allowContinuationOverflow?: boolean },
 ): Promise<string[]> {
   if (!specs.length) return [];
   const createdIds: string[] = [];
@@ -532,11 +574,11 @@ async function insertQueuedSubRuns(
     intents.push({ id, kind: 'custom_step', lane: def.lane, route: 'custom_step' });
   }
 
-  await registerLocalGroupJobs(db, intents);
+  await registerLocalGroupJobs(db, intents, options);
   return createdIds;
 }
 
-/** 派发或续推指定定制步骤；对 `queued_subruns`（如 8+1）按 `max_parallel_subruns` 窗口单槽位分批入队。 */
+/** 派发或续推指定定制步骤；对 `queued_subruns`（如 `formal_5` / `formal_5plus1`）按解析后的并发窗口单槽位入队。 */
 export async function enqueueCustomStep(
   pool: Pool,
   storageRoot: string,
@@ -576,14 +618,8 @@ export async function enqueueCustomStep(
       throw new HTTPException(409, { message: `步骤 ${stepKey} 仅属于项目 ${def.project_key}，禁止跨项目调用` });
     }
 
-    const author = (
-      await db.query(
-        "SELECT id, status, input, result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1",
-        [workflowId],
-      )
-    ).rows[0];
-    const step4 = (await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4', [workflowId])).rows[0];
-    if (!author || author.status !== 'succeeded' || step4?.status !== 'succeeded' || !author.result?.question_version) {
+    const author = await readCurrentAuthoringResult(db, workflowId);
+    if (!author) {
       throw new HTTPException(409, { message: '须先完成当前版本的出题步骤' });
     }
     const sourceDigest = computeAuthoringSourceDigest(author);
@@ -652,6 +688,7 @@ export async function enqueueCustomStep(
 
     // queued_subruns：reset_failed=true 在未通过时归档旧记录重跑；regrade_only=true 归档旧运行记录但保留磁盘 staged/ 轨迹供秒级离线重评
     let effectiveRecorded = recorded;
+    let didResetFailedSubRuns = false;
     const hasActiveSubRuns = recorded.some((r) => r.status === 'waiting' || r.status === 'running');
     if (options?.reset_failed === true && !hasActiveSubRuns && options?.regrade_only !== true) {
       if (options?.force !== true && recorded.length > 0) {
@@ -675,6 +712,7 @@ export async function enqueueCustomStep(
         [workflowId, stepKey, sourceDigest, ' [显式重置重跑]'],
       );
       effectiveRecorded = [];
+      didResetFailedSubRuns = true;
     } else if (options?.regrade_only === true && !hasActiveSubRuns) {
       const hasRegradeSuffix = recorded.some((r) => r.sub_run_key.endsWith('__regrade'));
       if (hasRegradeSuffix) {
@@ -693,7 +731,11 @@ export async function enqueueCustomStep(
         options,
         sub_runs: [...withoutRegrade].reverse(),
       });
-      if (probeDecision.action === 'enqueue' && probeDecision.next_sub_runs.length > 0) {
+      if (
+        probeDecision.action === 'enqueue' &&
+        probeDecision.next_sub_runs.length > 0 &&
+        probeDecision.next_sub_runs.every((s) => s.sub_run_key.endsWith('__regrade'))
+      ) {
         effectiveRecorded = withoutRegrade;
       } else {
         await db.query(
@@ -708,12 +750,27 @@ export async function enqueueCustomStep(
 
     const activeRuns = effectiveRecorded.filter((r) => r.status === 'waiting' || r.status === 'running');
     const activeCount = activeRuns.length;
-    const cap = resolveParallelCap(def, options);
+    const baseConfig: Record<string, unknown> = { ...(options ?? {}) };
+    const liveRecorded = effectiveRecorded.filter((r) => r.status !== 'skipped' && r.status !== 'cancelled');
+    if (typeof baseConfig.group_epoch !== 'string' || !baseConfig.group_epoch.trim()) {
+      const inheritedEpoch =
+        liveRecorded.length > 0
+          ? liveRecorded.find((r) => typeof r.config?.group_epoch === 'string' && String(r.config.group_epoch).trim())
+              ?.config?.group_epoch
+          : undefined;
+      if (typeof inheritedEpoch === 'string' && inheritedEpoch.trim()) {
+        baseConfig.group_epoch = inheritedEpoch.trim();
+      } else if (effectiveRecorded.length === 0 || liveRecorded.length === 0) {
+        baseConfig.group_epoch = randomUUID();
+      }
+    }
+
+    const cap = resolveParallelCap(def, baseConfig);
     const decision = def.planSubRuns!({
       project_key: def.project_key,
       workflow_id: workflowId,
       source_digest: sourceDigest,
-      options,
+      options: baseConfig,
       sub_runs: [...effectiveRecorded].reverse(),
     });
 
@@ -740,10 +797,13 @@ export async function enqueueCustomStep(
         toEnqueue.map((spec) => ({
           sub_run_key: spec.sub_run_key,
           input: spec.input,
-          config: { ...(options ?? {}), ...(spec.config ?? {}) },
+          config: { ...baseConfig, ...(spec.config ?? {}) },
         })),
       ),
     );
+    if (didResetFailedSubRuns) {
+      await cleanStagedTaskRunArtifacts(storageRoot, workflowId, def.project_key);
+    }
 
     await db.query('COMMIT');
     confirmCommittedLocalRegistrations(db);
@@ -837,16 +897,8 @@ export async function runNextCustomStep(
       return false;
     }
 
-    authorRow = (
-      await db.query(
-        "SELECT id, status, input, result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1",
-        [claimed.workflow_id],
-      )
-    ).rows[0];
-    const currentDigest =
-      authorRow?.status === 'succeeded' && authorRow?.result?.question_version
-        ? computeAuthoringSourceDigest(authorRow)
-        : null;
+    authorRow = await readCurrentAuthoringResult(db, claimed.workflow_id);
+    const currentDigest = authorRow ? computeAuthoringSourceDigest(authorRow) : null;
 
     if (!currentDigest || currentDigest !== claimed.source_digest) {
       await db.query(
@@ -854,6 +906,7 @@ export async function runNextCustomStep(
         [claimed.id],
       );
       await db.query('COMMIT');
+      notifyLocalBusinessCommit(String(claimed.id));
       return true;
     }
 
@@ -909,8 +962,19 @@ export async function runNextCustomStep(
       fallbackStructured && 'prepared_documents' in fallbackStructured && Array.isArray(fallbackStructured.prepared_documents)
         ? fallbackStructured.prepared_documents
         : undefined;
+    const hasOrganizedDocs = Boolean(
+      loadedMaterials.material_scope ||
+        (loadedMaterials.origin.kind === 'library_v1' && loadedMaterials.origin.material_mode === 'redacted') ||
+        loadedMaterials.attachments.some((a) => a.prepared_documents?.length) ||
+        fallbackPreparedDocs?.length,
+    );
     let originalFiles: Array<{ name: string; sha256: string; content_base64: string }> | undefined;
-    if (loadedMaterials.origin.kind === 'library_v1' && loadedMaterials.origin.material_mode === 'original') {
+    if (
+      loadedMaterials.origin.kind === 'library_v1' &&
+      loadedMaterials.origin.material_mode === 'original' &&
+      !hasOrganizedDocs &&
+      !fallbackStructured?.selected_materials
+    ) {
       const snapRow = (
         await pool
           .query('SELECT snapshot_manifest FROM ai_distill.question_library_sources WHERE workflow_id=$1', [
@@ -919,14 +983,13 @@ export async function runNextCustomStep(
           .catch(() => ({ rows: [] }))
       ).rows[0];
       const manifest = snapRow?.snapshot_manifest;
-      const expected =
-        manifest?.origin?.raw_passthrough === true && Array.isArray(manifest?.files)
-          ? manifest.files.map((f: any) => ({
-              material_id: String(f.material_id),
-              original_name: String(f.original_name),
-              sha256: String(f.source_sha256),
-            }))
-          : [];
+      const expected = Array.isArray(manifest?.files)
+        ? manifest.files.map((f: any) => ({
+            material_id: String(f.material_id),
+            original_name: String(f.original_name),
+            sha256: String(f.source_sha256),
+          }))
+        : [];
       if (expected.length) {
         const rawLoaded = await readOriginalFilesForDelivery(
           pool,
@@ -952,7 +1015,7 @@ export async function runNextCustomStep(
         text: att.content,
         model_sha256: modelAtts[idx]?.sha256,
         model_text: modelAtts[idx]?.content,
-        ...(perAttDocs ? { prepared_documents: perAttDocs } : {}),
+        ...(hasOrganizedDocs && perAttDocs ? { prepared_documents: perAttDocs } : {}),
         ...(idx === 0 && originalFiles ? { original_files: originalFiles } : {}),
       };
     });
@@ -1076,12 +1139,16 @@ export async function runNextCustomStep(
       } else if (decision.action === 'enqueue' && decision.next_sub_runs.length > 0) {
         const activeCount = recorded.filter((r) => r.status === 'waiting' || r.status === 'running').length;
         const cap = resolveParallelCap(def, (claimed.config ?? {}) as Record<string, unknown>);
-        const queueAvailable = await withLocalQueueRoot(storageRoot, async () => {
-          const q = localExecutionQueue();
-          const limits = localGroupQueueLimits(q);
-          return q.capacity(def.lane, limits[def.lane]).available;
-        });
-        const room = Math.min(Math.max(0, cap - activeCount), queueAvailable);
+        const maxWindow = Math.max(0, cap - activeCount);
+        const queueAvailable = localQueueEnabled()
+          ? await withLocalQueueRoot(storageRoot, async () => {
+              const q = localExecutionQueue();
+              const limits = localGroupQueueLimits(q);
+              return q.capacity(def.lane, limits[def.lane]).available;
+            })
+          : maxWindow;
+        const naturalRoom = Math.min(maxWindow, queueAvailable);
+        const room = activeCount === 0 && maxWindow > 0 ? Math.min(maxWindow, Math.max(1, naturalRoom)) : naturalRoom;
         const batch = decision.next_sub_runs.slice(0, room);
         if (batch.length > 0) {
           spawnedIds = await withLocalQueueRoot(storageRoot, () =>
@@ -1096,6 +1163,7 @@ export async function runNextCustomStep(
                 input: spec.input,
                 config: { ...(claimed.config ?? {}), ...(spec.config ?? {}) },
               })),
+              { allowContinuationOverflow: activeCount === 0 },
             ),
           );
         }
@@ -1121,15 +1189,22 @@ export async function runNextCustomStep(
         const parentLinks = q.db
           .query('SELECT batch, task FROM dispatch_task_jobs WHERE job = ?')
           .all(String(claimed.id)) as Array<{ batch: string; task: string }>;
+        if (parentLinks.length) {
+          q.db
+            .transaction(() => {
+              const ins = q.db.query('INSERT OR IGNORE INTO dispatch_task_jobs(batch, task, job) VALUES (?, ?, ?)');
+              for (const newId of spawnedIds) {
+                for (const link of parentLinks) ins.run(link.batch, link.task, newId);
+              }
+            })
+            .immediate();
+        }
+        const confirmCeiling = Math.min(
+          256,
+          Math.max(groupLimits[def.lane], q.capacity(def.lane, groupLimits[def.lane]).waiting),
+        );
         for (const newId of spawnedIds) {
-          q.confirm(newId, groupLimits[def.lane]);
-          for (const link of parentLinks) {
-            q.db.query('INSERT OR IGNORE INTO dispatch_task_jobs(batch, task, job) VALUES (?, ?, ?)').run(
-              link.batch,
-              link.task,
-              newId,
-            );
-          }
+          q.confirm(newId, confirmCeiling);
         }
       }
     });
@@ -1160,15 +1235,7 @@ export async function saveCustomStepRepairEvaluation(
   if (!(await customStepsTableAvailable(pool))) {
     throw new HTTPException(409, { message: '当前数据库尚未应用 065_project_custom_steps.sql 迁移' });
   }
-  const authorRow = (
-    await pool.query(
-      `SELECT id, status, input, result
-       FROM ai_distill.step_attempts
-       WHERE workflow_id=$1 AND ordinal=4 AND status='succeeded'
-       ORDER BY attempt DESC LIMIT 1`,
-      [workflowId],
-    )
-  ).rows[0];
+  const authorRow = await readCurrentAuthoringResult(pool, workflowId);
   if (!authorRow?.result?.question_version) {
     throw new HTTPException(409, { message: '当前题目尚无有效出题版本，无法绑定返修评价 JSON' });
   }

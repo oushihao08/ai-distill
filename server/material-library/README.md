@@ -70,7 +70,8 @@ HTTP入口为`GET /api/material-library/redactions/:id/name-revision-source?proj
 | `storage.ts` | 原件内容寻址安装、同摘要事务锁、确认回滚后的本次无引用文件回收及受管路径/摘要校验；文本入口共用`insertLibraryTextBlob()`核对正文/MIME/UTF8字节数 |
 | `service.ts` | 包资料、不可变文件集合、上传幂等、逻辑归档/恢复、历史与使用查询；复用原件时核验字节摘要与大小，只修复不可变文件对象的受管存储路径 |
 | `settings.ts` | 共用SQLite配置数据库；首次读取初始化并持久化默认模板，每次派发重新读取；乐观版本控制、事务保存，不保存密钥 |
-| `jobs.ts` | 入队时读取共用设置及 OCR 池当前活跃引擎并冻结；`assertLibraryExtractionUsable()` 按整包至少含一份非空正文校验，允许同包内附带无字照片/空白扫描件；请求重放、执行lane、租约、取消、失租和终态事务前瞬时DB重试 |
+| `templates.ts` | `resolveLibraryTemplate()`：从处理配置解析指定或默认脱敏模板并计算规范化 JSON SHA-256 摘要，供任务派发、Codex 计划导入与只读 CLI 共用 |
+| `jobs.ts` | 入队时读取共用设置及 OCR 池当前活跃引擎并冻结；支持通过请求参数 `execution_timeout_ms`（`1000..2147483647` 或 `0`/`null` 不超时）与 `no_timeout: true` 覆盖单次任务预算（不超时任务在领取时写入远期哨兵 `deadline_at='9999-12-31T23:59:59.000Z'` 以满足非空约束并豁免总超时定时器）；`assertLibraryExtractionUsable()` 按整包至少含一份非空正文校验，允许同包内附带无字照片/空白扫描件；请求重放、执行lane、租约、取消、失租和终态事务前瞬时DB重试 |
 | `runner.ts` | 领取后的调度、心跳、取消与截止；local队列模式及有效租约期内不因瞬时远端数据库抖动误杀在途入库/提取，提交前续期有效租约；未显式锁定 provider 的提取任务接入双 OCR 池（连续失败 5 次自动切换）与 `ChunkedPdfExtractor` 大PDF自动分片提取 |
 | `extraction-checkpoint.ts` | 私有单文件检查点读写；按原件与正文摘要及结构复用，不以provider/格式指纹拦截；异常降级继续，不发布或派发任务 |
 | `result-reuse.ts` | 成功提取正文、整包原件集合及整理正文的复用查询和ID映射；跨包复制结果前核对完整集合，不把部分重合当完全重复 |
@@ -361,3 +362,13 @@ CLI的start/resume/diagnose使用同一HTTP契约；diagnose只返回状态、�
 建题完整正文预读不加行锁，附件复制仍在事务外；提交时保留原有锁序及来源校验。同一API进程内，同一期次已有建题请求时，新请求在获取数据库连接前返回409；应先按原请求键核对结果，不连续新建请求键重传。此准入不跨进程，正式建题事务使用2秒锁等待上限，跨进程竞争超时回滚；不增加连接池容量、不删除历史结果。源码变更需API进程重新加载才生效。
 
 发布事务在有效租约下取得任务行锁后，runner停止同一行的后台心跳及租约计时器，由事务锁保障独占提交权，避免长事务阻塞自身心跳后被误判失联。任务总deadline与worker停止信号仍生效，取得锁前仍要求有效租约；提交失败仍整体回滚。
+
+## 人工批量处理
+
+`POST /api/material-library/batches/preview` 接收 `{id,kind,package_ids,source,project_id?}`。`kind` 为 intake/extract/redact/prepare，`source` 为 original/redacted。ID 列表固定本次范围，来源与期次模式冲突时拒绝。全局整理允许明确选择原文。预览返回 `items`、`counts.ready/skipped` 和 `manifest`，无可执行项时 manifest=null。结果列明活动任务、已完成、前置不足与归档等跳过原因。
+
+将同一 manifest 提交 `POST /api/dispatch-batches` 后，由 Worker 按容量持久推进。任务冻结 revision、提取或 aliases 脱敏来源；新建派发前版本或期次模式变化会失败并要求重新预览，已落库原请求优先回读，不能因此重复派发。默认复用现有成功结果及既有业务入口的活动任务保护。此入口不自动衔接下一材料阶段。
+
+材料页面支持跨页勾选、全部筛选预览、进度刷新及 URL `batch` 恢复。列表“使用项目”筛选与操作 `projectId` 是独立概念。只读预览不创建任务，正式启动需用户确认范围。
+
+列表的 preparation_status 为当前 revision 最近一次 prepare 任务状态（跨期次与原文/脱敏来源），不等同于所选来源已有可用整理结果。批处理预览仍逐项核对冻结来源。材料表分别显示最新脱敏任务与历史可用版本数，避免历史成功覆盖本轮失败或运行中。

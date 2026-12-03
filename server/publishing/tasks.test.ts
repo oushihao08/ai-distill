@@ -17,7 +17,7 @@ function fixture(parentName:string|null=null){
  let job:any,step='waiting';const writes:string[]=[];
  const query=async(sql:string,values:any[]=[])=>{
   if(sql.startsWith('SELECT w.project_id'))return{rows:[{project_id:project,title:'fixture',parent_name:parentName,phase_name:'一期',source_key:'fixture'}]};
-  if(sql.startsWith('SELECT id,status,input,result')&&sql.includes('ordinal=4'))return{rows:[sampleAuthor]};
+  if((sql.startsWith('SELECT id,status,input,result')||sql.includes('FROM ai_distill.steps s'))&&sql.includes('ordinal=4'))return{rows:[sampleAuthor]};
   if(sql.startsWith('SELECT id,input,result')&&sql.includes('ordinal=7'))return{rows:[{id:'accepted',input:{source_digest:'a'.repeat(64)},result:{decision:'accepted'}}]};
   if(sql.startsWith('SELECT status')&&sql.includes('ordinal=4'))return{rows:[{status:'succeeded'}]};
   if(sql.startsWith('SELECT status,result'))return{rows:[{status:'succeeded',result:{decision:'accepted'}}]};

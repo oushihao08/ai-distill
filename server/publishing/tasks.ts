@@ -4,12 +4,12 @@
  * 边界：冻结达标/项目/脚本身份，复用同输入活动任务；未知调用不重放，不自动派发其他步骤。
  */
 import {assertWorkflowNotArchived} from '../workflow-archive-guard';
+import {readCurrentAuthoringResult} from '../authoring/current-result';
 import {supersedeForeignPending,releaseRolledBackRegistrations,forgetLocalRegistrations,localClaimSql,localWaitingSql,registerLocalJob,withLocalQueueRoot,deferLocalPublication,readStepFailure,saveStepFailure,RecordedStepFailure} from '../execution-queue/runtime';
 import type {Pool} from 'pg';
 import {HTTPException} from 'hono/http-exception';
 import {fileURLToPath} from 'node:url';
 import {canonicalJson} from '../../shared/workflow-config';
-import {isEvaluationPipelineSealed} from '../../shared/step-registry';
 import {createHash} from 'node:crypto';
 import {exportCurrentMaterialDocx} from '../materials/redacted-docx-export';
 import {writeArchivedWorkflowWorkbook} from '../reporting/archive-workbook';
@@ -25,6 +25,7 @@ type Identity={task_id:string;org:string};
 const assetRoot=fileURLToPath(new URL('../../assets/out/',import.meta.url));
 export function authorOnlySourceDigest(questionAttempt:{id:string;input?:unknown;result?:any}){
  const q=questionAttempt.result;
+ // 保持 mode 摘要盐不变，确保已落盘 delivery-package.json 的 source_digest 兼容可验。
  return createHash('sha256').update(canonicalJson({
   mode:'author_only_sealed',
   question_attempt_id:questionAttempt.id,
@@ -44,17 +45,10 @@ async function publicationBinding(db:Pick<Pool,'query'>,workflowId:string):Promi
   WHERE w.id=$1 AND w.deleted_at IS NULL FOR UPDATE OF w`,[workflowId])).rows[0];
  if(!workflow)throw new HTTPException(404,{message:'工作流不存在'});
  const delivery=await resolveProjectDelivery(workflow.parent_name);
- if(isEvaluationPipelineSealed()){
-  const author=(await db.query("SELECT id,status,input,result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1",[workflowId])).rows[0];
-  const current=(await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4',[workflowId])).rows[0];
-  const q=author?.result;
-  if(!author||current?.status!=='succeeded'||author.status!=='succeeded'||!q?.question?.trim()||!q.question_version||!q.rubric_version||!Array.isArray(q.rubric)||!q.rubric.length)throw new HTTPException(409,{message:'当前版本尚未完成有效出题'});
-  return{project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:author.id,source_digest:authorOnlySourceDigest(author),delivery_digest:delivery.digest};
- }
- const accepted=(await db.query("SELECT id,input,result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=7 AND status='succeeded' ORDER BY attempt DESC LIMIT 1",[workflowId])).rows[0];
- const current=(await db.query('SELECT status,result FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=7',[workflowId])).rows[0];
- if(!accepted||current?.status!=='succeeded'||current.result?.decision!=='accepted'||accepted.result?.decision!=='accepted'||typeof accepted.input?.source_digest!=='string')throw new HTTPException(409,{message:'当前版本尚未达标'});
- return{project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:accepted.id,source_digest:accepted.input.source_digest,delivery_digest:delivery.digest};
+ const author=await readCurrentAuthoringResult(db,workflowId);
+ const q=author?.result;
+ if(!author||!q?.question?.trim()||!q.question_version||!q.rubric_version||!Array.isArray(q.rubric)||!q.rubric.length)throw new HTTPException(409,{message:'当前版本尚未完成有效出题'});
+ return{project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:author.id,source_digest:authorOnlySourceDigest(author),delivery_digest:delivery.digest};
 }
 
 export type PublicationDispatchOptions=(Identity&{pilot_skip_optional?:boolean})|{pilot_skip_optional?:boolean};
@@ -64,7 +58,7 @@ export async function enqueuePublication(pool:Pool,workflowId:string,root:string
   await db.query('BEGIN');await assertWorkflowNotArchived(db,workflowId);
   const binding=await publicationBinding(db,workflowId);
   const pilotSkip=identity?.pilot_skip_optional===true;
-  await assertBeforePublishCustomStepsReady(db,customStepRegistry,binding.parent_name,workflowId,isEvaluationPipelineSealed()?binding.source_digest:undefined,{pilot_skip_optional:pilotSkip});
+  await assertBeforePublishCustomStepsReady(db,customStepRegistry,binding.parent_name,workflowId,binding.source_digest,{pilot_skip_optional:pilotSkip});
   const projectArchive=await loadProjectArchive(await resolveProjectDelivery(binding.parent_name));
   const legacyAgentConfig=await projectArchive?.readConfig?.(db,binding.project_id,workflowId)??null;
   const cleanIdentity=identity&&'task_id'in identity&&typeof identity.task_id==='string'&&'org'in identity&&typeof identity.org==='string'?{task_id:identity.task_id,org:identity.org}:null;

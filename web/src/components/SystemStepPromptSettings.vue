@@ -1,13 +1,13 @@
-<!-- 文件职责：在项目目录首页维护脱敏、出题、模型作答和独立评分的系统默认提示词；仅新建项目复制这些值。 -->
+<!-- 文件职责：在项目目录首页维护脱敏与出题的系统默认提示词；仅新建项目复制这些值。 -->
 <script setup lang="ts">
 import {api} from '../api/client';
 import {AUTHORING_FIXED_PROMPT} from '@shared/step-prompts';
-type PromptKey='4'|'5'|'6'|'9';
+type PromptKey='4'|'9';
 type PromptSet=Record<PromptKey,string>;
-const labels:Record<PromptKey,string>={'9':'脱敏','4':'出题','5':'模型作答','6':'独立评分'};
-const order:PromptKey[]=['4','5','6'];
-const prompts=shallowRef<PromptSet>({'4':'','5':'','6':'','9':''});
-const saved=shallowRef<PromptSet>({'4':'','5':'','6':'','9':''});
+const labels:Record<PromptKey,string>={'9':'脱敏','4':'出题'};
+const order:PromptKey[]=['4'];
+const prompts=shallowRef<PromptSet>({'4':'','9':''});
+const saved=shallowRef<PromptSet>({'4':'','9':''});
 const authoringDefaults=ref({model:'gpt-6.1-sol',reasoning_effort:'low'});
 const savedAuthoring=shallowRef('');
 const selected=shallowRef<PromptKey>('4');

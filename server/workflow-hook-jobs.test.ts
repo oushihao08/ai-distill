@@ -24,7 +24,7 @@ function journal(){
 const action={id:'check',script:'hooks/check.ts',files:['hooks/check.ts'],mode:'sync' as const,params:{},timeout_ms:1000,idempotent:true};
 const snapshot={project_root:'/fixture',action,files:[{path:'hooks/check.ts',sha256:'a'.repeat(64),size_bytes:1}]};
 const hook={...snapshot,digest:createHash('sha256').update(canonicalJson(snapshot)).digest('hex')};
-const base={attempt_id:'attempt',workflow_id:'workflow',stage:'answer' as const,binding_digest:'b'.repeat(64),input:{question:'题面',materials:[]}};
+const base={attempt_id:'attempt',workflow_id:'workflow',stage:'authoring' as const,binding_digest:'b'.repeat(64),input:{question:'题面',materials:[]}};
 test('无钩子路径不依赖新表且主操作只执行一次',async()=>{
  const m=await modulePromise;expect(typeof m?.executeWithStageHooks).toBe('function');const f=journal();let calls=0;
  expect(await m!.executeWithStageHooks({...base,pool:f.pool,runMain:async()=>{calls++;return {text:'答案'};}})).toEqual({text:'答案'});

@@ -18,7 +18,7 @@ export interface FrozenHook {
  project_root:string;action:HookAction;files:{path:string;sha256:string;size_bytes:number}[];digest:string;
 }
 export interface HookPayload {
- stage:'authoring'|'answer'|'scoring';position:'before'|'after';attempt_id:string;workflow_id:string;
+ stage:'authoring';position:'before'|'after';attempt_id:string;workflow_id:string;
  idempotency_key:string;input:Record<string,unknown>;output?:Record<string,unknown>;
 }
 export interface HookAddition {purpose:string;text:string}
@@ -58,7 +58,7 @@ function parseResult(text:string,hook:FrozenHook,payload:HookPayload):HookResult
  if(!Array.isArray(notes)||notes.length>100||notes.some(note=>typeof note!=='string'||note.length>10000)||!object(data))throw failure('返回结果结构无效');
  let additions:HookAddition[]|undefined,artifacts:HookResult['artifacts'];
  if(raw.additions!==undefined){
-  if(payload.stage==='answer'||payload.position!=='before'||hook.action.mode!=='sync'||!hook.action.input_purpose||!Array.isArray(raw.additions)||raw.additions.length>20)throw failure('附加输入未获本阶段声明许可');
+  if(payload.position!=='before'||hook.action.mode!=='sync'||!hook.action.input_purpose||!Array.isArray(raw.additions)||raw.additions.length>20)throw failure('附加输入未获本阶段声明许可');
   additions=raw.additions.map(value=>{if(!object(value)||Object.keys(value).some(key=>!['purpose','text'].includes(key))||value.purpose!==hook.action.input_purpose||typeof value.text!=='string'||!value.text.trim()||value.text.length>100000)throw failure('附加输入格式或用途无效');return {purpose:value.purpose as string,text:value.text};});
  }
  if(raw.artifacts!==undefined){
@@ -112,7 +112,7 @@ export async function runHookScript(hook:FrozenHook|undefined,payload:HookPayloa
    const response=await runExternalCall({attempt_id:payload.attempt_id,operation:'project_hook_model',call_id},id=>(options.complete??createModelApiClient().complete)({config:declared.config,messages:[{role:'system',content:declared.prompt},{role:'user',content:JSON.stringify({stage:payload.stage,position:payload.position,input:payload.input,...(payload.output?{output:payload.output}:{})})}],timeout_ms:hook.action.timeout_ms,signal:options.signal,call_id:id}));
    if(options.signal?.aborted)throw failure('执行已取消');
    result.model_result={...response,call_id,config:declared.config};
-   if(hook.action.input_purpose&&payload.position==='before'&&payload.stage!=='answer'&&hook.action.mode==='sync')result.additions=[...(result.additions??[]),{purpose:hook.action.input_purpose,text:response.text}];
+   if(hook.action.input_purpose&&payload.position==='before'&&hook.action.mode==='sync')result.additions=[...(result.additions??[]),{purpose:hook.action.input_purpose,text:response.text}];
   }
   return result;
  }catch(error){if(error instanceof Error&&error.message.startsWith('项目钩子'))throw error;throw failure('执行失败，请核对文件及配置');}

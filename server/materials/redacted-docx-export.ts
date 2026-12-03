@@ -59,7 +59,7 @@ function safeLabel(value:string,fallback:string){
  let label='';for(const character of normalized){if(Buffer.byteLength(label+character)>190)break;label+=character;}label||=fallback;
  return label;
 }
-/** 同期内仅当 >= 2 道无 source_key 活动题碰撞出完全相同的 safeLabel 时，对后建题追加 8 位短 ID 消歧；单题或首题保持原目录名不变。 */
+/** 同期内仅当 >= 2 道无 source_key 题（含已软删历史题，防止软删前序题导致后续题目录漂移）碰撞出完全相同的 safeLabel 时，对后建题追加 8 位短 ID 消歧；单题或首题保持原目录名不变。 */
 export async function resolveWorkflowExportQuestionLabel(
  db:{query(sql:string,values?:any[]):Promise<{rows?:any[]}>},
  workflow:{id:string;project_id:string;phase_name?:string|null;source_key?:string|null;title:string},
@@ -69,7 +69,7 @@ export async function resolveWorkflowExportQuestionLabel(
  const targetLabel=safeLabel(raw,'题目');
  let rows:Array<{id?:unknown;title?:unknown;source_key?:unknown}>=[];
  try{
-  const res=await db.query('SELECT id, title, source_key FROM ai_distill.workflows WHERE project_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC',[workflow.project_id]);
+  const res=await db.query('SELECT id, title, source_key FROM ai_distill.workflows WHERE project_id = $1 ORDER BY created_at ASC, id ASC',[workflow.project_id]);
   rows=Array.isArray(res?.rows)?res.rows:[];
  }catch{
   return raw;

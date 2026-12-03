@@ -75,12 +75,18 @@ export interface CodexDriverOptions {
  isolate_home_env?:boolean;
  /** 是否在宿主机侧对 `ws.output` 授予写权限（默认 true；ALE Order v2 纯容器写入模式下可设 false 强制模型仅经容器 MCP 写产出）。 */
  host_output_writable?:boolean;
+ /** 是否彻底禁用全部非 MCP 宿主内置工具与宿主工作区写权限（默认 false；ALE Order v2 纯容器隔离标定设为 true）。 */
+ disable_host_tools?:boolean;
  /** 是否省略 `:minimal = "read"`（默认 false，保留系统最小基础库只读）。 */
  omit_minimal_read?:boolean;
  /** 额外追加的 Codex `-c key=value` 配置项（位于基础隔离参数之后，可精确覆盖如 `model_context_window`、`tool_output_token_limit`、`model_catalog_json` 等）。 */
  config_overrides?:Record<string,unknown>;
  /** `direct` 工作区模式下用于原生会话与轨迹路径脱敏的临时沙箱根目录。 */
  scrub_work_root?:string;
+ /** 静默无输出看门狗超时毫秒数（默认 35 分钟，stdout/stderr 任一有数据到达即重置；传 0 禁用）。 */
+ stall_timeout_ms?:number;
+ /** 可选：流式逐行接收子进程标准输出事件（如实时防越权读取监控）。 */
+ on_event_line?:(line:string)=>void;
  /** 额外追加的 CLI 参数列表。 */
  extra_args?:string[];
 }
@@ -174,7 +180,8 @@ export interface CliClientOptions<T> {
  codex_options?:CodexDriverOptions;
  agy_options?:AgyDriverOptions;
  validate:(value:unknown)=>T;
- timeout_ms?:number;
+ /** 总执行超时毫秒数；传 `0` 或 `null` 表示不设总超时上限（仅响应外部取消或显式 stall_timeout_ms）。 */
+ timeout_ms?:number|null;
  signal?:AbortSignal;
  credentialsHome?:string;
  developer_instructions?:string;
@@ -327,7 +334,7 @@ export async function executeCliProcess(
   directory?:string;
   stdinText?:string;
   env:NodeJS.ProcessEnv;
-  timeout:number;
+  timeout:number|null;
   signal?:AbortSignal;
   onStdout?:(chunk:string)=>void|Promise<void>;
   onStderr?:(chunk:string)=>void|Promise<void>;
@@ -335,7 +342,7 @@ export async function executeCliProcess(
   call_id?:string;
   onProcess?:(pid:number|null)=>void;
   onKillCleanup?:()=>void;
-  /** 可选：stdout连续静默超过该毫秒数即判定卡死，结束子进程并以 stalled=true 正常返回，交由调用方续传或回收结果。 */
+  /** 可选：stdout/stderr连续静默超过该毫秒数即判定卡死，结束子进程并以 stalled=true 正常返回，交由调用方续传或回收结果。 */
   idleTimeout?:number;
   /** 观测模式：超时不抛异常，杀死整个进程组后以 timedOut=true 正常返回，保留已生成的半成品供上层采集与判分。 */
   observeNonFatalExit?:boolean;
@@ -348,7 +355,8 @@ export async function executeCliProcess(
   throw new Error(isTimeout?timeoutMsg:formatCancelMessage(spec.label,options.signal));
  }
  try{
-  const call_id=options.call_id??randomUUID(),started=performance.now(),startedAt=Date.now(),deadline=started+options.timeout;
+  const effectiveTimeout=(typeof options.timeout==='number'&&Number.isFinite(options.timeout)&&options.timeout>0)?options.timeout:null;
+  const call_id=options.call_id??randomUUID(),started=performance.now(),startedAt=Date.now(),deadline=effectiveTimeout!==null?started+effectiveTimeout:Infinity;
   return await withLogContext({call_id,provider:spec.provider},()=>new Promise<{stdout:string;stderr:string;code:number|null;stalled?:boolean;timedOut?:boolean}>((resolveResult,reject)=>{
    const child=spawn(binary,args,{cwd:options.directory,env:options.env,detached:process.platform!=='win32',stdio:['pipe','pipe','pipe']});
    let observed=false;
@@ -358,7 +366,7 @@ export async function executeCliProcess(
     try{options.onProcess?.(child.pid);observed=!!options.onProcess;}
     catch(error){logEvent('process.registration_failed',{level:'error',operation:spec.cliOperation,...classifyLogError(error)});}
    }
-   logEvent('process.spawned',{level:'info',operation:spec.cliOperation,child_pid:child.pid,timeout_ms:options.timeout});
+   logEvent('process.spawned',{level:'info',operation:spec.cliOperation,child_pid:child.pid,timeout_ms:effectiveTimeout});
    const stop=(reason:string,isTimeout=false)=>{
     if(stopped)return;
     stopped=reason;
@@ -374,11 +382,11 @@ export async function executeCliProcess(
     }
     try{options.onKillCleanup?.();}catch{/* 忽略外部容器清理回调异常 */}
    };
-   const timer=setTimeout(()=>{
+   const timer=effectiveTimeout!==null?setTimeout(()=>{
     const fired=performance.now();
-    logEvent('timeout.fired',{level:'error',timeout_ms:options.timeout,elapsed_ms:Math.round(fired-started),timer_lateness_ms:Math.max(0,Math.round(fired-deadline))});
+    logEvent('timeout.fired',{level:'error',timeout_ms:effectiveTimeout,elapsed_ms:Math.round(fired-started),timer_lateness_ms:Math.max(0,Math.round(fired-deadline))});
     stop(timeoutMsg,true);
-   },options.timeout);
+   },effectiveTimeout):undefined;
    let idleTimer:ReturnType<typeof setTimeout>|undefined;
    const armIdle=()=>{
     if(!options.idleTimeout||stopped)return;
@@ -410,6 +418,7 @@ export async function executeCliProcess(
     }).catch(()=>stop(`${spec.label}执行事件记录失败`));
    });
    child.stderr.on('data',(chunk:Uint8Array)=>{
+    armIdle();
     const size=Buffer.byteLength(chunk);
     if(stderrBytes+size>4*1024*1024){stop(`${spec.label}错误输出超过限制`);return;}
     stderrBytes+=size;
@@ -423,7 +432,7 @@ export async function executeCliProcess(
    child.stdin.end(options.stdinText??'');
    let exitRecorded=false;
    const cleanup=()=>{
-    clearTimeout(timer);
+    if(timer)clearTimeout(timer);
     if(idleTimer)clearTimeout(idleTimer);
     options.signal?.removeEventListener('abort',cancel);
     if(observed){
@@ -474,15 +483,16 @@ export async function runWithCliTimeoutBoundary<T extends CliClientOptions<any>,
  options:T,
  runner:(resolvedOptions:T&{call_id:string;timeout_ms:number;signal:AbortSignal})=>Promise<R>
 ):Promise<R>{
- const call_id=options.call_id??randomUUID(),timeout_ms=options.timeout_ms??30*60*1000,started=performance.now(),controller=new AbortController();
+ const noTimeout=options.timeout_ms===0||options.timeout_ms===null;
+ const call_id=options.call_id??randomUUID(),timeout_ms=noTimeout?0:(options.timeout_ms??30*60*1000),started=performance.now(),controller=new AbortController();
  const observeMode=options.settle_mode==='observe';
- // 观测模式下内层 executeCliProcess 按精确 timeout_ms 强杀并返回半成品，外层边界预留 30 秒用于落盘回收与轨迹解析。
- const outerLimitMs=observeMode?timeout_ms+30_000:timeout_ms;
+ // 观测模式下内层 executeCliProcess 按精确 timeout_ms 强杀并返回半成品，外层边界预留 30 秒用于落盘回收与轨迹解析；noTimeout 时不设外层定时器。
+ const outerLimitMs=noTimeout?null:(observeMode?timeout_ms+30_000:timeout_ms);
  const timeoutMsg=`${spec.label}执行超时`;
- const timer=setTimeout(()=>{
+ const timer=outerLimitMs!==null?setTimeout(()=>{
   withLogContext({call_id,provider:spec.provider,model:options.model,reasoning_effort:options.reasoning_effort},()=>logEvent('timeout.fired',{level:'error',timeout_ms,elapsed_ms:Math.round(performance.now()-started)}));
   controller.abort(new Error(timeoutMsg));
- },outerLimitMs);
+ },outerLimitMs):undefined;
  const signal=options.signal?AbortSignal.any([options.signal,controller.signal]):controller.signal;
  try{
   return await runner({...options,call_id,timeout_ms,signal});
@@ -498,7 +508,7 @@ export async function runWithCliTimeoutBoundary<T extends CliClientOptions<any>,
    occurred_at:new Date().toISOString(),
   });
  }finally{
-  clearTimeout(timer);
+  if(timer)clearTimeout(timer);
  }
 }
 

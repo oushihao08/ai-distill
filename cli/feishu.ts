@@ -6,7 +6,6 @@ import {resolve} from 'node:path';
 import {reconcileFeishuDraft} from './feishu-reconcile';
 import {ApiClient,CliError} from './client';
 import {atomicWriteJson,writeExclusiveJson} from './shared';
-import {isEvaluationPipelineSealed} from '../shared/step-registry';
 
 export interface FeishuCliTarget {base_token:string;table_id:string}
 export type FeishuCliAttachmentFormat='docx'|'pdf';
@@ -35,7 +34,7 @@ export async function readFeishuConfig(api:ApiClient,projectId:string,signal?:Ab
  return config;
 }
 
-/** 首先只读核对全部题目归属/达标/归档；支持有界并发批量同步（每题发送前落盘dispatching，任一失败或未知响应立即停止领取新题，在途请求正常落盘绝不中断重发）。 */
+/** 首先只读核对全部题目归属与归档状态；支持有界并发批量同步（每题发送前落盘dispatching，任一失败或未知响应立即停止领取新题，在途请求正常落盘绝不中断重发）。 */
 export async function syncFeishuBatch(api:ApiClient,projectId:string,ids:string[],output:string,target:FeishuCliTarget|undefined,signal?:AbortSignal,stage:'draft'|'archived'='archived',attachmentFormat?:FeishuCliAttachmentFormat,combinedMaterial=false,concurrency=1){
  if(combinedMaterial&&!attachmentFormat)throw new CliError('--combined-material须显式指定--attachment-format docx或pdf');
  if(!ids.length||ids.length>1000)throw new CliError('飞书批次须明确指定1至1000道题');
@@ -49,13 +48,12 @@ export async function syncFeishuBatch(api:ApiClient,projectId:string,ids:string[
   project=await api.json(`/api/projects/${projectId}`,'GET',undefined,signal);
  }
  if(!Array.isArray(project.workflows)||!project.workflow_status)throw new CliError('项目响应缺少题目状态',{kind:'invalid_response'});
- const sealed=isEvaluationPipelineSealed();
  for(const id of ids){
   const workflow=project.workflows.find((w:any)=>w.id===id),steps=project.workflow_status[id]?.steps;
   const eligible=stage==='archived'
-   ?(sealed||workflow?.current_decision==='accepted')&&Array.isArray(steps)&&steps.some((s:any)=>s.ordinal===8&&s.status==='succeeded')
+   ?Array.isArray(steps)&&steps.some((s:any)=>s.ordinal===8&&s.status==='succeeded')
    :Array.isArray(steps)&&steps.some((s:any)=>s.ordinal===4&&s.status==='succeeded')&&!steps.some((s:any)=>s.ordinal===8&&s.status==='succeeded');
-  if(!workflow||workflow.workflow_kind!=='question'||!eligible)throw new CliError(`题目${id}不属于该期或未满足${stage==='draft'?'出题完成且未归档':'达标归档'}条件，未上传本批题目`);
+  if(!workflow||workflow.workflow_kind!=='question'||!eligible)throw new CliError(`题目${id}不属于该期或未满足${stage==='draft'?'出题完成且未归档':'已归档'}条件，未上传本批题目`);
  }
  if(!target){
   const configured=settings.default_target;
@@ -124,5 +122,5 @@ export async function syncFeishuBatch(api:ApiClient,projectId:string,ids:string[
  await Promise.all(Array.from({length:workerCount},()=>worker()));
  const quotaExceeded=state.items.some((item:any)=>item.receipt?.reason_code==='feishu_api_1061101'||item.original_receipt?.reason_code==='feishu_api_1061101');
  const quotaNote=quotaExceeded?'检测到 feishu_api_1061101：目标飞书租户云空间容量已满，请清理云盘/历史大附件或切换有剩余容量的多维表格后补传。':'';
- return{outcome:state.items.every((item:any)=>item.status==='succeeded')?'complete':'partial',data:{progress_file:path,project_id:projectId,target,attachment_format:effectiveAttachmentFormat,stage,concurrency:workerCount,items:state.items,total:ids.length,succeeded:state.items.filter((item:any)=>item.status==='succeeded').length,verified:state.items.filter((item:any)=>item.receipt?.verification?.status==='passed').length,verification_failed:state.items.filter((item:any)=>item.receipt?.verification?.status==='failed').length,verification_incomplete:state.items.filter((item:any)=>item.status!=='pending'&&item.receipt?.verification?.status!=='passed'&&item.receipt?.verification?.status!=='failed').length,note:(quotaNote?quotaNote:'')+(stage==='draft'?'草稿仅表示出题结果已上传飞书，字段“题目是否完成”为未完成；不代表评分、达标、归档或平台验收。unknown先核对远端，pending未派发。补传须明确指定剩余ID并使用新的进度文件，不自动重试。':'核对结果见每题receipt.verification；旧回执无verification不代表本次核对通过。仅成功回执代表已提交；unknown先核对远端，pending未派发。补传须明确指定剩余ID并使用新的进度文件，不自动重试。')}};
+ return{outcome:state.items.every((item:any)=>item.status==='succeeded')?'complete':'partial',data:{progress_file:path,project_id:projectId,target,attachment_format:effectiveAttachmentFormat,stage,concurrency:workerCount,items:state.items,total:ids.length,succeeded:state.items.filter((item:any)=>item.status==='succeeded').length,verified:state.items.filter((item:any)=>item.receipt?.verification?.status==='passed').length,verification_failed:state.items.filter((item:any)=>item.receipt?.verification?.status==='failed').length,verification_incomplete:state.items.filter((item:any)=>item.status!=='pending'&&item.receipt?.verification?.status!=='passed'&&item.receipt?.verification?.status!=='failed').length,note:(quotaNote?quotaNote:'')+(stage==='draft'?'草稿仅表示出题结果已上传飞书，字段“题目是否完成”为未完成；不代表归档或平台验收。unknown先核对远端，pending未派发。补传须明确指定剩余ID并使用新的进度文件，不自动重试。':'核对结果见每题receipt.verification；旧回执无verification不代表本次核对通过。仅成功回执代表已提交；unknown先核对远端，pending未派发。补传须明确指定剩余ID并使用新的进度文件，不自动重试。')}};
 }

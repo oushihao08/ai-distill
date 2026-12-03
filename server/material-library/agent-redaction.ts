@@ -6,7 +6,7 @@ import {prepareAgentRedactionArtifacts,readAgentRedactionPlan,writePrivateJson} 
 import {apiMaterialExecutor} from './api-redaction';
 import type {ModelApiConfig} from '../llm-api';
 
-type Options={directory:string;files:PreparationFile[];revision_id:string;extraction_job_id:string;template:{id:string;digest:string;redaction:{prompt:string}};model:string;reasoning_effort:string;api?:ModelApiConfig;signal?:AbortSignal;timeout_ms?:number;previous_directory?:string;execute?:<T>(task:AgentTask<T>)=>Promise<AgentResult<T>>};
+type Options={directory:string;files:PreparationFile[];revision_id:string;extraction_job_id:string;template:{id:string;digest:string;redaction:{prompt:string}};model:string;reasoning_effort:string;api?:ModelApiConfig;signal?:AbortSignal;timeout_ms?:number|null;previous_directory?:string;execute?:<T>(task:AgentTask<T>)=>Promise<AgentResult<T>>};
 const completionSchema={type:'object',additionalProperties:false,properties:{plan_file:{type:'string',enum:['output/material-plan.json']}},required:['plan_file']};
 function timeoutError(){return Object.assign(new Error('Agent脱敏达到执行预算，已停止并保留私有进度'),{reason_code:'agent_redaction_timeout'});}
 export function validateAgentPlanFileDeclaration(value:unknown):{plan_file:string;parsed_plan?:AgentRedactionPlan}{
@@ -16,16 +16,18 @@ export function validateAgentPlanFileDeclaration(value:unknown):{plan_file:strin
 
 export async function prepareAgentLibraryMaterials(options:Options){
  const validatorCommand=process.platform==='win32'?'node --preserve-symlinks-main --preserve-symlinks validate-plan.mjs':'bun validate-plan.mjs';
- const started=performance.now(),budget=options.timeout_ms??1200000;
- if(!Number.isFinite(budget)||budget<=0)throw timeoutError();
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(timeoutError()),budget);
+ const noTimeout=options.timeout_ms===0||options.timeout_ms===null;
+ const started=performance.now(),budget=noTimeout?0:(options.timeout_ms??1200000);
+ if(!noTimeout&&(!Number.isFinite(budget)||budget<=0))throw timeoutError();
+ const controller=new AbortController(),timer=noTimeout?undefined:setTimeout(()=>controller.abort(timeoutError()),Math.min(2147483647,budget));
  const signal=options.signal?AbortSignal.any([options.signal,controller.signal]):controller.signal;
  const identity={revision_id:options.revision_id,extraction_job_id:options.extraction_job_id,template_id:options.template.id,template_digest:options.template.digest};
  try{
   await prepareAgentRedactionArtifacts({...options,identity});
   if(signal.aborted)throw signal.reason;
+  const callTimeoutMs=noTimeout?(options.api?2147483647:0):Math.max(1,budget-(performance.now()-started));
   const output=await (options.execute??(options.api?apiMaterialExecutor(options.api):runAgent))<{plan_file:string;parsed_plan?:AgentRedactionPlan}>({task_type:'material_preparation',directory:options.directory,model:options.model,reasoning_effort:options.reasoning_effort,schema:completionSchema,
-   timeout_ms:Math.max(1,budget-(performance.now()-started)),signal,
+   timeout_ms:callTimeoutMs,signal,
    prompt:options.template.redaction.prompt+`
 
 【本次执行接口：${AGENT_TEXT_REDACTION_PROTOCOL}，交付格式以本节及plan-schema.json为准】
@@ -42,8 +44,8 @@ ${options.api?'- API执行接口：上述文件由宿主以内联JSON完整提�
   await writePrivateJson(join(options.directory,'semantic-plan.private.json'),plan);
   if(signal.aborted)throw signal.reason;
   const compiled=compileAgentTextMaterialPlan(plan,options.files,identity);
-  if(signal.aborted||performance.now()-started>=budget)throw timeoutError();
+  if(signal.aborted||(!noTimeout&&performance.now()-started>=budget))throw timeoutError();
   await writePrivateJson(join(options.directory,'exact-plan.private.json'),compiled.plan);
   return {...compiled,text_protocol:AGENT_TEXT_REDACTION_PROTOCOL,provider:output.provider,session_id:output.session_id,usage:output.usage,duration_ms:Math.round(performance.now()-started),model:output.model,requested_model:output.requested_model??options.model,returned_model:output.returned_model??null,entity_count:null,unresolved_count:plan.unresolved.length};
- }catch(error){if(controller.signal.aborted)throw timeoutError();throw error;}finally{clearTimeout(timer);}
+ }catch(error){if(controller.signal.aborted)throw timeoutError();throw error;}finally{if(timer)clearTimeout(timer);}
 }

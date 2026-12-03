@@ -64,7 +64,7 @@ bun run ai-distill library bundle inspect \
 ```
 核对返回结果中的 4 项核心指标：
 1. `candidates[].used_in_project_group === false`（确认全部成员未在该买方主项目其他期次占用）；
-2. `totals.total_estimated_tokens` 与 `total_estimated_pages`（如初牛 L4 核对总输入体量充足）；
+2. `totals.total_estimated_tokens` 与 `total_estimated_pages`：按目标项目验收门控配置成员包数量与体量。针对**初牛 L4**（实跑硬门控：`uncached_input_tokens >= 262,144` 且 `peak_call_input_tokens >= 262,144`），通过增减或替换完整候选单包将 `totals.total_estimated_tokens` 控制在 **`380,000–500,000` tokens（约 `45–60 万` 字符）安全带**内即止——既为 `gpt-6-sol` 等精简读取模型留足高于 `262,144` 的余量防整波报废，又避免叠入 `700K–900K` tokens 巨包引发每场 `4–6` 次上下文自动压缩风暴；严禁删减或缩写任何成员单包内部原文；
 3. `candidates[].documents` 分册标题/摘要（确认同属同一统筹岗位可同批经手的业务域，设定异构雷点）；
 4. `cross_package_collisions`（若存在跨包同名企业/遮盖尾号，生成 `alias_overrides` 消歧规则）。
 

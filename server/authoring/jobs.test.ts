@@ -129,8 +129,7 @@ test.each([
   expect(f.saved.config.model).toBe(expected);expect(f.saved.input.authoring_contract).toBe('fresh-desktop-v1');
   expect(f.saved.input.project_prompt.workspace_path).toBe(await realpath(f.root));expect(f.saved.input.system_authoring_prompt).toBe(AUTHORING_FIXED_PROMPT);expect(f.saved.input).not.toHaveProperty('evaluation_feedback');
   expect(f.calls.some(c=>c.sql.includes('SELECT id,result')&&c.sql.includes('ordinal=4'))).toBe(false);
-  const decisionReads=f.calls.filter(c=>c.sql.includes('ordinal=7')&&c.sql.startsWith('SELECT'));
-  expect(decisionReads).toHaveLength(1);expect(decisionReads[0]!.sql).toContain("jsonb_build_object('decision',result->>'decision') AS result");
+  expect(f.calls.some(c=>c.sql.includes('ordinal=7'))).toBe(false);
   expect(f.calls.filter(c=>c.sql.includes('FROM ai_distill.project_step_configs'))).toHaveLength(1);
   const {digest,...input}=f.saved.input;expect(inputDigest(input)).toBe(digest);
  }finally{await rm(f.root,{recursive:true,force:true});}
@@ -234,12 +233,13 @@ test('project author enqueue freezes the database project name and current file 
 test('作者队列冻结同一评分规则并保存到题目，后续设置变化不替换它',async()=>{
  const f=await projectFixture();let received:any;
  try{
-  f.state.scoreWorkflow={contract:'model_report_v1',rules_text:'金额错误扣7分，否决独立记录',reference_answer:'calibration'};
+  const scoreWorkflow={contract:'model_report_v1' as const,rules_text:'金额错误扣7分，否决独立记录',reference_answer:'calibration' as const};
+  f.state.projectConfig={...f.state.projectConfig,workflow:scoreWorkflow};
   await enqueueAuthoring(f.pool,'workflow');
-  expect(f.saved.input.scoring_policy).toEqual(f.state.scoreWorkflow);
+  expect(f.saved.input.scoring_policy).toEqual(scoreWorkflow);
   const {digest,...frozen}=f.saved.input;
   expect(inputDigest({...frozen,scoring_policy:{...frozen.scoring_policy,rules_text:'另一规则'}})).not.toBe(digest);
-  f.state.job=f.saved;f.state.scoreWorkflow={...f.state.scoreWorkflow,rules_text:'修改后的规则'};
+  f.state.job=f.saved;f.state.projectConfig={...f.state.projectConfig,workflow:{...scoreWorkflow,rules_text:'修改后的规则'}};
   await runNextAuthoring(f.pool,join(f.root,'storage'),async options=>{received=options;return {...authored,draft:{...authored.draft,rubric:[{id:'deduct',criterion:'金额错误',rule:'金额错误扣7分'}]}};});
   expect(received.scoring_policy.rules_text).toBe('金额错误扣7分，否决独立记录');
   const saved=f.calls.find(c=>c.sql.startsWith("UPDATE ai_distill.step_attempts SET status='succeeded'"));
@@ -384,14 +384,6 @@ test('local failure survives failed DB settlement and recovery never invokes aut
  }finally{if(previous===undefined)delete process.env.EXECUTION_QUEUE_MODE;else process.env.EXECUTION_QUEUE_MODE=previous;q.close();await rm(f.root,{recursive:true,force:true});}
 });
 
-// PostgreSQL JSONB重排建议对象键后，活动出题仍按同一冻结输入复用。
-test('manual advice digest survives JSONB key ordering without changing legacy digests',()=>{
- const base={title:'合成题',materials:[],revision_advice:{id:'advice',source_digest:'source',authoring_version:'q1',text:'修正时间',digest:'digest'}};
- const reordered={...base,revision_advice:Object.fromEntries(Object.entries(base.revision_advice).reverse())};
- expect(inputDigest(base as any)).toBe(inputDigest(reordered as any));
- expect(inputDigest({title:'合成题',materials:[]})).not.toBe(inputDigest(base as any));
-});
-
 // 取消/新任务身份保护与已移除的内容指纹检查分开，不能把旧attempt写入新题。
 test.each(['cancelled','superseded'])('直接接收仍不发布%s任务的迟到结果',async(reason)=>{
  const f=await projectFixture();try{
@@ -479,4 +471,32 @@ test('web尝试被执行时作者收到网页执行器与占位模型，结果�
   expect(received.model).toBe('web:gemini');expect(received.reasoning_effort).toBe('none');expect(typeof received.execute).toBe('function');
   expect(f.calls.some(c=>c.sql.startsWith("UPDATE ai_distill.step_attempts SET status='succeeded'"))).toBe(true);
  }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('前置关卡冻结输入锁定既保护原件哈希又显式允许补充environment_files',async()=>{
+ const f=await projectFixture();let receivedPrompt='';try{
+  await enqueueAuthoring(f.pool,'workflow');
+  const withGates={...f.saved.input,custom_before_gates:{ale_pre_authoring_lock:{input_mode:'raw_passthrough',locked_environment_inputs:[{environment_input_path:'environment/data/样本.xlsx',sha256:'a'.repeat(64)}]}}};
+  f.state.job={...f.saved,input:{...withGates,digest:inputDigest(withGates)}};
+  await runNextAuthoring(f.pool,join(f.root,'storage'),async options=>{receivedPrompt=options.step_prompt??'';return authored;});
+  expect(receivedPrompt).toContain('<前置关卡冻结输入锁定>');
+  expect(receivedPrompt).toContain('逐字节原样保留');
+  expect(receivedPrompt).toContain('environment_files');
+  expect(receivedPrompt).not.toContain('唯一权威锁定路径');
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('持久批次跳过已成功出题在工作流行锁内复核，不重新冻结或派发', async () => {
+ const calls:string[]=[];
+ const db={query:async(sql:string)=>{
+  calls.push(sql);
+  if(sql.includes('WHERE id=$1 AND workflow_id=$2'))return{rows:[],rowCount:0};
+  if(sql.includes('project_id=$2')&&sql.includes('FOR UPDATE'))return{rows:[{id:'workflow'}],rowCount:1};
+  if(sql.includes('JOIN LATERAL'))return{rows:[{id:'existing-author',status:'succeeded',result:{question_version:'v1'}}],rowCount:1};
+  if(sql==='BEGIN'||sql==='COMMIT')return{rows:[],rowCount:0};
+  throw new Error('不应重新派发 '+sql);
+ },release(){}};
+ const result=await enqueueAuthoring({connect:async()=>db} as any,'workflow',undefined,{attempt:'new-attempt',project:'project',skip_existing_success:true});
+ expect(result).toEqual({id:'existing-author',reused:true});
+ expect(calls.findIndex(sql=>sql.includes('FOR UPDATE'))).toBeLessThan(calls.findIndex(sql=>sql.includes('JOIN LATERAL')));
 });

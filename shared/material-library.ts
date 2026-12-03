@@ -34,6 +34,8 @@ export interface MaterialLibraryPackageSummary {
   intake_status: LibraryJobStatus | 'not_started';
   extraction_status: LibraryJobStatus | 'not_started';
   redaction_status: LibraryJobStatus | 'not_started';
+  /** 当前版本最近一次整理任务状态，跨来源与期次；不代表所选来源的整理结果可用。旧服务可能不返回。 */
+  preparation_status?: LibraryJobStatus | 'not_started';
   available_redaction_count: number;
   available_extraction_count?: number;
   /** 当前 revision 完整提取正文合并后的 DOCX 估算页数；null 表示未评估或算法版本变化。 */
@@ -187,6 +189,10 @@ export interface CreateLibraryJobRequest {
   api_settings?: import('./types').ModelApiConfig;
   /** 仅脱敏：离线作业台（mode='offline'）导出/交回；自动网页脱敏不支持。与agent_settings、api_settings互斥。 */
   web_settings?: import('./web-agent').WebAgentSettings;
+  /** 可选任务执行时限（毫秒）；传 `0` 或 `null` 表示不设超时上限。 */
+  execution_timeout_ms?: number | null;
+  /** 显式不设执行超时（等价于 `execution_timeout_ms: 0`）。 */
+  no_timeout?: boolean;
 }
 
 export interface CreateLibraryQuestionRequest {

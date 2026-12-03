@@ -2,7 +2,6 @@
 import {CliError} from './client';
 import {runCommand} from './commands';
 import {runRemoteMaterialCommand} from './remote-materials';
-import {runRemoteAnswerCommand} from './remote-answers';
 
 if(import.meta.main) {
   const controller=new AbortController();
@@ -11,7 +10,7 @@ if(import.meta.main) {
   try {
     const args=process.argv.slice(2);
     const isRemote=args[0]==='remote'&&!args.includes('--help');
-    const result=isRemote&&args[1]==='answer'?await runRemoteAnswerCommand(args,controller.signal):isRemote?await runRemoteMaterialCommand(args,controller.signal):await runCommand(args,undefined,controller.signal);
+    const result=isRemote?await runRemoteMaterialCommand(args,controller.signal):await runCommand(args,undefined,controller.signal);
     const cliResult=result as {help?:string;data?:unknown;outcome?:string};
     if(cliResult.help&&!process.argv.includes('--json'))process.stdout.write(cliResult.help);
     else {

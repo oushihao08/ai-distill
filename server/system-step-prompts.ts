@@ -1,33 +1,31 @@
 /**
- * 文件职责：系统四类步骤提示词的读取、完整输入校验与保存。
- * 入口：readSystemStepPrompts() 供项目创建与设置读取；saveSystemStepPrompts()/validateSystemStepPrompts() 供系统设置API使用。
+ * 文件职责：系统默认步骤提示词（出题与旧脱敏兼容）的读取、完整输入校验与保存。
+ * 入口：readSystemStepPrompts() 供项目创建与设置读取；saveSystemStepPrompts()/validateSystemStepPrompts() 供系统设置 API 使用。
  * 新项目复制默认值，既有项目与已冻结尝试不随系统修改联动；本模块不派发任务。
  */
 import type {Pool,PoolClient} from 'pg';
 import {validateAgentModelSettings} from './agent/config';
 import {SYSTEM_STEP_PROMPTS} from '../shared/step-prompts';
 
-export type SystemStepPrompts=Record<4|5|6|9,string>;
+export type SystemStepPrompts=Record<4|9,string>;
 type Queryable=Pick<Pool,'query'>|Pick<PoolClient,'query'>;
 
 export async function readSystemStepPrompts(db:Queryable):Promise<SystemStepPrompts>{
  const result=await db.query('SELECT step_prompts FROM ai_distill.system_codex_config WHERE id=1');
  const saved=result.rows[0]?.step_prompts;
- return Object.fromEntries(([4,5,6,9] as const).map(ordinal=>[
+ return Object.fromEntries(([4,9] as const).map(ordinal=>[
   ordinal,typeof saved?.[ordinal]==='string'&&saved[ordinal].trim()?saved[ordinal]:SYSTEM_STEP_PROMPTS[ordinal],
  ])) as SystemStepPrompts;
 }
 
 export function validateSystemStepPrompts(value:unknown):SystemStepPrompts{
- if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['4','5','6','9'].includes(key)))throw new Error('系统提示词配置格式无效');
+ if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['4','9'].includes(key)))throw new Error('系统提示词配置格式无效');
  const input=value as Record<string,unknown>;
- const prompts={} as SystemStepPrompts;
- for(const ordinal of [4,5,6,9] as const){
-  const prompt=input[ordinal];
-  if(typeof prompt!=='string'||!prompt.trim()||prompt.length>12000)throw new Error('四类系统提示词均须填写，且每项不超过12000字符');
-  prompts[ordinal]=prompt;
- }
- return prompts;
+ const prompt4=input['4'];
+ if(typeof prompt4!=='string'||!prompt4.trim()||prompt4.length>12000)throw new Error('出题系统提示词须填写，且不超过12000字符');
+ const prompt9=input['9']===undefined?SYSTEM_STEP_PROMPTS[9]:input['9'];
+ if(typeof prompt9!=='string'||!prompt9.trim()||prompt9.length>12000)throw new Error('脱敏系统提示词须为不超过12000字符的非空文本');
+ return {4:prompt4,9:prompt9};
 }
 
 export async function saveSystemStepPrompts(db:Queryable,value:unknown,authoringDefaults?:unknown):Promise<SystemStepPrompts>{
@@ -43,7 +41,7 @@ export async function saveSystemStepPrompts(db:Queryable,value:unknown,authoring
  return prompts;
 }
 
-/** 出题专用默认值不继承通用Agent默认，避免影响评分和脱敏。 */
+/** 出题专用默认值不继承通用Agent默认，避免影响材料脱敏和整理。 */
 export const DEFAULT_AUTHORING_SETTINGS={model:'agy:gemini-4-hydrogen',reasoning_effort:'high'} as const;
 export interface AuthoringDefaults {model:string;reasoning_effort:string}
 export function validateAuthoringDefaults(value:unknown):AuthoringDefaults{

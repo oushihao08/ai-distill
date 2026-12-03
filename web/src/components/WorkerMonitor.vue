@@ -11,8 +11,21 @@ import type { ActiveWorkflowTask,MaterialLibraryQueueStatus,WorkerMonitorStatus 
 type MonitorResponse=WorkerMonitorStatus&{active_workflow_tasks:{status:'known'|'unavailable';items:ActiveWorkflowTask[]};material_library:MaterialLibraryQueueStatus;local_execution_queue?:{executor_id:string;items:{id:string;kind:string;lane:string;state:string;updated_at?:number;cancel_requested:number}[]}|null};
 const props=withDefaults(defineProps<{source?:string;label?:string}>(),{source:'local',label:'当前服务'});
 const {data,error,loading,refresh}=useResource<MonitorResponse>(`/monitor?source=${encodeURIComponent(props.source)}`);
+type LaneCapacity = { limit: number; running: number; queued: number; reserved: number; waiting: number; available: number };
+const { data: executionQueue, error: capacityError, loading: capacityLoading, refresh: refreshCapacity } = useResource<{
+ mode: string; executor_id: string | null; capacity?: Record<string, LaneCapacity>;
+}>('/system/execution-queue', { immediate: props.source === 'local' });
+const capacityRows = computed(() => props.source === 'local' && executionQueue.value?.mode === 'local'
+ ? ['agent', 'api', 'web'].flatMap(lane => {
+   const capacity = executionQueue.value?.capacity?.[lane];
+   return capacity ? [{ lane, ...capacity }] : [];
+ }) : []);
 let timer:ReturnType<typeof setInterval>|undefined;
-onMounted(()=>{timer=setInterval(()=>{if(!loading.value&&!document.hidden)void refresh();},10000);});
+onMounted(()=>{timer=setInterval(()=>{
+ if(document.hidden)return;
+ if(!loading.value)void refresh();
+ if(props.source==='local'&&!capacityLoading.value)void refreshCapacity();
+},10000);});
 onUnmounted(()=>clearInterval(timer));
 const labels={running:'运行中',paused:'低内存暂停派发',stopped:'已停止',stale:'监控已过期',unavailable:'监控不可用'};
 const current=computed(()=>data.value&&['running','paused'].includes(data.value.status)?data.value.snapshot:null);
@@ -84,10 +97,18 @@ const recoveryLabel:Record<string,string>={pending_registration:'等待确认入
   <span>Worker 内存：{{ rss?.status==='known' ? fileSize(rss.value) : '未知' }}</span>
   <span v-if="!localQueue">任务：{{ current.tasks.status==='known' ? `${current.tasks.value.states.waiting} 等待 / ${current.tasks.value.running} 运行` : '未知' }}</span>
  </Row>
+ <p v-if="props.source === 'local' && capacityError" class="text-sm text-error">队列容量读取失败 {{ capacityError }}</p>
+ <v-table v-if="capacityRows.length">
+  <thead><tr><th>执行通道</th><th>运行 / 上限</th><th>空闲运行槽</th><th>排队</th><th>预留</th><th>可继续入队</th></tr></thead>
+  <tbody><tr v-for="capacity in capacityRows" :key="capacity.lane">
+   <td>{{ channelLabels[capacity.lane] }}</td><td>{{ capacity.running }} / {{ capacity.limit }}</td>
+   <td>{{ Math.max(0, capacity.limit - capacity.running) }}</td><td>{{ capacity.queued }}</td><td>{{ capacity.reserved }}</td><td>{{ capacity.available }}</td>
+  </tr></tbody>
+ </v-table>
  <Row v-if="localQueue" wrap :gap="12" class="text-sm text-muted">
   <span>本机执行器：{{ localQueue.executor_id.slice(0,8) }}</span>
-  <span>Agent：{{ queueCounts.agentQueued }} 排队 / {{ queueCounts.agentRunning }} 运行</span>
-  <span>API：{{ queueCounts.apiQueued }} 排队 / {{ queueCounts.apiRunning }} 运行</span>
+  <span v-if="!capacityRows.length">Agent：{{ queueCounts.agentQueued }} 排队 / {{ queueCounts.agentRunning }} 运行</span>
+  <span v-if="!capacityRows.length">API：{{ queueCounts.apiQueued }} 排队 / {{ queueCounts.apiRunning }} 运行</span>
   <span>待同步 {{ queueCounts.pending }} · 待核实 {{ queueCounts.review }}</span>
  </Row>
  <details v-if="recoveryItems.length" class="border border-subtle rounded-md p-12">

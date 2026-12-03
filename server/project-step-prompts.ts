@@ -1,13 +1,13 @@
 /**
- * 职责：维护主项目内出题、作答、评分提示词的一致性，并以乐观并发检查阻止旧页面覆盖新值。
+ * 职责：维护主项目内出题提示词的一致性，并以乐观并发检查阻止旧页面覆盖新值。
  * 入口由项目步骤提示词、步骤配置、恢复默认和新建期次路由调用；只更新 config.prompt，不改历史任务快照。
  */
 import { HTTPException } from 'hono/http-exception';
 
 type Queryable={query:(sql:string,values?:unknown[])=>Promise<{rows:any[];rowCount?:number|null}>};
-export type SharedPromptOrdinal=4|5|6;
+export type SharedPromptOrdinal=4;
 
-export function sharedPromptOrdinal(value:number):value is SharedPromptOrdinal{return value===4||value===5||value===6;}
+export function sharedPromptOrdinal(value:number):value is SharedPromptOrdinal{return value===4;}
 
 export async function lockProjectPromptScope(db:Queryable,projectId:string,ordinal:SharedPromptOrdinal,expectedPrompt?:unknown){
  const scope=(await db.query('SELECT id,project_group_id FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL',[projectId])).rows[0];
@@ -38,6 +38,6 @@ export async function readProjectGroupPrompts(db:Queryable,projectGroupId:string
  const rows=(await db.query(`SELECT DISTINCT ON(c.ordinal) c.ordinal,c.config->>'prompt' AS prompt
   FROM ai_distill.projects p JOIN ai_distill.project_step_configs c ON c.project_id=p.id
   WHERE p.project_group_id=$1 AND p.deleted_at IS NULL AND c.ordinal=ANY($2::int[]) AND NULLIF(c.config->>'prompt','') IS NOT NULL
-  ORDER BY c.ordinal,p.phase_no DESC NULLS LAST,p.created_at DESC`,[projectGroupId,[4,5,6]])).rows;
+  ORDER BY c.ordinal,p.phase_no DESC NULLS LAST,p.created_at DESC`,[projectGroupId,[4]])).rows;
  return Object.fromEntries(rows.map(row=>[Number(row.ordinal),row.prompt])) as Partial<Record<SharedPromptOrdinal,string>>;
 }

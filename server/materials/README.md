@@ -119,3 +119,8 @@ PNG/JPG/JPEG提取只使用MinerU API原图直传，不转PDF，不调用或回�
 题目冻结快照含材料整理结果时，按其中可见文书的顺序和边界导出；没有整理结果时，按该题原件顺序使用冻结正文/结构。整理结果存在但没有可见文书时明确拒绝，不回退整包正文。合并时复用与分册名相同的首标题，缺少时补文书边界标题；同名分册标“第N份”，`duplicate_of`关联标“重复件”，不因此删除正文或扫描件。合册只组合显示副本，不修改脱敏结果或冻结快照，也不重新OCR。`planMaterialDocxExports()`是实际导出与本地验收共用的纯计划入口；飞书上传与题目ID绑定见[交付流程](../publishing/README.md#材料附件生成上传与题目绑定)。
 
 材料库图文 DOCX 为独立按需下载入口，仅用于冻结原文且已完成逐图整理的题目；纯文本 `exportCurrentMaterialDocx()` 的产物、缓存与交付路径不变。图文入口从冻结题目来源读取图片决定及内容寻址图片，不在导出时重做图片判断。PDF仅嵌入明确标记为独立插图且被整理保留的图片；旧PDF候选没有类别时保守排除，防止将整页扫描图和页饰再次拼接。详见[材料库可选图片候选](../material-library/README.md#可选图片候选与逐图整理)。
+
+### 交付前与交付期共用的零空白材料 PDF 渲染与导出
+
+- [`material-pdf-render.ts`](material-pdf-render.ts)：与飞书错误类型解耦的通用材料 DOCX → 去留白图像 PDF 转换（调用 `scripts/runtime/docx-to-image-pdf.py --result-file` 裁除空白页与大片留白）、15MB 均衡分册切分与中文册序命名（`renderMaterialImagePdfAttachments()`、`peekCachedMaterialImagePdfNames()`）；[`../publishing/material-pdf.ts`](../publishing/material-pdf.ts) 作为薄适配层复用本模块并映射飞书同步错误码。
+- [`material-export-service.ts`](material-export-service.ts)：提供 `exportCurrentMaterialPdf()`（对应 `POST /api/workflows/:id/material-pdf`）与安全单文件读取 `readWorkflowExportedMaterialFile()`（对应 `GET /api/workflows/:id/material-export-file`）。工作流只要具备可用冻结材料，无需等待出题、评分、达标或第 8 步归档，即可在交付前导出 `image`（分件或 `combined: true` 合册图像 PDF）或 `hybrid`（同册连续矢量流式段 + 裁剪留白扫描凭证页合册混合 PDF）至 `assets/out/附件库/<主项目>/<期次>/<题目>/成果/` 并生成校验清单，供人工审阅、容器/数据室前置核验与 CLI `--out-dir` 本地导出共用。

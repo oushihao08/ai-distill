@@ -9,6 +9,7 @@ import {spawn} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {lstat,readFile,readdir,realpath,mkdir,writeFile,chmod} from 'node:fs/promises';
 import {basename,dirname,isAbsolute,join,relative,resolve} from 'node:path';
+import {StringDecoder} from 'node:string_decoder';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import type {Pool} from 'pg';
 import {HTTPException} from 'hono/http-exception';
@@ -93,22 +94,51 @@ export async function loadProjectArchive(delivery:ProjectDelivery):Promise<Proje
 }
 
 /** 子进程只接收当前题目数据，不继承数据库凭证；非零退出不允许本次归档成功。outputDir 为该题成果目录。 */
-export async function runProjectDelivery(delivery:ProjectDelivery,input:DeliveryInput,outputDir:string):Promise<void>{
+export async function runProjectDelivery(delivery:ProjectDelivery,input:DeliveryInput,outputDir:string,signal?:AbortSignal):Promise<void>{
  if(delivery.mode==='noop')return;
+ signal?.throwIfAborted();
  if(!delivery.path||!delivery.projectRoot)throw new HTTPException(409,{message:'项目交付脚本路径缺失'});
  if(!outputDir||!isAbsolute(outputDir))throw new HTTPException(409,{message:'项目交付目录无效'});
  const currentFiles=await deliveryFiles(delivery.projectRoot,delivery.path);
  if(sha256(JSON.stringify(currentFiles))!==delivery.digest)throw new HTTPException(409,{message:'项目交付脚本或其规则依赖已变化，请重新归档'});
+ signal?.throwIfAborted();
+ const rawTimeout=Number(process.env.PROJECT_DELIVERY_TIMEOUT_MS??300_000);
+ const timeoutMs=Number.isFinite(rawTimeout)&&rawTimeout>0?Math.trunc(rawTimeout):300_000;
  await new Promise<void>((resolveRun,rejectRun)=>{
   const outputParent=outputDir;
-  const child=spawn(process.execPath,[delivery.path!],{cwd:delivery.projectRoot,env:{PATH:process.env.PATH??'',HOME:process.env.HOME??'/tmp',TMPDIR:process.env.TMPDIR??'/tmp',AI_DISTILL_DELIVERY_PARENT_DIR:outputParent},stdio:['pipe','pipe','pipe']});
-  const limit=64*1024,stdout:Buffer[]=[],stderr:Buffer[]=[];
-  let outBytes=0,errBytes=0,truncated=false,settled=false;
-  const collect=(chunks:Buffer[],chunk:Buffer,current:number)=>{const remaining=Math.max(0,limit-current);if(chunk.length>remaining)truncated=true;if(remaining)chunks.push(chunk.subarray(0,remaining));return current+Math.min(remaining,chunk.length);};
-  child.stdout.on('data',(chunk:Buffer)=>{outBytes=collect(stdout,chunk,outBytes);});
-  child.stderr.on('data',(chunk:Buffer)=>{errBytes=collect(stderr,chunk,errBytes);});
+  const child=spawn(process.execPath,[delivery.path!],{cwd:delivery.projectRoot,detached:process.platform!=='win32',env:{PATH:process.env.PATH??'',HOME:process.env.HOME??'/tmp',TMPDIR:process.env.TMPDIR??'/tmp',AI_DISTILL_DELIVERY_PARENT_DIR:outputParent},stdio:['pipe','pipe','pipe']});
+  const limit=64*1024,outDecoder=new StringDecoder('utf8'),errDecoder=new StringDecoder('utf8');
+  let stdoutText='',stderrText='',outBytes=0,errBytes=0,truncated=false,settled=false,exited=false;
+  const collectText=(current:string,bytesUsed:number,decoded:string)=>{
+   if(!decoded)return{text:current,bytes:bytesUsed};
+   const remaining=Math.max(0,limit-bytesUsed);
+   if(!remaining){truncated=true;return{text:current,bytes:bytesUsed};}
+   const chunkBytes=Buffer.byteLength(decoded,'utf8');
+   if(chunkBytes<=remaining)return{text:current+decoded,bytes:bytesUsed+chunkBytes};
+   truncated=true;
+   let added='',used=0;
+   for(const ch of decoded){const b=Buffer.byteLength(ch,'utf8');if(used+b>remaining)break;added+=ch;used+=b;}
+   return{text:current+added,bytes:bytesUsed+used};
+  };
+  child.stdout.on('data',(chunk:Buffer)=>{const next=collectText(stdoutText,outBytes,outDecoder.write(chunk));stdoutText=next.text;outBytes=next.bytes;});
+  child.stderr.on('data',(chunk:Buffer)=>{const next=collectText(stderrText,errBytes,errDecoder.write(chunk));stderrText=next.text;errBytes=next.bytes;});
+  const killProcessTree=()=>{
+   if(exited)return;
+   if(process.platform!=='win32'&&typeof child.pid==='number'&&child.pid>0){
+    try{process.kill(-child.pid,'SIGKILL');return;}catch{}
+   }
+   try{child.kill('SIGKILL');}catch{}
+  };
+  const onAbort=()=>{
+   killProcessTree();
+   const reason=signal?.reason instanceof Error?signal.reason:new HTTPException(409,{message:'项目交付已取消，归档未完成'});
+   finish(reason);
+  };
   const finish=(error?:Error)=>{
    if(settled)return;settled=true;clearTimeout(timer);
+   signal?.removeEventListener('abort',onAbort);
+   const tailOut=collectText(stdoutText,outBytes,outDecoder.end());stdoutText=tailOut.text;outBytes=tailOut.bytes;
+   const tailErr=collectText(stderrText,errBytes,errDecoder.end());stderrText=tailErr.text;errBytes=tailErr.bytes;
    if(!error){resolveRun();return;}
    const diagnosticId=randomUUID();
    // 有界原始输出只写入成果目录内私有文件；公开日志仅关联ID，不复制内容。
@@ -116,13 +146,17 @@ export async function runProjectDelivery(delivery:ProjectDelivery,input:Delivery
     const folder=join(await realpath(outputDir),'.delivery-diagnostics');await mkdir(folder,{recursive:true,mode:0o700});
     const info=await lstat(folder);if(info.isSymbolicLink()||!info.isDirectory()||await realpath(folder)!==folder)throw new Error('unsafe diagnostic path');
     await chmod(folder,0o700);
-    await writeFile(join(folder,`${diagnosticId}.json`),JSON.stringify({diagnostic_id:diagnosticId,exit_code:child.exitCode,reason:error.message,truncated,stdout:Buffer.concat(stdout).toString('utf8'),stderr:Buffer.concat(stderr).toString('utf8')}),{mode:0o600,flag:'wx'});
+    await writeFile(join(folder,`${diagnosticId}.json`),JSON.stringify({diagnostic_id:diagnosticId,exit_code:child.exitCode,reason:error.message,truncated,stdout:stdoutText,stderr:stderrText}),{mode:0o600,flag:'wx'});
     logEvent('publication.script_failed',{level:'error',diagnostic_id:diagnosticId,...(child.exitCode!==null?{exit_code:child.exitCode}:{})});
    })().catch(()=>{logEvent('publication.diagnostic_write_failed',{level:'error',diagnostic_id:diagnosticId});}).finally(()=>rejectRun(Object.assign(error,{diagnostic_id:diagnosticId})));
   };
-  const timer=setTimeout(()=>{child.kill('SIGKILL');finish(new HTTPException(409,{message:'项目交付脚本超时，归档未完成'}));},60_000);
-  child.once('error',()=>finish(new HTTPException(409,{message:'项目交付脚本无法启动，归档未完成'})));
-  child.once('close',code=>finish(code===0?undefined:new HTTPException(409,{message:'项目交付脚本执行失败，归档未完成'})));
+  const timer=setTimeout(()=>{killProcessTree();finish(new HTTPException(409,{message:'项目交付脚本超时，归档未完成'}));},timeoutMs);
+  if(signal){
+   if(signal.aborted){onAbort();return;}
+   signal.addEventListener('abort',onAbort,{once:true});
+  }
+  child.once('error',()=>{exited=true;clearTimeout(timer);signal?.removeEventListener('abort',onAbort);finish(new HTTPException(409,{message:'项目交付脚本无法启动，归档未完成'}));});
+  child.once('close',code=>{exited=true;clearTimeout(timer);signal?.removeEventListener('abort',onAbort);finish(code===0?undefined:new HTTPException(409,{message:'项目交付脚本执行失败，归档未完成'}));});
   child.stdin.on('error',()=>finish(new HTTPException(409,{message:'项目交付脚本无法接收题目数据'})));
   child.stdin.end(JSON.stringify(input));
  });

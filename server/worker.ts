@@ -7,44 +7,33 @@ import {localQueueEnabled} from './execution-queue/runtime';
 import {runLocalQueueWorker} from './execution-queue/worker';
 import {storageDirectory} from './paths';
 import { createPool } from './db';
-import {runNextAnswer} from './answer-models/jobs';
-import {createAnswerClient} from './answer-models/dispatch';
 import { runNextExtraction } from './materials/jobs';
 import { runNextRedaction } from './materials/redaction-jobs';
 import { runNextIntake } from './intake-jobs';
 import { createFairQueueHandler,createSharedQueueProbe,createWorkerShutdown,runWorkerPool,watchWorkerBatchInput } from './worker-pool';
 import { createWorkerMonitor } from './monitoring/worker-monitor';
-import {runNextScore} from './scoring/jobs';
-import {runIndependentApiScore} from './scoring/executor';
 import {runNextProjectSkill} from './skill-generation/jobs';
 import {runNextPublication} from './publishing/tasks';
 import {runNextAuthoring} from './authoring/jobs';
-import {stageHookAffinitySql,type StageWorkerMode} from './workflow-hook-jobs';
 import {runNextRemoteMaterialOperation} from './remote-material-operations';
 import {hasLibraryQueueWork} from './material-library/jobs';
 import {runNextLibraryJob} from './material-library/runner';
 import {configureAgentCredentialHome,readAgentCredentialHome} from './agent/config';
 import {closeAgentConcurrencyGate,getAgentConcurrencyGate,readConcurrencySettings} from './concurrency';
 import {classifyLogError,configureLogger,installFatalErrorLogging,logEvent} from './logging';
-// The probe is a superset of each queue's claim predicate. Claiming and stale recovery
-// remain protected by their existing transactions and locks.
-async function hasModelApiQueueWork(pool:ReturnType<typeof createPool>,mode:StageWorkerMode='all',target:'local'|'server'='local',workflowIds?:string[]){
- const affinity=stageHookAffinitySql(mode);
- const scoped="($2::uuid[] IS NULL OR a.workflow_id=ANY($2))";
- const result=await pool.query(`SELECT (
-  EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.ordinal=5 AND a.execution_target=$1 AND ${scoped} AND COALESCE(a.config->>'provider','qwen')<>'codex' AND ${affinity} AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes')))
-  OR EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.ordinal=6 AND ${scoped} AND a.config->>'provider'='api' AND ${affinity} AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes')))
- ) AS pending`,[target,workflowIds?.length?workflowIds:null]);
- return result.rows[0]?.pending===true||(!workflowIds?.length&&await hasLibraryQueueWork(pool,'api',target));
+
+async function hasModelApiQueueWork(pool:ReturnType<typeof createPool>,target:'local'|'server'='local',workflowIds?:string[]){
+ if(workflowIds?.length)return false;
+ return hasLibraryQueueWork(pool,'api',target);
 }
 async function hasAgentQueueWork(pool:ReturnType<typeof createPool>,workflowIds?:string[]){
  if(workflowIds?.length){
-  const result=await pool.query(`SELECT EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.workflow_id=ANY($1::uuid[]) AND (a.ordinal=4 OR (a.ordinal=5 AND a.execution_target='local' AND a.config->>'provider'='codex') OR (a.ordinal=6 AND COALESCE(a.config->>'provider','codex')='codex')) AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes'))) AS pending`,[workflowIds]);
+  const result=await pool.query(`SELECT EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.workflow_id=ANY($1::uuid[]) AND a.ordinal=4 AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes'))) AS pending`,[workflowIds]);
   return result.rows[0]?.pending===true;
  }
  const result=await pool.query(`SELECT (
   EXISTS(SELECT 1 FROM ai_distill.project_skill_attempts a WHERE a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes'))
-  OR EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE (a.ordinal=4 OR (a.ordinal=5 AND a.execution_target='local' AND a.config->>'provider'='codex') OR (a.ordinal=6 AND COALESCE(a.config->>'provider','codex')='codex')) AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes')))
+  OR EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.ordinal=4 AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes')))
   OR EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.ordinal=9 AND ((a.status='waiting' AND COALESCE(a.config->>'provider','codex')='codex') OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes')))
  ) AS pending`);
  return result.rows[0]?.pending===true||await hasLibraryQueueWork(pool,'agent','local');
@@ -55,7 +44,7 @@ const logger=configureLogger({root:storageDirectory(),service:'worker'});
 installFatalErrorLogging();
 const root = storageDirectory();
 const workerMode=process.env.WORKER_MODE??'all';
- if(!['all','api','local','materials','server'].includes(workerMode)){await logger.close();throw new Error('WORKER_MODE 仅支持 all、api、local、materials 或 server');}
+if(!['all','api','local','materials','server'].includes(workerMode)){await logger.close();throw new Error('WORKER_MODE 仅支持 all、api、local、materials 或 server');}
 const materialExecutionTarget=process.env.MATERIAL_EXECUTION_TARGET??'local';
 if(!['local','server'].includes(materialExecutionTarget)){await logger.close();throw new Error('MATERIAL_EXECUTION_TARGET 仅支持 local 或 server');}
 if(['materials','server'].includes(workerMode)&&materialExecutionTarget!=='server'){await logger.close();throw new Error(`${workerMode} worker 必须设置 MATERIAL_EXECUTION_TARGET=server`);}
@@ -68,7 +57,7 @@ let pool:ReturnType<typeof createPool>;
 // 连接池随Agent与模型API并发共同扩容（每个运行任务另有心跳与提交），显式DB_POOL_MAX优先；上限沿用createPool的32。
 const workerPoolMax=process.env.DB_POOL_MAX?.trim()?undefined:Math.min(32,Math.max(12,concurrency.agent+concurrency.llmApi+6));
 try{pool=createPool(process.env,workerPoolMax===undefined?undefined:{max:workerPoolMax});}catch(error){logEvent('service.start_failed',{level:'error',component:'task_worker',...classifyLogError(error)});await logger.close();throw error;}
- configureAgentCredentialHome(()=>readAgentCredentialHome(pool));
+configureAgentCredentialHome(()=>readAgentCredentialHome(pool));
 const controller = new AbortController();
 const batchInput=process.env.WORKER_BATCH_STDIN;
 if(batchInput!==undefined&&(batchInput!=='1'||!localQueueEnabled()||!workflowIds?.length)){
@@ -78,7 +67,7 @@ let batchDrain:ReturnType<typeof watchWorkerBatchInput>|undefined;
 const shutdown=createWorkerShutdown(controller);
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => shutdown.request(signal));
 const monitor = createWorkerMonitor(pool, root, {min_available_percent:Number(process.env.WORKER_MIN_AVAILABLE_PERCENT ?? 10)});
-const probeApi=createSharedQueueProbe(()=>hasModelApiQueueWork(pool,workerMode as StageWorkerMode,materialExecutionTarget as 'local'|'server',workflowIds));
+const probeApi=createSharedQueueProbe(()=>hasModelApiQueueWork(pool,materialExecutionTarget as 'local'|'server',workflowIds));
 const probeAgent=createSharedQueueProbe(()=>hasAgentQueueWork(pool,workflowIds));
 const probeMaterials=createSharedQueueProbe(async()=>{
  const result=await pool.query(`SELECT EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.ordinal IN (1,2) AND a.execution_target=$1 AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes'))) AS pending`,[materialExecutionTarget]);
@@ -96,24 +85,15 @@ try {
  await monitor.start();
  if(localQueueEnabled()){await runLocalQueueWorker(pool,root,controller.signal,concurrency,monitor.beforeDispatch,workerMode,workflowIds,materialExecutionTarget,batchDrain?.signal);}else{
  const dispatchAgentQueue=createFairQueueHandler(workflowIds?.length?[
-  ()=>runNextAnswer(pool,root,createAnswerClient().answer,controller.signal,'all','local','codex',workflowIds),
   ()=>runNextAuthoring(pool,root,undefined,controller.signal,workflowIds),
-  ()=>runNextScore(pool,root,undefined,controller.signal,undefined,'codex','all',workflowIds),
  ]:[
   ()=>runNextLibraryJob(pool,root,'agent','local',controller.signal),
-  ()=>runNextAnswer(pool,root,createAnswerClient().answer,controller.signal,'all','local','codex'),
   ()=>runNextProjectSkill(pool,root,undefined,controller.signal),
   ()=>runNextRedaction(pool,root,controller.signal,'codex','local'),
   ()=>runNextAuthoring(pool,root,undefined,controller.signal),
-  ()=>runNextScore(pool,root,undefined,controller.signal),
  ],controller.signal);
- const dispatchApiQueue=createFairQueueHandler(workflowIds?.length?[
-  ()=>runNextAnswer(pool,root,createAnswerClient().answer,controller.signal,workerMode as StageWorkerMode,materialExecutionTarget as 'local'|'server','api',workflowIds),
-  ()=>runNextScore(pool,root,runIndependentApiScore,controller.signal,undefined,'api',workerMode as StageWorkerMode,workflowIds),
- ]:[
+ const dispatchApiQueue=createFairQueueHandler(workflowIds?.length?[]:[
   ()=>runNextLibraryJob(pool,root,'api',materialExecutionTarget as 'local'|'server',controller.signal),
-  ()=>runNextAnswer(pool,root,createAnswerClient().answer,controller.signal,workerMode as StageWorkerMode,materialExecutionTarget as 'local'|'server','api'),
-  ()=>runNextScore(pool,root,runIndependentApiScore,controller.signal,undefined,'api',workerMode as StageWorkerMode),
  ],controller.signal);
  const dispatchMaterialQueue=createFairQueueHandler([
   ()=>runNextIntake(pool,root,undefined,controller.signal,materialExecutionTarget as 'local'|'server'),
@@ -141,7 +121,6 @@ try {
    onError: () => {console.error('任务调度失败，稍后重试；未输出凭证或材料内容');},
   },
  ));
- // local 仅在同一 API 并发池内处理带本地脚本的主任务，api 则排除它们。
  if(workerMode!=='materials'&&workerMode!=='server')pools.push(runWorkerPool(
   async()=>{try{
    if(!await probeApi())return false;
@@ -154,19 +133,6 @@ try {
   ()=>workerMode==='server'||workerMode==='materials'?dispatchServerRedactionApiQueue():runNextRedaction(pool,root,controller.signal,'api','server'),
   {component:'redaction_api',concurrency:concurrency.llmApi,beforeDispatch:monitor.beforeDispatch,signal:controller.signal,idleMs:3000,errorDelayMs:5000,onError:()=>{console.error('API 脱敏调度失败，稍后重试；未输出凭证或材料内容');}},
  ));
- if(workerMode==='server'){
-  const dispatchRemoteApiQueue=createFairQueueHandler([
-   ()=>runNextAnswer(pool,root,createAnswerClient().answer,controller.signal,'api','server','api'),
-  ]);
-  pools.push(runWorkerPool(
-   async()=>{try{
-    const pending=await pool.query("SELECT EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.ordinal=5 AND a.execution_target='server' AND NOT (a.input->'hooks' IS NOT NULL AND a.input->'hooks'<>'null'::jsonb) AND (a.status='waiting' OR (a.status='running' AND COALESCE(a.heartbeat_at,a.started_at)<now()-interval '5 minutes'))) AS pending");
-    if(pending.rows[0]?.pending!==true||controller.signal.aborted)return false;
-    return await dispatchRemoteApiQueue();
-   }catch(error){throw error;}},
-   {component:'remote_model_api',concurrency:concurrency.llmApi,beforeDispatch:monitor.beforeDispatch,signal:controller.signal,idleMs:3000,errorDelayMs:5000,onError:()=>{console.error('服务器作答或脱敏调度失败，请查看任务记录');}},
-  ));
- }
  if(!workflowIds?.length&&workerMode!=='materials'&&workerMode!=='server'&&materialExecutionTarget==='local')pools.push(runWorkerPool(
   async()=>await probeLocalRedactionApi()&&!controller.signal.aborted?runNextRedaction(pool,root,controller.signal,'api','local'):false,
   {component:'redaction_api',concurrency:concurrency.llmApi,beforeDispatch:monitor.beforeDispatch,signal:controller.signal,idleMs:3000,errorDelayMs:5000,onError:()=>{console.error('API 脱敏调度失败，稍后重试；未输出凭证或材料内容');}},
@@ -185,7 +151,7 @@ try {
    const permit=await agentGate.run(dispatchAgentQueue,{signal:controller.signal});
    return permit.acquired?permit.value:false;
   }catch(error){throw error;}},
-  {component:'codex_and_scoring',concurrency:concurrency.agent,beforeDispatch:monitor.beforeDispatch,signal:controller.signal,idleMs:3000,errorDelayMs:5000,onError:()=>{console.error('评分调度失败，稍后重试；未输出凭证或材料内容');}},
+  {component:'agent_authoring',concurrency:concurrency.agent,beforeDispatch:monitor.beforeDispatch,signal:controller.signal,idleMs:3000,errorDelayMs:5000,onError:()=>{console.error('Agent 调度失败，稍后重试；未输出凭证或材料内容');}},
   ));
  }
  await Promise.all(pools);

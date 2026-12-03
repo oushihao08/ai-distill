@@ -39,6 +39,7 @@ test('library package page includes use summaries in one ordered query and bound
  expect(insidePage).not.toContain('available_redaction_count');
  expect(afterPage).toContain('available_redaction_count');
  expect(afterPage).toContain('j.package_id=page.id');
+ expect(afterPage).toContain("j.revision_id=page.current_revision_id AND j.kind='prepare' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),'not_started') AS preparation_status");
  await expect(readLibraryPackages(pool,{page_size:501})).rejects.toThrow('分页参数无效');
 });
 

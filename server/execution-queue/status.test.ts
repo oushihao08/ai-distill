@@ -22,7 +22,7 @@ test('same cloud attempt is local on A and foreign on B without importing work',
 test('all model attempts are projected and reads do not convert pending commits or unknown calls to new work',()=>{
  const root=mkdtempSync(join(tmpdir(),'queue-status-many-')),q=new LocalQueue(root,'a');
  try{
-  const attempts=Array.from({length:3},()=>{const id=randomUUID();q.intent(id,'step','api','score');q.confirm(id);return{id,status:'running',executor_id:q.executorId,generation:0};});
+  const attempts=Array.from({length:3},()=>{const id=randomUUID();q.intent(id,'step','api','redaction');q.confirm(id);return{id,status:'running',executor_id:q.executorId,generation:0};});
   const job=q.claim('api')!;q.finish(job.id,job.lease!,'result_pending_commit');
   const before=q.list();const projected=projectStepExecutions(attempts,q)!;
   expect(projected).toHaveLength(3);expect(projected.filter(task=>task.active)).toHaveLength(2);

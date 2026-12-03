@@ -6,7 +6,7 @@ import {homedir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {serialize,deserialize} from 'node:v8';
-export type JobKind='step'|'skill'|'library'|'hook'|'remote'|'advice'|'custom_step';
+export type JobKind='step'|'skill'|'library'|'hook'|'remote'|'custom_step';
 export type Lane='agent'|'api'|'internal'|'hook'|'remote'|'web';
 export type QueueState='pending_registration'|'queued'|'running'|'result_pending_commit'|'needs_review'|'committed'|'cancelled'|'failed'|'stale';
 export interface QueueJob {id:string;generation:number;kind:JobKind;lane:Lane;state:QueueState;lease:string|null;pid:number|null;cancel_requested:number;cancel_synced:number;created_at:number;updated_at:number;route:string;error:string|null}

@@ -1,11 +1,11 @@
 <!--
-职责：按关键词、标签和出题／作答／评分状态筛选项目全部题目，展示步骤状态、逐模型评分与单题操作。
-关键方法与用法：接收 `workflows`、`packages`、`projectId`；分批读取轻量步骤状态，达标详情和缺少评分的旧列表记录按需补读；返修建议覆盖核对与批量派发覆盖项目全部题目，不受表格筛选和分页影响。
+职责：按关键词、标签和出题／交付状态筛选项目全部题目，展示步骤状态与单题操作。
+关键方法与用法：接收 `workflows`、`packages`、`projectId`；分批读取轻量步骤状态，支持筛选结果批量派发与单题详情预览。
 -->
 
 <script setup lang="ts">
 import { api } from '../api/client';
-import {dispatchWorkflowBatch} from '../api/batch-dispatch';
+import {previewWorkflowBatch,submitWorkflowBatch,type WorkflowBatchPreview} from '../api/batch-dispatch';
 import { dateLabel } from '../utils/format';
 import { statusLabels, type ProjectSkillOption, type ProjectWorkflowStatus, type Workflow, type WorkflowDetail } from '../types/api';
 import {workflowStepDisplay,batchStepIssue,type WorkflowStatusView} from '../utils/workflow-status';
@@ -32,7 +32,7 @@ onUnmounted(()=>{materialsRequest++;materialsController?.abort();});
 const search=shallowRef<string|null>('');
 const selectedTag=shallowRef<string|null>(null);
 const authorStatus=shallowRef<string|null>(null),deliveryStatus=shallowRef<string|null>(null);
-const statusOptions=['成功','等待','就绪','失败'];
+const statusOptions=['成功','等待','就绪','失败','排队','执行中'];
 const statusLoading=shallowRef(false);
 const statusFilters=computed(()=>[{ordinal:4,value:authorStatus.value},{ordinal:8,value:deliveryStatus.value}]);
 const page=shallowRef(1);
@@ -43,6 +43,10 @@ const detailErrors=shallowRef<Record<string,string>>({});
 const detailLoadingByWorkflow=shallowRef<Record<string,boolean>>({});
 const runningAction=shallowRef<string|null>(null);
 const batchOrdinal=shallowRef<number|null>(null),batchMessage=shallowRef(''),batchIssues=shallowRef<{id:string;title:string;reason:string}[]>([]);
+const selectedIds=shallowRef<Set<string>>(new Set());
+const batchScope=shallowRef<'selected'|'filtered'>('filtered');
+const batchPreparing=shallowRef(false),batchId=shallowRef('');
+const pendingBatch=shallowRef<{plan:WorkflowBatchPreview;name:string;flows:Workflow[]}|null>(null);
 const projectSkills=shallowRef<ProjectSkillOption[]>([]);
 const selectedSkillPath=shallowRef<string>('');
 let skillsLoadToken=0;
@@ -81,14 +85,31 @@ function searchableQuestionText(flow:Workflow){return [flow.title,flow.current_t
 const filteredWorkflows=computed(()=>{
  const keyword=(search.value??'').trim().toLowerCase();
  return props.workflows.filter(flow=>(!selectedTag.value||displayTags(flow).includes(selectedTag.value))&&searchableQuestionText(flow).includes(keyword))
-  .filter(flow=>statusFilters.value.every(filter=>!filter.value||stepState(flow,filter.ordinal).label===filter.value));
+  .filter(flow=>statusFilters.value.every(filter=>!filter.value||matchesStatus(flow,filter.ordinal,filter.value)));
 });
 const hasActiveFilter=computed(()=>Boolean(search.value?.trim()||selectedTag.value||authorStatus.value||deliveryStatus.value));
 const totalQuestions=computed(()=>props.hasMore ? props.totalQuestions : props.workflows.length);
 const pageCount=computed(()=>Math.max(1,Math.ceil(filteredWorkflows.value.length/pageSize)));
 const visibleWorkflows=computed(()=>filteredWorkflows.value.slice((page.value-1)*pageSize,page.value*pageSize));
+const selectedWorkflows=computed(()=>props.workflows.filter(flow=>selectedIds.value.has(flow.id)));
+const batchWorkflows=computed(()=>batchScope.value==='selected'?selectedWorkflows.value:filteredWorkflows.value);
+const allPageSelected=computed(()=>visibleWorkflows.value.length>0&&visibleWorkflows.value.every(flow=>selectedIds.value.has(flow.id)));
+const somePageSelected=computed(()=>visibleWorkflows.value.some(flow=>selectedIds.value.has(flow.id))&&!allPageSelected.value);
+const batchDisabled=computed(()=>statusLoading.value||props.loadingMore||batchPreparing.value||!batchWorkflows.value.length||runningAction.value!==null||batchOrdinal.value!==null||(batchScope.value==='filtered'&&props.hasMore));
+function selectWorkflow(id:string,selected:unknown){
+ const ids=new Set(selectedIds.value);if(selected)ids.add(id);else ids.delete(id);
+ selectedIds.value=ids;batchScope.value='selected';
+}
+function selectPage(selected:unknown){
+ const ids=new Set(selectedIds.value);for(const flow of visibleWorkflows.value){if(selected)ids.add(flow.id);else ids.delete(flow.id);}
+ selectedIds.value=ids;batchScope.value='selected';
+}
 const stageColumns=computed(()=>[...(!props.materialPackagesEnabled?[{ordinal:1,name:'入库'},{ordinal:9,name:'脱敏'}]:[]),{ordinal:4,name:'出题'},{ordinal:8,name:'交付归档'}]);
 function stepState(flow:Workflow,ordinal:number){return workflowStepDisplay(details.value[flow.id],ordinal);}
+function matchesStatus(flow:Workflow,ordinal:number,value:string){
+ const label=stepState(flow,ordinal).label;
+ return ['排队','执行中'].includes(value)?label.includes(value):label===value;
+}
 function stepHint(flow:Workflow,ordinal:number){const state=stepState(flow,ordinal);return [state.reason,state.finishedAt?'完成时间：'+dateLabel(state.finishedAt):''].filter(Boolean).join(' · ');}
 function openHistory(flow:Workflow,ordinal:number,name:string){history.value={workflowId:flow.id,title:flow.title,ordinal,stepName:name};}
 function displayTags(flow:Workflow){return flow.question_tags?.length?flow.question_tags:flow.target_level?[flow.target_level]:[];}
@@ -170,17 +191,29 @@ async function runAction(flow:Workflow,action:RowAction){
  }catch(cause){actionMessages.value={...actionMessages.value,[flow.id]:cause instanceof Error?cause.message:`${action.label}提交失败`};}
  finally{runningAction.value=null;}
 }
-async function runBatch(ordinal:number){
- if(statusLoading.value||!filteredWorkflows.value.length||runningAction.value||batchOrdinal.value!==null)return;
- const selected=[...filteredWorkflows.value],name=stageColumns.value.find(stage=>stage.ordinal===ordinal)?.name??'步骤';
+async function previewBatch(ordinal:number){
+ if(batchDisabled.value)return;
+ const flows=[...batchWorkflows.value],name=stageColumns.value.find(stage=>stage.ordinal===ordinal)?.name??'步骤';
+ batchPreparing.value=true;batchMessage.value='';batchIssues.value=[];batchId.value='';
  try{
-  batchOrdinal.value=ordinal;batchMessage.value='';batchIssues.value=[];
-  const result=await dispatchWorkflowBatch(props.projectId,ordinal,selected.map(flow=>flow.id),(receipts,total)=>{
-   batchMessage.value=`${name}正在派发：已取得 ${receipts.length}/${total} 道题回执。`;
-  },ordinal===4&&selectedSkillPath.value?{skill_path:selectedSkillPath.value}:undefined);
+  const plan=await previewWorkflowBatch(props.projectId,ordinal,flows.map(flow=>flow.id),ordinal===4?{...(selectedSkillPath.value?{skill_path:selectedSkillPath.value}:{}),titles:Object.fromEntries(flows.map(flow=>[flow.id,flow.title]))}:undefined);
+  pendingBatch.value={plan,name,flows};
+ }catch(cause){batchMessage.value=cause instanceof Error?cause.message:'读取批量操作范围失败';}
+ finally{batchPreparing.value=false;}
+}
+async function runBatch(){
+ const pending=pendingBatch.value;if(!pending||batchOrdinal.value!==null)return;
+ const {plan,name,flows}=pending;
+ try{
+  batchOrdinal.value=plan.ordinal;batchMessage.value='';batchIssues.value=[];
+  const result=await submitWorkflowBatch(plan,(receipts,total)=>{
+   batchMessage.value=`${name}正在提交，已取得 ${receipts.length}/${total} 道题回执`;
+  });
   const counts:Record<string,number>={};for(const item of result.results)counts[item.status]=(counts[item.status]??0)+1;
-  batchIssues.value=result.results.filter(item=>batchStepIssue(item)!==null).map(item=>({id:item.workflow_id,title:selected.find(flow=>flow.id===item.workflow_id)?.title??item.workflow_id,reason:batchStepIssue(item)!}));
-  batchMessage.value=`${name}：匹配 ${selected.length} 道，排队 ${counts.queued??0}，已完成 ${counts.succeeded??0}，已归档跳过 ${counts.already_archived??0}，未就绪 ${counts.not_ready??0}，容量不足未派发 ${counts.capacity_exceeded??0}，失败 ${(counts.failed??0)+(counts.not_found??0)}。`;
+  batchIssues.value=result.results.filter(item=>batchStepIssue(item)!==null).map(item=>({id:item.workflow_id,title:flows.find(flow=>flow.id===item.workflow_id)?.title??item.workflow_id,reason:batchStepIssue(item)!}));
+  batchId.value=result.batchId??'';
+  batchMessage.value=result.batchId?`出题批次已保存，后台持续派发 ${counts.scheduled??0} 道题，跳过 ${result.results.length-(counts.scheduled??0)} 道。可关闭页面并在任务监控查看进度。`:`${name}提交结果，范围 ${flows.length} 道，排队 ${counts.queued??0}，已完成 ${counts.succeeded??0}，已归档跳过 ${counts.already_archived??0}，未就绪 ${counts.not_ready??0}，容量不足 ${counts.capacity_exceeded??0}，失败 ${(counts.failed??0)+(counts.not_found??0)}。`;
+  pendingBatch.value=null;
   emit('refresh');
  }catch(cause){batchMessage.value=cause instanceof Error?cause.message:`批量${name}失败`;await refreshDetails();}
  finally{batchOrdinal.value=null;}
@@ -188,7 +221,7 @@ async function runBatch(ordinal:number){
 onMounted(()=>{syncDetailsFromProject();void loadProjectSkills();});
 onBeforeUnmount(()=>{detailsDisposed=true;refreshRequestedAgain=false;detailsController?.abort();});
 watch([()=>props.workflows,()=>props.workflowStatus,()=>props.projectId],syncDetailsFromProject);
-watch(()=>props.projectId,()=>{void loadProjectSkills();});
+watch(()=>props.projectId,()=>{selectedIds.value=new Set();pendingBatch.value=null;batchId.value='';void loadProjectSkills();});
 watch([search,selectedTag,authorStatus,deliveryStatus],()=>{
  page.value=1;
  if(hasActiveFilter.value&&props.hasMore&&!props.loadingMore)emit('load-all');
@@ -209,14 +242,22 @@ watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
   </Row>
   <p v-if="statusLoading" class="text-xs text-muted" role="status">正在读取全部题目状态…</p>
   <v-alert v-if="Object.keys(detailErrors).length" type="error" density="compact">部分题目状态读取失败，请刷新后重试。</v-alert>
-  <Row wrap y="center" :gap="8"><span class="text-xs text-muted">筛选结果批量操作</span><v-select v-if="projectSkills.length>1" v-model="selectedSkillPath" :items="skillSelectItems" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择出题 Skill" hide-details class="min-w-220px max-w-320px" /><v-btn v-for="stage in stageColumns" :key="stage.ordinal" size="small" variant="outlined" title="执行全部筛选结果，不限当前页" :loading="batchOrdinal===stage.ordinal" :disabled="statusLoading||!filteredWorkflows.length||runningAction!==null||batchOrdinal!==null" @click="runBatch(stage.ordinal)">批量{{ stage.name }}</v-btn></Row>
-  <v-alert v-if="batchMessage" type="info" density="compact" role="status"><Column :gap="4"><span>{{ batchMessage }}</span><details v-if="batchIssues.length"><summary class="cursor-pointer">查看未完成原因</summary><ul class="my-0 pl-20"><li v-for="item in batchIssues" :key="item.id">{{ item.title }}：{{ item.reason }}</li></ul></details></Column></v-alert>
+  <Row wrap y="center" :gap="8">
+   <v-select v-model="batchScope" :items="[{title:`勾选题目（${selectedWorkflows.length}）`,value:'selected'},{title:`全部筛选结果（${filteredWorkflows.length}${props.hasMore?'，未加载完整':''}）`,value:'filtered'}]" label="批量范围" aria-label="批量操作范围" hide-details class="min-w-220px max-w-320px" />
+   <v-btn v-if="selectedIds.size" variant="text" @click="selectedIds=new Set()">清空勾选</v-btn>
+   <v-btn v-if="props.hasMore" :loading="props.loadingMore" :disabled="props.loadingMore" @click="emit('load-all')">加载全期题目</v-btn>
+   <v-select v-if="projectSkills.length>1" v-model="selectedSkillPath" :items="skillSelectItems" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择出题 Skill" hide-details class="min-w-220px max-w-320px" />
+   <v-btn v-for="stage in stageColumns" :key="stage.ordinal" variant="outlined" :loading="batchOrdinal===stage.ordinal||batchPreparing" :disabled="batchDisabled" @click="previewBatch(stage.ordinal)">批量{{ stage.name }}</v-btn>
+  </Row>
+  <p v-if="batchScope==='filtered'&&props.hasMore" class="text-xs text-muted">加载全部题目后可操作完整筛选结果，也可直接勾选当前已加载题目。</p>
+  <v-alert v-if="batchMessage" type="info" density="compact" role="status"><Column :gap="4"><span>{{ batchMessage }}</span><RouterLink v-if="batchId" :to="{path:'/monitor',query:{batch:batchId}}" class="link-text">查看批次进度 · {{ batchId }}</RouterLink><details v-if="batchIssues.length"><summary class="cursor-pointer">查看未完成原因</summary><ul class="my-0 pl-20"><li v-for="item in batchIssues" :key="item.id">{{ item.title }}：{{ item.reason }}</li></ul></details></Column></v-alert>
   <p v-if="!visibleWorkflows.length&&!statusLoading&&!props.loadingMore" class="text-sm text-muted">{{ !props.workflows.length?(props.materialPackagesEnabled?'暂无已创建题目。请在“本期材料”中选择材料包并设置题目名称、场景、角色、等级、方向和标签。':'暂无题目。将材料放入题目子文件夹后同步目录。'):'没有符合条件的题目' }}</p>
   <Column v-else class="w-full overflow-x-auto">
    <v-table density="compact" class="project-records-table min-w-1080px">
-    <thead><tr><th scope="col">题目</th><th scope="col" title="最近一次出题派发时指定的模型和推理强度">出题模型</th><th scope="col">所属材料包</th><th scope="col">当前附件</th><th v-for="stage in stageColumns" :key="stage.ordinal" scope="col">{{ stage.name }}</th><th scope="col">步骤操作</th></tr></thead>
+    <thead><tr><th scope="col"><v-checkbox-btn :model-value="allPageSelected" :indeterminate="somePageSelected" aria-label="勾选当前页题目" @update:model-value="selectPage" /></th><th scope="col">题目</th><th scope="col" title="最近一次出题派发时指定的模型和推理强度">出题模型</th><th scope="col">所属材料包</th><th scope="col">当前附件</th><th v-for="stage in stageColumns" :key="stage.ordinal" scope="col">{{ stage.name }}</th><th scope="col">步骤操作</th></tr></thead>
     <tbody>
      <tr v-for="flow in visibleWorkflows" :key="flow.id">
+      <td><v-checkbox-btn :model-value="selectedIds.has(flow.id)" :aria-label="`勾选题目 ${flow.title}`" @update:model-value="selectWorkflow(flow.id,$event)" /></td>
       <td class="max-w-260px"><Column :gap="4"><Row wrap y="center" :gap="4"><button type="button" class="link-text cursor-pointer border-none bg-transparent p-0 text-left font-medium line-clamp-2" :title="`查看题目详情：${flow.title}`" @click="selectedQuestion=flow">{{ flow.title }}</button><v-chip v-if="flow.load_eligible===false" size="x-small" color="warning" variant="tonal">材料≤10页（约 {{ flow.load_estimated_docx_pages }} 页）</v-chip><Row v-if="displayTags(flow).length" wrap :gap="4"><v-chip v-for="tag in displayTags(flow)" :key="tag" size="small">{{ tag }}</v-chip></Row></Row></Column></td>
       <td class="whitespace-nowrap">{{ authoringModelLabel(flow) }}</td>
       <td class="max-w-220px"><RouterLink v-if="flow.library_package_id" :to="`/materials/${flow.library_package_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else-if="flow.library_bundle_id" class="font-medium line-clamp-2" :title="sourceName(flow)">组合 · {{ sourceName(flow) }}</span><RouterLink v-else-if="flow.source_workflow_id" :to="`/workflows/${flow.source_workflow_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else class="text-muted">旧题目目录</span></td>
@@ -234,6 +275,16 @@ watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
    <v-pagination v-model="page" :length="pageCount" :total-visible="5" :disabled="pageCount<=1" aria-label="题目记录分页" />
   </Row>
  </Column>
+  <v-dialog :model-value="pendingBatch!==null" max-width="680" persistent>
+   <Column v-if="pendingBatch" class="surface-card p-20" :gap="12">
+    <h2 class="section-title">确认批量{{ pendingBatch.name }}</h2>
+    <p class="text-sm">范围已冻结，共 {{ pendingBatch.flows.length }} 道题，本次提交 {{ pendingBatch.plan.dispatchIds.length }} 道，跳过 {{ pendingBatch.plan.results.length }} 道。</p>
+    <p v-if="pendingBatch.plan.ordinal===4" class="text-sm text-muted">Skill 使用 {{ pendingBatch.plan.options?.skill_path||'题目上次 / 项目默认' }}。后台按实时空槽派发，关闭页面后继续执行。</p>
+    <Column class="max-h-280px overflow-y-auto" :gap="6"><Row v-for="flow in pendingBatch.flows" :key="flow.id" x="between" :gap="8"><span class="text-sm">{{ flow.title }}</span><span class="text-xs text-muted">{{ pendingBatch.plan.results.find(item=>item.workflow_id===flow.id)?.reason??'待提交' }}</span></Row></Column>
+    <v-alert v-if="batchMessage" type="info">{{ batchMessage }}</v-alert>
+    <Row x="end" :gap="8"><v-btn :disabled="batchOrdinal!==null" @click="pendingBatch=null">取消</v-btn><v-btn color="primary" :loading="batchOrdinal!==null" :disabled="batchOrdinal!==null||!pendingBatch.plan.dispatchIds.length" @click="runBatch">确认提交</v-btn></Row>
+   </Column>
+  </v-dialog>
   <v-dialog v-model="materialsOpen" max-width="1100" scrollable>
    <Column class="surface-card p-20 max-h-[85vh] overflow-y-auto" :gap="12">
     <Row x="between" y="center" :gap="12"><h2 class="section-title">题目附件 · {{ materialsDetail?.materials.length??0 }} 份</h2><v-btn @click="materialsOpen=false">关闭</v-btn></Row>

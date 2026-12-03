@@ -92,7 +92,8 @@ export function readAgyModelCatalog(agyHome=process.env.AGY_HOME??join(homedir()
     const custom=parsed.models.flatMap((item:unknown)=>{
      if(!item||typeof item!=='object'||!('slug'in item)||typeof item.slug!=='string'||!item.slug.trim())return[];
      const slug=item.slug.trim().startsWith(AGY_MODEL_PREFIX)?item.slug.trim():`${AGY_MODEL_PREFIX}${item.slug.trim()}`;
-     const rawLevels=Array.isArray((item as {supported_reasoning_levels?:unknown}).supported_reasoning_levels)?(item as {supported_reasoning_levels:unknown[]}).supported_reasoning_levels:[];
+     const levels=(item as {supported_reasoning_levels?:unknown}).supported_reasoning_levels;
+     const rawLevels=Array.isArray(levels)?levels:[];
      const efforts=[...new Set(rawLevels.flatMap((level:unknown)=>level&&typeof level==='object'&&'effort'in level&&typeof level.effort==='string'&&level.effort.trim()?[level.effort.trim()]:[]))];
      return efforts.length?[{slug,supported_reasoning_levels:efforts.map(effort=>({effort}))}]:[];
     });

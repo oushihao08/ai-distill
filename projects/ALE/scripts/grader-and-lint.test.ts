@@ -1,12 +1,13 @@
 /**
  * 被测对象：`projects/ALE/scripts/ale_grader_lib.py`、`office_lint.py`、`delivery.ts` 与 `calibrate.ts`。
  * 验证边界：
- *   1. 纯 Python OOXML+AST 公式求值（跨表、$A$1、区间、t="shared" 共享公式、ROUND 四舍五入、WEEKDAY/EDATE/EOMONTH/WORKDAY 日期顺延、=0 合法零公式 vs 伪公式拦截、probe 微扰动联动）；
- *   2. DocxExtractor 三列/四列带备注 Word 表格提取与枚举结论抗标点/防反转匹配；
+ *   1. 纯 Python OOXML+AST 公式求值（跨表、$A$1、区间、t="shared" 共享公式、ROUND 四舍五入、WEEKDAY/EDATE/EOMONTH/WORKDAY 日期顺延、=0 合法零公式 vs 伪公式拦截、probe 微扰动联动、SUMIF/*IFS/INDEX 按需惰性防伪 #CYCLE!、命中行错误透传及 LOOKUP 与 1/(cond) 数组除法习语）；
+ *   2. DocxExtractor 三列/四列带备注 Word 表格提取与显式枚举字段提取，不解释自然语言；
  *   3. office_lint.py 零真值/零业务词纯净性、正常回显与 #DIV/0! / 循环引用检出；
  *   4. materializeAleTaskFromDraft 自动打入 tests/ale_grader_lib.py 与 environment/tools/office_lint.py 并通过 CHK-01..05 动态门禁及旧 grade.py 向后兼容。
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import * as calibration from './order-v2-calibrate';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -139,7 +140,7 @@ print("ALL_PYTHON_ASSERTIONS_PASSED")
     }
   });
 
-  test('DocxExtractor：三列/四列带备注 Word 表格提取零误杀，且精准区分正常带标点枚举与反转否定结论', async () => {
+  test('DocxExtractor：表格数值提取与显式枚举字段，散文含义不由代码推断', async () => {
     const tmp = await mkdtemp(join(tmpdir(), 'ale-lib-docx-'));
     try {
       const docxPath = join(tmp, 'report.docx');
@@ -172,9 +173,9 @@ from ale_grader_lib import DocxExtractor
 doc = DocxExtractor(${JSON.stringify(docxPath)})
 assert doc.extract_key_number("核定有效本金") == 1250000.0
 assert doc.extract_key_number("基准日应付利息") == 184320.55
-assert doc.extract_enum_choice("建议入账口径", ["按生效裁判口径登记", "按前手送审口径登记"]) == "按生效裁判口径登记"
-assert doc.extract_enum_choice("补充意见", ["按前手草稿全额计提", "按终本回款冲抵后余额列示"]) == "按终本回款冲抵后余额列示"
-assert doc.extract_enum_choice("签批结论", ["同意报价", "调价复议", "暂缓收购"]) == "调价复议"
+assert doc.extract_enum_choice("建议入账口径", ["按生效裁判口径登记", "按前手送审口径登记"]) is None
+assert doc.extract_enum_choice("补充意见", ["按前手草稿全额计提", "按终本回款冲抵后余额列示"]) is None
+assert doc.extract_enum_choice("签批结论", ["同意报价", "调价复议", "暂缓收购"]) is None
 assert doc.extract_enum_choice("报价判断", ["两情景均达到目标", "仅基准情景达到目标", "两情景均低于目标"]) == "仅基准情景达到目标"
 print("DOCX_OK")
 `;
@@ -296,7 +297,7 @@ wb2.save(p_bad)
       ].join('\n');
 
       const draft = {
-        question: '请核查 `/workspace/input/附件1.txt`，输出 `/workspace/output/model.xlsx` 与 `/workspace/output/memo.docx`，汇总 `合同本金、已证实回款、核定未清本金` 与 `处理结论`（从 `按银行回单冲抵`、`按前手汇总冲抵` 中择一）。',
+        question: '请核查 `/workspace/input/附件1.txt`，输出 `/workspace/output/model.xlsx` 与 `/workspace/output/memo.docx`，汇总 `合同本金、已证实回款、核定未清本金` 与 `处理结论`（以完整枚举填写独立表格字段，从 `按银行回单冲抵`、`按前手汇总冲抵` 中择一）。',
         answer_approach:
           '推导说明\n<<<ALE_PACKAGE_JSON\n' +
           JSON.stringify({
@@ -417,7 +418,7 @@ wb2.save(p_bad)
                     path: 'output/memo.docx',
                     kind: 'docx',
                     content:
-                      '# 备忘\n\n| 指标名称 | 核定结果 | 备注与来源 |\n| --- | --- | --- |\n| 核定未清本金（元） | ¥70,000.00 | 见第71页回单 |\n| 处理结论 | 「按银行回单冲抵」。经核实表层汇总漏计。 | 终审确认 |\n',
+                      '# 备忘\n\n| 指标名称 | 核定结果 | 备注与来源 |\n| --- | --- | --- |\n| 核定未清本金（元） | ¥70,000.00 | 见第71页回单 |\n| 处理结论 | 按银行回单冲抵 | 经核实表层汇总漏计，终审确认 |\n',
                   },
                 ],
               },
@@ -572,7 +573,7 @@ wb2.save(p_bad)
     }
   });
 
-  test('生命科学生物统计函数、表头语义列提取与关键子项否决权 (SubCheck.critical)', async () => {
+  test('生命科学生物统计函数、显式表头列提取与关键子项否决权 (SubCheck.critical)', async () => {
     const tmp = await mkdtemp(join(tmpdir(), 'ale-biostat-'));
     try {
       const xlsxPath = join(tmp, 'biostat.xlsx');
@@ -610,7 +611,9 @@ wb2.save(p_bad)
             `import sys, json; sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})`,
             'from ale_grader_lib import ExcelEvaluator, GradeReporter, SubCheck',
             `wb = ExcelEvaluator(${JSON.stringify(xlsxPath)})`,
-            'role_hit = wb.find_metric_by_column_role(["pBtk净效应"])',
+            'role_hit = wb.find_metric_by_column_role(["pBtk净效应"], target_col_aliases=["复核校正值"])',
+            'assert wb.find_metric_by_column_role(["pBtk净效应"]) is None',
+            'assert wb.find_metric_by_column_role(["pBtk净效应"], target_col_aliases=["复核"]) is None',
             'sd = wb.evaluate_cell("统计总览", "D7")',
             'gm = wb.evaluate_cell("统计总览", "D8")',
             'q75 = wb.evaluate_cell("统计总览", "D9")',
@@ -794,4 +797,236 @@ wb2.save(p_bad)
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test('ExcelEvaluator 回归：SUMIF/*IFS/INDEX 惰性求值防伪 #CYCLE!、命中行错误透传与 LOOKUP + 1/(cond) 数组除法习语', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'ale-lazy-lookup-'));
+    const coreDir = join(SCRIPTS_DIR, '..', '..', '..', 'server', 'project-cage', 'python');
+    try {
+      const pyTestScript = `
+import sys
+from pathlib import Path
+import openpyxl
+
+def run_suite(ExcelEvaluator, approx_equal):
+    base = Path(${JSON.stringify(tmp)})
+
+    # 1. 复现 ALE-LEGAL-DEBT-MILP-001 run_002：未命中行反向引用汇总格时，SUMIF / SUMIFS / AVERAGEIF / MAXIFS / MINIFS / INDEX 惰性跳过，零伪 #CYCLE!
+    p1 = base / "lazy_cycle.xlsx"
+    wb1 = openpyxl.Workbook()
+    ws1 = wb1.active
+    ws1.title = "重整测算"
+    for r in range(5, 28):
+        ws1[f"A{r}"] = "其他"
+        ws1[f"B{r}"] = "普通"
+        ws1[f"C{r}"] = 1
+        ws1[f"J{r}"] = 100.0
+    ws1["A5"], ws1["B5"], ws1["C5"], ws1["J5"] = "B前", "本息", 10, 20000.12
+    ws1["A12"], ws1["B12"], ws1["C12"], ws1["J12"] = "B前", "本息", 20, 26982.35
+    # 第 18 行（XML 顺序早于第 30 行）不满足 "B前"，但其公式反向引用汇总行 J30 / K30 / O30
+    ws1["A18"] = "BT后"
+    ws1["B18"] = "重整分配"
+    ws1["C18"] = "=K$30 + 1"
+    ws1["J18"] = "=ROUND(J$30 * 0.1 + K$30 * 0.05 + O$30 * 0.0, 2)"
+    wb1.defined_names["DebtAmounts"] = openpyxl.workbook.defined_name.DefinedName("DebtAmounts", attr_text="重整测算!$J$5:$J$27")
+
+    ws1["J30"] = '=SUMIF($A$5:$A$27, "B前", J$5:J$27)'
+    ws1["K30"] = '=SUMIFS(J$5:J$27, $A$5:$A$27, "B前", $B$5:$B$27, "本息", C$5:C$27, ">0")'
+    ws1["L30"] = '=AVERAGEIF($A$5:$A$27, "B前", J$5:J$27)'
+    ws1["M30"] = '=MAXIFS(J$5:J$27, $A$5:$A$27, "B前")'
+    ws1["N30"] = '=MINIFS(J$5:J$27, $A$5:$A$27, "B前")'
+    ws1["O30"] = '=INDEX(J$5:J$27, MATCH("B前", $A$5:$A$27, 0))'
+    ws1["P30"] = '=SUMIF($A$5:$A$27, "B前", DebtAmounts)'
+    ws1["Q30"] = '=COUNTIFS($A$5:$A$27, "B前", C$5:C$27, ">0")'
+    wb1.save(p1)
+
+    # 先扫第 18 行再扫第 30 行（collect_formula_errors 真实遍历顺序）与直接求值第 30 行均不得产生 #CYCLE!
+    ev1_scan = ExcelEvaluator(p1)
+    assert ev1_scan.collect_formula_errors() == [], f"unexpected errors: {ev1_scan.collect_formula_errors()}"
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "J30"), 46982.47, abs_tol=1e-6)
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "K30"), 46982.47, abs_tol=1e-6)
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "L30"), 23491.235, abs_tol=1e-6)
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "M30"), 26982.35, abs_tol=1e-6)
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "N30"), 20000.12, abs_tol=1e-6)
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "O30"), 20000.12, abs_tol=1e-6)
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "P30"), 46982.47, abs_tol=1e-6)
+    assert ev1_scan.evaluate_cell("重整测算", "Q30") == 2.0
+    assert approx_equal(ev1_scan.evaluate_cell("重整测算", "J18"), round(46982.47 * 0.15, 2), abs_tol=1e-6)
+
+    ev1_direct = ExcelEvaluator(p1)
+    assert approx_equal(ev1_direct.evaluate_cell("重整测算", "J30"), 46982.47, abs_tol=1e-6)
+    assert ("重整测算", "J18") not in ev1_direct._eval_cache
+
+    # 2. 命中行含 #DIV/0! 或 #FUNC:UNKNOWN_FN 时必须透传错误（禁止静默吞成 0.0），未命中行错误则惰性跳过
+    p2 = base / "error_prop.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "ErrCheck"
+    ws2["A2"], ws2["B2"], ws2["C2"] = "B前", "=1/0", "=UNKNOWN_FN(1)"
+    ws2["A3"], ws2["B3"], ws2["C3"] = "BT后", "=1/0", "=UNKNOWN_FN(2)"
+    ws2["A4"], ws2["B4"], ws2["C4"] = "正常", 500.0, 500.0
+    ws2["D1"] = '=SUMIF(A2:A4, "B前", B2:B4)'
+    ws2["D2"] = '=SUMIFS(B2:B4, A2:A4, "B前")'
+    ws2["D3"] = '=SUMIF(A2:A4, "B前", C2:C4)'
+    ws2["D4"] = '=SUMIFS(C2:C4, A2:A4, "B前")'
+    ws2["D5"] = '=(SUMIF(A2:A4, "B前", C2:C4) = 0)'
+    ws2["D6"] = '=SUMIF(A2:A4, "正常", B2:B4)'
+    ws2["D7"] = '=SUMIFS(C2:C4, A2:A4, "正常")'
+    ws2["D8"] = '=SUMIFS(B2:B4, A2:A3, "正常")'  # 区间尺寸不一致 -> #VALUE!
+    wb2.save(p2)
+
+    ev2 = ExcelEvaluator(p2)
+    assert ev2.evaluate_cell("ErrCheck", "D1") == "#DIV/0!"
+    assert ev2.evaluate_cell("ErrCheck", "D2") == "#DIV/0!"
+    assert ev2.evaluate_cell("ErrCheck", "D3") == "#FUNC:UNKNOWN_FN"
+    assert ev2.evaluate_cell("ErrCheck", "D4") == "#FUNC:UNKNOWN_FN"
+    assert ev2.evaluate_cell("ErrCheck", "D5") == "#FUNC:UNKNOWN_FN"
+    assert ev2.evaluate_cell("ErrCheck", "D6") == 500.0
+    assert ev2.evaluate_cell("ErrCheck", "D7") == 500.0
+    assert ev2.evaluate_cell("ErrCheck", "D8") == "#VALUE!"
+
+    # 3. 复现 ALE-LEGAL-DEBT-MILP-001 run_004：LOOKUP 双参高表/宽表、三参向量、1/(cond) 数组除法习语，且 SUM(1/(cond)) 仍抛 #DIV/0!
+    p3 = base / "lookup_idiom.xlsx"
+    wb3 = openpyxl.Workbook()
+    ws3 = wb3.active
+    ws3.title = "LookupTest"
+    for idx, (tag, val) in enumerate(
+        [("B前", 12000.0), ("BT后", 99999.0), ("BT后", "=Z10 * 2"), ("B前", 46982.47), ("BT后", 88888.0)],
+        start=2,
+    ):
+        ws3[f"A{idx}"] = tag
+        ws3[f"J{idx}"] = val
+
+    ws3["Z10"] = '=LOOKUP(2, 1/($A$2:$A$6="B前"), J$2:J$6)'
+    ws3["Z11"] = '=LOOKUP(2, 1/($A$2:$A$6="不存在"), J$2:J$6)'
+    ws3["Z12"] = '=SUM(1/($A$2:$A$6="B前"))'
+    ws3["Z13"] = '=SUM(--($A$2:$A$6="B前"))'
+
+    for idx, (k_num, k_str, v_out) in enumerate(
+        [(10, "alpha", 100), (20, "beta", 200), (20, "beta", 250), (30, "gamma", 300)],
+        start=10,
+    ):
+        ws3[f"B{idx}"] = k_num
+        ws3[f"C{idx}"] = k_str
+        ws3[f"D{idx}"] = v_out
+    ws3["Z14"] = "=LOOKUP(25, B10:B13, D10:D13)"
+    ws3["Z15"] = "=LOOKUP(5, B10:B13, D10:D13)"
+    ws3["Z16"] = '=LOOKUP("BETA", C10:C13, D10:D13)'
+    ws3["Z17"] = "=LOOKUP(20, B10:D13)"
+    ws3["Z18"] = "=LOOKUP(35, B10:D13)"
+
+    for col_let, k_v, r_v in [("F", 100, "T1"), ("G", 200, "T2"), ("H", 300, "T3"), ("I", 400, "T4")]:
+        ws3[f"{col_let}10"] = k_v
+        ws3[f"{col_let}11"] = r_v
+    ws3["Z19"] = "=LOOKUP(250, F10:I11)"
+    ws3["Z20"] = "=LOOKUP(50, F10:I11)"
+    wb3.save(p3)
+
+    ev3 = ExcelEvaluator(p3)
+    assert approx_equal(ev3.evaluate_cell("LookupTest", "Z10"), 46982.47, abs_tol=1e-6)
+    assert approx_equal(ev3.evaluate_cell("LookupTest", "J4"), 46982.47 * 2, abs_tol=1e-6)
+    assert ev3.evaluate_cell("LookupTest", "Z11") == "#N/A"
+    assert ev3.evaluate_cell("LookupTest", "Z12") == "#DIV/0!"
+    assert ev3.evaluate_cell("LookupTest", "Z13") == 2.0
+    assert ev3.evaluate_cell("LookupTest", "Z14") == 250.0
+    assert ev3.evaluate_cell("LookupTest", "Z15") == "#N/A"
+    assert ev3.evaluate_cell("LookupTest", "Z16") == 250.0
+    assert ev3.evaluate_cell("LookupTest", "Z17") == 250.0
+    assert ev3.evaluate_cell("LookupTest", "Z18") == 300.0
+    assert ev3.evaluate_cell("LookupTest", "Z19") == "T2"
+    assert ev3.evaluate_cell("LookupTest", "Z20") == "#N/A"
+
+sys.path.insert(0, ${JSON.stringify(coreDir)})
+import ooxml_verifier_core as core_mod
+run_suite(core_mod.ExcelEvaluator, core_mod.approx_equal)
+
+sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})
+import ale_grader_lib as ale_mod
+run_suite(ale_mod.ExcelEvaluator, ale_mod.approx_equal)
+
+print("LAZY_AND_LOOKUP_REGRESSION_OK")
+`;
+      const proc = spawnSync('python3', ['-B', '-c', pyTestScript], {
+        encoding: 'utf8',
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+      });
+      expect(proc.status).toBe(0);
+      expect(proc.stdout).toContain('LAZY_AND_LOOKUP_REGRESSION_OK');
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+test('变体按声明二值结果及目标项验收，不对kind/编号套部分分上限', async () => {
+  const {checkAleVariantGrade} = await import('./verify-task');
+  const grade = {reward:0,success:false,normalized_score:0.45,items:[
+    {criterion_id:'C01',score:0,passed:false},{criterion_id:'C02',score:1,passed:true},
+  ]};
+  for (const kind of ['skeleton_or_constant','shallow_decoy_trap','single_factor_fail','custom']) {
+    for (const id of ['M01','M02','B03','arbitrary-id']) {
+      const result=checkAleVariantGrade({id,kind,expect_pass:false,expect_task_fail:true,target_criterion_id:'C01',must_remain_passed_ids:['C02']},grade,{orderV2:true});
+      expect(result.errors).toEqual([]);
+    }
+  }
+  const variant={id:'M02',kind:'skeleton_or_constant',expect_pass:false,target_criterion_id:'C01',must_remain_passed_ids:['C02']};
+  expect(checkAleVariantGrade(variant,{...grade,normalized_score:0.99},{orderV2:true}).errors).toEqual([]);
+  expect(checkAleVariantGrade(variant,{...grade,reward:1},{orderV2:true}).errors.join()).toContain('二值 reward=0');
+  expect(checkAleVariantGrade(variant,{...grade,items:[{criterion_id:'C01',score:1,passed:true},{criterion_id:'C02',score:0,passed:false}]},{orderV2:true}).errors).toHaveLength(2);
+  expect(checkAleVariantGrade({...variant,expect_task_fail:false},grade,{orderV2:true}).errors.join()).toContain('相互冲突');
+  expect(checkAleVariantGrade({...variant,target_criterion_id:null,must_remain_passed_ids:[]},{...grade,normalized_score:NaN},{orderV2:true}).errors.join()).toContain('无效');
+});
+
+test('评分回执归并回归：空答诊断0.075、M02诊断0.45均按reward判定，baseline冒充等价变体仍拒绝', async () => {
+  const { verifyTaskDirectory } = await import('./verify-task');
+  const root=await mkdtemp(join(tmpdir(),'ale-variant-contract-'));
+  let emptyReward: number | undefined = 0;
+  let emptySuccess = false;
+  const verifier=spyOn(calibration,'prepareOrderV2ArtifactVerifier').mockResolvedValue({
+    checkBinding:async()=>{}, grade:async(dir:string)=>{
+      const value=await readFile(join(dir,'result.txt'),'utf8').catch(()=>'');
+      const ok=value==='correct'||value==='equivalent';
+      return {code:0,stdout:'',stderr:'',reused:false,verifier_image:'fixture',grade:{
+        normalized_score:ok?1:value?0.45:0.075, reward:value?Number(ok):emptyReward, success:value?ok:emptySuccess,key_gates_passed:ok,
+        items:[{criterion_id:'C01',score:Number(ok),passed:ok},{criterion_id:'C02',score:Number(!!value),passed:!!value}],
+      }};
+    },
+  });
+  try {
+    for(const dir of ['environment/data','solution/reference_output','tests/reference/variants/M02','tests/reference/variants/EQUIV']) await mkdir(join(root,dir),{recursive:true});
+    await writeFile(join(root,'instruction.md'),'Return result.txt');
+    await writeFile(join(root,'task.toml'),'version = "1.0"\n');
+    await writeFile(join(root,'task_card.json'),JSON.stringify({taskId:'VARIANT-TEST'}));
+    await writeFile(join(root,'tests/rubric.json'),JSON.stringify({criteria:[]}));
+    await writeFile(join(root,'solution/reference_output/result.txt'),'correct');
+    await writeFile(join(root,'tests/reference/variants/M02/result.txt'),'wrong numeric');
+    await writeFile(join(root,'tests/reference/variants/EQUIV/result.txt'),'equivalent');
+    const variants=[{id:'M02',kind:'skeleton_or_constant',expect_pass:false,expect_task_fail:true,target_criterion_id:'C01',must_remain_passed_ids:['C02']},{id:'EQUIV',kind:'equivalent_pass',expect_pass:true}];
+    const manifest=join(root,'tests/reference/variants/manifest.json');
+    await writeFile(manifest,JSON.stringify({variants}));
+    await writeFile(join(root,'tests/grade.py'),[
+      'import argparse,json,pathlib',
+      'p=argparse.ArgumentParser(); p.add_argument("--artifacts-dir"); p.add_argument("--output"); p.add_argument("--input-dir"); a=p.parse_args()',
+      'f=pathlib.Path(a.artifacts_dir)/"output/result.txt"; text=f.read_text() if f.exists() else ""',
+      'ok=text in ("correct","equivalent"); score=1 if ok else (0.45 if text else 0)',
+      'items=[{"criterion_id":"C01","score":1 if ok else 0,"passed":ok},{"criterion_id":"C02","score":1 if text else 0,"passed":bool(text)}]',
+      'pathlib.Path(a.output).write_text(json.dumps({"reward":int(ok),"success":ok,"key_gates_passed":ok,"normalized_score":score,"items":items}))',
+    ].join('\n'));
+    const result=await verifyTaskDirectory(root,{executeDynamic:true});
+    expect(result.records.find(record=>record.check_id==='CHK-05-DYNAMIC-QA')?.status).toBe('PASS');
+    for (const [reward, success] of [[1,false],[undefined,false],[0,true]] as const) {
+      emptyReward=reward;
+      emptySuccess=success;
+      const invalid=await verifyTaskDirectory(root,{executeDynamic:true});
+      const rejected=invalid.records.find(record=>record.check_id==='CHK-05-DYNAMIC-QA');
+      expect(rejected?.status).toBe('FAIL');
+      expect(rejected?.observed).toContain('B02');
+    }
+    emptyReward=0;
+    emptySuccess=false;
+    await writeFile(join(root,'tests/reference/variants/EQUIV/result.txt'),'correct');
+    const duplicate=await verifyTaskDirectory(root,{executeDynamic:true});
+    const dynamic=duplicate.records.find(record=>record.check_id==='CHK-05-DYNAMIC-QA');
+    expect(dynamic?.status).toBe('FAIL');
+    expect(dynamic?.observed).toContain('逐字节完全相同');
+  } finally {verifier.mockRestore(); await rm(root,{recursive:true,force:true});}
 });

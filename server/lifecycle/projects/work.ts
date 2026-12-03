@@ -59,19 +59,6 @@ export function registerWorkSteps(registry:StepRegistries,keys:ProjectKeyRegistr
   reference_answer:includePrivate?projectReference(draft):draft.reference_answer,
  }));
  registry.authoringVersion.register(WORK_PROJECT_KEY,({options,draft})=>options.content_contract?{content_contract:options.content_contract,work_content:JSON.parse(canonicalJson(draft)),task_requirements:draft.task_requirements,deliverables:draft.deliverables}:{});
- registry.answerIssue.register(WORK_PROJECT_KEY,value=>{
-  if(value?.content_contract!=='work_legal_v1')return null;
-  const task=value.task_requirements,status=value.content_status;
-  if(status?.status!=='complete')return 'Work题目仍为草稿，不能作答';
-  if(!task||task.input_mode!=='text'||!['text','file'].includes(task.output_mode)||!Array.isArray(task.tools))return '当前作答器仅支持文字输入；非文字任务不能按文字测试';
-  return null;
- });
- registry.scoreProtocol.register(WORK_PROJECT_KEY,({context,frozen})=>{
-  if(context.content_contract!=='work_legal_v1')return frozen?.candidate_quote_check===undefined;
-  if(frozen){if(frozen.candidate_quote_check!==undefined)context.candidate_quote_check=frozen.candidate_quote_check;}
-  else if(context.scoring_policy?.contract==='model_report_v1')context.candidate_quote_check='literal_v1';
-  return true;
- });
  registry.publicationFields.register(WORK_PROJECT_KEY,q=>q.content_contract?{content_contract:q.content_contract,task_metadata:q.task_metadata,input_files:q.input_files,deliverables:q.deliverables,reference_outputs:q.reference_outputs,research_records:q.research_records,task_requirements:q.task_requirements,content_status:q.content_status}:{});
  registry.archiveDownload.register(WORK_PROJECT_KEY,()=>true);
 }

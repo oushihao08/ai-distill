@@ -25,5 +25,5 @@ onBeforeUnmount(()=>{generation++;});
  <Row x="between" wrap :gap="8"><span class="text-sm">规则与Skill：{{ skillStatus }}</span><v-btn size="small" @click="emit('rules')">补齐规则</v-btn></Row>
  <Row x="between" wrap :gap="8"><span class="text-sm">出题设置：{{ authoringStatus }}</span><v-btn size="small" @click="emit('authoring')">出题设置</v-btn></Row>
  <Row x="between" wrap :gap="8"><span class="text-sm">材料：{{ materialCount===null?'正在读取':`已加载 ${materialCount} 包` }}，{{ usableCount===null?'可用状态待核对':`匹配本期且可用 ${usableCount} 包` }}；{{ mode==='original'?'使用完整提取原文，无需脱敏':mode==='aliases'?'需要匹配的Agent化名版本':'旧遮挡模式已退役，请明确修改本期设置' }}</span><v-btn size="small" @click="emit('materials')">查看本期材料</v-btn></Row>
- <p class="text-xs text-muted">出题完成后可直接进入交付归档；具体材料版本、可用状态和建题要求在上方本期材料中核对。</p>
+ <p class="text-xs text-muted">出题完成后按项目要求完成校验与标定，再进入交付归档；具体材料版本、可用状态和建题要求在上方本期材料中核对。</p>
 </Column></section></template>

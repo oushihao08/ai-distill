@@ -10,7 +10,7 @@
   - Rubric 设计（≥30 项、六档加减分、F1–F5 双锚点 ≥30%、无 Veto/无正话反说、`golden` 回测 >0.90）：[`skill/references/03-Work评分方案与加压验题.md`](skill/references/03-Work评分方案与加压验题.md)；
   - `work_legal_v1` 字段契约、必交 `法规案例检索轨迹.xlsx`、真实委托双口吻与退回红线终检：[`skill/references/04-五件套契约与交付规范.md`](skill/references/04-五件套契约与交付规范.md)、[`skill/references/05-饱满去模板与防剧透表达.md`](skill/references/05-饱满去模板与防剧透表达.md)、[`skill/assets/书面表达与交办组件库.md`](skill/assets/书面表达与交办组件库.md)、[`skill/assets/题目信息填写示例.md`](skill/assets/题目信息填写示例.md)、[`skill/assets/检索轨迹填写示例.tsv`](skill/assets/检索轨迹填写示例.tsv)。
   - 注：重构前的旧平铺原版备份（原 `skill-c/`）已归档至 `unused/legacy-skill-backups/Work法律全场景__skill-c/`，不作为工作台默认读取入口；历史 `materials/` 转录不是当前必读入口。若分期项目工作区下存在 `<期次>/skill/SKILL.md`，系统按 `server/rule-files.ts` 优先读取期次覆盖目录，派发前须核对实际生效路径。
-- **代码字段结构**：出题步骤配置选择 `work_legal_v1`，评分步骤配置选择 `model_report_v1`。实际 Schema 与准入校验见 [`server/lifecycle/projects/work-contract.ts`](../../server/lifecycle/projects/work-contract.ts) 与 [`server/lifecycle/projects/work.ts`](../../server/lifecycle/projects/work.ts)（`server/authoring/work-contract.ts` 为旧导入兼容）。Skill 负责指导内容与专业难度设计，不擅自扩展程序字段。
+- **代码字段结构**：出题步骤配置选择 `work_legal_v1` 契约与 `model_report_v1` 评分策略。实际 Schema 与准入校验见 [`server/lifecycle/projects/work-contract.ts`](../../server/lifecycle/projects/work-contract.ts) 与 [`server/lifecycle/projects/work.ts`](../../server/lifecycle/projects/work.ts)（`server/authoring/work-contract.ts` 为旧导入兼容）。Skill 负责指导内容与专业难度设计，不擅自扩展程序字段。
 
 ## 二、钉钉官方最新核心规则（2026-11-17 / 10-28 核验）
 
@@ -51,23 +51,19 @@
 ### 步骤 1–8 代码数据流与现状限制
 
 1. **材料入库与脱敏（步骤 1 / 9 / 材料库）**：支持脱敏产物或共享材料库已完成提取的原文版本；新题创建时冻结来源模式，旧题沿用自身快照。执行成功不代表提取零遗漏或原件无时间线瑕疵，出题前仍须按官方源文件红线核查正文。
-2. **出题（步骤 4）**：在项目工作目录运行，读取冻结附件、当前生效 `skill/`、步骤配置与角色/场景/等级设置，按 `work_legal_v1` Schema 输出完整 JSON（公开 `question`、`reference_answer`、`answer_requirements` 与判据 `criterion/rule` 由程序同源派生）。
-3. **被测作答（步骤 5）**：当前本地 `work_legal_v1` 接收层固定回填 `answer_requirements = { input_mode: "text", output_mode: "text", tools: [] }`，走 `text_deliverables_v1` 纯文字分节呈现（不代表已创建实体 Office 文件或联网检索）。因此 Rubric 的核心业务项须聚焦事实梳理、法源原文援引、要件涵摄、计算口径与数值准确及可执行要素，**不得在 `statement` 中要求检验底层 OOXML 公式标签或容器命令**，以免本地文字评分失真或与静态导出的 `golden_output/*.xlsx` 冲突。
-4. **独立评分（步骤 6）与达标判断（步骤 7）**：评分器读取同版题面、Rubric、匿名答案、冻结附件及文字呈现约定（校准模式下提供标答仅作结构与量级参考，非唯一答案键），不读取项目 Skill、作答思路或目标分；算术工具按 `clip(净分 / 正向满分, 0, 100)` 核算比较指标。步骤 7 按项目配置的模型集合与阈值（对标官方 ≤55%）机械判定，须看 `decision === "accepted"` 才算达标。
-5. **归档与五/六件套生成（步骤 8）**：复核当前版本 `accepted` 与 `assertWorkSubmissionReady`（`content_status: "complete"`、Rubric ≥30 项、成果仅 `.docx`/`.xlsx`、受众纯净无 AI/工具/评分残留、至多 1 份检索轨迹）后调用 [`scripts/delivery.ts`](scripts/delivery.ts)：
+2. **出题（步骤 4）**：在项目工作目录运行，读取冻结附件、当前生效 `skill/`、步骤配置与角色/场景/等级设置，按 `work_legal_v1` Schema 输出完整 JSON（公开 `question`、`reference_answer`、`answer_requirements` 与判据 `criterion/rule` 由程序同源派生）。Rubric 的核心业务项须聚焦事实梳理、法源原文援引、要件涵摄、计算口径与数值准确及可执行要素，**不得在 `statement` 中要求检验底层 OOXML 公式标签或容器命令**，以免与静态导出的 `golden_output/*.xlsx` 冲突。
+3. **归档与五/六件套生成（步骤 8）**：复核当前步骤 4 成功与 `assertWorkSubmissionReady`（`content_status: "complete"`、Rubric ≥30 项、成果仅 `.docx`/`.xlsx`、受众纯净无 AI/工具/评分残留、至多 1 份检索轨迹）后调用 [`scripts/delivery.ts`](scripts/delivery.ts)：
    - **Siriser 确认稿五件套**：由 [`scripts/siriser/generate-five-piece.ts`](scripts/siriser/generate-five-piece.ts) 的 `generateSiriserConfirmation()` 生成 `instruction.json`、`metadata.json`、`rubric.json`、`input_files/`、`golden_output/` 及同名 UTF-8 ZIP。注意：**`golden_output/` 仅按冻结 `deliverables` 清单生成文件**（`.xlsx` 单元格仅支持字符串/数字/布尔值并附“正文说明”表，`instruction.json` 当前固定导出 `commissionerType: "professional", tone: "法律专业人士"`），因此作者**必须在 `deliverables` 中显式声明 `法规案例检索轨迹.xlsx`**，否则五件套将缺失必交检索轨迹。
    - **Harbor 单题六件套预备包**：由 [`scripts/harbor/export-accepted-task.ts`](scripts/harbor/export-accepted-task.ts) 在具备外部 `delivery_identity`（`task_id`/`org`）与 `domain_l2` 时生成；脚本会拒绝 `Veto` 项、`trigger_count` 累计文本及超过 100 KB 的 `prompt.md + criteria`。Harbor 未就绪仅记 `pending`，不阻断 Siriser 五件套（官方流程第四步由项目组在质检通过后统一转换 Harbor）。
 
 ## 四、防止误判与汇报纪律
 
 - 报进度分开表述：本地步骤执行状态、内容是否按官方规范核验、Siriser 提交回执状态（如“验收中”）、项目方最终验收（Oracle >0.90、三模型均分 ≤55%、专家终审）。严禁用前一项替代后一项。
-- 报分先说明评分对象、模型组合与计分口径；运行成功率、本地达标率、Rubric 算术正确率、法律专业准确率分开报告，未核验维度写“未核验”。
+- 报分先说明评分对象、模型组合与计分口径；运行成功率、Rubric 算术正确率、法律专业准确率分开报告，未核验维度写“未核验”。
 - 本地 AI 生成的标准成果与检索记录在内部快照与 `generation_note` 中如实标明 AI 身份，严禁冒称真人律师签署、外部已认领或平台已验收；同时 `reference_outputs` 业务正文保持真实收件人纯净语境，不混入制作说明。
 
 ## 五、代码导航
 
 - 生命周期与内容契约：[`server/lifecycle/projects/work.ts`](../../server/lifecycle/projects/work.ts)、[`server/lifecycle/projects/work-contract.ts`](../../server/lifecycle/projects/work-contract.ts)
 - 出题队列与执行：[`server/authoring/jobs.ts`](../../server/authoring/jobs.ts)、[`server/authoring/executor.ts`](../../server/authoring/executor.ts)
-- 作答输入与文字呈现：[`server/answer-models/input.ts`](../../server/answer-models/input.ts)、[`server/answer-models/dispatch.ts`](../../server/answer-models/dispatch.ts)
-- 独立评分与算术复算：[`server/scoring/context.ts`](../../server/scoring/context.ts)、[`server/scoring/executor.ts`](../../server/scoring/executor.ts)、[`server/scoring/arithmetic-tool.ts`](../../server/scoring/arithmetic-tool.ts)
 - 归档、Siriser 五件套与 Harbor 六件套：[`server/publishing/jobs.ts`](../../server/publishing/jobs.ts)、[`scripts/delivery.ts`](scripts/delivery.ts)、[`scripts/siriser/generate-five-piece.ts`](scripts/siriser/generate-five-piece.ts)、[`scripts/harbor/export-accepted-task.ts`](scripts/harbor/export-accepted-task.ts)

@@ -17,10 +17,6 @@ function statusLabel(step:Step){return workflowStepDisplay({steps:props.steps},s
 function statusColor(step:Step){return workflowStepDisplay({steps:props.steps},step.ordinal).color;}
 function stepMessage(step: Step) {
  if(step.executions&&(step.executions.length||step.status==='running'))return workflowStepDisplay({steps:props.steps},step.ordinal).reason;
- if(step.ordinal===7&&step.result?.decision==='accepted')return '全部所选模型均低于各自分数上限，题目达标';
- if(step.ordinal===7&&step.result?.decision==='repair')return '并非所有所选模型都低于分数上限，题目未达标';
- if(step.ordinal===7&&step.result?.decision==='waiting')return '尚有模型未完成作答或有效评分；查看右侧模型状态';
- if(step.ordinal===7&&step.result?.decision==='quarantine')return '题目或材料版本已变化，当前判定已隔离';
  if (step.status === 'running') return '正在执行';
  if (step.status === 'failed') return '执行失败';
  if (step.status === 'skipped') return '已跳过';

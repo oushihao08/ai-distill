@@ -148,25 +148,6 @@ test('Work接收不自动修正作者ID维度，也不因错配拒收',()=>{
  expect(raw.rubric[1].id).toBe('R3-P09');expect(raw.rubric[2].id).toBe('R4-P02');
 });
 
-test('文本作答器允许业务工具要求和文件成果的文字呈现，但拒绝未完成草稿',async()=>{
- const {authoringQuestion}=await import('../answer-models/input');
- const fileTask=workFixture();fileTask.task_requirements.output_mode='file';
- const fileResult=validateDraft(fileTask,materials,'model_report_v1',{contentContract:'work_legal_v1'});
- expect(authoringQuestion({...fileResult,question_version:'v1'}).presentation?.mode).toBe('text_deliverables_v1');
- const toolTask=workFixture();toolTask.task_requirements.tools=['web_search'];
- const toolResult=validateDraft(toolTask,materials,'model_report_v1',{contentContract:'work_legal_v1'});
- expect(authoringQuestion({...toolResult,question_version:'v1'}).question_version).toBe('v1');
- const draft=workFixture();draft.content_status={status:'draft',issues:['核心法源未核验']};
- const draftResult=validateDraft(draft,materials,'model_report_v1',{contentContract:'work_legal_v1'});
- expect(()=>authoringQuestion({...draftResult,question_version:'v1'})).toThrow('Work题目仍为草稿，不能作答');
-});
-
-test('评分输入排除Rubric夹带的整题研究信息',async()=>{
- const {buildScoreFiles}=await import('../scoring/executor');
- const value:any={question:'任务',materials:[],answer:'匿名答案',rubric:[{id:'R1',criterion:'判据',rule:'规则',metadata:{statement:'判据',project_context:{research:'不可泄露',target_score:20}}}],reference_answer:'标答'};
- expect(JSON.stringify(buildScoreFiles(value))).not.toContain('不可泄露');
-});
-
 test('新Work后续成果直接读取冻结答案，不再调用数据库或模型生成',async()=>{
  const {getOrGenerateWorkSimulation}=await import('../publishing/work-simulation');
  const question:any=validateDraft(workFixture(),materials,'model_report_v1',{contentContract:'work_legal_v1'});

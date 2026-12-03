@@ -421,8 +421,9 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
  }
  const binary=options.binary??defaultAgyBinary();
  const resolved=resolveAgyModelAndEffort(options.model,options.reasoning_effort);
- const call_id=options.call_id??randomUUID(),model=options.model,reasoning_effort=options.reasoning_effort,timeout_ms=options.timeout_ms??30*60*1000,startedAt=Date.now();
- await withLogContext({call_id,provider:'agy',model,reasoning_effort},async()=>logEvent('call.started',{level:'info',operation:'agy_exec',timeout_ms}));
+ const noTimeout=options.timeout_ms===0||options.timeout_ms===null;
+ const call_id=options.call_id??randomUUID(),model=options.model,reasoning_effort=options.reasoning_effort,timeout_ms=noTimeout?0:(options.timeout_ms??30*60*1000),startedAt=Date.now();
+ await withLogContext({call_id,provider:'agy',model,reasoning_effort},async()=>logEvent('call.started',{level:'info',operation:'agy_exec',timeout_ms:noTimeout?null:timeout_ms}));
 
  const started=Date.now();
  const ws=await prepareCliWorkspace(AGY_SPEC,options,call_id);
@@ -477,11 +478,11 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
   '--print=',
  ];
 
- const deadline=started+timeout_ms;
+ const deadline=noTimeout?Infinity:started+timeout_ms;
  const autoResumeAllowed=options.agy_options?.auto_resume!==false&&!observeMode;
  const maxResumes=autoResumeAllowed?MAX_AGY_TRANSIENT_RESUMES:0;
  const maxColdRetries=autoResumeAllowed?MAX_AGY_COLD_RETRIES:0;
- const stallTimeoutMs=options.agy_options?.stall_timeout_ms??AGY_STALL_TIMEOUT_MS;
+ const stallTimeoutMs=options.agy_options?.stall_timeout_ms??(noTimeout?0:AGY_STALL_TIMEOUT_MS);
 
  let streamState=createAgyStreamSessionState();
  let accumulatedUsage:unknown=null;
@@ -587,7 +588,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
     for(const line of lines)ingestAgyStreamLine(streamState,line);
    };
 
-   const remainingTimeout=Math.max(1,deadline-Date.now());
+   const remainingTimeout=noTimeout?0:Math.max(1,deadline-Date.now());
    invocation=await withLogContext({call_id,provider:'agy',model,reasoning_effort,...(resumingSessionId?{session_id:resumingSessionId}:{})},()=>executeCliProcess(AGY_SPEC,binary,currentArgs,{
     directory:ws.directory,
     stdinText:currentStdin,
@@ -599,7 +600,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
     call_id,
     onProcess:options.onProcess,
     onKillCleanup:options.onKillCleanup,
-    idleTimeout:stallTimeoutMs,
+    idleTimeout:stallTimeoutMs>0?stallTimeoutMs:undefined,
     observeNonFatalExit:observeMode,
    }));
    if(invocation.stalled){

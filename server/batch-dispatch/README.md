@@ -4,7 +4,7 @@
 
 ## 零记忆 `<30s` 一键流水线标准 SOP（推荐 Agent 首选）
 
-无需手工拼接 JSON 清单，直接使用 `dispatch pipeline` 自动读取项目定制步骤与各题实时状态、跳过已归档与已过门禁项、锁死单波满槽并发（如 ALE `formal_5plus1`=6 槽、初牛 `formal_3models`=3 槽）并提交持久化 DAG：
+无需手工拼接 JSON 清单，直接使用 `dispatch pipeline` 自动读取项目定制步骤与各题实时状态、跳过已归档与已过门禁项、锁死单波满槽并发（如 ALE 默认 `formal_5`=5 槽［兼容显式 `--preset formal_5plus1`=6 槽］、初牛默认 `formal_3models`=3 槽）并提交持久化 DAG：
 
 ```sh
 # 1) 启动流式流水线（现有题默认 --from post-author 绝不重出题；新建题支持 --source-dirs / --packages / --count / --bundles）
@@ -25,7 +25,7 @@ bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID>
 | --- | --- | --- |
 | 仅修补判分脚本 `grade.py` / `checks.py`（题面与输入未变） | `bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --regrade-only --json` | 自动跳过 `verify_gate` 保护已存轨迹与补丁，传 `options:{regrade_only:true}` 秒级重评（0 模型调用）并衔接 `deliver(archive)` |
 | 环境/超时偶发失败或抽测升正式（题包未变） | `bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --reset-failed --json` | 仅对失败或 `sampling_qualified` 题目注入 `options:{reset_failed:true}` 单波重跑；未启动与已通过项不重跑 |
-| 题面/参考解/难度立意需修改 | 修订方向或生成建议后跑 `step dispatch author_question`（或 `dispatch pipeline --from auto`） | 产生新步骤 4 版本，自动使下游旧定制步骤失效并重跑完整链路 |
+| 题面/参考解/难度立意需修改 | 修订方向后跑 `step dispatch author_question`（或 `dispatch pipeline --from auto`） | 产生新步骤 4 版本，自动使下游旧定制步骤失效并重跑完整链路 |
 
 ## 自定义清单契约（底层通用格式）
 
@@ -36,10 +36,10 @@ bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID>
 | redact | 指定 package_id、revision_id、extraction_job_id。复用同来源的有效脱敏结果；明确重做时填 previous_job_id，受原业务续作规则约束。 |
 | prepare | 指定 package_id、revision_id，从 redaction_from、redaction_id、extraction_job_id 中选一个。force 可要求重新整理。 |
 | author | 已有题填 workflow_id，按题目冻结来源出题。新建题支持两种来源：① **数据库材料包**：填 load_package_id 或 link_id + link_version 及 title，用 material_from 指向脱敏/整理，或直接指定 redaction_id / 原文 revision_id（跨期复用填 original_workflow_id 和新 direction；select_source 可按锁版本切换至上游新来源）；② **指定本地目录直通**：填 `source_dir`（仓库相对路径或本机绝对路径）及 `title`，免云端 OCR 秒级冻结原件建题。可选填 `skill_path` 指定多垂类 `skills/<名>` 或单目录 `skill`。 |
-| custom_step | 指定 step_key，从 workflow_id、author_from、step_from 中选一个唯一来源；可选 preset（如 `formal_5plus1`、`sample_3plus1`、`formal_3models`）、max_parallel_subruns（1..12，**必须不少于该 preset 总槽位数以保证单波全并发齐发，严禁把 `5+1` 压成 `2`/`3` 拆波等待**）与 options。子任务映射写入本机 `dispatch_task_jobs` 表：每个运行中 Agent 子任务固定占 1 个批次并发槽位（如 `5+1` 占 6 槽），全组事务屏障达成 `succeeded` 才向后继传递题目与出题版本，早停或失败自动将下游标记为 `blocked`。 |
+| custom_step | 指定 step_key，从 workflow_id、author_from、step_from 中选一个唯一来源；可选 preset（如 ALE 默认 `formal_5`=5 槽，兼容显式 `formal_5plus1`=6 槽、`sample_3plus1`=4 槽、`sample_3`=3 槽；初牛默认 `formal_3models`=3 槽）、max_parallel_subruns（1..12，**必须不少于该 preset 总槽位数以保证单波全并发齐发，严禁把 `formal_5` / `formal_5plus1` / `formal_3models` 压成 `2`/`3` 拆波等待**）与 options。子任务映射写入本机 `dispatch_task_jobs` 表：每个运行中 Agent 子任务固定占 1 个批次并发槽位（如 `formal_5` 占 5 槽、`formal_5plus1` 占 6 槽、`formal_3models` 占 3 槽），全组事务屏障达成 `succeeded` 才向后继传递题目与出题版本，早停或失败自动将下游标记为 `blocked`。 |
 | deliver | 支持三类模式：① `mode=archive`：执行本机第 8 步项目笼归档（校验定制步骤门禁、运行 `scripts/archive.ts` + `scripts/delivery.ts` 生成 `delivery-package.json` 及归档工作簿；可选 `pilot_skip_optional: true` 豁免试归档，接 `author_from`、`step_from` 或 `workflow_id`）；② `mode=draft`：飞书草稿同步（接 `author_from`/`step_from` 或 `workflow_id`+`author_attempt_id`，必填 `base_token`、`table_id`）；③ `mode=archived`：已归档题补传飞书（必填 `workflow_id`、`author_attempt_id`、`base_token`、`table_id`）。 |
 
-材料分项可指定 model 与 reasoning_effort；出题还可指定 provider（codex / agy）。省略时按相应业务配置解析。批次使用本机 Agent 执行脱敏、整理与出题，交付占独立并发。字段全集及值约束见 [manifest.ts](manifest.ts)。
+材料分项可指定 `model` 与 `reasoning_effort`；出题还可指定 `provider`（`codex` / `agy`）及 `skip_repair_evaluation: true`（跳过旧版返修诊断注入）。`redact`、`prepare`、`author` 与 `custom_step` 均支持可选 `timeout_ms`（`1000..2147483647` 毫秒，或 `0`/`null` 表示不超时）及 `no_timeout: true`；省略时按相应业务配置解析。批次使用本机 Agent 执行脱敏、整理与出题，交付占独立并发。字段全集及值约束见 [manifest.ts](manifest.ts)。
 
 以下为结构示例。运行前须替换成业务系统中的真实 ID 和已授权目的地。
 
@@ -88,3 +88,11 @@ bun run ai-distill dispatch stop --batch <批次UUID>
 - 对每个阶段汇总剩余任务的“权重 × 预计剩余分钟”。按阶段工作量占比乘有效槽位，再减已占名额，优先补缺口最大的可运行阶段；同阶段优先较高权重和较早就绪的任务。只有上游产物已核实的分项才可参与。材料不足或只剩串行依赖时，空闲槽位属于正常情况。
 - [store.ts](store.ts) 在本机 runtime/queue.sqlite3 保存清单、请求标识、事件、限制及回执。[scheduler.ts](scheduler.ts) 处理状态转换和补位；[worker.ts](worker.ts) 接入现有 Worker；[backend.ts](backend.ts) 复用业务入口和业务库版本核对；[routes.ts](routes.ts) 对外提供统一读写入口。单机只选一个调度者，业务任务继续使用既有领取与租约。
 - [scheduler.test.ts](scheduler.test.ts) 使用独立 SQLite 和合成业务检查状态、容量、接续与恢复；[postgres.test.ts](postgres.test.ts) 使用专用临时 PostgreSQL、HTTP、CLI 和业务事务核验来源。隔离集成使用合成模型结果与交付回执；生产模型耗时和真实飞书送达须凭实际批次记录确认。
+
+## 工作台批处理扩展
+
+清单新增 intake/extract。材料四类任务的 `project_id` 可省略，author/custom_step/deliver 仍必填。intake 使用 internal；extract 的 `extraction_lane` 为 api/internal，由材料预览按文件格式冻结，省略兼容为 api。调度 API 与 internal 使用各自容量，不占 Agent 槽。
+
+材料可设置 `require_current_revision:true`，有期次时可固定 `expected_material_mode: original|aliases`。首次派发前复核，原请求已落库则优先恢复原任务。`author.skip_existing_success:true` 在工作流行锁内复核并复用当前有效出题成功尝试，适用于工作台普通批量出题；显式重出仍走既有入口。
+
+界面只读预览后提交同 ID 同清单，断连先按原 ID 回读。监控 `/monitor?batch=<UUID>` 展示阶段、逐项状态、错误、任务 ID。停止续派不终止已运行任务。

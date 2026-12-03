@@ -8,10 +8,9 @@ import {executionAttemptProjection,projectStepExecutions,type ExecutionAttempt} 
 import type {StepExecution} from '../shared/execution-state';
 import {mergeRedactionDefaults,validateRedactionConfig,type RedactionConfig} from './materials/redaction-config';
 import {resolveMaterialProcessingMode,materialProcessingSourceMode,type MaterialProcessingMode} from '../shared/material-library';
-import {resolveModelApiConfig,type ModelApiConfig} from './llm-api';
 import {mergeCodexDefaults,validateAgentModel,readProjectAgentSettings} from './agent/config';
 import { readdir, realpath, readFile, stat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import {resolveProjectPath,projectPathReference} from './paths';
 import {MAX_FILE,MAX_BATCH,MAX_FOLDER_BATCH} from './validation';
 import {splitLargePdf} from './materials/pdf-split';
@@ -19,38 +18,17 @@ import { createHash } from 'node:crypto';
 import { HTTPException } from 'hono/http-exception';
 import {invalidateMaterialResults} from './materials/state';
 import type { Pool, PoolClient } from 'pg';
-import { STEP_REGISTRY,getWorkflowStepDefinitions,isStepSealed,isEvaluationPipelineSealed } from '../shared/step-registry';
+import { STEP_REGISTRY,getWorkflowStepDefinitions } from '../shared/step-registry';
 import { SYSTEM_STEP_PROMPTS } from '../shared/step-prompts';
-import {QwenError} from './answer-models/qwen';
-import {resolveAnswerConfig} from './answer-models/dispatch';
-import {DomesticError} from './answer-models/domestic';
-import {answerCapabilityIssue} from './answer-models/input';
-import {validateAcceptanceConfig,validateAcceptancePolicy} from './decisions/config';
 import { text } from './validation';
 import {validateWebAgentSettings,type WebAgentSettings} from '../shared/web-agent';
 import {validateWorkflowConfig,type WorkflowConfig} from '../shared/workflow-config';
-import {currentRevisionAdviceReadiness,repairStepIssue} from './revision-advice/jobs';
 export interface FolderFile { name: string; path: string; sha256: string; size: number; split_from?: string }
 export interface QuestionFolder { key: string; files: FolderFile[] }
 const supportedDocument=/\.(pdf|docx|txt|md)$/i;
-export interface WorkflowStepState { project_key?:string; revision_advice_ready?:boolean;execution_attempts?:ExecutionAttempt[];executions?:StepExecution[]; ordinal:number;status:string;result?:any;enabled:boolean;active:boolean;has_pdf?:boolean;extraction_status?:string|null;workflow_kind?:'question'|'material_package';source_workflow_id?:string|null;library_source?:boolean }
-/** 与达标入口共用可比较分数口径；不复算报告、不将旧validation标记作为额外门槛。 */
-function hasComparableScoreResult(result:any){
- const numeric=(value:unknown)=>typeof value==='number'&&Number.isFinite(value);
- const comparable=(model:any)=>model?.score_contract==='model_report_v1'?numeric(model.evaluation_percent):numeric(model?.score)&&numeric(model?.max_score)&&model.max_score>0;
- const expected=Array.isArray(result?.models)?result.models.filter((model:any)=>!['failed','skipped'].includes(model?.answer_status)):[];
- return expected.length?expected.every(comparable):comparable(result?.report??result);
-}
+export interface WorkflowStepState { project_key?:string; execution_attempts?:ExecutionAttempt[];executions?:StepExecution[]; ordinal:number;status:string;result?:any;enabled:boolean;active:boolean;has_pdf?:boolean;extraction_status?:string|null;workflow_kind?:'question'|'material_package';source_workflow_id?:string|null;library_source?:boolean }
 export function workflowStepReadiness(ordinal:number,steps:Map<number,WorkflowStepState>):{ready:true}|{ready:false;reason:string}{
- if(isStepSealed(ordinal))return{ready:false,reason:'该步骤已暂时封存'};
- const sealed=isEvaluationPipelineSealed();
- if([4,5,6,7,8].includes(ordinal)&&steps.get(8)?.status==='succeeded')return{ready:false,reason:'当前题目已归档，已跳过重复执行'};
- const acceptance=sealed?undefined:steps.get(7);
- if(!sealed){
-  if([4,5,6].includes(ordinal)&&acceptance?.status==='succeeded'&&acceptance.result?.decision==='accepted')return{ready:false,reason:'当前题目已达标，批量操作不重复执行'};
-  const repairIssue=repairStepIssue(ordinal,acceptance,steps.get(4)?.revision_advice_ready===true);
-  if(repairIssue)return{ready:false,reason:repairIssue};
- }
+ if([4,8].includes(ordinal)&&steps.get(8)?.status==='succeeded')return{ready:false,reason:'当前题目已归档，已跳过重复执行'};
  const identity=steps.values().next().value as WorkflowStepState|undefined;
  if(identity?.workflow_kind==='material_package'&&![1,2,9].includes(ordinal))return{ready:false,reason:'材料包只执行入库和脱敏'};
  if(identity?.library_source&&[1,2,9].includes(ordinal))return{ready:false,reason:'题目使用已冻结的共享材料包快照'};
@@ -61,30 +39,14 @@ export function workflowStepReadiness(ordinal:number,steps:Map<number,WorkflowSt
  if(!current)return{ready:false,reason:'此题目缺少当前步骤记录'};
  if(!stage.defaultEnabled||!current.enabled)return{ready:false,reason:'此步骤未启用'};
  const status=ordinal===1&&current.has_pdf?current.extraction_status??current.status:current.status;
- const retryingRepair=!sealed&&ordinal===4&&acceptance?.status==='succeeded'&&acceptance.result?.decision==='repair'&&steps.get(4)?.revision_advice_ready===true;
- const retryingUnusableScore=!sealed&&ordinal===6&&status==='succeeded'&&!hasComparableScoreResult(current.result);
- if(!['waiting','failed'].includes(status)&&!(status==='succeeded'&&(ordinal===4||retryingRepair||retryingUnusableScore)))return{ready:false,reason:current.active?'此步骤已有排队或运行任务':status==='succeeded'?'此步骤已完成':'当前步骤状态不可执行'};
+ if(!['waiting','failed'].includes(status)&&!(status==='succeeded'&&ordinal===4))return{ready:false,reason:current.active?'此步骤已有排队或运行任务':status==='succeeded'?'此步骤已完成':'当前步骤状态不可执行'};
  if(current.active)return{ready:false,reason:'此步骤已有排队或运行任务'};
- if(ordinal===5){const issue=answerCapabilityIssue(steps.get(4)?.result,{project_name:identity?.project_key});if(issue)return{ready:false,reason:issue};}
- if(ordinal===7){
-  // 只检查是否有可比较的最终分数，不复算逐项、不重新引入已移除的评分门槛。
-  if(!hasComparableScoreResult(steps.get(6)?.result))return{ready:false,reason:'尚未取得明确评分分数，请检查评分记录或草稿'};
- }
- if(ordinal===8){
-  if(sealed){
-   if(steps.get(4)?.status!=='succeeded')return{ready:false,reason:'前置步骤「出题」尚未完成'};
-  }else{
-   const decision=steps.get(7);
-   if(!decision||!decision.enabled||decision.status!=='succeeded'||decision.result?.decision!=='accepted')return{ready:false,reason:'题目未达标，不能归档'};
-  }
- }
+ if(ordinal===8&&steps.get(4)?.status!=='succeeded')return{ready:false,reason:'前置步骤「出题」尚未完成'};
  let previous:typeof visible[number]|undefined,previousRow:WorkflowStepState|undefined;
  for(let position=index-1;position>=0;position--){const candidate=visible[position]!,row=steps.get(candidate.ordinal);if(identity?.library_source&&[1,2,9].includes(candidate.ordinal))continue;if(row?.enabled){previous=candidate;previousRow=row;break;}}
  if(!previous)return{ready:true};
  const previousStatus=previous.ordinal===1&&previousRow?.has_pdf?previousRow.extraction_status??previousRow.status:previousRow!.status;
- const models=previousRow?.result?.models;
- const settledPartialAnswers=ordinal===6&&previous.ordinal===5&&Array.isArray(models)&&models.length>0&&models.every((model:any)=>['succeeded','failed','skipped'].includes(model?.status))&&models.some((model:any)=>model?.status==='succeeded'&&typeof model.attempt_id==='string');
- return previousStatus==='succeeded'||settledPartialAnswers?{ready:true}:{ready:false,reason:`前置步骤「${previous.name}」尚未完成`};
+ return previousStatus==='succeeded'?{ready:true}:{ready:false,reason:`前置步骤「${previous.name}」尚未完成`};
 }
 export function isWorkflowStepReady(ordinal:number,steps:Map<number,WorkflowStepState>){return workflowStepReadiness(ordinal,steps).ready;}
 export function readBatchChunkSize(value=process.env.BATCH_DISPATCH_CHUNK_SIZE){
@@ -104,14 +66,12 @@ export async function readProjectWorkflowStepRows(pool:Pool,projectId:string,wor
  const stateProjection=`jsonb_build_array(${workflowStateColumns.slice(5).map(column=>`state_rows.${column}`).join(',')})`;
  const sharedProjection=sharedColumns.map(column=>`state_rows.${column}`).join(',');
  const groupedProjection=sharedColumns.map(column=>`grouped.${column}`).join(',');
- const result=await pool.query("SELECT COALESCE(jsonb_agg(jsonb_build_array("+groupedProjection+",grouped.states)),'[]'::jsonb) AS items FROM (SELECT "+sharedProjection+",jsonb_agg("+stateProjection+" ORDER BY state_rows.display_position) AS states FROM (SELECT w.id AS workflow_id,COALESCE(p.parent_name,split_part(p.name,' - ',1)) AS project_key,w.workflow_kind,w.source_workflow_id,(qls.workflow_id IS NOT NULL) AS library_source,s.ordinal,s.status,s.error,s.started_at,s.finished_at,CASE WHEN s.ordinal=4 THEN jsonb_build_object('content_contract',s.result->'content_contract','content_status',s.result->'content_status','task_requirements',s.result->'task_requirements') WHEN s.ordinal=7 THEN jsonb_build_object('decision',s.result->'decision','model_scores',s.result->'model_scores','aggregate',s.result->'aggregate','reasons',s.result->'reasons') WHEN s.ordinal=6 THEN jsonb_build_object('models',(SELECT COALESCE(jsonb_agg(jsonb_build_object('model_id',m->'model_id','name',m->'name','answer_status',m->'answer_status','score_status',m->'score_status','score_contract',m->'score_contract','score',m->'score','max_score',m->'max_score','raw_score',m->'raw_score','full_score',m->'full_score','evaluation_percent',m->'evaluation_percent','veto_triggered',m->'veto_triggered','valid',m->'valid')),'[]'::jsonb) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(s.result->'models')='array' THEN s.result->'models' ELSE '[]'::jsonb END) m)) WHEN s.ordinal=5 THEN jsonb_build_object('models',(SELECT COALESCE(jsonb_agg(jsonb_build_object('model_id',m->'model_id','name',m->'name','status',m->'status','attempt_id',m->'attempt_id')),'[]'::jsonb) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(s.result->'models')='array' THEN s.result->'models' ELSE '[]'::jsonb END) m)) ELSE NULL END AS result,s.implemented,s.enabled,s.display_position,\n   pdf_check.has_pdf,\n   x.status AS extraction_status,\n   x.error AS extraction_error,\n   x.started_at AS extraction_started_at,\n   x.finished_at AS extraction_finished_at,\n   EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.workflow_id=w.id AND a.status IN ('waiting','running') AND NOT ("+foreignUnstartedSql('a','step')+") AND ((s.ordinal=1 AND (a.ordinal=1 OR (a.ordinal=2 AND pdf_check.has_pdf))) OR (s.ordinal<>1 AND a.ordinal=s.ordinal))) AS active,"+executionAttemptProjection('s')+" AS execution_attempts\n   FROM ai_distill.workflows w\n   JOIN ai_distill.projects p ON p.id=w.project_id\n   LEFT JOIN ai_distill.question_library_sources qls ON qls.workflow_id=w.id\n   LEFT JOIN ai_distill.steps x ON x.workflow_id=w.id AND x.ordinal=2\n   LEFT JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM ai_distill.materials m WHERE m.workflow_id=w.id AND m.deleted_at IS NULL AND (lower(m.original_name) LIKE '%.pdf' OR lower(m.original_name) LIKE '%.docx')) AS has_pdf) pdf_check ON true\n   JOIN ai_distill.steps s ON s.workflow_id=w.id\n   WHERE w.project_id=$1 AND w.deleted_at IS NULL AND s.ordinal NOT IN (2,3,10) AND ($2::uuid[] IS NULL OR w.id=ANY($2::uuid[])) ORDER BY w.id,s.display_position) state_rows GROUP BY "+sharedProjection+") grouped",[projectId,workflowIds??null]);
+ const result=await pool.query("SELECT COALESCE(jsonb_agg(jsonb_build_array("+groupedProjection+",grouped.states)),'[]'::jsonb) AS items FROM (SELECT "+sharedProjection+",jsonb_agg("+stateProjection+" ORDER BY state_rows.display_position) AS states FROM (SELECT w.id AS workflow_id,COALESCE(p.parent_name,split_part(p.name,' - ',1)) AS project_key,w.workflow_kind,w.source_workflow_id,(qls.workflow_id IS NOT NULL) AS library_source,s.ordinal,s.status,s.error,s.started_at,s.finished_at,CASE WHEN s.ordinal=4 THEN jsonb_build_object('content_contract',s.result->'content_contract','content_status',s.result->'content_status','task_requirements',s.result->'task_requirements') ELSE NULL END AS result,s.implemented,s.enabled,s.display_position,\n   pdf_check.has_pdf,\n   x.status AS extraction_status,\n   x.error AS extraction_error,\n   x.started_at AS extraction_started_at,\n   x.finished_at AS extraction_finished_at,\n   EXISTS(SELECT 1 FROM ai_distill.step_attempts a WHERE a.workflow_id=w.id AND a.status IN ('waiting','running') AND NOT ("+foreignUnstartedSql('a','step')+") AND ((s.ordinal=1 AND (a.ordinal=1 OR (a.ordinal=2 AND pdf_check.has_pdf))) OR (s.ordinal<>1 AND a.ordinal=s.ordinal))) AS active,"+executionAttemptProjection('s')+" AS execution_attempts\n   FROM ai_distill.workflows w\n   JOIN ai_distill.projects p ON p.id=w.project_id\n   LEFT JOIN ai_distill.question_library_sources qls ON qls.workflow_id=w.id\n   LEFT JOIN ai_distill.steps x ON x.workflow_id=w.id AND x.ordinal=2\n   LEFT JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM ai_distill.materials m WHERE m.workflow_id=w.id AND m.deleted_at IS NULL AND (lower(m.original_name) LIKE '%.pdf' OR lower(m.original_name) LIKE '%.docx')) AS has_pdf) pdf_check ON true\n   JOIN ai_distill.steps s ON s.workflow_id=w.id\n   WHERE w.project_id=$1 AND w.deleted_at IS NULL AND s.ordinal NOT IN (2,3,5,6,7,10) AND ($2::uuid[] IS NULL OR w.id=ANY($2::uuid[])) ORDER BY w.id,s.display_position) state_rows GROUP BY "+sharedProjection+") grouped",[projectId,workflowIds??null]);
  const sourceRows=(result.rows[0]?.items??[]).flatMap((item:any)=>{
   const states=Array.isArray(item)&&item.length===6&&Array.isArray(item[5])?item[5].map((step:any[])=>[...item.slice(0,5),...step]):[item];
   return states.map((state:any)=>Array.isArray(state)?Object.fromEntries(workflowStateColumns.map((column,index)=>[column,state[index]])):state);
  }) as (WorkflowStepState&Record<string,any>)[];
- const repairWorkflowIds=[...new Set(sourceRows.filter(row=>row.ordinal===7&&row.status==='succeeded'&&row.result?.decision==='repair').map(row=>String(row.workflow_id)))];
- const adviceReadiness=await currentRevisionAdviceReadiness(pool,repairWorkflowIds);
- const rows:(WorkflowStepState&Record<string,any>)[]=sourceRows.map(row=>{const {execution_attempts,...state}=row;return {...state,revision_advice_ready:adviceReadiness.get(String(row.workflow_id))??false,executions:projectStepExecutions(execution_attempts)};});
+ const rows:(WorkflowStepState&Record<string,any>)[]=sourceRows.map(row=>{const {execution_attempts,...state}=row;return {...state,executions:projectStepExecutions(execution_attempts)};});
  return{...result,rows,rowCount:rows.length};
 }
 export async function validateFolder(value: unknown, label = '材料文件夹') {
@@ -202,60 +162,47 @@ export async function registerQuestionFolders(db: PoolClient, projectId: string,
  }
  return {discovered:questions.length,added:added.length,changed:changed.length};
 }
-export type AnswerStepConfig=ModelApiConfig&{prompt:string;workflow?:WorkflowConfig};
 export type AgentAuthoringStepConfig={provider:'codex'|'agy';model:string;reasoning_effort:string;prompt:string;timeout_ms?:number;material_source_mode?:'redacted'|'original';material_processing_mode?:MaterialProcessingMode;workflow?:WorkflowConfig};
 export type CodexAuthoringStepConfig=AgentAuthoringStepConfig;
 /** 网页Agent出题：设置在派发时冻结；没有模型/推理强度，网页不返回可核实的实际模型。 */
 export type WebAuthoringStepConfig={provider:'web';web:WebAgentSettings;prompt:string;timeout_ms?:number;material_source_mode?:'redacted'|'original';material_processing_mode?:MaterialProcessingMode;workflow?:WorkflowConfig};
 export type AuthoringStepConfig=AgentAuthoringStepConfig|WebAuthoringStepConfig;
-export type ScoringStepConfig=CodexAuthoringStepConfig|{provider:'api';api:ModelApiConfig;prompt:string;workflow?:WorkflowConfig};
 export function validateStepConfig(ordinal:9,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):RedactionConfig;
 export function validateStepConfig(ordinal:4,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):AuthoringStepConfig;
-export function validateStepConfig(ordinal:6,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):ScoringStepConfig;
-export function validateStepConfig(ordinal:5,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):AnswerStepConfig;
-export function validateStepConfig(ordinal:7,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):ReturnType<typeof validateAcceptancePolicy>;
 export function validateStepConfig(ordinal:number,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):object;
 export function validateStepConfig(ordinal: number, raw: unknown, modelCatalog?:Parameters<typeof validateAgentModel>[2]):object {
  return validateStepConfigInternal(ordinal,raw,modelCatalog,true);
 }
-/** Validate persisted author/reviewer settings for execution without treating a cached model list as an execution allowlist. */
-export function validateStepConfigForExecution(ordinal:4,raw:unknown):AuthoringStepConfig;
-export function validateStepConfigForExecution(ordinal:6,raw:unknown):ScoringStepConfig;
-export function validateStepConfigForExecution(ordinal:4|6,raw:unknown):AuthoringStepConfig|ScoringStepConfig {
- return validateStepConfigInternal(ordinal,raw,undefined,false) as AuthoringStepConfig|ScoringStepConfig;
+/** Validate persisted author settings for execution without treating a cached model list as an execution allowlist. */
+export function validateStepConfigForExecution(ordinal:4,raw:unknown):AuthoringStepConfig {
+ return validateStepConfigInternal(ordinal,raw,undefined,false) as AuthoringStepConfig;
 }
 function validateStepConfigInternal(ordinal:number,raw:unknown,modelCatalog:Parameters<typeof validateAgentModel>[2]|undefined,validateAdvertisedModel:boolean) {
- if (![4,5,6,7,9].includes(ordinal)) throw new HTTPException(400, { message: '此步骤没有模型设置' });
+ if (![4,9].includes(ordinal)) throw new HTTPException(400, { message: '此步骤没有模型设置' });
  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HTTPException(400, { message: '步骤设置须为JSON对象' });
- if(ordinal===5){try{const {workflow:rawWorkflow,prompt:rawPrompt,...provider}=raw as Record<string,unknown>;const workflow=validateWorkflowConfig(rawWorkflow);const prompt=rawPrompt??SYSTEM_STEP_PROMPTS[5];if(typeof prompt!=='string'||!prompt.trim()||prompt.length>12000)throw new Error('请填写有效的步骤提示词');return {...resolveAnswerConfig(provider),prompt,...(workflow?{workflow}:{})};}catch(error){if(error instanceof QwenError||error instanceof DomesticError||error instanceof Error&&['项目流程配置格式无效','请填写有效的步骤提示词'].includes(error.message))throw new HTTPException(400,{message:error.message});throw error;}}
- if(ordinal===7)return validateAcceptancePolicy(raw);
  if(ordinal===9)return validateRedactionConfig(raw,modelCatalog);
  const value = raw as Record<string,unknown>;
  let workflow:WorkflowConfig|undefined;try{workflow=validateWorkflowConfig(value.workflow);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'项目流程配置格式无效'});}
  let materialProcessingMode:MaterialProcessingMode|undefined;
- if(ordinal===4){
-  if(value.material_source_mode!==undefined&&!['redacted','original'].includes(String(value.material_source_mode)))throw new HTTPException(400,{message:'出题材料版本设置无效'});
-  try{materialProcessingMode=resolveMaterialProcessingMode(value);}catch{throw new HTTPException(400,{message:'材料处理模式无效'});}
-  // 保存入口拒绝退役模式；执行校验保留历史冻结题目的 mask 身份。
-  if(validateAdvertisedModel&&materialProcessingMode==='mask')throw new HTTPException(400,{message:'API遮挡脱敏已退役，请选择Agent化名或提取原文'});
-  if(value.material_processing_mode!==undefined&&value.material_source_mode!==undefined&&value.material_source_mode!==materialProcessingSourceMode(materialProcessingMode))throw new HTTPException(400,{message:'材料处理模式与来源版本不一致'});
- }
+ if(value.material_source_mode!==undefined&&!['redacted','original'].includes(String(value.material_source_mode)))throw new HTTPException(400,{message:'出题材料版本设置无效'});
+ try{materialProcessingMode=resolveMaterialProcessingMode(value);}catch{throw new HTTPException(400,{message:'材料处理模式无效'});}
+ // 保存入口拒绝退役模式；执行校验保留历史冻结题目的 mask 身份。
+ if(validateAdvertisedModel&&materialProcessingMode==='mask')throw new HTTPException(400,{message:'API遮挡脱敏已退役，请选择Agent化名或提取原文'});
+ if(value.material_processing_mode!==undefined&&value.material_source_mode!==undefined&&value.material_source_mode!==materialProcessingSourceMode(materialProcessingMode))throw new HTTPException(400,{message:'材料处理模式与来源版本不一致'});
  const extension={...(workflow?{workflow}:{}),...(materialProcessingMode?{material_processing_mode:materialProcessingMode,material_source_mode:materialProcessingSourceMode(materialProcessingMode)}:{})};
- if(ordinal===6&&value.provider==='api'){
-  if(Object.keys(value).some(key=>!['provider','api','prompt','workflow'].includes(key))||!value.api||typeof value.api!=='object'||Array.isArray(value.api))throw new HTTPException(400,{message:'评分API设置格式无效'});
-  let api:ModelApiConfig;try{api=resolveModelApiConfig(value.api);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'评分API设置无效'});}
-  const prompt=value.prompt??SYSTEM_STEP_PROMPTS[6];
-  if(typeof prompt!=='string'||!prompt.trim()||prompt.length>12000)throw new HTTPException(400,{message:'请填写有效的步骤提示词'});
-  return{provider:'api',api,prompt,...extension};
- }
- if(ordinal===4&&value.provider==='web'){
+ const normalizeStepTimeout=(rawTimeout:unknown,label:string):number|undefined=>{
+  if(rawTimeout===undefined)return undefined;
+  if(rawTimeout===null||rawTimeout===0)return 0;
+  if(typeof rawTimeout!=='number'||!Number.isSafeInteger(rawTimeout)||rawTimeout<1000||rawTimeout>2147483647)throw new HTTPException(400,{message:`${label}须为 0（不超时）或 1000 至 2147483647 毫秒的整数`});
+  return rawTimeout;
+ };
+ if(value.provider==='web'){
   if(Object.keys(value).some(key=>!['provider','web','prompt','workflow','timeout_ms','material_source_mode','material_processing_mode'].includes(key)))throw new HTTPException(400,{message:'网页出题设置格式无效'});
   let web:WebAgentSettings;try{web=validateWebAgentSettings(value.web);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'网页Agent设置无效'});}
   const webPrompt=value.prompt??SYSTEM_STEP_PROMPTS[4];
   if(typeof webPrompt!=='string'||!webPrompt.trim()||webPrompt.length>12000)throw new HTTPException(400,{message:'请填写有效的步骤提示词'});
-  const webTimeout=value.timeout_ms;
-  if(webTimeout!==undefined&&(!Number.isInteger(webTimeout)||Number(webTimeout)<60000||Number(webTimeout)>7200000))throw new HTTPException(400,{message:'出题超时须为 1 至 120 分钟的毫秒数'});
-  return{provider:'web',web,prompt:webPrompt,...(webTimeout!==undefined?{timeout_ms:webTimeout as number}:{}),...extension};
+  const webTimeout=normalizeStepTimeout(value.timeout_ms,'出题超时');
+  return{provider:'web',web,prompt:webPrompt,...(webTimeout!==undefined?{timeout_ms:webTimeout}:{}),...extension};
  }
  let provider: 'codex' | 'agy' = 'codex';
  if (value.provider !== undefined) {
@@ -266,16 +213,10 @@ function validateStepConfigInternal(ordinal:number,raw:unknown,modelCatalog:Para
  const model = text(value.model, '模型ID', 160);
  const effort = text(value.reasoning_effort ?? 'medium', '推理强度', 20);
  if(provider==='codex'&&validateAdvertisedModel)validateAgentModel(model,effort,modelCatalog);
- const prompt=value.prompt??SYSTEM_STEP_PROMPTS[ordinal as 4|6];
+ const prompt=value.prompt??SYSTEM_STEP_PROMPTS[4];
  if(typeof prompt!=='string'||!prompt.trim()||prompt.length>12000)throw new HTTPException(400,{message:'请填写有效的步骤提示词'});
- const timeout=value.timeout_ms;
- if(ordinal===4&&timeout!==undefined&&(!Number.isInteger(timeout)||Number(timeout)<60000||Number(timeout)>7200000))throw new HTTPException(400,{message:'出题超时须为 1 至 120 分钟的毫秒数'});
- return { provider, model, reasoning_effort: effort, prompt, ...(ordinal===4&&timeout!==undefined?{timeout_ms:timeout as number}:{}), ...extension };
-}
-/** 步骤5仅投影流程设置；实际模型唯一来源为本期模型集合，历史尝试仍读取其冻结配置。 */
-function answerStepSettings(stored:Record<string,any>={}){
- const {provider,model,reasoning_effort,api,base_url,max_tokens,enable_thinking,provider_options,...settings}=stored;
- return{...settings,prompt:typeof stored.prompt==='string'?stored.prompt:SYSTEM_STEP_PROMPTS[5]};
+ const timeout=normalizeStepTimeout(value.timeout_ms,'出题超时');
+ return { provider, model, reasoning_effort: effort, prompt, ...(timeout!==undefined?{timeout_ms:timeout}:{}), ...extension };
 }
 export async function projectStepSummary(pool: Pool, projectId: string, materialBackend:'legacy'|'library_v1'|Promise<'legacy'|'library_v1'>='legacy',preloadedRows?:ReturnType<typeof readProjectWorkflowStepRows>,preloadedCodexSettings?:ReturnType<typeof readProjectAgentSettings>,preloadedConfigs?:{rows:{ordinal:number;config:any}[]}|Promise<{rows:{ordinal:number;config:any}[]}>) {
  const [rows,configs,codexSettings,resolvedMaterialBackend]=await Promise.all([
@@ -286,19 +227,15 @@ export async function projectStepSummary(pool: Pool, projectId: string, material
  ]);
  const visible=getWorkflowStepDefinitions(resolvedMaterialBackend);
  const totals=new Map<number,Record<string,number>>();
- for(const stage of visible)totals.set(stage.ordinal,{total:0,ready:0,unauthored_ready:0,queued:0,running:0,succeeded:0,failed:0,needs_repair:0,quarantined:0});
+ for(const stage of visible)totals.set(stage.ordinal,{total:0,ready:0,unauthored_ready:0,queued:0,running:0,succeeded:0,failed:0});
  const workflowRows=new Map<string,Map<number,WorkflowStepState>>();
- for(const row of rows.rows){if(!workflowRows.has(row.workflow_id))workflowRows.set(row.workflow_id,new Map());workflowRows.get(row.workflow_id)!.set(row.ordinal,{ordinal:row.ordinal,status:row.status,result:row.result,enabled:Boolean(row.enabled),active:Boolean(row.active),executions:row.executions,has_pdf:Boolean(row.has_pdf),extraction_status:row.extraction_status,revision_advice_ready:Boolean(row.revision_advice_ready),workflow_kind:row.workflow_kind,source_workflow_id:row.source_workflow_id,library_source:Boolean(row.library_source)});}
+ for(const row of rows.rows){if(!workflowRows.has(row.workflow_id))workflowRows.set(row.workflow_id,new Map());workflowRows.get(row.workflow_id)!.set(row.ordinal,{ordinal:row.ordinal,status:row.status,result:row.result,enabled:Boolean(row.enabled),active:Boolean(row.active),executions:row.executions,has_pdf:Boolean(row.has_pdf),extraction_status:row.extraction_status,workflow_kind:row.workflow_kind,source_workflow_id:row.source_workflow_id,library_source:Boolean(row.library_source)});}
  for(const [,steps] of workflowRows){
   for(const stage of visible){
    const row=steps.get(stage.ordinal);if(!row||row.workflow_kind==='material_package'&&![1,9].includes(stage.ordinal)||row.source_workflow_id&&[1,9].includes(stage.ordinal)||row.library_source&&[1,2,9].includes(stage.ordinal))continue;
    const status=stage.ordinal===1&&row.has_pdf?row.extraction_status??row.status:row.status;
    const values=totals.get(stage.ordinal)!;values.total++;
-   if(stage.ordinal===7&&status==='succeeded'){
-    if(row.result?.decision==='repair')values.needs_repair++;
-    else if(row.result?.decision==='quarantine')values.quarantined++;
-    else if(row.result?.decision==='accepted')values.succeeded++;
-   }else if(status&&status in values)values[status]++;
+   if(status&&status in values)values[status]++;
    if(row.executions){
     if(status!=='running'&&row.executions.some(task=>task.scope==='local'&&task.state==='running'&&task.active))values.running++;
     if(status!=='queued'&&row.executions.some(task=>task.scope==='local'&&task.state==='queued'&&task.active))values.queued++;
@@ -308,11 +245,11 @@ export async function projectStepSummary(pool: Pool, projectId: string, material
  }
  return visible.map(stage=>{
   const stored=configs.rows.find(row=>row.ordinal===stage.ordinal)?.config;
-  const isCodex=[4,6,9].includes(stage.ordinal);
+  const isCodex=[4,9].includes(stage.ordinal);
   const explicit=Boolean(stored&&(stored.provider==='api'||stored.provider==='web'||typeof stored.model==='string'&&typeof stored.reasoning_effort==='string'));
   const defaults={model:codexSettings.model,reasoning_effort:codexSettings.reasoning_effort};
-  const config=stage.ordinal===9?mergeRedactionDefaults({...stored,prompt:typeof stored?.prompt==='string'?stored.prompt:SYSTEM_STEP_PROMPTS[9]},defaults):stage.ordinal===5?answerStepSettings(stored):isCodex?{
-   ...((stage.ordinal===6&&stored?.provider==='api')||(stage.ordinal===4&&stored?.provider==='web')?{...stored,prompt:typeof stored.prompt==='string'?stored.prompt:SYSTEM_STEP_PROMPTS[stage.ordinal as 4|6]}:{provider:'codex',...mergeCodexDefaults({prompt:SYSTEM_STEP_PROMPTS[stage.ordinal as 4|6],...(stored??{})},defaults)}),
+  const config=stage.ordinal===9?mergeRedactionDefaults({...stored,prompt:typeof stored?.prompt==='string'?stored.prompt:SYSTEM_STEP_PROMPTS[9]},defaults):stage.ordinal===4?{
+   ...(stored?.provider==='web'?{...stored,prompt:typeof stored.prompt==='string'?stored.prompt:SYSTEM_STEP_PROMPTS[4]}:{provider:'codex',...mergeCodexDefaults({prompt:SYSTEM_STEP_PROMPTS[4],...(stored??{})},defaults)}),
   }:stored??{};
   const hasProjectPrompt=typeof stored?.prompt==='string';
   return{ordinal:stage.ordinal,position:stage.position,name:stage.name,key:stage.key,implemented:stage.defaultEnabled,...totals.get(stage.ordinal),config,...(isCodex?{config_source:explicit?'step':hasProjectPrompt?'project':stage.ordinal===9&&config.provider==='api'?'system':codexSettings.source}:{})};

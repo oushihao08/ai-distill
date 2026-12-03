@@ -86,7 +86,7 @@ export async function executeWithStageHooks<T>(context:StageHookContext&{runMain
  for(const hook of context.hooks.before){
   const outcome=await runLifecycleTask(hook.action.id,context.signal,async()=>{
    const result=await syncHook(context,hook,'before',runScript);
-   if(result.additions?.length){if(context.stage==='answer')throw fail('作答阶段不允许附加输入');additions.push(...result.additions);}
+   if(result.additions?.length){additions.push(...result.additions);}
   });
   if(outcome.status!=='succeeded'){
    logEvent('lifecycle.callback_failed',{level:'error',callback_id:outcome.id,state:outcome.status,attempt_id:context.attempt_id,reason_code:'project_hook_failed'});

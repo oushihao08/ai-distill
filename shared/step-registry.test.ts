@@ -1,19 +1,16 @@
 /** 验证各材料后端和工作流类型适用的稳定步骤集合，不重编号持久化 ordinal。 */
 import {expect,test} from 'bun:test';
-import {getWorkflowStepDefinitions,SEALED_STEP_ORDINALS,isStepSealed,isEvaluationPipelineSealed} from './step-registry';
+import {STEP_REGISTRY,getWorkflowStepDefinitions} from './step-registry';
 
-test('legacy question exposes active steps with evaluation stages sealed',()=>{
+test('STEP_REGISTRY 仅保留入库、提取、脱敏、旧规则身份、出题与交付归档，不重编号持久化 ordinal',()=>{
+  expect(STEP_REGISTRY.map(step=>step.ordinal)).toEqual([1,2,9,3,4,8]);
   expect(getWorkflowStepDefinitions('legacy').map(step=>step.ordinal)).toEqual([1,9,4,8]);
 });
 
-test('library_v1 questions expose authoring directly to publishing while evaluation is sealed',()=>{
+test('library_v1 题目从出题直接衔接交付归档',()=>{
   expect(getWorkflowStepDefinitions('library_v1').map(step=>step.ordinal)).toEqual([4,8]);
-  expect(SEALED_STEP_ORDINALS).toEqual([5,6,7]);
-  expect(isEvaluationPipelineSealed()).toBe(true);
-  for(const ordinal of [5,6,7])expect(isStepSealed(ordinal)).toBe(true);
-  expect(isStepSealed(4)).toBe(false);expect(isStepSealed(8)).toBe(false);
 });
 
-test('legacy material packages retain intake and redaction steps',()=>{
+test('legacy 材料包保留入库与脱敏步骤',()=>{
   expect(getWorkflowStepDefinitions('legacy','material_package').map(step=>step.ordinal)).toEqual([1,9]);
 });

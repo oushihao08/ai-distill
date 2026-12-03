@@ -23,7 +23,7 @@ export async function resumeHookAttempt(pool:Pool,id:string,acknowledgeSideEffec
   if(!await hasTable(db))throw conflict('钩子执行表尚未安装，请先应用033迁移');
   const row=(await db.query(`SELECT a.*,w.project_id FROM ai_distill.step_attempts a JOIN ai_distill.workflows w ON w.id=a.workflow_id JOIN ai_distill.projects p ON p.id=w.project_id
    WHERE a.id=$1 AND w.deleted_at IS NULL AND p.deleted_at IS NULL FOR UPDATE OF w,a`,[id])).rows[0];
-  if(!row||![4,5,6].includes(row.ordinal)||row.result?.error_code!=='project_hook_failed')throw conflict('本次尝试不是可续跑的钩子失败');
+  if(!row||row.ordinal!==4||row.result?.error_code!=='project_hook_failed')throw conflict('本次尝试不是可续跑的钩子失败');
   if(['waiting','running'].includes(row.status)){await db.query('COMMIT');forgetLocalRegistrations(db);return {id,reused:true};}
   if(row.status!=='failed')throw conflict('本次尝试状态不允许续跑');
   const hooks=(await db.query(`SELECT h.* FROM ai_distill.hook_runs h WHERE h.attempt_id=$1 AND h.mode IN ('sync','checkpoint') AND ${activeHookParentSql(true)} ORDER BY h.created_at FOR UPDATE OF h`,[id])).rows;
@@ -44,7 +44,7 @@ export async function resumeHookAttempt(pool:Pool,id:string,acknowledgeSideEffec
   await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='钩子续跑，下游当前结果失效',finished_at=now() WHERE workflow_id=$1 AND ordinal>$2 AND ordinal<=8 AND status IN ('waiting','running')",[row.workflow_id,row.ordinal]);
   await db.query("UPDATE ai_distill.workflows SET status='waiting' WHERE id=$1",[row.workflow_id]);
   await db.query("UPDATE ai_distill.project_exports SET status='stale',error='钩子续跑，当前结果待更新',finished_at=now() WHERE project_id=$1 AND status IN ('running','succeeded')",[row.project_id]);
-  await registerLocalJob(db,id,'step',row.ordinal===4||row.config?.provider==='codex'||row.ordinal===6&&row.config?.provider!=='api'?'agent':'api',({4:'authoring',5:'answer',6:'score'} as Record<number,string>)[row.ordinal]);
+  await registerLocalJob(db,id,'step','agent','authoring');
   await rearmLocalJob(db,id);
   await db.query('COMMIT');forgetLocalRegistrations(db);return {id,reused:false};
  }catch(error){await db.query('ROLLBACK');await releaseRolledBackRegistrations(db);throw error;}finally{db.release();}
@@ -84,7 +84,7 @@ export function registerWorkflowHookRoutes(app:Hono,pool:Pool){
  // 局部编辑扩展配置，尤其避免模型集合页与步骤设置互相覆盖作答供应商配置。
  app.put('/api/projects/:id/steps/:ordinal/workflow',async c=>{
   const id=uuid(c.req.param('id')),ordinal=Number(c.req.param('ordinal'));
-  if(![4,5,6].includes(ordinal))throw new HTTPException(400,{message:'此步骤不支持流程扩展'});
+  if(ordinal!==4)throw new HTTPException(400,{message:'此步骤不支持流程扩展'});
   const body:unknown=await c.req.json().catch(()=>{throw new HTTPException(400,{message:'流程配置须为有效JSON'});});
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!('workflow' in body))throw new HTTPException(400,{message:'仅允许保存workflow配置'});
   let workflow;try{workflow=body.workflow===null?undefined:validateWorkflowConfig(body.workflow);}catch{throw new HTTPException(400,{message:'项目流程配置格式无效'});}

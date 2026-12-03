@@ -23,6 +23,8 @@ if(mode==='split_utf8'){const bytes=Buffer.from(JSON.stringify({type:'item.compl
 
 emit({type:'thread.started',thread_id:mode==='file_result'?'fixture-session-'+process.pid:'fixture-session'});emit({type:'turn.started'});if(mode==='reconnect')emit({type:'error',message:'Reconnecting... 1/5 (request timed out)'});
 if(mode==='wait'){setInterval(()=>{},1000);await new Promise(()=>{});}
+if(mode==='stderr_heartbeat'){for(let i=0;i<5;i++){process.stderr.write('progress '+i+'\\n');await Bun.sleep(60);}}
+if(mode==='silent_pause'){await Bun.sleep(220);}
 const text=mode==='malformed'?'invalid json':JSON.stringify({ok:true});
 if(mode!=='missing')await Bun.write(out,text);
 if(mode==='file_result')await Bun.write(path.join(path.dirname(out),'result.json'),JSON.stringify({ok:true}));
@@ -211,4 +213,54 @@ test('repeated Agent success, failure, cancellation and timeout leave no registe
 
 test('UTF8 event text stays intact across byte chunks',async()=>{
  const f=await fixture('split_utf8');try{const result=await runCodex(f.options);const events=await readFile(result.events_path,'utf8');expect(events).toContain('中文完整');expect(events).not.toContain('�');}finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('Codex stall_timeout_ms defaults to 35m, supports disabling with 0, kills silent hangs early, and resets on stderr output',async()=>{
+ const fDefault=await fixture();
+ try{
+  await runCodex({...fDefault.options,workspace_mode:'cleanroom',timeout_ms:60*60_000});
+  const reqDefault=JSON.parse(await readFile(join(fDefault.options.directory,'output','request.json'),'utf8'));
+  expect(reqDefault.idle_timeout_ms).toBe(35*60_000);
+ }finally{await rm(fDefault.root,{recursive:true,force:true});}
+
+ const fDisabled=await fixture('silent_pause');
+ try{
+  const resDisabled=await runCodex({...fDisabled.options,workspace_mode:'cleanroom',timeout_ms:5000,codex_options:{stall_timeout_ms:0}});
+  expect(resDisabled.result).toEqual({ok:true});
+  const reqDisabled=JSON.parse(await readFile(join(fDisabled.options.directory,'output','request.json'),'utf8'));
+  expect(reqDisabled.idle_timeout_ms).toBeNull();
+ }finally{await rm(fDisabled.root,{recursive:true,force:true});}
+
+ const fStall=await fixture('wait');
+ try{
+  const t0=Date.now();
+  await expect(runCodex({...fStall.options,timeout_ms:5000,codex_options:{stall_timeout_ms:150}})).rejects.toMatchObject({
+   kind:'timeout',
+   reason_code:'codex_stalled',
+  });
+  expect(Date.now()-t0).toBeLessThan(2000);
+  const reqStall=JSON.parse(await readFile(join(fStall.options.directory,'output','result.json.request.json'),'utf8'));
+  expect(()=>process.kill(reqStall.pid,0)).toThrow();
+ }finally{await rm(fStall.root,{recursive:true,force:true});}
+
+ const fObserveStall=await fixture('wait');
+ try{
+  const obs=await runCodex<any>({
+   ...fObserveStall.options,
+   workspace_mode:'cleanroom',
+   output_format:'artifacts',
+   settle_mode:'observe',
+   timeout_ms:5000,
+   codex_options:{stall_timeout_ms:150},
+   validate:v=>v,
+  });
+  expect(obs.telemetry?.timed_out).toBe(true);
+  expect(obs.telemetry?.termination_status).toBe('timeout');
+ }finally{await rm(fObserveStall.root,{recursive:true,force:true});}
+
+ const fStderr=await fixture('stderr_heartbeat');
+ try{
+  const resStderr=await runCodex({...fStderr.options,timeout_ms:5000,codex_options:{stall_timeout_ms:160}});
+  expect(resStderr.result).toEqual({ok:true});
+ }finally{await rm(fStderr.root,{recursive:true,force:true});}
 });

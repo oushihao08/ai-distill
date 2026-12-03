@@ -260,12 +260,19 @@ function createFakeCustomStepPool(seed: {
     }
     if (sql.includes("SET status = 'cancelled'") && sql.includes('RETURNING id')) {
       const [wfId, stepKey, digest, reason, excludeId] = params;
+      const hasDigestFilter = sql.includes('source_digest');
       const cancelledIds: { id: string }[] = [];
       for (const r of runs) {
         const statusOk = sql.includes("'running'")
           ? r.status === 'waiting' || r.status === 'running'
           : r.status === 'waiting';
-        if (r.workflow_id === wfId && r.step_key === stepKey && r.source_digest === digest && statusOk && r.id !== excludeId) {
+        if (
+          r.workflow_id === wfId &&
+          r.step_key === stepKey &&
+          (!hasDigestFilter || r.source_digest === digest) &&
+          statusOk &&
+          r.id !== excludeId
+        ) {
           r.status = 'cancelled';
           r.error = typeof reason === 'string' ? reason : '已取消';
           r.finished_at = new Date();
@@ -273,6 +280,14 @@ function createFakeCustomStepPool(seed: {
         }
       }
       return { rows: cancelledIds, rowCount: cancelledIds.length };
+    }
+    if ((sql.includes("SET status = 'skipped'") || sql.includes("SET status='skipped'")) && sql.includes('WHERE id=$1')) {
+      const found = runs.find((r) => r.id === params[0]);
+      if (found) {
+        found.status = 'skipped';
+        found.finished_at = new Date();
+      }
+      return { rows: [], rowCount: found ? 1 : 0 };
     }
     if (sql.includes("SET status = 'skipped'") && sql.includes('anchor_ordinal >=')) {
       const [wfId, fromOrdinal] = params;
@@ -579,6 +594,23 @@ describe('Custom Steps 沙盒、单槽位滑窗队列与零干扰回归 (T3)', (
     expect(resolveParallelCap(baseDef, { preset: 'sample_5' })).toBe(5);
     expect(resolveParallelCap(baseDef, { preset: 'sample_3' })).toBe(3);
 
+    // 未传 preset 时优先取 ui_presets[0].default_parallel_slots；未声明 ui_presets 时回退至 max_parallel_subruns ?? 8
+    const defWithUiPresets: CustomStepDefinition = {
+      ...baseDef,
+      max_parallel_subruns: 12,
+      ui_presets: [
+        { value: 'formal_5', title: '正式 5 路', default_parallel_slots: 5, total_units: 5 },
+        { value: 'formal_5plus1', title: '正式 5+1', default_parallel_slots: 6, total_units: 6 },
+      ],
+    };
+    expect(resolveParallelCap(defWithUiPresets)).toBe(5);
+    expect(resolveParallelCap(defWithUiPresets, {})).toBe(5);
+    expect(resolveParallelCap(defWithUiPresets, { preset: '   ' })).toBe(5);
+    expect(resolveParallelCap(defWithUiPresets, { preset: 'formal_5plus1' })).toBe(6);
+    expect(resolveParallelCap(defWithUiPresets, { max_parallel_subruns: 8 })).toBe(8);
+    expect(resolveParallelCap({ ...baseDef, ui_presets: [], max_parallel_subruns: undefined })).toBe(8);
+    expect(resolveParallelCap({ ...baseDef, ui_presets: undefined, max_parallel_subruns: 10 })).toBe(10);
+
     // 端到端验证：formal_8plus1 首轮规划 8 路标定 + 3 路示范 = 11 路时一次全量入队，不被截断为 8
     const prevAgentConc = process.env.AGENT_CONCURRENCY;
     process.env.AGENT_CONCURRENCY = '12';
@@ -639,6 +671,36 @@ describe('Custom Steps 沙盒、单槽位滑窗队列与零干扰回归 (T3)', (
       );
       expect(enqueued.enqueued_ids).toHaveLength(11);
       expect(fake.runs.map((r) => r.sub_run_key)).toEqual(elevenKeys);
+
+      // 不带 preset 直接调用 enqueueCustomStep 时，默认并发窗口严格跟随 ui_presets[0].default_parallel_slots = 5（而非 max_parallel_subruns = 12）
+      const wfDefaultCap = crypto.randomUUID();
+      const fakeDefaultCap = createFakeCustomStepPool({
+        workflowId: wfDefaultCap,
+        projectId,
+        parentName: 'ALE',
+        authorAttempt,
+      });
+      const regDefaultCap = new CustomStepRegistry();
+      regDefaultCap.registerProject(
+        'ALE',
+        defineProjectCustomSteps('ALE', [
+          {
+            ...defWithUiPresets,
+            planSubRuns: ({ sub_runs }) => {
+              const seen = new Set(sub_runs.map((r) => r.sub_run_key));
+              const next = elevenKeys.slice(0, 6).filter((k) => !seen.has(k)).map((sub_run_key) => ({ sub_run_key }));
+              return next.length
+                ? { action: 'enqueue', progress_label: '默认首项预设 5 槽', next_sub_runs: next }
+                : { action: 'wait', progress_label: '等待中' };
+            },
+          },
+        ]),
+      );
+      const defaultEnq = await withLocalQueueRoot(tempRoot, () =>
+        enqueueCustomStep(fakeDefaultCap.pool, tempRoot, regDefaultCap, wfDefaultCap, 'ale_calibrate_8plus1'),
+      );
+      expect(defaultEnq.enqueued_ids).toHaveLength(5);
+      expect(fakeDefaultCap.runs.map((r) => r.sub_run_key)).toEqual(elevenKeys.slice(0, 5));
     } finally {
       if (prevAgentConc === undefined) delete process.env.AGENT_CONCURRENCY;
       else process.env.AGENT_CONCURRENCY = prevAgentConc;
@@ -972,4 +1034,412 @@ describe('Custom Steps 沙盒、单槽位滑窗队列与零干扰回归 (T3)', (
       }),
     ).toBe('独立题目');
   });
+
+  test('2nd-wave 续派防丢单（队列满载仍保底入队 + bind 先于 confirm + deriveStepSummary=waiting）、reset_failed 清理 staged 旧运行及软删防漂移', async () => {
+    const workflowId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    let step4Status = 'succeeded';
+    const authorAttempt = {
+      id: crypto.randomUUID(),
+      status: 'succeeded',
+      input: { digest: 'in-wave2' },
+      result: {
+        question: '请核算两波续派题',
+        question_version: 'qv-wave2',
+        rubric: [{ id: 'C01' }],
+        rubric_version: 'rv-wave2',
+        attachment_ids: [],
+      },
+    };
+    const baseFake = createFakeCustomStepPool({
+      workflowId,
+      projectId,
+      parentName: 'ALE',
+      authorAttempt,
+    });
+    const origQuery = baseFake.pool.query;
+    const customQuery = async (sql: any, params: any[] = []) => {
+      const s = typeof sql === 'string' ? sql : String(sql.text ?? '');
+      if (s.includes('FROM ai_distill.steps s') && s.includes('JOIN ai_distill.step_attempts a')) {
+        return { rows: step4Status === 'succeeded' ? [authorAttempt] : [], rowCount: step4Status === 'succeeded' ? 1 : 0 };
+      }
+      if (s.includes('FROM ai_distill.steps') && s.includes('ordinal=4')) {
+        return { rows: [{ status: step4Status }], rowCount: 1 };
+      }
+      if (s.includes('FROM ai_distill.steps s') && s.includes('LEFT JOIN LATERAL')) {
+        return {
+          rows: [{ ...authorAttempt, step_status: step4Status }],
+          rowCount: 1,
+        };
+      }
+      return origQuery(sql, params);
+    };
+    const pool = {
+      query: customQuery,
+      connect: async () => ({ query: customQuery, release: () => {} }),
+    } as any;
+
+    const reg = new CustomStepRegistry();
+    reg.registerProject(
+      'ALE',
+      defineProjectCustomSteps('ALE', [
+        {
+          step_key: 'ale_two_wave_mock',
+          name: 'ALE 两波续派验证',
+          description: '第 1 波结束后必须派生 demo_run_02',
+          anchor: { ordinal: 4, placement: 'after', order: 1 },
+          mode: 'queued_subruns',
+          lane: 'agent',
+          max_parallel_subruns: 2,
+          planSubRuns: ({ sub_runs }) => {
+            const active = sub_runs.filter((r) => r.status !== 'skipped');
+            const seen = new Set(active.map((r) => r.sub_run_key));
+            if (!seen.has('demo_run_01')) {
+              return { action: 'enqueue', next_sub_runs: [{ sub_run_key: 'demo_run_01' }], progress_label: '第 1 波' };
+            }
+            const first = active.find((r) => r.sub_run_key === 'demo_run_01');
+            if (first && (first.status === 'waiting' || first.status === 'running')) {
+              return { action: 'wait', progress_label: '等待第 1 波' };
+            }
+            if (!seen.has('demo_run_02')) {
+              return { action: 'enqueue', next_sub_runs: [{ sub_run_key: 'demo_run_02' }], progress_label: '第 2 波补跑' };
+            }
+            const second = active.find((r) => r.sub_run_key === 'demo_run_02');
+            if (second && (second.status === 'waiting' || second.status === 'running')) {
+              return { action: 'wait', progress_label: '等待第 2 波' };
+            }
+            return second?.result?.run_success
+              ? { action: 'succeeded', progress_label: '两波通过', summary: { wave: 2 } }
+              : { action: 'failed', reason: '第 2 波未过', progress_label: '失败' };
+          },
+          executeRun: async ({ sub_run_key }) => ({
+            passed: true,
+            run_success: sub_run_key === 'demo_run_02',
+          }),
+        },
+      ]),
+    );
+
+    const { listWorkflowCustomSteps } = await import('./jobs');
+    const { localGroupQueueLimits } = await import('../execution-queue/runtime');
+    const { BatchStore } = await import('../batch-dispatch/store');
+    const { validateManifest } = await import('../batch-dispatch/manifest');
+    const q = localQueue(tempRoot);
+    const bs = new BatchStore(q.db);
+    const batchId = crypto.randomUUID();
+    bs.start(
+      validateManifest({
+        version: 1,
+        id: batchId,
+        limits: { agent: 2, waiting: 4, delivery: 1 },
+        tasks: [{ id: 'cal1', type: 'custom_step', input: { project_id: projectId, workflow_id: workflowId, step_key: 'ale_two_wave_mock' } }],
+      }),
+    );
+
+    // 1) 启动第 1 波 demo_run_01 并绑定 dispatch_task_jobs
+    const wave1 = await withLocalQueueRoot(tempRoot, () =>
+      enqueueCustomStep(pool, tempRoot, reg, workflowId, 'ale_two_wave_mock'),
+    );
+    expect(wave1.enqueued_ids).toHaveLength(1);
+    bs.bindJobs(batchId, 'cal1', wave1.enqueued_ids);
+
+    // 2) 将本机 groupQueueLimits 全部塞满（available = 0），验证第 1 波最后活跃子任务完结时绝不丢弃 demo_run_02！
+    const groupCap = localGroupQueueLimits(q).agent;
+    const fillerCount = q.capacity('agent', groupCap).available;
+    const fillers = Array.from({ length: fillerCount }, () => crypto.randomUUID());
+    q.reserveIntents(
+      fillers.map((id) => ({ id, kind: 'custom_step' as const, lane: 'agent' as const, route: 'custom_step' })),
+      { agent: groupCap },
+    );
+    for (const fid of fillers) q.confirm(fid, groupCap);
+    expect(q.capacity('agent', groupCap).available).toBe(0);
+
+    // 监控 spawnedIds 的 dispatch_task_jobs 绑定顺序严格先于 q.confirm
+    let childBoundBeforeConfirm = false;
+    const origConfirm = q.confirm.bind(q);
+    q.confirm = ((id: string, limit?: number) => {
+      if (id !== wave1.enqueued_ids[0]) {
+        const link = q.db.query('SELECT 1 FROM dispatch_task_jobs WHERE batch=? AND task=? AND job=?').get(batchId, 'cal1', id);
+        childBoundBeforeConfirm = Boolean(link);
+      }
+      return origConfirm(id, limit);
+    }) as typeof q.confirm;
+
+    const lease1 = q.claim('agent', [wave1.enqueued_ids[0]!])!;
+    // 领取后队列减少 1 个 queued，再补 1 个 filler 确保在 runNextCustomStep 结算瞬间 queueAvailable === 0！
+    const extraFiller = crypto.randomUUID();
+    q.reserveIntents([{ id: extraFiller, kind: 'custom_step', lane: 'agent', route: 'custom_step' }], { agent: groupCap });
+    q.confirm(extraFiller, groupCap);
+    expect(q.capacity('agent', groupCap).available).toBe(0);
+
+    await withLocalExecution(q, lease1, () =>
+      runNextCustomStep(pool, tempRoot, reg, new AbortController().signal),
+    );
+    q.finish(lease1.id, lease1.lease!, 'committed');
+    q.confirm = origConfirm;
+
+    const wave2Row = baseFake.runs.find((r) => r.sub_run_key === 'demo_run_02');
+    expect(wave2Row).toBeDefined();
+    expect(childBoundBeforeConfirm).toBe(true);
+    expect(q.get(wave2Row!.id)?.state).toBe('queued');
+
+    // 验证 deriveStepSummary：即便模拟 wave2 尚未入库的纯已完结第 1 波快照（action === 'enqueue'），状态也是 waiting 而非 not_started
+    const onlyWave1 = baseFake.runs.filter((r) => r.sub_run_key === 'demo_run_01');
+    const savedRuns = [...baseFake.runs];
+    baseFake.runs.splice(0, baseFake.runs.length, ...onlyWave1);
+    const midView = await listWorkflowCustomSteps(pool, reg, workflowId);
+    expect(midView.steps[0]?.status).toBe('waiting');
+    baseFake.runs.splice(0, baseFake.runs.length, ...savedRuns);
+
+    // 清理 fillers
+    for (const fid of [...fillers, extraFiller]) q.cancel(fid);
+
+    // 3) 验证 steps[4].status 变为 waiting（如 PATCH /authoring-direction 重置）时，runNextCustomStep 自动跳过旧定制步骤
+    step4Status = 'waiting';
+    const lease2 = q.claim('agent', [wave2Row!.id])!;
+    await withLocalExecution(q, lease2, () =>
+      runNextCustomStep(pool, tempRoot, reg, new AbortController().signal),
+    );
+    q.finish(lease2.id, lease2.lease!, 'stale');
+    expect(wave2Row?.status).toBe('skipped');
+    step4Status = 'succeeded';
+
+    // 4) 验证 reset_failed=true 自动清理 staged/tasks/<id>/{runs,jobs,trajectories,control_trajectories,evidence} 并保留 task.json/instruction.md/tests/
+    const stagedTaskDir = join(tempRoot, workflowId, 'custom-steps', 'ALE', 'staged', 'tasks', 'TASK-001');
+    for (const sub of ['runs/pilot_codex_01', 'jobs/j1', 'trajectories/t1', 'control_trajectories/ct1', 'evidence/e1', 'tests']) {
+      mkdirSync(join(stagedTaskDir, sub), { recursive: true });
+    }
+    const { writeFileSync, existsSync } = await import('node:fs');
+    writeFileSync(join(stagedTaskDir, 'task.json'), '{"id":"TASK-001"}');
+    writeFileSync(join(stagedTaskDir, 'instruction.md'), '# 题面');
+    writeFileSync(join(stagedTaskDir, 'tests', 'grade.py'), 'print(1)');
+    writeFileSync(join(stagedTaskDir, 'runs', 'pilot_codex_01', 'result.json'), '{}');
+
+    // 将 demo_run_02 置为 failed 以模拟失败后 reset_failed 重跑
+    wave2Row!.status = 'failed';
+    const resetEnq = await withLocalQueueRoot(tempRoot, () =>
+      enqueueCustomStep(pool, tempRoot, reg, workflowId, 'ale_two_wave_mock', { reset_failed: true }),
+    );
+    expect(resetEnq.enqueued_ids).toHaveLength(1);
+    for (const removedSub of ['runs', 'jobs', 'trajectories', 'control_trajectories', 'evidence']) {
+      expect(existsSync(join(stagedTaskDir, removedSub))).toBe(false);
+    }
+    expect(existsSync(join(stagedTaskDir, 'task.json'))).toBe(true);
+    expect(existsSync(join(stagedTaskDir, 'instruction.md'))).toBe(true);
+    expect(existsSync(join(stagedTaskDir, 'tests', 'grade.py'))).toBe(true);
+
+    // 5) 验证 resolveWorkflowExportQuestionLabel 查询不含 deleted_at IS NULL，软删首题不引发后题导出目录漂移
+    const { resolveWorkflowExportQuestionLabel } = await import('../materials/redacted-docx-export');
+    const capturedSqls: string[] = [];
+    const wfDeletedFirst = '11111111-1111-4111-8111-aaaaaaaaaaaa';
+    const wfActiveSecond = '22222222-2222-4222-8222-bbbbbbbbbbbb';
+    const softDeleteDb = {
+      query: async (sql: string) => {
+        capturedSqls.push(sql);
+        return {
+          rows: [
+            { id: wfDeletedFirst, title: '碰撞标题', source_key: null },
+            { id: wfActiveSecond, title: '碰撞标题', source_key: null },
+          ],
+        };
+      },
+    };
+    const secondLabel = await resolveWorkflowExportQuestionLabel(softDeleteDb, {
+      id: wfActiveSecond,
+      project_id: projectId,
+      phase_name: '第一期',
+      source_key: null,
+      title: '碰撞标题',
+    });
+    expect(capturedSqls[0]).not.toContain('deleted_at');
+    expect(secondLabel).toBe('碰撞标题 [22222222]');
+  });
+
+  test('P1-1 & P1-4 回归：跨进程 group_epoch 生成/续派继承/重置隔离 + 半截取消态无后缀 regrade_only 全量重评不漏槽', async () => {
+    const workflowId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    const authorAttempt = {
+      id: crypto.randomUUID(),
+      status: 'succeeded',
+      input: { digest: 'in-p1-epoch-regrade' },
+      result: {
+        question: '请核算跨期套保净敞口',
+        question_version: 'qv-p1',
+        rubric: [{ id: 'C01' }],
+        rubric_version: 'rv-p1',
+        attachment_ids: [],
+      },
+    };
+    const fake = createFakeCustomStepPool({
+      workflowId,
+      projectId,
+      parentName: 'ALE',
+      authorAttempt,
+    });
+
+    let graderFixed = false;
+    const regradedKeysSeen: string[] = [];
+    const fiveKeys = ['cal_run_01', 'cal_run_02', 'cal_run_03', 'cal_run_04', 'cal_run_05'];
+
+    const reg = new CustomStepRegistry();
+    reg.registerProject(
+      'ALE',
+      defineProjectCustomSteps('ALE', [
+        {
+          step_key: 'ale_p1_half_cancel',
+          name: 'ALE 半截取消重评与 Epoch 验证',
+          description: '验证无 __regrade 后缀步骤在半截取消态执行 regrade_only 全量重评',
+          ui_presets: [{ value: 'formal_5', title: '5路标定', default_parallel_slots: 5, total_units: 5 }],
+          anchor: { ordinal: 4, placement: 'after', order: 1 },
+          mode: 'queued_subruns',
+          lane: 'agent',
+          max_parallel_subruns: 6,
+          planSubRuns: ({ sub_runs, options }) => {
+            const relevant = sub_runs.filter((r) => r.status !== 'skipped' && r.status !== 'cancelled');
+            const calRuns = relevant.filter((r) => r.sub_run_key.startsWith('cal_run_'));
+            const demoRuns = relevant.filter((r) => r.sub_run_key.startsWith('demo_run_'));
+            const seenCal = new Set(calRuns.map((r) => r.sub_run_key));
+            const missingCal = fiveKeys.filter((k) => !seenCal.has(k)).map((sub_run_key) => ({ sub_run_key }));
+            if (missingCal.length > 0) {
+              return { action: 'enqueue', next_sub_runs: missingCal, progress_label: '标定入队' };
+            }
+            if (calRuns.some((r) => r.status === 'waiting' || r.status === 'running')) {
+              return { action: 'wait', progress_label: '标定运行中' };
+            }
+            if (options?.with_two_wave_demo === true) {
+              const demoPasses = demoRuns.filter((r) => r.status === 'succeeded' && r.result?.run_success === true).length;
+              if (demoPasses === 0 && demoRuns.length < 2) {
+                if (demoRuns.some((r) => r.status === 'waiting' || r.status === 'running')) {
+                  return { action: 'wait', progress_label: '等待示范波次' };
+                }
+                const nextDemoKey = `demo_run_0${demoRuns.length + 1}`;
+                return { action: 'enqueue', next_sub_runs: [{ sub_run_key: nextDemoKey }], progress_label: '补发示范波次' };
+              }
+            }
+            const passes = calRuns.filter((r) => r.status === 'succeeded' && r.result?.run_success === true).length;
+            if (passes >= 1 && passes <= 3) {
+              return { action: 'succeeded', progress_label: '正式达标', summary: { passes } };
+            }
+            return { action: 'failed', reason: `${passes}/5 未达标`, progress_label: '未达标' };
+          },
+          executeRun: async ({ sub_run_key, run_config }) => {
+            if (run_config.regrade_only === true) {
+              regradedKeysSeen.push(sub_run_key);
+            }
+            if (sub_run_key === 'demo_run_01') {
+              return { passed: true, run_success: false };
+            }
+            if (sub_run_key === 'demo_run_02') {
+              return { passed: true, run_success: true };
+            }
+            const isPassSlot = sub_run_key === 'cal_run_01' || sub_run_key === 'cal_run_02';
+            return {
+              passed: true,
+              run_success: graderFixed && isPassSlot,
+            };
+          },
+        },
+      ]),
+    );
+
+    const { cancelCustomStep } = await import('./jobs');
+    const q = localQueue(tempRoot);
+
+    // 1. 首次入队：自动生成唯一 group_epoch，同批 5 个槽位共享同一 epoch
+    const enq1 = await withLocalQueueRoot(tempRoot, () =>
+      enqueueCustomStep(fake.pool, tempRoot, reg, workflowId, 'ale_p1_half_cancel', { preset: 'formal_5' }),
+    );
+    expect(enq1.enqueued_ids).toHaveLength(5);
+    const wave1Rows = fake.runs.filter((r) => enq1.enqueued_ids.includes(r.id));
+    const epoch1 = String(wave1Rows[0]?.config?.group_epoch ?? '');
+    expect(epoch1.length).toBeGreaterThan(10);
+    expect(new Set(wave1Rows.map((r) => r.config?.group_epoch))).toEqual(new Set([epoch1]));
+
+    // 仅消费前 2 个槽位（cal_run_01、cal_run_02，因 graderFixed=false 得 run_success=false），随后手动取消剩余 3 个槽位！
+    for (const id of enq1.enqueued_ids.slice(0, 2)) {
+      const lease = q.claim('agent', [id])!;
+      await withLocalExecution(q, lease, () =>
+        runNextCustomStep(fake.pool, tempRoot, reg, new AbortController().signal),
+      );
+      q.finish(lease.id, lease.lease!, 'committed');
+    }
+    const cancelled = await cancelCustomStep(fake.pool, tempRoot, reg, workflowId, 'ale_p1_half_cancel');
+    expect(cancelled.cancelled_ids).toHaveLength(3);
+    expect(fake.runs.filter((r) => r.status === 'succeeded')).toHaveLength(2);
+    expect(fake.runs.filter((r) => r.status === 'cancelled')).toHaveLength(3);
+
+    // 2. 修复判分器后在半截取消态执行 regrade_only=true：
+    //    绝不能只补发 cal_run_03..05 而漏评已有旧分数的 cal_run_01..02！必须归档旧半截记录并全量入队全部 5 路重评，且换发全新 group_epoch！
+    graderFixed = true;
+    const regradeEnq = await withLocalQueueRoot(tempRoot, () =>
+      enqueueCustomStep(fake.pool, tempRoot, reg, workflowId, 'ale_p1_half_cancel', {
+        preset: 'formal_5',
+        regrade_only: true,
+        with_two_wave_demo: true,
+      }),
+    );
+    expect(regradeEnq.enqueued_ids).toHaveLength(5);
+    expect(wave1Rows.every((r) => r.status === 'skipped')).toBe(true);
+
+    const regradeRows = fake.runs.filter((r) => regradeEnq.enqueued_ids.includes(r.id));
+    expect(regradeRows.map((r) => r.sub_run_key)).toEqual(fiveKeys);
+    const epoch2 = String(regradeRows[0]?.config?.group_epoch ?? '');
+    expect(epoch2.length).toBeGreaterThan(10);
+    expect(epoch2).not.toBe(epoch1);
+    expect(new Set(regradeRows.map((r) => r.config?.group_epoch))).toEqual(new Set([epoch2]));
+
+    // 消费全部 5 路重评 -> 自动补发 demo_run_01 -> demo_run_01 失败再补发第 2 波 demo_run_02，全部严格继承同一个 epoch2！
+    for (const id of regradeEnq.enqueued_ids) {
+      const lease = q.claim('agent', [id])!;
+      await withLocalExecution(q, lease, () =>
+        runNextCustomStep(fake.pool, tempRoot, reg, new AbortController().signal),
+      );
+      q.finish(lease.id, lease.lease!, 'committed');
+    }
+    expect(regradedKeysSeen).toEqual(fiveKeys);
+
+    const demo1 = fake.runs.find((r) => r.sub_run_key === 'demo_run_01' && r.status === 'waiting');
+    expect(demo1).toBeDefined();
+    expect(demo1?.config?.group_epoch).toBe(epoch2);
+    const leaseDemo1 = q.claim('agent', [demo1!.id])!;
+    await withLocalExecution(q, leaseDemo1, () =>
+      runNextCustomStep(fake.pool, tempRoot, reg, new AbortController().signal),
+    );
+    q.finish(leaseDemo1.id, leaseDemo1.lease!, 'committed');
+
+    const demo2 = fake.runs.find((r) => r.sub_run_key === 'demo_run_02' && r.status === 'waiting');
+    expect(demo2).toBeDefined();
+    expect(demo2?.config?.group_epoch).toBe(epoch2);
+
+    // 3. 显式传入 group_epoch 时保留调用方指定值，且 reset_failed+force 生成独立新 epoch
+    const leaseDemo2 = q.claim('agent', [demo2!.id])!;
+    await withLocalExecution(q, leaseDemo2, () =>
+      runNextCustomStep(fake.pool, tempRoot, reg, new AbortController().signal),
+    );
+    q.finish(leaseDemo2.id, leaseDemo2.lease!, 'committed');
+
+    const explicitEpochEnq = await withLocalQueueRoot(tempRoot, () =>
+      enqueueCustomStep(fake.pool, tempRoot, reg, workflowId, 'ale_p1_half_cancel', {
+        preset: 'formal_5',
+        reset_failed: true,
+        force: true,
+        group_epoch: 'explicit-caller-epoch-99',
+      }),
+    );
+    expect(explicitEpochEnq.enqueued_ids).toHaveLength(5);
+    const explicitRows = fake.runs.filter((r) => explicitEpochEnq.enqueued_ids.includes(r.id));
+    expect(new Set(explicitRows.map((r) => r.config?.group_epoch))).toEqual(new Set(['explicit-caller-epoch-99']));
+  });
+});
+
+test('取消子运行的状态投影保持 cancelled，不能由空队列投影为 waiting', async () => {
+  const {deriveStepSummary} = await import('./jobs');
+  const {planAleCalibrationSubRuns} = await import('../../projects/ALE/custom-steps/calibrate-8plus1');
+  const def = {mode:'queued_subruns', project_key:'ALE', planSubRuns:planAleCalibrationSubRuns} as CustomStepDefinition;
+  const runs: any[] = [1,2,3,4,5].map(index => ({id:String(index),sub_run_key:`cal_run_0${index}`,status:'cancelled',config:{preset:'formal_5',complete_all_subruns:true},result:null,error:'用户手动取消定制步骤'}));
+  expect(deriveStepSummary(def,'wf','digest',runs).status).toBe('cancelled');
+  runs[0] = {...runs[0],status:'succeeded',result:{run_success:false,normalized_score:0}};
+  expect(deriveStepSummary(def,'wf','digest',runs).status).toBe('cancelled');
+  const generic = {...def, planSubRuns:() => ({action:'enqueue',next_sub_runs:[],progress_label:'queue'})} as CustomStepDefinition;
+  expect(deriveStepSummary(generic,'wf','digest',runs).status).toBe('cancelled');
 });

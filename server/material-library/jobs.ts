@@ -60,8 +60,17 @@ export async function hasLibraryQueueWork(pool:Pool,executor:LibraryExecutorKind
 
 export function validateLibraryJobRequest(value:unknown):CreateLibraryJobRequest{
  if(!value||typeof value!=='object'||Array.isArray(value))throw new HTTPException(400,{message:'材料处理任务参数无效'});
- const body=value as Record<string,unknown>,allowed=['kind','request_key','execution_target','pdf_provider','extraction_job_id','previous_job_id','template_id','project_id','agent_settings','api_settings','web_settings'];
+ const body=value as Record<string,unknown>,allowed=['kind','request_key','execution_target','pdf_provider','extraction_job_id','previous_job_id','template_id','project_id','agent_settings','api_settings','web_settings','execution_timeout_ms','no_timeout'];
  if(Object.keys(body).some(key=>!allowed.includes(key))||!['intake','extract','redact'].includes(String(body.kind))||typeof body.request_key!=='string'||!uuidPattern.test(body.request_key)||!['local','server'].includes(String(body.execution_target)))throw new HTTPException(400,{message:'材料处理任务参数无效'});
+ if(body.no_timeout!==undefined&&typeof body.no_timeout!=='boolean')throw new HTTPException(400,{message:'no_timeout 须为布尔值'});
+ if(body.no_timeout===true&&body.execution_timeout_ms!==undefined&&body.execution_timeout_ms!==null&&body.execution_timeout_ms!==0)throw new HTTPException(400,{message:'no_timeout=true 不能与正数 execution_timeout_ms 同时指定'});
+ let executionTimeoutMs:number|undefined;
+ if(body.no_timeout===true||body.execution_timeout_ms===0||body.execution_timeout_ms===null){
+  executionTimeoutMs=0;
+ }else if(body.execution_timeout_ms!==undefined){
+  if(typeof body.execution_timeout_ms!=='number'||!Number.isSafeInteger(body.execution_timeout_ms)||body.execution_timeout_ms<1000||body.execution_timeout_ms>2147483647)throw new HTTPException(400,{message:'材料处理执行时限须为 0（不超时）或 1000 至 2147483647 毫秒'});
+  executionTimeoutMs=body.execution_timeout_ms;
+ }
  if(body.kind==='redact'&&(typeof body.extraction_job_id!=='string'||!uuidPattern.test(body.extraction_job_id)))throw new HTTPException(400,{message:'脱敏任务必须明确指定成功的文本提取任务'});
  if(body.kind!=='redact'&&body.extraction_job_id!==undefined)throw new HTTPException(400,{message:'仅脱敏任务可以指定文本提取任务'});
  if(body.pdf_provider!==undefined&&(body.kind!=='extract'||!['mineru-api','mineru-cli','glm-ocr'].includes(String(body.pdf_provider))))throw new HTTPException(400,{message:'仅提取任务可指定支持的PDF OCR provider'});
@@ -83,7 +92,7 @@ export function validateLibraryJobRequest(value:unknown):CreateLibraryJobRequest
   if(webSettings.mode!=='offline')throw new HTTPException(400,{message:'脱敏不支持自动网页Agent，仅支持离线作业台（mode=offline）'});
   if(body.execution_target!=='local')throw new HTTPException(409,{message:'离线作业台脱敏只能在本机执行'});
  }
- return{...(apiSettings?{api_settings:apiSettings}:{}),...(agentSettings?{agent_settings:agentSettings}:{}),...(webSettings?{web_settings:webSettings}:{}),...(typeof body.project_id==='string'?{project_id:body.project_id}:{}),...(typeof body.template_id==='string'?{template_id:body.template_id}:{}),...(typeof body.pdf_provider==='string'?{pdf_provider:body.pdf_provider as CreateLibraryJobRequest['pdf_provider']}:{}),kind:body.kind as LibraryJobKind,request_key:body.request_key,execution_target:body.execution_target as LibraryExecutionTarget,...(typeof body.extraction_job_id==='string'?{extraction_job_id:body.extraction_job_id}:{}),...(typeof body.previous_job_id==='string'?{previous_job_id:body.previous_job_id}:{})};
+ return{...(apiSettings?{api_settings:apiSettings}:{}),...(agentSettings?{agent_settings:agentSettings}:{}),...(webSettings?{web_settings:webSettings}:{}),...(executionTimeoutMs!==undefined?{execution_timeout_ms:executionTimeoutMs}:{}),...(typeof body.project_id==='string'?{project_id:body.project_id}:{}),...(typeof body.template_id==='string'?{template_id:body.template_id}:{}),...(typeof body.pdf_provider==='string'?{pdf_provider:body.pdf_provider as CreateLibraryJobRequest['pdf_provider']}:{}),kind:body.kind as LibraryJobKind,request_key:body.request_key,execution_target:body.execution_target as LibraryExecutionTarget,...(typeof body.extraction_job_id==='string'?{extraction_job_id:body.extraction_job_id}:{}),...(typeof body.previous_job_id==='string'?{previous_job_id:body.previous_job_id}:{})};
 }
 
 export function chooseLibraryExecutor(kind:LibraryJobKind,files:Array<{format:string;redaction_mode?:'model'|'declared_redacted'}>,settings:{provider?:string}|null,target:LibraryExecutionTarget='local'):LibraryExecutorKind{
@@ -137,7 +146,9 @@ export async function enqueueLibraryJob(pool:Pool,packageId:string,revisionId:st
   }
   const settings=(await readLibraryProcessingSettings(db,storageRoot)).processing_settings as Record<string,any>;
   const projectMode=request.project_id?await readProjectMaterialProcessingMode(db,request.project_id):undefined;
-  if(request.kind==='extract'&&files.some(file=>['pdf','docx','png','jpg','jpeg'].includes(fileFormat(file.original_name)))){
+  if(request.execution_timeout_ms!==undefined){
+   settings.execution={...settings.execution,task_timeout_ms:request.execution_timeout_ms};
+  }else if(request.kind==='extract'&&files.some(file=>['pdf','docx','png','jpg','jpeg'].includes(fileFormat(file.original_name)))){
    const count=files.filter(file=>['pdf','docx','png','jpg','jpeg'].includes(fileFormat(file.original_name))).length;
    settings.execution={...settings.execution,task_timeout_ms:Math.max(Number(settings.execution?.task_timeout_ms)||1200000,libraryExternalExtractionTimeoutMs(count))};
   }
@@ -263,9 +274,11 @@ export async function claimLibraryJob(pool:Pool,executor:LibraryExecutorKind,tar
   const externalFiles=job.kind==='extract'&&Array.isArray(job.input_snapshot?.files)?job.input_snapshot.files.filter((file:Record<string,unknown>)=>['pdf','docx','png','jpg','jpeg'].includes(fileFormat(String(file.original_name??'')))):[];
   const externalExtraction=externalFiles.length>0;
   const ceiling=externalExtraction?libraryExternalExtractionTimeoutMs(externalFiles.length):1800000;
-  const configuredTimeout=Number(job.config_snapshot?.settings?.execution?.task_timeout_ms)||1200000;
-  const timeout=Math.max(1,(job.kind==='redact'||job.kind==='prepare')?configuredTimeout:Math.min(ceiling,configuredTimeout)),leaseToken=randomUUID();
-  const claimed=await db.query(`UPDATE ai_distill.library_jobs SET status='running',lease_token=$2,started_at=now(),deadline_at=CASE WHEN status='running' THEN deadline_at ELSE now()+($3::text||' milliseconds')::interval END,heartbeat_at=now(),lease_expires_at=now()+($4::text||' milliseconds')::interval,error_code=NULL,error_message=NULL
+  const rawConfiguredTimeout=job.config_snapshot?.settings?.execution?.task_timeout_ms;
+  const isUnlimitedJob=rawConfiguredTimeout===0||rawConfiguredTimeout===null;
+  const configuredTimeout=isUnlimitedJob?0:(Number(rawConfiguredTimeout)||1200000);
+  const timeout=isUnlimitedJob?0:Math.max(1,(job.kind==='redact'||job.kind==='prepare')?configuredTimeout:Math.min(ceiling,configuredTimeout)),leaseToken=randomUUID();
+  const claimed=await db.query(`UPDATE ai_distill.library_jobs SET status='running',lease_token=$2,started_at=now(),deadline_at=CASE WHEN status='running' THEN deadline_at WHEN $3::bigint=0 THEN '9999-12-31T23:59:59.000Z'::timestamptz ELSE now()+($3::text||' milliseconds')::interval END,heartbeat_at=now(),lease_expires_at=now()+($4::text||' milliseconds')::interval,error_code=NULL,error_message=NULL
    WHERE id=$1 AND ${localQueueEnabled()?"status IN ('queued','running')":"status='queued'"} RETURNING *`,[job.id,leaseToken,timeout,LIBRARY_JOB_LEASE_MS]);
   if(!claimed.rowCount)throw conflict('材料任务已由其他 worker 领取');
   await db.query('COMMIT');forgetLocalRegistrations(db);return claimed.rows[0];

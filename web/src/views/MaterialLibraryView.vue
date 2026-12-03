@@ -9,14 +9,26 @@ import {readMaterialFolderSelection} from '../utils/material-folder';
 import {dateLabel} from '../utils/format';
 import LibraryPackageUseMarker from '../components/LibraryPackageUseMarker.vue';
 import MaterialBatchProcessDialog from '../components/MaterialBatchProcessDialog.vue';
+import MaterialPackageBatchTable from '../components/MaterialPackageBatchTable.vue';
 import type {MaterialProcessingMode,MaterialLibraryPackageSummary} from '@shared/material-library';
 import type {LibraryRevision,LibraryUsage,LibraryPreparationSummary} from '../types/material-library';
 const route=useRoute(),router=useRouter();
 const contextProjectId=computed(()=>typeof route.query.projectId==='string'?route.query.projectId:'');
 const contextProcessingMode=shallowRef<MaterialProcessingMode>();
+const contextLoading=shallowRef(false),contextError=shallowRef('');
 const routePackageId=computed(()=>typeof route.params.packageId==='string'?route.params.packageId:typeof route.query.packageId==='string'?route.query.packageId:'');
+const tableMode=shallowRef(route.query.view==='table'||(!routePackageId.value&&route.query.view!=='reader'));
+const checkedIds=shallowRef<string[]>([]);
+const batchDialog=shallowRef(false);
+const activeBatchId=computed(()=>typeof route.query.batch==='string'?route.query.batch:'');
 const packages=shallowRef<MaterialLibraryPackageSummary[]>([]),total=shallowRef(0),page=shallowRef(1),search=shallowRef('');
 const projectIds=shallowRef<string[]>([]),redactionState=shallowRef('all'),preparationState=shallowRef('all'),packageState=shallowRef('active'),projectOptions=shallowRef<{id:string;name:string}[]>([]),filterError=shallowRef('');
+const contextProjectName=computed(()=>projectOptions.value.find(project=>project.id===contextProjectId.value)?.name??contextProjectId.value);
+const batchFilterQuery=computed(()=>{
+ const query=new URLSearchParams({q:String(search.value??'').trim(),redaction_state:redactionState.value,preparation_state:preparationState.value,archived_only:String(packageState.value==='archived')});
+ projectIds.value.forEach(id=>query.append('project_id',id));
+ return query.toString();
+});
 const hasFilters=computed(()=>!!search.value?.trim()||projectIds.value.length>0||redactionState.value!=='all'||preparationState.value!=='all'||packageState.value!=='active');
 function resetFilters(){search.value='';projectIds.value=[];redactionState.value='all';preparationState.value='all';packageState.value='active';}
 const loading=shallowRef(false),error=shallowRef(''),selected=shallowRef<MaterialLibraryPackageSummary>();
@@ -34,7 +46,7 @@ async function loadPackages(){
  const request=++listRequest;loading.value=true;error.value='';
  const query=new URLSearchParams({page:String(page.value),page_size:'30',q:String(search.value??'').trim(),redaction_state:redactionState.value,preparation_state:preparationState.value,archived_only:String(packageState.value==='archived')});
  projectIds.value.forEach(id=>query.append('project_id',id));
- try{const result=await api<{items:MaterialLibraryPackageSummary[];total_count:number}>(`/material-library/packages?${query}`);if(request===listRequest){packages.value=result.items;total.value=result.total_count;if(!routePackageId.value){const activeItems=result.items.filter(item=>!item.deleted_at),match=activeItems.find(item=>item.id===selected.value?.id)??(packageState.value==='active'?activeItems[0]:undefined);if(match){if(selected.value?.id!==match.id)void selectPackage(match);else selected.value=match;}else{selectionRequest++;usageRequest++;selected.value=undefined;revisions.value=[];usage.value=undefined;detailLoading.value=false;usageLoading.value=false;}}}}
+ try{const result=await api<{items:MaterialLibraryPackageSummary[];total_count:number}>(`/material-library/packages?${query}`);if(request===listRequest){packages.value=result.items;total.value=result.total_count;if(!routePackageId.value&&!tableMode.value){const activeItems=result.items.filter(item=>!item.deleted_at),match=activeItems.find(item=>item.id===selected.value?.id)??(packageState.value==='active'?activeItems[0]:undefined);if(match){if(selected.value?.id!==match.id)void selectPackage(match);else selected.value=match;}else{selectionRequest++;usageRequest++;selected.value=undefined;revisions.value=[];usage.value=undefined;detailLoading.value=false;usageLoading.value=false;}}}}
  catch(cause){if(request===listRequest)error.value=cause instanceof Error?cause.message:'读取材料包失败';}
  finally{if(request===listRequest)loading.value=false;}
 }
@@ -111,91 +123,76 @@ async function uploadFiles(){
  finally{busy.value=false;}
 }
 async function runJob(revision:LibraryRevision,kind:'intake'|'extract'|'redact',templateId?:string){
- if(!selected.value||busy.value)return;
+ if(!selected.value||busy.value||(contextProjectId.value&&!contextProcessingMode.value))return;
  busy.value=true;actionError.value='';actionMessage.value='';
  try{const extraction=kind==='redact'?revision.jobs.find(job=>job.kind==='extract'&&job.status==='succeeded'):undefined;if(kind==='redact'&&!extraction)throw new Error('请先完成识别原文');await apiPostIntent(`/material-library/revisions/${revision.id}/jobs`,{kind,...(contextProjectId.value?{project_id:contextProjectId.value}:{}),...(kind==='redact'&&templateId?{template_id:templateId}:{}),execution_target:'local',...(extraction?{extraction_job_id:extraction.id}:{})});actionMessage.value=`${kind==='intake'?'入库':kind==='extract'?'识别原文':'脱敏'}任务已派发。完成后点击刷新查看结果。`;await refreshAll();}
  catch(cause){actionError.value=cause instanceof Error?cause.message:'派发处理任务失败';}
  finally{busy.value=false;}
 }
-type BatchStage='intake'|'extract'|'redact'|'prepare';
-const batchStage=shallowRef<BatchStage>('extract'),batchRunning=shallowRef(false);
-const batchDialog=shallowRef(false);
-const batchRows=shallowRef<{id:string;name:string;status:string;jobId?:string;reason:string}[]>([]);
-const batchStages=[{title:'入库',value:'intake'},{title:'文本提取',value:'extract'},{title:'脱敏',value:'redact'},{title:'材料整理',value:'prepare'}];
-async function runSearchBatch(){
- if(busy.value||loading.value||packageState.value==='archived')return;
- busy.value=true;batchRunning.value=true;batchRows.value=[];actionError.value='';actionMessage.value='';
- const stage=batchStage.value,projectId=contextProjectId.value;
- const pageSize=500;
- const query=new URLSearchParams({page_size:String(pageSize),q:String(search.value??'').trim(),redaction_state:redactionState.value,preparation_state:preparationState.value,archived_only:'false'});
- projectIds.value.forEach(id=>query.append('project_id',id));
+function toggleChecked(id:string){
+ checkedIds.value=checkedIds.value.includes(id)?checkedIds.value.filter(value=>value!==id):[...checkedIds.value,id];
+}
+function togglePageChecked(){
+ const ids=packages.value.filter(item=>!item.deleted_at).map(item=>item.id);
+ const checked=new Set(checkedIds.value);
+ if(ids.every(id=>checked.has(id)))ids.forEach(id=>checked.delete(id));
+ else ids.forEach(id=>checked.add(id));
+ checkedIds.value=[...checked];
+}
+async function changeView(table:boolean){
+ tableMode.value=table;
+ await router.replace({query:{...route.query,view:table?'table':'reader'}});
+ if(!table&&!selected.value&&packages.value[0])await selectPackage(packages.value[0]);
+}
+async function readPackage(item:MaterialLibraryPackageSummary){
+ tableMode.value=false;
+ await router.replace({query:{...route.query,view:'reader'}});
+ await selectPackage(item);
+}
+async function setBatchId(id:string){
+ const query={...route.query};
+ if(id)query.batch=id;else delete query.batch;
+ await router.replace({query});
+}
+async function loadContextMode(){
+ const id=contextProjectId.value;
+ contextProcessingMode.value=undefined;
+ contextError.value='';
+ contextLoading.value=!!id;
+ if(!id)return;
  try{
-  // 派发前固定完整搜索集合；写入改变筛选结果时不再翻页，避免漏包或带入新包。
-  const matches=new Map<string,MaterialLibraryPackageSummary>();
-  for(let next=1;;next++){
-   query.set('page',String(next));const result=await api<{items:MaterialLibraryPackageSummary[];total_count:number}>(`/material-library/packages?${query}`);
-   result.items.forEach(item=>{if(!item.deleted_at)matches.set(item.id,item);});
-   if(next*pageSize>=result.total_count)break;
-   if(!result.items.length)throw new Error('搜索结果分页发生变化，请刷新后重新派发');
-  }
-  batchRows.value=[...matches.values()].map(item=>({id:item.id,name:item.name,status:'待核对',reason:''}));
-  if(stage==='redact'&&contextProcessingMode.value==='original')throw new Error('当前期次使用原文，无需脱敏');
-  for(const row of batchRows.value){
-   try{
-    const item=matches.get(row.id)!;
-    const revision=(await api<{items:LibraryRevision[]}>(`/material-library/packages/${row.id}/revisions`)).items.find(value=>value.id===item.current_revision_id);
-    const skip=(reason:string)=>{row.status='跳过';row.reason=reason;};
-    if(!revision){skip('没有当前文件版本');continue;}
-    if(revision.jobs.some(job=>['queued','running'].includes(job.status))){skip('已有活动任务');continue;}
-    const extraction=revision.jobs.find(job=>job.kind==='extract'&&job.status==='succeeded');
-    const redaction=revision.redactions.find(value=>value.usable_for_question===true||value.usable_for_question==='true');
-    if(stage==='intake'&&revision.state==='ready'){skip('已入库');continue;}
-    if(stage!=='intake'&&revision.state!=='ready'){skip('尚未入库');continue;}
-    if(stage==='extract'&&extraction){skip('已提取成功');continue;}
-    if((stage==='redact'||stage==='prepare')&&!extraction){skip('尚未提取成功');continue;}
-    if(stage==='redact'&&redaction){skip('已有可用脱敏结果');continue;}
-    let receipt:{id:string;reused?:boolean};
-    if(stage==='prepare'){
-     const source=contextProcessingMode.value==='original'?undefined:redaction;
-     if(contextProcessingMode.value!=='original'&&!source){skip('尚无可用脱敏结果');continue;}
-     const preparationQuery=new URLSearchParams({revision_id:revision.id,redaction_id:source?.id??'',summary_only:'true',page_size:'1',...(projectId?{project_id:projectId}:{})});
-     const existing=await api<{available:boolean;items:LibraryPreparationSummary[]}>(`/material-library/packages/${row.id}/preparations?${preparationQuery}`);
-     if(!existing.available){skip('材料整理尚未启用');continue;}
-     if(existing.items.some(value=>value.revision_id===revision.id&&value.redaction_id===(source?.id??null)&&(!projectId||!value.project_id||value.project_id===projectId))){skip('已有整理成果');continue;}
-     receipt=await apiPostIntent<{id:string;reused?:boolean}>(`/material-library/revisions/${revision.id}/prepare`,{...(source?{redaction_id:source.id}:{extraction_job_id:extraction!.id}),...(projectId?{project_id:projectId}:{})});
-    }else{
-     receipt=await apiPostIntent<{id:string;reused?:boolean}>(`/material-library/revisions/${revision.id}/jobs`,{kind:stage,execution_target:'local',...(projectId?{project_id:projectId}:{}),...(stage==='redact'?{extraction_job_id:extraction!.id,template_id:'aliases'}:{})});
-    }
-    row.status=receipt.reused?'已复用':'已派发';row.jobId=receipt.id;
-   }catch(cause){row.status='已停止';row.reason=cause instanceof Error?cause.message:'派发失败';actionError.value='批量派发已停止，请查看下方原因；已提交任务继续执行。';break;}
-   finally{batchRows.value=[...batchRows.value];}
-  }
-  const sent=batchRows.value.filter(row=>row.status==='已派发'||row.status==='已复用').length;
-  actionMessage.value=`本批搜索命中 ${batchRows.value.length} 个包，已提交/复用 ${sent} 个，跳过 ${batchRows.value.filter(row=>row.status==='跳过').length} 个，未派发 ${batchRows.value.filter(row=>row.status==='待核对').length} 个。`;
- }catch(cause){actionError.value=cause instanceof Error?cause.message:'批量派发失败';}
- finally{batchRunning.value=false;busy.value=false;await loadPackages();}
+  const result=await api<{material_processing_mode:MaterialProcessingMode}>(`/projects/${id}/material-processing`);
+  if(contextProjectId.value===id)contextProcessingMode.value=result.material_processing_mode;
+ }catch(cause){if(contextProjectId.value===id)contextError.value=cause instanceof Error?cause.message:'读取本期材料处理设置失败';}
+ finally{if(contextProjectId.value===id)contextLoading.value=false;}
 }
 async function changePage(value:number){page.value=value;await loadPackages();}
-watch(contextProjectId,async id=>{contextProcessingMode.value=undefined;if(!id)return;try{contextProcessingMode.value=(await api<{material_processing_mode:MaterialProcessingMode}>(`/projects/${id}/material-processing`)).material_processing_mode;}catch(cause){actionError.value=cause instanceof Error?cause.message:'读取本期材料处理设置失败';}},{immediate:true});
+watch(contextProjectId,()=>{checkedIds.value=[];void loadContextMode();},{immediate:true});
 watch(detailDialog,value=>{if(value==='usage'&&selected.value&&!usage.value)void loadUsage(selected.value);});
-watch([search,redactionState,preparationState,packageState,()=>projectIds.value.join(',')],()=>{listRequest++;selectionRequest++;usageRequest++;detailLoading.value=false;usageLoading.value=false;if(searchTimer)clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page.value=1;void loadPackages();},250);});
+watch([search,redactionState,preparationState,packageState,()=>projectIds.value.join(',')],()=>{checkedIds.value=[];listRequest++;selectionRequest++;usageRequest++;detailLoading.value=false;usageLoading.value=false;if(searchTimer)clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page.value=1;void loadPackages();},250);});
 watch(routePackageId,(id,previous)=>{detailDialog.value=null;if(id){void openPackageFromRoute(id);return;}if(previous){selectionRequest++;usageRequest++;selected.value=undefined;revisions.value=[];usage.value=undefined;detailLoading.value=false;usageLoading.value=false;void loadPackages();}});
-onMounted(async()=>{try{const packageId=routePackageId.value;await Promise.all([loadPackages(),packageId?openPackageFromRoute(packageId):Promise.resolve()]);try{projectOptions.value=(await api<{items:{id:string;name:string}[]}>('/material-library/project-options')).items;}catch(cause){filterError.value=cause instanceof Error?cause.message:'读取项目选项失败';}}catch(cause){error.value=cause instanceof Error?cause.message:'打开材料库失败';}});
+onMounted(async()=>{try{const packageId=routePackageId.value;if(activeBatchId.value)batchDialog.value=true;await Promise.all([loadPackages(),packageId?openPackageFromRoute(packageId):Promise.resolve()]);try{projectOptions.value=(await api<{items:{id:string;name:string}[]}>('/material-library/project-options')).items;}catch(cause){filterError.value=cause instanceof Error?cause.message:'读取项目选项失败';}}catch(cause){error.value=cause instanceof Error?cause.message:'打开材料库失败';}});
 onUnmounted(()=>{selectionRequest++;usageRequest++;listRequest++;if(searchTimer)clearTimeout(searchTimer);});
 </script>
 <template><Column :gap="12" class="min-w-0 lg:flex-1 min-h-0">
- <Row x="between" wrap :gap="16" y="center"><Column :gap="6"><h1 class="text-xl font-bold text-ink-heading">材料库</h1></Column><Row wrap :gap="8"><v-btn variant="outlined" @click="processingDialog=true"><template #prepend><UiIcon name="settings"/></template>共用处理设置</v-btn><v-btn color="primary" @click="packageDialog=true"><template #prepend><UiIcon name="plus"/></template>导入材料文件夹</v-btn></Row></Row>
+ <Row x="between" wrap :gap="16" y="center"><Column :gap="6"><h1 class="text-xl font-bold text-ink-heading">材料库</h1></Column><Row wrap :gap="8"><v-btn-toggle :model-value="tableMode" mandatory aria-label="材料库查看方式" @update:model-value="changeView($event)"><v-btn :value="true">批处理列表</v-btn><v-btn :value="false">材料阅读</v-btn></v-btn-toggle><v-btn variant="outlined" @click="processingDialog=true"><template #prepend><UiIcon name="settings"/></template>共用处理设置</v-btn><v-btn color="primary" @click="packageDialog=true"><template #prepend><UiIcon name="plus"/></template>导入材料文件夹</v-btn></Row></Row>
  <v-alert v-if="actionError" type="error" closable @click:close="actionError=''">{{ actionError }}</v-alert><v-alert v-if="actionMessage" type="success" closable @click:close="actionMessage=''">{{ actionMessage }}</v-alert>
  <Row wrap y="center" :gap="12" class="surface-card p-12">
   <v-text-field v-model="search" label="搜索材料包" hide-details clearable :disabled="busy" class="w-full sm:w-200 flex-1 min-w-0"/>
-  <v-autocomplete v-model="projectIds" variant="outlined" density="compact" :items="projectOptions" item-title="name" item-value="id" label="使用项目（多选）" multiple chips closable-chips clearable hide-details :disabled="busy" class="w-full sm:w-280 flex-1 min-w-0" @update:model-value="projectIds=$event??[]"/>
+  <v-autocomplete v-model="projectIds" variant="outlined" density="compact" :items="projectOptions" item-title="name" item-value="id" label="使用项目筛选（多选）" multiple chips closable-chips clearable hide-details :disabled="busy" class="w-full sm:w-280 flex-1 min-w-0" @update:model-value="projectIds=$event??[]"/>
   <v-select v-model="redactionState" label="脱敏状态" :items="[{title:'全部',value:'all'},{title:'已脱敏',value:'ready'},{title:'未脱敏',value:'not_ready'}]" hide-details :disabled="busy" class="w-full sm:w-160 sm:max-w-180"/>
   <v-select v-model="preparationState" label="是否整理" :items="[{title:'全部',value:'all'},{title:'已整理',value:'ready'},{title:'未整理',value:'not_ready'}]" hide-details :disabled="busy" class="w-full sm:w-160 sm:max-w-180"/>
   <v-select v-model="packageState" label="材料包状态" :items="[{title:'使用中',value:'active'},{title:'已归档',value:'archived'}]" hide-details :disabled="busy" class="w-full sm:w-140" @update:model-value="selected=undefined"/>
-  <Row :gap="4" class="ml-auto"><v-btn variant="text" :disabled="busy||!hasFilters" @click="resetFilters">重置</v-btn><v-btn variant="outlined" :disabled="busy||loading||!total||packageState==='archived'" aria-haspopup="dialog" @click="batchDialog=true">批量处理 · {{ total }}</v-btn></Row>
+  <Row :gap="4" class="ml-auto"><v-btn variant="text" :disabled="busy||!hasFilters" @click="resetFilters">重置</v-btn><v-btn variant="outlined" :disabled="busy||loading||!total||packageState==='archived'||contextLoading||!!contextError" aria-haspopup="dialog" @click="batchDialog=true">批量处理{{ checkedIds.length?` · 已选 ${checkedIds.length}`:'' }}</v-btn></Row>
  </Row>
+ <Row v-if="contextProjectId||activeBatchId" wrap x="between" y="center" :gap="8">
+  <p v-if="contextProjectId" class="text-sm text-muted">操作期次 {{ contextProjectName }} · {{ contextLoading?'来源设置读取中':contextProcessingMode==='original'?'使用原文':contextProcessingMode?'使用脱敏材料':'来源设置未加载' }}</p>
+  <v-btn v-if="activeBatchId" variant="text" @click="batchDialog=true">查看本批进度</v-btn>
+ </Row>
+ <v-alert v-if="contextError" type="error">{{ contextError }}<template #append><v-btn variant="text" :loading="contextLoading" @click="loadContextMode">重新读取</v-btn></template></v-alert>
  <v-alert v-if="filterError||error" type="error">{{ filterError||error }}</v-alert>
- <Row stack-on-mobile y="stretch" :gap="12" class="min-w-0 lg:flex-1 min-h-0">
+ <MaterialPackageBatchTable v-if="tableMode" :items="packages" :selected-ids="checkedIds" :total="total" :page="page" :loading="loading" :disabled="busy" @toggle="toggleChecked" @toggle-page="togglePageChecked" @clear="checkedIds=[]" @open="readPackage" @restore="restorePackage" @page="changePage"/>
+ <Row v-else stack-on-mobile y="stretch" :gap="12" class="min-w-0 lg:flex-1 min-h-0">
   <aside class="surface-card w-full lg:w-220 xl:w-240 shrink-0 overflow-hidden lg:h-full min-h-0" aria-label="材料包列表"><Column :gap="0" class="lg:h-full min-h-0">
    <Row x="between" class="p-16 border-b border-line"><h2 class="text-base font-semibold">材料包</h2><span class="text-xs text-muted">{{ total }} 个</span></Row>
    <p v-if="loading&&!packages.length" class="p-16 text-sm text-muted">正在读取材料包…</p><p v-else-if="!packages.length" class="p-16 text-sm text-muted">{{ hasFilters?'没有匹配的材料包。':'暂无材料包' }}</p>
@@ -204,7 +201,7 @@ onUnmounted(()=>{selectionRequest++;usageRequest++;listRequest++;if(searchTimer)
   </Column></aside>
   <section class="surface-card min-w-0 w-full flex-1 overflow-hidden lg:h-full min-h-0" aria-label="材料包详情">
    <template v-if="selected"><Column :gap="0" class="lg:h-full min-h-0">
-    <Row stack-on-mobile x="between" wrap y="center" :gap="12" class="p-12 border-b border-line"><Row wrap y="center" :gap="8" class="min-w-0 w-full lg:w-auto flex-1"><h2 class="text-base font-semibold break-words">{{ selected.name }}</h2><v-chip v-if="selected.load_eligible===false" size="small" color="warning" variant="tonal">合并材料 ≤10页（约 {{ selected.load_estimated_docx_pages }} 页）</v-chip></Row><Row wrap y="center" :gap="6"><v-btn size="small" variant="outlined" :disabled="!selected.current_revision_id" aria-haspopup="dialog" @click="detailDialog='preparation'">材料整理</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='usage'">使用与提交</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='history'">处理记录<template v-if="totalJobs">（{{ totalJobs }}）</template></v-btn><v-btn size="small" variant="text" :loading="detailLoading" :disabled="detailLoading||busy" @click="refreshAll"><template #prepend><UiIcon name="refresh"/></template>刷新</v-btn><v-menu location="bottom end"><template #activator="{props:menuProps}"><v-btn v-bind="menuProps" size="small" variant="tonal" :disabled="busy">管理材料</v-btn></template><v-list density="compact" min-width="180" aria-label="材料包管理操作"><v-list-item title="编辑信息" @click="metadataDialog=true"/><v-list-item title="更新文件" @click="folderInput?.click()"/><v-divider/><v-list-item title="删除材料包" base-color="error" @click="archiveDialog=true"/></v-list></v-menu></Row><input ref="folderInput" type="file" webkitdirectory multiple class="hidden" aria-label="选择更新后的材料文件夹" @change="selectFolder"/></Row>
+    <Row stack-on-mobile x="between" wrap y="center" :gap="12" class="p-12 border-b border-line"><Row wrap y="center" :gap="8" class="min-w-0 w-full lg:w-auto flex-1"><h2 class="text-base font-semibold break-words">{{ selected.name }}</h2><v-chip v-if="selected.load_eligible===false" size="small" color="warning" variant="tonal">合并材料 ≤10页（约 {{ selected.load_estimated_docx_pages }} 页）</v-chip></Row><Row wrap y="center" :gap="6"><v-btn size="small" variant="outlined" :disabled="!selected.current_revision_id||contextLoading||!!contextError" aria-haspopup="dialog" @click="detailDialog='preparation'">材料整理</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='usage'">使用与提交</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='history'">处理记录<template v-if="totalJobs">（{{ totalJobs }}）</template></v-btn><v-btn size="small" variant="text" :loading="detailLoading" :disabled="detailLoading||busy" @click="refreshAll"><template #prepend><UiIcon name="refresh"/></template>刷新</v-btn><v-menu location="bottom end"><template #activator="{props:menuProps}"><v-btn v-bind="menuProps" size="small" variant="tonal" :disabled="busy">管理材料</v-btn></template><v-list density="compact" min-width="180" aria-label="材料包管理操作"><v-list-item title="编辑信息" @click="metadataDialog=true"/><v-list-item title="更新文件" @click="folderInput?.click()"/><v-divider/><v-list-item title="删除材料包" base-color="error" @click="archiveDialog=true"/></v-list></v-menu></Row><input ref="folderInput" type="file" webkitdirectory multiple class="hidden" aria-label="选择更新后的材料文件夹" @change="selectFolder"/></Row>
     <Row v-if="selectedFiles.length" wrap x="between" :gap="12" class="px-20 py-12 bg-primary-soft"><p class="text-sm">已选择 {{ selectedFiles.length }} 份文件，将保存为新版本，保留历史文件。</p><Row :gap="8"><v-btn variant="text" :disabled="busy" @click="selectedFiles=[]">取消</v-btn><v-btn color="primary" :loading="busy" :disabled="busy" @click="uploadFiles">确认导入</v-btn></Row></Row>
     <Column :gap="0" class="min-h-0 flex-1 lg:overflow-y-auto">
      <v-alert v-if="detailError" type="error" class="ma-16">{{ detailError }}</v-alert>
@@ -227,7 +224,7 @@ onUnmounted(()=>{selectionRequest++;usageRequest++;listRequest++;if(searchTimer)
    </v-card-text>
   </v-card>
  </v-dialog>
- <MaterialBatchProcessDialog :open="batchDialog" :stage="batchStage" :stages="batchStages" :total="total" :rows="batchRows" :running="batchRunning" :disabled="busy||loading||!total||packageState==='archived'" @close="batchDialog=false" @update-stage="batchStage=$event" @run="runSearchBatch"/>
+ <MaterialBatchProcessDialog :open="batchDialog" :total="total" :selected-ids="checkedIds" :filter-query="batchFilterQuery" :project-id="contextProjectId" :project-name="contextProjectName" :processing-mode="contextProcessingMode" :context-loading="contextLoading" :context-error="contextError" :batch-id="activeBatchId" :disabled="busy||loading||packageState==='archived'" @close="batchDialog=false" @batch="setBatchId" @refresh="loadPackages"/>
  <LibraryPackageCreateDialog v-model="packageDialog" @submitted="importSubmitted"/>
  <v-dialog v-model="metadataDialog" max-width="600"><LibraryPackageSettings v-if="metadataDialog&&selected" :package-id="selected.id" @close="metadataDialog=false" @saved="refreshAll"/></v-dialog>
  <v-dialog v-model="processingDialog" max-width="900"><LibraryProcessingSettings v-if="processingDialog" @close="processingDialog=false" @saved="actionMessage='共用处理设置已保存，之后派发的新任务使用此配置。'"/></v-dialog>

@@ -414,7 +414,12 @@ test('整理入队与显式恢复冻结预算、模型和稳定来源；规则�
   expect(jobs[3].executor_kind).toBe('api');expect(jobs[3].config_snapshot.api).toEqual({...apiSettings,base_url:'https://integrate.api.nvidia.com/v1'});expect(jobs[3].config_snapshot.agent).toBeUndefined();
   expect((await enqueuePreparation(pool as any,'/unused',projectId,{request_key:'44444444-4444-4444-8444-444444444444',redaction_id:id,api_settings:{...apiSettings,base_url:'https://integrate.api.nvidia.com/v1'}})).reused).toBe(true);
   await expect(enqueuePreparation(pool as any,'/unused',projectId,{...request,request_key:'55555555-5555-4555-8555-555555555555',api_settings:apiSettings})).rejects.toThrow('不能同时指定');
-  await expect(enqueuePreparation(pool as any,'/unused',projectId,{...request,execution_timeout_ms:0})).rejects.toThrow('执行预算');
+  await expect(enqueuePreparation(pool as any,'/unused',projectId,{...request,execution_timeout_ms:-1})).rejects.toThrow('执行预算');
+  await expect(enqueuePreparation(pool as any,'/unused',projectId,{...request,execution_timeout_ms:999})).rejects.toThrow('执行预算');
+  await enqueuePreparation(pool as any,'/unused',projectId,{...request,request_key:crypto.randomUUID(),execution_timeout_ms:0,force:true});
+  expect(jobs.at(-1).config_snapshot.settings.execution.task_timeout_ms).toBe(0);
+  await enqueuePreparation(pool as any,'/unused',projectId,{...request,request_key:crypto.randomUUID(),no_timeout:true,force:true});
+  expect(jobs.at(-1).config_snapshot.settings.execution.task_timeout_ms).toBe(0);
   for(const [count,characters,minutes] of [[100,1,30],[256,1,58],[672,1,98],[101,45001,434]] as const){
    source=JSON.stringify({prepared_documents:Array.from({length:count},(_,i)=>({id:String(i),text:'字'.repeat(characters)}))});
    await enqueuePreparation(pool as any,'/unused',projectId,{...request,request_key:crypto.randomUUID()});

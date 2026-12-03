@@ -4,12 +4,14 @@ import type { Pool } from 'pg';
 import { HTTPException } from 'hono/http-exception';
 import { localQueueEnabled, localQueue } from '../execution-queue/runtime';
 import { BatchStore } from './store';
-import { validateManifest, validateLimits, dependency, type Manifest } from './manifest';
+import { validateManifest, validateLimits, dependency, stages, type Manifest } from './manifest';
+import { previewMaterialBatch } from '../material-library/batch-preview';
 import type { LocalQueue } from '../execution-queue/store';
 export async function inspectScope(pool: Pool, m: Manifest) {
   const project = new Set<string>(),
     workflow = new Map<string, string>(),
     revisions = new Map<string, string>(),
+    intakeRevisions = new Map<string, string>(),
     links = new Map<string, string>(),
     bundleLinks = new Map<string, string>(),
     bundles = new Map<string, string>(),
@@ -23,11 +25,11 @@ export async function inspectScope(pool: Pool, m: Manifest) {
   }
   for (const t of m.tasks) {
     const i = t.input;
-    project.add(i.project_id);
-    if (i.workflow_id) bind(workflow, i.workflow_id, i.project_id);
-    if (i.package_id && i.revision_id) bind(revisions, i.revision_id, i.package_id);
-    if (i.link_id) bind(links, i.link_id, i.project_id);
-    if (i.bundle_link_id) bind(bundleLinks, i.bundle_link_id, i.project_id);
+    if (i.project_id) project.add(i.project_id);
+    if (i.workflow_id) bind(workflow, i.workflow_id, i.project_id!);
+    if (i.package_id && i.revision_id) bind(t.type === 'intake' ? intakeRevisions : revisions, i.revision_id, i.package_id);
+    if (i.link_id) bind(links, i.link_id, i.project_id!);
+    if (i.bundle_link_id) bind(bundleLinks, i.bundle_link_id, i.project_id!);
     if (i.load_bundle_id) bind(bundles, i.load_bundle_id, i.load_bundle_id);
     if (i.extraction_job_id && i.revision_id) bind(extracts, i.extraction_job_id, i.revision_id);
     if (i.redaction_id && i.revision_id) bind(redactions, i.redaction_id, i.revision_id);
@@ -55,6 +57,7 @@ export async function inspectScope(pool: Pool, m: Manifest) {
       revisions,
       "SELECT id,package_id AS owner FROM ai_distill.library_revisions WHERE id=ANY($1) AND state='ready'"
     ],
+    [intakeRevisions, "SELECT id,package_id AS owner FROM ai_distill.library_revisions WHERE id=ANY($1) AND state='pending'"],
     [
       links,
       'SELECT id,project_id AS owner FROM ai_distill.project_library_packages WHERE id=ANY($1) AND removed_at IS NULL'
@@ -158,13 +161,17 @@ export function registerBatchRoutes(app: Hono, pool: Pool, root: string) {
     });
     return validateManifest(v);
   };
+  app.post('/api/material-library/batches/preview', async (c) => {
+    const raw = await c.req.json().catch(() => { throw new HTTPException(400, { message: '批次 JSON 无效' }); });
+    return c.json(await previewMaterialBatch(pool, raw));
+  });
   app.post('/api/dispatch-batches/preview', async (c) => {
     const m = await manifest(c);
     await inspectScope(pool, m);
     return c.json({
       manifest: m,
       counts: Object.fromEntries(
-        ['redact', 'prepare', 'author', 'custom_step', 'deliver'].map((k) => [
+        stages.map((k) => [
           k,
           m.tasks.filter((t) => t.type === k).length
         ])

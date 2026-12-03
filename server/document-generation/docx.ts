@@ -10,7 +10,7 @@ import type {DocumentBlock} from '../../shared/document-structure';
 
 export interface DocumentStructure {format:'redacted-structure-v1';pages:{page:number;blocks:DocumentBlock[];issues?:string[]}[]}
 export type RedactedDocumentStructure=DocumentStructure;
-export const DOCX_RENDERER_VERSION='redacted-structure-docx-v11';
+export const DOCX_RENDERER_VERSION='redacted-structure-docx-v12';
 export const REDACTED_DOCX_RENDERER_VERSION=DOCX_RENDERER_VERSION;
 
 /** 已提取页文本的保真结构：保留换行和制表符列，不推断表头或恢复不存在的合并单元格。 */
@@ -63,23 +63,31 @@ function structuredTable(block:Extract<DocumentBlock,{kind:'table'}>,markdown=fa
  return new Table({width:{size:9360,type:WidthType.DXA},layout:TableLayoutType.FIXED,columnWidths:Array(plan.columnCount).fill(plan.columnWidth),rows});
 }
 /** 扫描件末页的版式提示不适用于连续重排；只隐藏独立提示段，不改来源或句内引用。 */
-const isSourcePageNotice=(text:string)=>/^[(（]\s*此页无正文\s*[)）]$/.test(text.trim());
+const isSourcePageNotice=(text:string)=>/^[(（【\[]\s*(?:此页|本页|以下)\s*(?:无正文|空白)\s*[)）】\]]$/.test(text.trim());
+const isLargeTableBlock=(block:DocumentBlock|undefined)=>block?.kind==='table'&&block.rows.length>4;
 
 function structuredPageChildren(blocks:DocumentBlock[],materialMath=false):(Paragraph|Table)[]{
  const children:(Paragraph|Table)[]=[];
- for(const block of blocks){
-  if(block.kind!=='table'&&block.kind!=='list'&&(!block.text.trim()||isSourcePageNotice(block.text)))continue;
+ const visible=blocks.filter(block=>block.kind==='table'||block.kind==='list'||(Boolean(block.text.trim())&&!isSourcePageNotice(block.text)));
+ let consecutiveKeepNext=0;
+ for(let i=0;i<visible.length;i++){
+  const block=visible[i]!;
   if(block.kind==='table'){
+   consecutiveKeepNext=0;
    if(block.caption!==undefined)children.push(new Paragraph({children:plainRuns(block.caption,materialMath),style:'Caption'}));
    children.push(structuredTable(block,false,materialMath));
    for(const footnote of block.footnotes??[])children.push(new Paragraph({children:plainRuns(footnote,materialMath),style:'Caption'}));
   }else if(block.kind==='list'){
+   consecutiveKeepNext=0;
    for(const item of block.items.filter(item=>item.trim()))children.push(new Paragraph({children:plainRuns(item,materialMath),bullet:{level:0},spacing:{after:100}}));
   }else if(block.kind==='heading'){
    const level=Math.max(1,Math.min(3,Number.isSafeInteger(block.level)?block.level!:1));
    const heading=level===1?HeadingLevel.HEADING_1:level===2?HeadingLevel.HEADING_2:HeadingLevel.HEADING_3;
-   children.push(new Paragraph({children:plainRuns(block.text,materialMath),heading,keepNext:true}));
+   const keepNext=!isLargeTableBlock(visible[i+1])&&consecutiveKeepNext<2;
+   consecutiveKeepNext=keepNext?consecutiveKeepNext+1:0;
+   children.push(new Paragraph({children:plainRuns(block.text,materialMath),heading,...(keepNext?{keepNext:true}:{})}));
   }else{
+   consecutiveKeepNext=0;
    children.push(new Paragraph({children:plainRuns(block.text,materialMath),...(block.kind==='footnote'?{style:'Caption'}:{})}));
   }
  }
@@ -111,25 +119,43 @@ export async function buildDocx(source:string|RedactedDocumentStructure,options:
 
 async function buildMarkdownRedactedDocx(markdown:string,options:{style?:'legal';pagination?:'flow'|'source';materialMath?:boolean}={}):Promise<Uint8Array>{
  if(typeof markdown!=='string'||!markdown.trim())throw new Error('脱敏文本为空');
- const lines=markdown.replace(/\r\n?/g,'\n').split('\n'),children:(Paragraph|Table)[]=[];let seenPage=false,pendingPageBreak=false;
+ const lines=markdown.replace(/\r\n?/g,'\n').split('\n'),children:(Paragraph|Table)[]=[];let seenPage=false,pendingPageBreak=false,consecutiveKeepNext=0;
+ const peekNextNonEmptyTableRows=(startIdx:number)=>{
+  let k=startIdx;
+  while(k<lines.length){
+   const trimmed=lines[k]!.trim();
+   if(!trimmed||isSourcePageNotice(trimmed)||/^【(?:附件\s+\d+(?:\s+结束)?|原附件第\s+\d+\s+页)】$/.test(trimmed)){k++;continue;}
+   if(!trimmed.startsWith('|'))return 0;
+   let dataRows=0;
+   while(k<lines.length&&lines[k]!.trim().startsWith('|')){if(!isTableSeparator(lines[k]!.trim()))dataRows++;k++;}
+   return dataRows;
+  }
+  return 0;
+ };
  for(let index=0;index<lines.length;){
   const line=lines[index]!.trim();if(isSourcePageNotice(line)){index++;continue;}if(!line){index++;continue;}
   if(/^【附件\s+\d+(?:\s+结束)?】$/.test(line)){index++;continue;}
   if(/^【原附件第\s+\d+\s+页】$/.test(line)){if(seenPage&&options.pagination==='source')pendingPageBreak=true;seenPage=true;index++;continue;}
-  if(line.startsWith('|')){const rows=[line];index++;while(index<lines.length&&lines[index]!.trim().startsWith('|'))rows.push(lines[index++]!.trim());if(pendingPageBreak){children.push(new Paragraph({text:'',pageBreakBefore:true}));pendingPageBreak=false;}children.push(asTable(rows,options.materialMath));continue;}
-  const heading=/^(#{1,3})\s+(.+)$/.exec(line);if(heading){const level=heading[1]!.length,headingLevel=level===1?HeadingLevel.HEADING_1:level===2?HeadingLevel.HEADING_2:HeadingLevel.HEADING_3;children.push(new Paragraph({children:textRuns(heading[2]!,false,options.materialMath),heading:headingLevel,...(pendingPageBreak?{pageBreakBefore:true}:{})}));pendingPageBreak=false;index++;continue;}
+  if(line.startsWith('|')){consecutiveKeepNext=0;const rows=[line];index++;while(index<lines.length&&lines[index]!.trim().startsWith('|'))rows.push(lines[index++]!.trim());if(pendingPageBreak){children.push(new Paragraph({text:'',pageBreakBefore:true}));pendingPageBreak=false;}children.push(asTable(rows,options.materialMath));continue;}
+  const heading=/^(#{1,3})\s+(.+)$/.exec(line);if(heading){const level=heading[1]!.length,headingLevel=level===1?HeadingLevel.HEADING_1:level===2?HeadingLevel.HEADING_2:HeadingLevel.HEADING_3;const keepNext=peekNextNonEmptyTableRows(index+1)<=4&&consecutiveKeepNext<2;consecutiveKeepNext=keepNext?consecutiveKeepNext+1:0;children.push(new Paragraph({children:textRuns(heading[2]!,false,options.materialMath),heading:headingLevel,...(keepNext?{keepNext:true}:{}),...(pendingPageBreak?{pageBreakBefore:true}:{})}));pendingPageBreak=false;index++;continue;}
   const block=[line];index++;
   while(index<lines.length&&lines[index]!.trim()&&!/^【(?:附件\s+\d+(?:\s+结束)?|原附件第\s+\d+\s+页)】$/.test(lines[index]!.trim())&&!isSourcePageNotice(lines[index]!.trim())&&!lines[index]!.trim().startsWith('|')&&!/^#{1,3}\s+/.test(lines[index]!.trim()))block.push(lines[index++]!.trim());
   const paragraphs=options.style==='legal'?block:[block.join(' ')];
-  for(const [lineIndex,value] of paragraphs.entries())children.push(new Paragraph({children:textRuns(value,false,options.materialMath),...(options.style==='legal'&&children.length===0&&block.length===1?{style:'Title'}:{}),...(pendingPageBreak&&lineIndex===0?{pageBreakBefore:true}:{})}));pendingPageBreak=false;
+  for(const [lineIndex,value] of paragraphs.entries()){
+   const isDocTitle=options.style==='legal'&&children.length===0&&block.length===1;
+   const keepTitle=isDocTitle&&peekNextNonEmptyTableRows(index)<=4;
+   consecutiveKeepNext=keepTitle?1:0;
+   children.push(new Paragraph({children:textRuns(value,false,options.materialMath),...(isDocTitle?{style:'Title',...(keepTitle?{keepNext:true}:{})}:{}),...(pendingPageBreak&&lineIndex===0?{pageBreakBefore:true}:{})}));
+  }
+  pendingPageBreak=false;
  }
  const styles=options.style==='legal'?{
   default:{document:{run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'宋体',cs:'Times New Roman'},size:24,color:'000000'},paragraph:{spacing:{line:360,after:120}}}},
   paragraphStyles:[
-   {id:'Title',name:'Title',basedOn:'Normal',next:'Normal',run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'黑体'},size:32,bold:true,color:'000000'},paragraph:{alignment:AlignmentType.CENTER,spacing:{before:160,after:240},keepNext:true}},
-   {id:'Heading1',name:'Heading 1',basedOn:'Normal',next:'Normal',run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'黑体'},size:32,bold:true,color:'000000'},paragraph:{alignment:AlignmentType.CENTER,spacing:{before:160,after:240},keepNext:true}},
-   {id:'Heading2',name:'Heading 2',basedOn:'Normal',next:'Normal',run:{size:28,bold:true,color:'000000'},paragraph:{spacing:{before:180,after:120},keepNext:true}},
-   {id:'Heading3',name:'Heading 3',basedOn:'Normal',next:'Normal',run:{size:24,bold:true,color:'000000'},paragraph:{spacing:{before:140,after:100},keepNext:true}},
+   {id:'Title',name:'Title',basedOn:'Normal',next:'Normal',run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'黑体'},size:32,bold:true,color:'000000'},paragraph:{alignment:AlignmentType.CENTER,spacing:{before:160,after:240}}},
+   {id:'Heading1',name:'Heading 1',basedOn:'Normal',next:'Normal',run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'黑体'},size:32,bold:true,color:'000000'},paragraph:{alignment:AlignmentType.CENTER,spacing:{before:160,after:240}}},
+   {id:'Heading2',name:'Heading 2',basedOn:'Normal',next:'Normal',run:{size:28,bold:true,color:'000000'},paragraph:{spacing:{before:180,after:120}}},
+   {id:'Heading3',name:'Heading 3',basedOn:'Normal',next:'Normal',run:{size:24,bold:true,color:'000000'},paragraph:{spacing:{before:140,after:100}}},
   ],
  }:undefined;
  const document=new Document({creator:'',lastModifiedBy:'',revision:0,...(styles?{styles}:{}),sections:[{properties:{page:{margin:{top:1134,right:1134,bottom:1134,left:1134}}},children}]});

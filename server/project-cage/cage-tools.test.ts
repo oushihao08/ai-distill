@@ -7,7 +7,8 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,18 +19,58 @@ import {
   ensureCageToolsSyncedForAuthoring,
   syncProjectCageTools,
 } from './cage-tools-sync';
-import { buildDeterministicMaterialDocx, resolveCagedInputMaterials } from './deterministic-materials';
-import { assertProjectSkillAssetCopiesSynced } from './pre-authoring-lock';
+import {
+  buildDeterministicMaterialDocx,
+  buildDeterministicPreparedDocxFiles,
+  buildDeterministicPreparedHybridPdfVolumes,
+  resolveCagedInputMaterials,
+} from './deterministic-materials';
+import { assertProjectSkillAssetCopiesSynced, runCagedPreAuthoringLock } from './pre-authoring-lock';
+import { classifyProfessionalSoftware, countProfessionalSoftwareCalls } from '../../projects/ALE/scripts/order-v2';
 
 const sha256Hex = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
 
 function runPythonClean(args: string[], cwd = repositoryRoot) {
-  return spawnSync('python3', ['-B', ...args], {
-    cwd,
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-    encoding: 'utf8',
-    timeout: 20_000,
-  });
+  const outPath = join(tmpdir(), `cage-py-out-${randomUUID()}.txt`);
+  const errPath = join(tmpdir(), `cage-py-err-${randomUUID()}.txt`);
+  const bootstrap = [
+    'import runpy, sys',
+    `_out_f = open(${JSON.stringify(outPath)}, 'w', encoding='utf-8')`,
+    `_err_f = open(${JSON.stringify(errPath)}, 'w', encoding='utf-8')`,
+    'sys.stdout = _out_f',
+    'sys.stderr = _err_f',
+    'try:',
+    args[0] === '-c'
+      ? `    exec(compile(${JSON.stringify(args[1] ?? '')}, '<string>', 'exec'), {'__name__': '__main__'})`
+      : `    sys.argv = ${JSON.stringify(args)}; runpy.run_path(sys.argv[0], run_name='__main__')`,
+    'finally:',
+    '    _out_f.flush(); _err_f.flush(); _out_f.close(); _err_f.close()',
+  ].join('\n');
+
+  try {
+    const proc = spawnSync('python3', ['-B', '-c', bootstrap], {
+      cwd,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    let capturedOut = '';
+    let capturedErr = '';
+    try {
+      capturedOut = readFileSync(outPath, 'utf8');
+    } catch {}
+    try {
+      capturedErr = readFileSync(errPath, 'utf8');
+    } catch {}
+    return {
+      ...proc,
+      stdout: capturedOut || proc.stdout || '',
+      stderr: capturedErr || proc.stderr || '',
+    };
+  } finally {
+    rmSync(outPath, { force: true });
+    rmSync(errPath, { force: true });
+  }
 }
 
 describe('U1: 零业务规则 Python 核心纯度与双向能力互通', () => {
@@ -418,5 +459,140 @@ describe('U3: 确定性 DOCX 二进制复现与冻结材料解析', () => {
     expect(resolvedDocx).toHaveLength(1);
     expect(resolvedDocx[0]!.name).toBe('附件1.docx');
     expect(resolvedDocx[0]!.sha256).toBe(shaA);
-  });
+
+    // 验证多原件直通即使仅部分出现在 declaredInputs 中仍完整保留全部冻结原件
+    const rawPdfBytes = new TextEncoder().encode('%PDF-1.4 sample');
+    const rawPdfSha = sha256Hex(rawPdfBytes);
+    const resolvedMultiRaw = await resolveCagedInputMaterials(
+      [{ path: 'environment/data/panel.csv', sha256: rawCsvSha }],
+      [
+        {
+          id: 'm-multi-raw',
+          original_files: [
+            { name: 'panel.csv', sha256: rawCsvSha, content_base64: Buffer.from(rawCsvBytes).toString('base64') },
+            { name: 'protocol.pdf', sha256: rawPdfSha, content_base64: Buffer.from(rawPdfBytes).toString('base64') },
+          ],
+        },
+      ],
+      { allowedPathPrefixes: ['environment/data/'], splitPreparedDocumentsByTitle: true },
+    );
+    expect(resolvedMultiRaw.map((m) => m.name)).toEqual(['panel.csv', 'protocol.pdf']);
+
+    // 验证提取、脱敏、整理的标题逐份构建确定性 001-<整理标题>.docx，且同时兼容历史合册 附件1.docx
+    const organizedAttachment = {
+      id: 'm-org',
+      sha256: sha256Hex('organized-text'),
+      text: '卷一正文\n\n卷二正文\n\n卷三正文',
+      prepared_documents: [
+        { id: 'doc-1', title: '民事判决书', text: '一审判决：判令被告偿还本金 500 万元。' },
+        { id: 'doc-2', title: '执行裁定书（冻结银行存款）', text: '裁定冻结被执行人银行存款 200 万元。' },
+        { id: 'doc-3', title: '民事判决书', duplicate_of: 'doc-1', text: '重复归档的一审判决书副本。' },
+      ],
+    };
+    const splitA = await buildDeterministicPreparedDocxFiles([organizedAttachment]);
+    await new Promise((r) => setTimeout(r, 15));
+    const splitB = await buildDeterministicPreparedDocxFiles([organizedAttachment]);
+    expect(splitA.map((x) => x.name)).toEqual([
+      '001-民事判决书.docx',
+      '002-执行裁定书(冻结银行存款).docx',
+      '003-民事判决书.docx',
+    ]);
+    expect(splitA.map((x) => x.sha256)).toEqual(splitB.map((x) => x.sha256));
+
+    const resolvedSplit = await resolveCagedInputMaterials(
+      [{ path: `environment/data/${splitA[1]!.name}`, sha256: splitA[1]!.sha256 }],
+      [organizedAttachment],
+      { allowedPathPrefixes: ['environment/data/'], splitPreparedDocumentsByTitle: true },
+    );
+    expect(resolvedSplit.map((m) => m.name)).toEqual([
+      '001-民事判决书.docx',
+      '002-执行裁定书(冻结银行存款).docx',
+      '003-民事判决书.docx',
+    ]);
+    expect(resolvedSplit.map((m) => m.sha256)).toEqual(splitA.map((x) => x.sha256));
+
+    // 若历史草稿显式绑定合册 附件1.docx 的 SHA-256，仍无损兼容返回 附件1.docx
+    const combinedBytes = await buildDeterministicMaterialDocx(organizedAttachment);
+    const combinedSha = sha256Hex(combinedBytes);
+    const resolvedLegacyCombined = await resolveCagedInputMaterials(
+      [{ path: 'environment/data/附件1.docx', sha256: combinedSha }],
+      [organizedAttachment],
+      { allowedPathPrefixes: ['environment/data/'], splitPreparedDocumentsByTitle: true },
+    );
+    expect(resolvedLegacyCombined).toHaveLength(1);
+    expect(resolvedLegacyCombined[0]!.name).toBe('附件1.docx');
+    expect(resolvedLegacyCombined[0]!.sha256).toBe(combinedSha);
+
+    // 验证合册混合 PDF（矢量页 + 扫描凭证页）跨调用逐字节 SHA-256 恒定、不回落混入 .docx，且 Poppler/Tesseract 软件映射小写精准
+    const tmpCache = await mkdtemp(join(tmpdir(), 'hybrid-pdf-cache-test-'));
+    try {
+      const hybridAtt = {
+        id: 'att-hybrid-1',
+        sha256: 'b'.repeat(64),
+        text: '合并摘要',
+        prepared_documents: [
+          { id: 'd1', title: '劳务清包合同', text: '甲方与乙方签订劳务合同，单价54元每平方米。' },
+          { id: 'd2', title: '安装班组决算单', text: '决算合计人民币985588.00元。' },
+          { id: 'd3', title: '一审民事判决书', text: '本院认为应当按结算金额支付工程款。' },
+        ],
+      };
+      const volsA = await buildDeterministicPreparedHybridPdfVolumes([hybridAtt], { cacheDir: tmpCache });
+      const volsB = await buildDeterministicPreparedHybridPdfVolumes([hybridAtt], { cacheDir: tmpCache });
+      expect(volsA.length).toBeGreaterThanOrEqual(1);
+      expect(volsA.map((v) => v.sha256)).toEqual(volsB.map((v) => v.sha256));
+      expect(Buffer.from(volsA[0]!.bytes.subarray(0, 5)).toString('utf8')).toBe('%PDF-');
+      expect(volsA.some((v) => v.scan_pages.length > 0)).toBe(true);
+
+      const resolvedHybrid = await resolveCagedInputMaterials(
+        volsA.map((v) => ({ path: `environment/data/${v.name}`, sha256: v.sha256 })),
+        [hybridAtt],
+        { allowedPathPrefixes: ['environment/data/'], splitPreparedDocumentsByTitle: true, cacheDir: tmpCache },
+      );
+      expect(resolvedHybrid.map((m) => m.name)).toEqual(volsA.map((v) => v.name));
+      expect(resolvedHybrid.every((m) => m.name.endsWith('.pdf'))).toBe(true);
+
+      const lockOut = await runCagedPreAuthoringLock(
+        {
+          project_key: 'ALE',
+          project_id: 'p1',
+          workflow_id: 'w1',
+          materials: [hybridAtt],
+          authoring_direction: '[input_mode=prepared_pdf_hybrid] 全卷穿透审计',
+        },
+        {
+          projectRoot: join(repositoryRoot, 'projects', 'ALE'),
+          projectLabel: 'ALE',
+          mountDir: 'environment/data',
+          mountPathField: 'environment_input_path',
+          lockedArrayKey: 'locked_environment_inputs',
+          splitPreparedDocumentsByTitle: true,
+          enablePreparedPdfHybridByDirection: true,
+        },
+      );
+      expect((lockOut.frozen_metadata as any)?.input_mode).toBe('prepared_pdf_hybrid');
+
+      const sw = classifyProfessionalSoftware(
+        ['Poppler 22.02.0', 'Tesseract OCR 4.1.1'],
+        ['poppler-utils=22.02.0-2ubuntu0.14', 'tesseract-ocr=4.1.1-2.1build1'],
+      );
+      expect(sw[0]!.identifiers).toContain('pdfimages');
+      expect(sw[1]!.verify_command).toBe('command -v tesseract');
+      const counted = countProfessionalSoftwareCalls(
+        [
+          {
+            role: 'assistant',
+            tool_calls: [
+              { function: { name: 'run_shell', arguments: '{"command":"pdftotext -layout a.pdf -"}' } },
+              { function: { name: 'run_shell', arguments: '{"command":"tesseract page.png stdout -l chi_sim"}' } },
+            ],
+          },
+        ],
+        ['Poppler 22.02.0', 'Tesseract OCR 4.1.1'],
+        ['poppler-utils=22.02.0-2ubuntu0.14', 'tesseract-ocr=4.1.1-2.1build1'],
+      );
+      expect(counted.totalCalls).toBe(2);
+    } finally {
+      await rm(tmpCache, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

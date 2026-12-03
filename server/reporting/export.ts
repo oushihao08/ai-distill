@@ -15,7 +15,6 @@ import {classifyLogError,logEvent,withLogContext} from '../logging';
 import {verifyFrozenProjectPrompt} from '../rule-files';
 import {readQuestionMaterials} from '../question-materials';
 import {canonicalJson} from '../../shared/workflow-config';
-import {isEvaluationPipelineSealed} from '../../shared/step-registry';
 
 const object=(value:unknown):Record<string,any>|undefined=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,any>:undefined;
 const text=(value:unknown)=>typeof value==='string'?value:'';
@@ -50,57 +49,25 @@ function attachmentAddress(storageRoot:string|undefined,storagePath:string){
 export async function collectProjectResults(pool:Pool|PoolClient,projectId:string,batch?:string,attachmentRoot=fileURLToPath(new URL('../../assets/out/',import.meta.url)),workflowId?:string){
  const project=(await pool.query('SELECT id,name,material_root,local_skill_path FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL',[projectId])).rows[0];
  if(!project)throw new Error('project_not_found');
- const workflows=await pool.query("SELECT w.id,w.source_key,w.title,s4.status AS authoring_status,s.status AS acceptance_status FROM ai_distill.workflows w LEFT JOIN ai_distill.steps s4 ON s4.workflow_id=w.id AND s4.ordinal=4 LEFT JOIN ai_distill.steps s ON s.workflow_id=w.id AND s.ordinal=7 WHERE w.project_id=$1 AND w.deleted_at IS NULL AND ($2::text IS NULL OR w.source_key=$2) AND ($3::uuid IS NULL OR w.id=$3) ORDER BY w.source_key,w.id",[projectId,batch??null,workflowId??null]);
+ const workflows=await pool.query("SELECT w.id,w.source_key,w.title,s4.status AS authoring_status FROM ai_distill.workflows w LEFT JOIN ai_distill.steps s4 ON s4.workflow_id=w.id AND s4.ordinal=4 WHERE w.project_id=$1 AND w.deleted_at IS NULL AND ($2::text IS NULL OR w.source_key=$2) AND ($3::uuid IS NULL OR w.id=$3) ORDER BY w.source_key,w.id",[projectId,batch??null,workflowId??null]);
  const ids=workflows.rows.map((row:any)=>row.id);
  if(!ids.length)return {records:[] as ResultExportRecord[]};
 
- const sealed=isEvaluationPipelineSealed();
- const attempts=await pool.query("SELECT DISTINCT ON (workflow_id,ordinal) id,workflow_id,ordinal,attempt,status,jsonb_build_object('material_origin',input->'material_origin','redaction_attempt_id',input->'redaction_attempt_id') AS input,input->>'redaction_attempt_id' AS redaction_attempt_id,result FROM ai_distill.step_attempts WHERE workflow_id=ANY($1::uuid[]) AND ordinal IN (4,7) ORDER BY workflow_id,ordinal,attempt DESC",[ids]);
- const byWorkflow=new Map<string,any[]>();
- for(const row of attempts.rows){const values=byWorkflow.get(row.workflow_id)??[];values.push(row);byWorkflow.set(row.workflow_id,values);}
-
+ const attempts=await pool.query("SELECT DISTINCT ON (workflow_id) id,workflow_id,ordinal,attempt,status,jsonb_build_object('material_origin',input->'material_origin','redaction_attempt_id',input->'redaction_attempt_id') AS input,input->>'redaction_attempt_id' AS redaction_attempt_id,result FROM ai_distill.step_attempts WHERE workflow_id=ANY($1::uuid[]) AND ordinal=4 ORDER BY workflow_id,attempt DESC",[ids]);
  const questionAttemptByWorkflow=new Map<string,any>();
+ for(const row of attempts.rows)questionAttemptByWorkflow.set(String(row.workflow_id),row);
+
  const records:ResultExportRecord[]=workflows.rows.map((workflow:any)=>{
-  const current=byWorkflow.get(workflow.id)??[];
-  const latest=(ordinal:number)=>current.filter(row=>row.ordinal===ordinal).at(-1);
-  const questionAttempt=latest(4),question=object(questionAttempt?.result)??{},acceptance=latest(7),decision=object(acceptance?.result)??{};
-  const aggregate=object(decision.aggregate);
-  if(questionAttempt?.id)questionAttemptByWorkflow.set(workflow.id,questionAttempt);
+  const questionAttempt=questionAttemptByWorkflow.get(String(workflow.id)),question=object(questionAttempt?.result)??{};
   const authoredReady=questionAttempt?.status==='succeeded'&&(workflow.authoring_status===undefined||workflow.authoring_status==='succeeded')&&typeof question.question_version==='string'&&typeof question.rubric_version==='string'&&Array.isArray(question.rubric)&&question.rubric.length>0;
   return {
-   workflow_id:String(workflow.id),title:text(workflow.title),accepted:sealed?authoredReady:(workflow.acceptance_status==='succeeded'&&questionAttempt?.status==='succeeded'&&acceptance?.status==='succeeded'&&decision.decision==='accepted'),
-   ...(aggregate?.mode==='mean_at_most'&&typeof aggregate.model_count==='number'&&typeof aggregate.mean_percentage==='number'&&typeof aggregate.threshold==='number'?{acceptance_aggregate:{mode:'mean_at_most' as const,model_count:aggregate.model_count,mean_percentage:aggregate.mean_percentage,threshold:aggregate.threshold}}:{}),
+   workflow_id:String(workflow.id),title:text(workflow.title),accepted:authoredReady,
    task_name:text(question.task_name),task_type:text(question.task_type),question:text(question.question),input_attachments:[],
-   model_scores:Object.entries(object(decision.model_scores)??{}).map(([modelId,value])=>{
-    const score=object(value)??{};
-    return {model_id:modelId,name:modelId,...(score.score_contract==='model_report_v1'?{score_contract:'model_report_v1' as const,raw_score:typeof score.raw_score==='number'?score.raw_score:null,full_score:typeof score.full_score==='number'?score.full_score:null,veto_triggered:typeof score.veto_triggered==='boolean'?score.veto_triggered:null}:{}),score:typeof score.score==='number'?score.score:null,max_score:typeof score.max_score==='number'?score.max_score:null,percentage:typeof score.percentage==='number'?score.percentage:null};
-   }),
    rubric:Array.isArray(question.rubric)?question.rubric:[],answer_approach:text(question.answer_approach),reference_answer:text(question.reference_answer),reference_answer_attachment:'',
   };
  });
 
  const acceptedWorkflowIds=records.filter(record=>record.accepted).map(record=>record.workflow_id);
- const latestAttemptResult=(current:any[],ordinal:number)=>current.filter(row=>row.ordinal===ordinal).at(-1)?.result;
- const modelRefs=records.flatMap(record=>{
-  if(!record.accepted)return [];
-  const acceptance=object(latestAttemptResult(byWorkflow.get(record.workflow_id)??[],7));
-  return Array.isArray(acceptance?.evaluation_records)?acceptance.evaluation_records:[];
- });
- const answerAttemptIds=[...new Set(modelRefs.map((ref:unknown)=>text(object(ref)?.answer_attempt_id)).filter(Boolean))];
- if(answerAttemptIds.length){
-  const answerRows=await pool.query("SELECT id,COALESCE(result->>'model_name',input->>'model_name') AS model_name FROM ai_distill.step_attempts WHERE id=ANY($1::uuid[]) AND ordinal=5",[answerAttemptIds]);
-  const names=new Map(answerRows.rows.map((row:any)=>[String(row.id),text(row.model_name)]));
-  for(const record of records){
-   if(!record.accepted)continue;
-   const acceptance=object(latestAttemptResult(byWorkflow.get(record.workflow_id)??[],7));
-   const refs=Array.isArray(acceptance?.evaluation_records)?acceptance.evaluation_records:[];
-   for(const score of record.model_scores){
-    const ref=refs.map((item:unknown)=>object(item)).find((item:any)=>item?.model_id===score.model_id);
-    const name=typeof ref?.answer_attempt_id==='string'?names.get(ref.answer_attempt_id):undefined;
-    if(name)score.name=name;
-   }
-  }
- }
  const acceptedQuestionAttempts=acceptedWorkflowIds.map(id=>questionAttemptByWorkflow.get(id));
  await verifyProjectAuthoringRules(pool,projectId,acceptedWorkflowIds);
  if(acceptedQuestionAttempts.some((row:any)=>row?.status!=='succeeded'||!Array.isArray(object(row.result)?.attachment_ids)||!object(row.result)!.attachment_ids.length||object(row.result)!.attachment_ids.some((id:unknown)=>typeof id!=='string')))throw new Error('input_attachment_missing');

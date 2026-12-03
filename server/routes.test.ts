@@ -11,7 +11,7 @@ import{createApp}from'./app';
 import{Hono}from'hono';
 import{registerWorkflowExecutionRoutes}from'./workflow-execution-routes';
 import{waitForAttempt}from'./attempts';
-import type{WorkflowStepOrdinal,StepDispatchTask}from'./step-dispatch';
+import type{WorkflowStepOrdinal,StepDispatchTask,DispatchContext}from'./step-dispatch';
 import type{WorkflowStepState}from'./project-folders';
 import {QueueCapacityError} from './execution-queue/store';
 import {localQueue} from './execution-queue/runtime';
@@ -28,7 +28,7 @@ function setup(query:(sql:string,values?:unknown[])=>unknown|Promise<unknown>){
  const client={query:async(input:string|{text:string},values?:unknown[])=>{const sql=typeof input==='string'?input:input.text;try{return await query(sql,values);}catch(error){throw error;}},release(){}};
  return createApp({query:client.query,connect:async()=>client}as unknown as Pool,dirs.at(-1)!);
 }
-function setupExecutionRoutes(repository:{projectExists:(projectId:string)=>Promise<boolean>;selectWorkflows:(projectId:string,workflowIds?:string[])=>Promise<{id:string;project_id:string}[]>;readStepStates:(projectId:string,workflowIds:string[])=>Promise<(WorkflowStepState&{workflow_id:string})[]>},dispatch:(workflowId:string,ordinal:WorkflowStepOrdinal,context?:{delivery_identity:{task_id:string;org:string}})=>Promise<StepDispatchTask>,batchChunkSize=100,wait?:typeof waitForAttempt){
+function setupExecutionRoutes(repository:{projectExists:(projectId:string)=>Promise<boolean>;selectWorkflows:(projectId:string,workflowIds?:string[])=>Promise<{id:string;project_id:string}[]>;readStepStates:(projectId:string,workflowIds:string[])=>Promise<(WorkflowStepState&{workflow_id:string})[]>},dispatch:(workflowId:string,ordinal:WorkflowStepOrdinal,context?:DispatchContext)=>Promise<StepDispatchTask>,batchChunkSize=100,wait?:typeof waitForAttempt){
  const app=new Hono();
  registerWorkflowExecutionRoutes(app,{pool:{} as Pool,storageRoot:dirs.at(-1)!,repository,dispatch,batchChunkSize,...(wait?{waitForAttempt:wait}:{})});
  return app;
@@ -49,25 +49,13 @@ test('batch preserves library snapshot readiness and reports capacity overflow s
  expect(data.results.map((row:any)=>row.status)).toEqual(['queued','capacity_exceeded']);
  expect(data.results[1].attempt_id).toBeUndefined();expect(data.results[1].reason).toContain('未派发');
 });
-test('batch acceptance preserves business decisions and reasons even when execution succeeds or is reused',async()=>{
- const decisions=['waiting','accepted','repair','quarantine'] as const;
- const ids:string[]=decisions.map(()=>crypto.randomUUID());
- const repository={projectExists:async()=>true,selectWorkflows:async()=>ids.map(id=>({id,project_id:'11111111-1111-4111-8111-111111111111'})),readStepStates:async()=>ids.flatMap(workflow_id=>[6,7].map(ordinal=>({workflow_id,ordinal,status:ordinal===6?'succeeded':'waiting',enabled:true,active:false,result:ordinal===6?{models:[{answer_status:'succeeded',score_status:'succeeded',score:9,max_score:20}]}:null})))};
- const app=setupExecutionRoutes(repository,async workflowId=>({id:crypto.randomUUID(),completed:true,reused:workflowId===ids[0],decision:decisions[ids.indexOf(workflowId)],reasons:workflowId===ids[0]?['minimum_score_missing:model-id']:[]}));
- const response=await app.request(`/api/projects/${id}/steps/7/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workflow_ids:ids})});
- expect(response.status).toBe(202);
- const data=await response.json() as any;
- expect(data.results.map((row:any)=>row.status)).toEqual(['succeeded','succeeded','succeeded','succeeded']);
- expect(data.results.map((row:any)=>row.decision)).toEqual([...decisions]);
- expect(data.results[0]).toMatchObject({reused:true,reasons:['minimum_score_missing:model-id']});
-});
-test('batch author, answer and score never dispatch a currently accepted question',async()=>{
+test('batch author and publish never dispatch a currently archived question',async()=>{
  let calls=0;
- const repository={projectExists:async()=>true,selectWorkflows:async()=>[{id,project_id:id}],readStepStates:async()=>[4,5,6,7].map(ordinal=>({workflow_id:id,ordinal,status:ordinal===7?'succeeded':'waiting',enabled:true,active:false,result:ordinal===7?{decision:'accepted'}:null}))};
+ const repository={projectExists:async()=>true,selectWorkflows:async()=>[{id,project_id:id}],readStepStates:async()=>[4,8].map(ordinal=>({workflow_id:id,ordinal,status:'succeeded',enabled:true,active:false,result:null}))};
  const app=setupExecutionRoutes(repository,async()=>{calls++;return{id:crypto.randomUUID()};});
- for(const ordinal of [4,5,6]){
+ for(const ordinal of [4,8]){
   const response=await app.request(`/api/projects/${id}/steps/${ordinal}/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workflow_ids:[id]})});
-  expect((await response.json() as any).results).toEqual([{workflow_id:id,status:'already_accepted',reason:'当前题目已达标，已跳过'}]);
+  expect((await response.json() as any).results).toEqual([{workflow_id:id,status:'already_archived',reason:'当前题目已归档，已跳过'}]);
  }
  expect(calls).toBe(0);
 });
@@ -148,17 +136,6 @@ test('project export listing starts project and export reads concurrently',async
  expect(response.status).toBe(200);
  expect(await response.json()).toEqual([]);
 });
-test('answer generation policy reads project and config in one scoped query',async()=>{
- const statements:string[]=[];
- const app=setup(sql=>{statements.push(sql);if(sql.includes('LEFT JOIN ai_distill.project_step_configs'))return{rows:[{id,config:{}}],rowCount:1};return empty;});
- const response=await app.request(`/api/projects/${id}/answer-generation-policy`);
- expect(response.status).toBe(200);
- expect(await response.json()).toMatchObject({source:'default'});
- expect(statements).toHaveLength(1);
- expect(statements[0]).toContain('ordinal=5');
- const missing=await setup(()=>empty).request(`/api/projects/${id}/answer-generation-policy`);
- expect(missing.status).toBe(404);
-});
 test('project creation validates JSON and trims input before persisting',async()=>{
  let saved:unknown[]|undefined;
  const root=await projectTemp('create-project-');
@@ -208,7 +185,7 @@ test('project detail shares one step-state read with the question table projecti
   if(sql.includes('FROM (SELECT w.id,w.project_id,w.title'))return{rows:[{id:workflowId,has_authored:true}],rowCount:1};
   if(sql.startsWith('SELECT COALESCE(jsonb_agg(jsonb_build_array('))return{rows:[{items:[
    {workflow_id:workflowId,workflow_kind:'question',source_workflow_id:null,library_source:false,ordinal:4,status:'succeeded',error:null,started_at:null,finished_at:null,result:null,implemented:true,enabled:true,has_pdf:false,extraction_status:null,active:false},
-   {workflow_id:workflowId,workflow_kind:'question',source_workflow_id:null,library_source:false,ordinal:5,status:'waiting',error:null,started_at:null,finished_at:null,result:null,implemented:true,enabled:true,has_pdf:false,extraction_status:null,active:false},
+   {workflow_id:workflowId,workflow_kind:'question',source_workflow_id:null,library_source:false,ordinal:8,status:'waiting',error:null,started_at:null,finished_at:null,result:null,implemented:true,enabled:true,has_pdf:false,extraction_status:null,active:false},
   ]}],rowCount:1};
   if(sql.startsWith('SELECT ordinal,config FROM ai_distill.project_step_configs'))return{rows:[],rowCount:0};
   return empty;
@@ -216,7 +193,7 @@ test('project detail shares one step-state read with the question table projecti
  const response=await app.request(`/api/projects/${id}`),body=await response.json()as any;
  expect(response.status).toBe(200);
  expect(body.workflow_status[workflowId].attempt_summary).toEqual({has_authored:true});
- expect(body.workflow_status[workflowId].steps.map((step:any)=>step.ordinal)).toEqual([4,5]);
+ expect(body.workflow_status[workflowId].steps.map((step:any)=>step.ordinal)).toEqual([4,8]);
  expect(calls.filter(sql=>sql.includes('grouped.states'))).toHaveLength(1);
  expect(calls.filter(sql=>sql.includes('LEFT JOIN ai_distill.system_codex_config'))).toHaveLength(1);
  expect(calls.some(sql=>sql.startsWith('SELECT credential_home,model,reasoning_effort'))).toBe(false);
@@ -278,10 +255,10 @@ test('export download follows the frozen skill snapshot after the live skill cha
 });
 test.each(['/api/projects/'+id,'/api/workflows/'+id,'/api/materials/'+id+'/download','/api/artifacts/'+id+'/download'])('missing record returns 404: %s',async path=>{expect((await setup(()=>empty).request(path)).status).toBe(404);});
 test.each(['/api/projects/x','/api/workflows/x','/api/materials/x/download','/api/artifacts/x/download'])('malformed ID never reaches database: %s',async path=>{let calls=0;expect((await setup(()=>{calls++;return empty;}).request(path)).status).toBe(400);expect(calls).toBe(0);});
-test('workflow detail hides internal rule binding and extraction stages',async()=>{
+test('workflow detail hides internal rule binding, extraction and removed evaluation stages',async()=>{
  const app=setup(sql=>{
   const positions:Record<number,number>={1:1,2:99,3:3,4:4,5:5,6:6,7:7,8:8,9:2};const rows=sql.includes('FROM ai_distill.workflows w JOIN ai_distill.projects')?[{id,project_id:id,project:{id,name:'测试项目'}}]:sql.includes('FROM ai_distill.materials')?[{id,size_bytes:'123'}]:sql.includes('FROM ai_distill.steps')?[1,2,3,4,5,6,7,8,9].map(ordinal=>({ordinal,display_position:positions[ordinal],implemented:ordinal===1,status:ordinal===1?'succeeded':'waiting'})).sort((a,b)=>a.display_position-b.display_position):sql.includes('FROM ai_distill.artifacts')?[{id,kind:'redacted_index'}]:[{id}];return{rows,rowCount:rows.length};
- });const d=await(await app.request(`/api/workflows/${id}`)).json()as any;expect(d.steps).toHaveLength(7);expect(d.steps.map((s:any)=>s.ordinal)).toEqual([1,9,4,5,6,7,8]);expect(d.steps.slice(2).every((s:any)=>!s.implemented&&s.status==='waiting')).toBe(true);expect(d.steps.map((s:any)=>s.display_position)).toEqual([1,2,3,4,5,6,7]);expect(d.materials[0].size_bytes).toBe(123);expect(d.artifacts[0].kind).toBe('redacted_index');
+ });const d=await(await app.request(`/api/workflows/${id}`)).json()as any;expect(d.steps).toHaveLength(4);expect(d.steps.map((s:any)=>s.ordinal)).toEqual([1,9,4,8]);expect(d.steps.slice(2).every((s:any)=>!s.implemented&&s.status==='waiting')).toBe(true);expect(d.steps.map((s:any)=>s.display_position)).toEqual([1,2,3,4]);expect(d.materials[0].size_bytes).toBe(123);expect(d.artifacts[0].kind).toBe('redacted_index');
 });
 test('downloads stream exact bytes and correctly encode source names',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'route-test-'));dirs.push(dir);await writeFile(join(dir,'source.pdf'),'%PDF-test');await writeFile(join(dir,'materials.md'),'脱敏文本');
@@ -317,7 +294,7 @@ test('optional redacted DOCX export is separate from workflow steps and safely d
  };
  const client={query,release(){}};const assetRoot=join(root,'assets','out');const app=createApp({query,connect:async()=>client}as unknown as Pool,root,assetRoot);
  const response=await app.request(`/api/workflows/${id}/redacted-docx`,{method:'POST'});expect(response.status).toBe(201);expect(await response.json()).toMatchObject({artifact_id:expect.any(String),reused:false});
- expect(exported?.storage_path).toBe('附件库/测试项目/第五期/题目1/成果/001-source.pdf.docx');expect((await readFile(join(assetRoot,exported!.storage_path))).readUInt32LE(0)).toBe(0x04034b50);
+ expect(exported?.storage_path).toBe('附件库/测试项目/第五期/题目1/成果/001-脱敏材料.docx');expect((await readFile(join(assetRoot,exported!.storage_path))).readUInt32LE(0)).toBe(0x04034b50);
  expect(await readFile(join(assetRoot,'附件库','测试项目','第五期','题目1','原件','33333333_source.pdf'))).toEqual(sourceBytes);
  const download=await app.request(`/api/artifacts/${exported!.id}/download`);expect(download.headers.get('Content-Type')).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
  attachmentsChanged=true;expect((await app.request(`/api/artifacts/${exported!.id}/download`)).status).toBe(409);
@@ -368,35 +345,21 @@ test('rule binding is no longer exposed as a standalone workflow route or batch 
  const response=await app.request(`/api/projects/${id}/steps/3/run-batch`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
  expect(response.status).toBe(400);
 });
-test('answer and score restore rejects malformed or ambiguous modes before database access',async()=>{
- const app=setupExecutionRoutes({projectExists:async()=>true,selectWorkflows:async()=>[],readStepStates:async()=>[]},async()=>({id:'unused'}));
- const request=(body:string)=>app.request(`/api/workflows/${id}/answer-score-results/restore`,{method:'POST',headers:{'Content-Type':'application/json'},body});
- for(const body of ['{','[]',JSON.stringify({answer_only:'true'}),JSON.stringify({answer_only:true,workflow_id:id})]){
-  const response=await request(body);
-  expect(response.status).toBe(400);
- }
-});
 test('step attempt history validates scope and returns only the requested workflow and ordinal page',async()=>{
  const calls:{sql:string;values?:unknown[]}[]=[];
  const app=setup((sql,values)=>{
   calls.push({sql,values});
   if(sql.startsWith('SELECT 1 FROM ai_distill.workflows'))return{rows:[{}],rowCount:1};
-  if(sql.startsWith('SELECT a.id,a.ordinal'))return{rows:[{id:'attempt',ordinal:5,status:'succeeded'}],rowCount:1};
+  if(sql.startsWith('SELECT a.id,a.ordinal'))return{rows:[{id:'attempt',ordinal:4,status:'succeeded'}],rowCount:1};
   if(sql.startsWith('SELECT count(*)::int'))return{rows:[{count:21}],rowCount:1};
   return empty;
  });
- const response=await app.request(`/api/workflows/${id}/steps/5/attempts?offset=20`);
- expect(response.status).toBe(200);expect(await response.json()).toEqual({attempts:[{id:'attempt',ordinal:5,status:'succeeded'}],total:21,offset:20,limit:20});
- expect(calls.filter(call=>call.sql.includes('FROM ai_distill.step_attempts')).map(call=>call.values)).toEqual([[id,5,20],[id,5]]);
+ const response=await app.request(`/api/workflows/${id}/steps/4/attempts?offset=20`);
+ expect(response.status).toBe(200);expect(await response.json()).toEqual({attempts:[{id:'attempt',ordinal:4,status:'succeeded'}],total:21,offset:20,limit:20});
+ expect(calls.filter(call=>call.sql.includes('FROM ai_distill.step_attempts')).map(call=>call.values)).toEqual([[id,4,20],[id,4]]);
  const before=calls.length;
- for(const path of [`/api/workflows/${id}/steps/2/attempts`,`/api/workflows/${id}/steps/5/attempts?offset=-1`,`/api/workflows/${id}/steps/5/attempts?offset=1.5`])expect((await app.request(path)).status).toBe(400);
+ for(const path of [`/api/workflows/${id}/steps/2/attempts`,`/api/workflows/${id}/steps/5/attempts`,`/api/workflows/${id}/steps/4/attempts?offset=-1`,`/api/workflows/${id}/steps/4/attempts?offset=1.5`])expect((await app.request(path)).status).toBe(400);
  expect(calls).toHaveLength(before);
-});
-test('manual score validation rejects malformed report or IDs before reading answer data',async()=>{
- let calls=0;const app=setup(()=>{calls++;return empty;});
- expect((await app.request(`/api/workflows/${id}/answers/${id}/validate-score`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{'})).status).toBe(400);
- expect((await app.request(`/api/workflows/${id}/answers/not-an-id/validate-score`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status).toBe(400);
- expect(calls).toBe(0);
 });
 test('current rule file routes validate malformed requests before touching database',async()=>{
  let calls=0;const app=setup(()=>{calls++;return empty;});const request={method:'POST',headers:{'Content-Type':'application/json'}};
@@ -444,13 +407,13 @@ test('attempt status view omits result SQL while default view stays full; invali
  expect(await full.json()).toHaveProperty('result.text','答案正文');
  expect((await app.request(`/api/attempts/${id}?view=invalid`)).status).toBe(400);expect(views).toEqual(['status','full']);
 });
-test('single-step waiting preserves every model attempt and derives completion from all responses',async()=>{
+test('single-step waiting preserves multi-attempt ids and derives completion from all responses',async()=>{
  const waited:string[]=[];
- const app=setupExecutionRoutes({projectExists:async()=>true,selectWorkflows:async()=>[],readStepStates:async()=>[]},async()=>({id:'model-a',ids:['model-a','model-b']}),100,async(_pool,attemptId)=>{waited.push(attemptId);return{id:attemptId,status:attemptId==='model-a'?'succeeded':'failed',completed:true};});
- const response=await app.request(`/api/workflows/${id}/answer?wait_ms=1000`,{method:'POST'});
+ const app=setupExecutionRoutes({projectExists:async()=>true,selectWorkflows:async()=>[],readStepStates:async()=>[]},async()=>({id:'sub-a',ids:['sub-a','sub-b']}),100,async(_pool,attemptId)=>{waited.push(attemptId);return{id:attemptId,status:attemptId==='sub-a'?'succeeded':'failed',completed:true};});
+ const response=await app.request(`/api/workflows/${id}/author?wait_ms=1000`,{method:'POST'});
  expect(response.status).toBe(200);
- expect(await response.json()).toMatchObject({id:'model-a',ids:['model-a','model-b'],completed:true,results:[{id:'model-a',status:'succeeded'},{id:'model-b',status:'failed'}]});
- expect(waited).toEqual(['model-a','model-b']);
+ expect(await response.json()).toMatchObject({id:'sub-a',ids:['sub-a','sub-b'],completed:true,results:[{id:'sub-a',status:'succeeded'},{id:'sub-b',status:'failed'}]});
+ expect(waited).toEqual(['sub-a','sub-b']);
 });
 test('project batch queues each ready workflow once and isolates unready or missing records',async()=>{
  const ready='22222222-2222-4222-8222-222222222222';
@@ -561,11 +524,11 @@ test('项目详情按本期覆盖或共享Skill报告真实生效路径，两期
 });
 
 
-test('manual advice migration is optional for existing workflow health and absence is explicit',async()=>{
- const names=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')&&name!=='050_manual_revision_advice.sql');
- const app=setup(sql=>sql.startsWith('SELECT name FROM ai_distill.schema_migrations')?{rows:names.map(name=>({name})),rowCount:names.length}:sql.includes('revision_advice_attempts')?{rows:[{available:false}],rowCount:1}:empty);
+test('optional custom steps migration does not block existing workflow health',async()=>{
+ const names=(await readdir(new URL('../migrations/',import.meta.url))).filter(name=>name.endsWith('.sql')&&name!=='065_project_custom_steps.sql');
+ const app=setup(sql=>sql.startsWith('SELECT name FROM ai_distill.schema_migrations')?{rows:names.map(name=>({name})),rowCount:names.length}:empty);
  expect((await app.request('/api/health')).status).toBe(200);
- const response=await app.request(`/api/workflows/${id}/revision-advice`);expect(await response.json()).toEqual({available:false,attempts:[]});
+ expect((await app.request(`/api/workflows/${id}/revision-advice`)).status).toBe(404);
 });
 
 

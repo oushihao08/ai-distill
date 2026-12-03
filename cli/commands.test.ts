@@ -21,10 +21,10 @@ function fixture(reply: (url: URL, init?: RequestInit) => unknown) {
 }
 
 describe('命令范围和结果', () => {
-  test('批量派发将已达标跳过视为明确完成回执，不要求重新创建attempt',async()=>{
-    const {client,calls}=fixture(()=>({results:[{workflow_id:question,status:'already_accepted',reason:'已达标，已跳过'}]}));
+  test('批量派发将已归档跳过视为明确完成回执，不要求重新创建attempt',async()=>{
+    const {client,calls}=fixture(()=>({results:[{workflow_id:question,status:'already_archived',reason:'题目已归档，已跳过'}]}));
     const result=await runCommand(['step','dispatch','author_question','--project',project,'--ids',question],client);
-    expect(result.outcome).toBe('complete');expect(result.attempt_ids).toEqual([]);expect(result.dispatch[0].status).toBe('already_accepted');expect(calls).toHaveLength(1);
+    expect(result.outcome).toBe('complete');expect(result.attempt_ids).toEqual([]);expect(result.dispatch[0].status).toBe('already_archived');expect(calls).toHaveLength(1);
   });
   test('材料包版本和建题走独立 API，并且普通题目清单排除材料包',async()=>{
     const {client,calls}=fixture((url,init)=>{
@@ -43,21 +43,21 @@ describe('命令范围和结果', () => {
     expect(JSON.parse(String(created.init?.body))).toMatchObject({title:'题目二',redaction_attempt_id:attempt,target_level:'L4',scenario:'LS04'});
   });
   test('等待默认请求轻量视图，即使旧服务返回正文也只保留状态元信息',async()=>{
-    const {client,calls}=fixture(()=>({id:attempt,workflow_id:question,ordinal:5,status:'failed',completed:true,error:'可检查后重试',result:{text:'大段答案'},input:{secret:'不应输出'}}));
+    const {client,calls}=fixture(()=>({id:attempt,workflow_id:question,ordinal:4,status:'failed',completed:true,error:'可检查后重试',result:{text:'大段题包'},input:{secret:'不应输出'}}));
     const result=await runCommand(['attempt','wait','--ids',attempt],client);
     expect(calls[0].url.searchParams.get('view')).toBe('status');
-    expect(result.attempts[0]).toMatchObject({id:attempt,workflow_id:question,ordinal:5,status:'failed',error:'可检查后重试',completed:true});
+    expect(result.attempts[0]).toMatchObject({id:attempt,workflow_id:question,ordinal:4,status:'failed',error:'可检查后重试',completed:true});
     expect(result.attempts[0]).not.toHaveProperty('result');expect(result.attempts[0]).not.toHaveProperty('input');
     expect(result.outcome).toBe('partial');
   });
   test('显式full等待与attempt show保留完整结果读取能力',async()=>{
-    const {client,calls}=fixture(()=>({id:attempt,status:'succeeded',completed:true,result:{text:'完整答案'}}));
+    const {client,calls}=fixture(()=>({id:attempt,status:'succeeded',completed:true,result:{text:'完整题包'}}));
     const waited=await runCommand(['attempt','wait','--ids',attempt,'--full'],client);
-    expect(waited.attempts[0].result.text).toBe('完整答案');expect(calls[0].url.searchParams.has('view')).toBe(false);
+    expect(waited.attempts[0].result.text).toBe('完整题包');expect(calls[0].url.searchParams.has('view')).toBe(false);
     const shown=await runCommand(['attempt','show','--attempt',attempt],client);
-    expect(shown.data.result.text).toBe('完整答案');
+    expect(shown.data.result.text).toBe('完整题包');
   });
-  test('两个模型完整合成流程可显式判定、归档与导出，任务关系不丢失', async () => {
+  test('四步平台流程可完整派发、归档与导出，任务关系不丢失', async () => {
     const posts:string[]=[];
     const {client}=fixture((url,init)=>{
       if(init?.method==='POST') {
@@ -66,7 +66,7 @@ describe('命令范围和结果', () => {
         return {results:[{workflow_id:question,status:'queued',attempt_id:attempt,attempt_ids:[attempt,second]}]};
       }
       if(url.pathname.includes('/attempts/'))return {id:url.pathname.split('/').at(-1),status:'succeeded',completed:true};
-      return {workflow:{id:question,title:'题目1'},steps:[{ordinal:7,status:'succeeded',result:{decision:'accepted',model_scores:{m1:{status:'passed',score:7,max_score:20,percentage:35,threshold:50},m2:{status:'passed',score:8,max_score:20,percentage:40,threshold:50}}}}]};
+      return {workflow:{id:question,title:'题目1'},steps:[{ordinal:4,status:'succeeded'},{ordinal:8,status:'succeeded'}]};
     });
     for(const key of ['receive_materials','redact_materials','author_question','publish_export']) {
       const dispatched=await runCommand(['step','dispatch',key,'--project',project,'--ids',question],client);
@@ -74,15 +74,14 @@ describe('命令范围和结果', () => {
       expect(done.attempts).toHaveLength(2);expect(done.outcome).toBe('complete');
     }
     const result=await runCommand(['result','show','--workflow',question],client);
-    expect(Object.keys(result.business.model_scores)).toEqual(['m1','m2']);
-    expect(result.business.decision).toBe('accepted');
+    expect(result.business).toEqual({execution_status:'succeeded',authoring_status:'succeeded',publication_status:'succeeded'});
     await runCommand(['export','create','--project',project],client);
     expect(posts).toHaveLength(5);
   });
-  test('原样保留无效评分与等待判定，不替服务端推算通过', async () => {
-    const {client}=fixture(()=>({steps:[{ordinal:6,status:'failed',result:{models:[{score_valid:false}]}},{ordinal:7,status:'waiting',result:{decision:'waiting',model_scores:{m1:{status:'invalid',threshold:50}}}}]}));
+  test('result show 原样映射出题与归档步骤状态，不伪造未完成状态', async () => {
+    const {client}=fixture(()=>({steps:[{ordinal:4,status:'succeeded'},{ordinal:8,status:'waiting'}]}));
     const result=await runCommand(['result','show','--workflow',question],client);
-    expect(result.business.decision).toBe('waiting');expect(result.business.model_scores.m1.status).toBe('invalid');
+    expect(result.business).toEqual({execution_status:'waiting',authoring_status:'succeeded',publication_status:'waiting'});
   });
   test('产物及Excel下载使用独立接口且禁止覆盖本机文件', async () => {
     const root=await mkdtemp(join(tmpdir(),'ai-distill-cli-test-'));
@@ -144,9 +143,9 @@ describe('命令范围和结果', () => {
       await runCommand(['step','dispatch',key,'--project',project,'--ids',question],client);
       expect(calls[0].url.pathname).toBe(`/api/projects/${project}/steps/${ordinal}/run-batch`);
     }
-    for(const sealedKey of ['model_answer','independent_score','accept_or_revise']){
+    for(const invalidKey of ['extract_text','load_rules','unknown_step']){
       const {client}=fixture(()=>({}));
-      await expect(runCommand(['step','dispatch',sealedKey,'--project',project,'--ids',question],client)).rejects.toThrow('隐藏步骤');
+      await expect(runCommand(['step','dispatch',invalidKey,'--project',project,'--ids',question],client)).rejects.toThrow('隐藏步骤');
     }
   });
   test('101道题分组，不扩大范围；后组断开仍保留已提交任务', async () => {
@@ -204,7 +203,7 @@ describe('命令范围和结果', () => {
       [['question','list','--project',project],`/api/projects/${project}/questions`,'GET'],
       [['material-package','list','--project',project],`/api/projects/${project}/material-packages`,'GET'],
       [['rules','list','--project',project],`/api/projects/${project}/rules`,'GET'],
-      [['models','show','--project',project],`/api/projects/${project}/answer-models`,'GET'],
+      [['models','api-catalog'],'/api/llm-api/models','GET'],
       [['attempt','show','--attempt',attempt],`/api/attempts/${attempt}`,'GET'],
       [['result','list'],'/api/results','GET'],
       [['export','list','--project',project],`/api/projects/${project}/exports`,'GET'],
@@ -279,16 +278,6 @@ describe('命令范围和结果', () => {
     const {client,calls}=fixture(()=>({id:attempt,status:'running',completed:false}));
     const result=await runCommand(['attempt','wait','--ids',attempt,'--timeout','0s'],client);
     expect(result.outcome).toBe('waiting');
-    expect(calls).toHaveLength(1);
-    expect(calls[0].init?.method).toBe('GET');
-  });
-  test('评分到判定链使用服务端结论，不从执行成功推断达标', async () => {
-    const {client,calls}=fixture(()=>({workflow:{id:question},steps:[
-      {ordinal:6,status:'succeeded',result:{models:[{model_id:'m1',score:16,max_score:20}]}},
-      {ordinal:7,status:'succeeded',result:{decision:'repair',model_scores:[{model_id:'m1',score:16,max_score:20,normalized_score:80,minimum_score:50,passed:false}]}},
-    ]}));
-    const result=await runCommand(['result','show','--workflow',question],client);
-    expect(result.business).toMatchObject({decision:'repair'});
     expect(calls).toHaveLength(1);
     expect(calls[0].init?.method).toBe('GET');
   });
@@ -510,21 +499,10 @@ test('批量等待公平覆盖整组，不被最前四个长任务阻塞，终�
  for(const id of ids.slice(4))expect(reads.get(id)).toBe(1);
 });
 
-test('CLI advice and local queue commands call the same HTTP operations without implicit task execution',async()=>{
- const {client,calls}=fixture(url=>url.pathname.endsWith('revision-advice')?{available:true,attempts:[]}:{mode:'local',items:[]});
- expect((await runCommand(['advice','show','--workflow',question],client)).outcome).toBe('complete');
- await runCommand(['advice','generate','--workflow',question],client);
+test('CLI本机队列查询与取消命令直接调用对应HTTP接口，不隐式执行任务',async()=>{
+ const {client,calls}=fixture(()=>({mode:'local',items:[]}));
  await runCommand(['queue','show'],client);await runCommand(['queue','cancel','--job',attempt],client);
- expect(calls.map(call=>[call.url.pathname,call.init?.method])).toEqual([[`/api/workflows/${question}/revision-advice`,'GET'],[`/api/workflows/${question}/revision-advice`,'POST'],['/api/system/execution-queue','GET'],[`/api/system/execution-queue/${attempt}/cancel`,'POST']]);
-});
-
-test('CLI advice stops on capacity overflow and keeps known rejections distinct from unknown outcomes',async()=>{
- const calls:string[]=[];
- const client=new ApiClient(undefined,async(input,init)=>{const path=new URL(input).pathname;calls.push(`${init?.method} ${path}`);if(init?.method==='GET')return Response.json({items:[{id:question,workflow_kind:'question'},{id:second,workflow_kind:'question'}],page:1,page_size:500,has_more:false});return Response.json({error:'本机待领取容量不足',code:'local_queue_full',dispatched:false,lane:'agent',limit:4,waiting:4,requested:1},{status:429});});
- const result:any=await runCommand(['advice','generate','--project',project,'--all'],client);
- expect(result.outcome).toBe('partial');expect(result.results).toMatchObject([{status:'capacity_exceeded',outcome_unknown:false,dispatched:false},{status:'not_dispatched'}]);expect(result.advice_attempt_ids).toEqual([]);expect(calls.filter(call=>call.startsWith('POST'))).toHaveLength(1);
- const rejected=new ApiClient(undefined,async()=>Response.json({error:'当前题目已达标'},{status:409}));
- await expect(runCommand(['advice','generate','--workflow',question],rejected)).rejects.toMatchObject({detail:{outcome_unknown:false,dispatched:false,http_status:409}});
+ expect(calls.map(call=>[call.url.pathname,call.init?.method])).toEqual([['/api/system/execution-queue','GET'],[`/api/system/execution-queue/${attempt}/cancel`,'POST']]);
 });
 
 test('材料导出使用安全独立文件名，保留长标题、冒号和完整正文',async()=>{
@@ -595,7 +573,7 @@ describe('工作流配置与显式恢复入口',()=>{
   ])await expect(runCommand(args,client)).rejects.toThrow();
   expect(calls).toHaveLength(0);
  });
- test('已封存步骤的设置修改被拒绝，出题配置经设置文件原样转交，不在CLI计算或派发',async()=>{
+ test('仅允许通过设置文件修改出题步骤配置，非出题步骤被拒绝且不在CLI计算或派发',async()=>{
   const root=await mkdtemp(join(tmpdir(),'cli-decision-config-'));
   const {client,calls}=fixture(()=>({saved:true}));
   const author={model:'gpt-6.1-sol',reasoning_effort:'high',prompt:'出题规则'};
@@ -603,7 +581,7 @@ describe('工作流配置与显式恢复入口',()=>{
    const path=join(root,'settings.json');await writeFile(path,JSON.stringify({steps:{author_question:author}}));
    expect((await runCommand(['project','settings','apply','--project',project,'--file',path],client)).outcome).toBe('complete');
    expect(calls.map(c=>c.url.pathname)).toEqual([`/api/projects/${project}/steps/4/config`]);
-   await writeFile(path,JSON.stringify({steps:{independent_score:{prompt:'禁止'}}}));
+   await writeFile(path,JSON.stringify({steps:{publish_export:{prompt:'禁止'}}}));
    await expect(runCommand(['project','settings','apply','--project',project,'--file',path],client)).rejects.toThrow('不支持通过设置文件修改步骤');
   }finally{await rm(root,{recursive:true,force:true});}
  });
@@ -775,7 +753,7 @@ describe('网页Agent派发参数', () => {
     const post=calls.find(call=>call.url.pathname.endsWith('/steps/4/run-batch'));
     expect(JSON.parse(String(post?.init?.body))).toEqual({workflow_ids:[question],web_settings:{provider:'gemini',thinking:true,model_label:'Code'}});
     await expect(runCommand(['step','dispatch','publish_export','--project',project,'--ids',question,'--web','gemini'],client)).rejects.toThrow('author_question');
-    await expect(runCommand(['step','dispatch','model_answer','--project',project,'--ids',question,'--web','gemini'],client)).rejects.toThrow('隐藏步骤');
+    await expect(runCommand(['step','dispatch','load_rules','--project',project,'--ids',question,'--web','gemini'],client)).rejects.toThrow('隐藏步骤');
     await expect(runCommand(['step','dispatch','author_question','--project',project,'--ids',question,'--web','chatgpt'],client)).rejects.toThrow();
     await expect(runCommand(['step','dispatch','author_question','--project',project,'--ids',question,'--web-thinking','on'],client)).rejects.toThrow('--web');
   });
@@ -836,14 +814,14 @@ describe('网页Agent派发参数', () => {
       await writeFile(jsonFile,JSON.stringify({jobs:[{id:attempt,kind:'step'}]}));
       await writeFile(ruleFile,'项目规则内容');
       const settingsFile=join(root,'settings.json');
-      await writeFile(settingsFile,JSON.stringify({answer_tools:{server_tools:['web_search'],local_tools:[]}}));
+      await writeFile(settingsFile,JSON.stringify({codex:{model:'gpt-6.1-sol',reasoning_effort:'high'}}));
 
       const {client,calls}=fixture(url=>{
-        if(url.pathname===`/api/workflows/${question}`)return{workflow:{id:question,project_id:project},steps:[{ordinal:7,status:'succeeded',result:{decision:'accepted'}}]};
+        if(url.pathname===`/api/workflows/${question}`)return{workflow:{id:question,project_id:project},steps:[{ordinal:4,status:'succeeded'},{ordinal:8,status:'succeeded'}]};
         if(url.pathname===`/api/projects/${project}/feishu-delivery`)return{capabilities:{target_override:true,draft_sync:true,attachment_format:true,combined_material:true}};
         if(url.pathname.endsWith('/feishu-draft-sync'))return{status:'succeeded',verification:{status:'passed'}};
         if(url.pathname.endsWith('/run-batch'))return{results:[{workflow_id:question,status:'queued',attempt_id:attempt}]};
-        return{ok:true,project:{id:project,skill_exists:true}};
+        return{ok:true,project:{id:project,skill_exists:true},model:'gpt-6.1-sol',reasoning_effort:'high'};
       });
 
       await runCommand(['step','dispatch','author_question','--project',project,'--ids',question,'--provider','agy','--model','gemini-4-carbon','--reasoning-effort','high'],client);
@@ -859,9 +837,9 @@ describe('网页Agent派发参数', () => {
       await expect(runCommand(['feishu','draft-sync','--workflow',question,'--replace-record-id','recAbc123','--revision-attempt',attempt],client)).rejects.toThrow('--replace-record-id');
 
       await runCommand(['project','settings','apply','--project',project,'--file',settingsFile],client);
-      expect(calls.at(-1)!.url.pathname).toBe(`/api/projects/${project}/answer-tools`);
+      expect(calls.at(-1)!.url.pathname).toBe(`/api/projects/${project}/agent-settings`);
       const shownSettings=await runCommand(['project','settings','show','--project',project],client);
-      expect(shownSettings.data).toHaveProperty('answer_tools');
+      expect(shownSettings.data).toHaveProperty('codex');
 
       await runCommand(['queue','adopt','--file',jsonFile],client);
       expect(calls.at(-1)!.url.pathname).toBe('/api/system/execution-queue/adopt');
@@ -1079,29 +1057,12 @@ describe('网页Agent派发参数', () => {
         `/api/workflows/${question}/authoring-results/${attempt}/select`,
         { expected_latest_attempt_id: second },
       ]);
-      await runCommand(['workflow', 'answer-score', 'restore', '--workflow', question, '--answer-only'], client);
-      expect([calls.at(-1)!.url.pathname, JSON.parse(String(calls.at(-1)!.init?.body))]).toEqual([
-        `/api/workflows/${question}/answer-score-results/restore`,
-        { answer_only: true },
-      ]);
       await runCommand(['workflow', 'library-history', '--workflow', question], client);
       expect(calls.at(-1)!.url.pathname).toBe(`/api/workflows/${question}/library-history`);
       await runCommand(['workflow', 'deleted-sources', '--project', project, '--ids', `${question},${second}`], client);
       expect(calls.at(-1)!.url.pathname + calls.at(-1)!.url.search).toBe(`/api/projects/${project}/deleted-question-sources?ids=${question},${second}`);
 
-      await runCommand(['attempt', 'cancel-waiting-score', '--attempt', attempt, '--workflow', question, '--executor', second], client);
-      expect(JSON.parse(String(calls.at(-1)!.init?.body))).toEqual({ workflow_id: question, executor_id: second });
-      await expect(runCommand(['attempt', 'cancel-stopped-executor', '--attempt', attempt, '--workflow', question, '--executor', second, '--expected-heartbeat', 'null', '--executor-stopped'], client)).rejects.toThrow('--acknowledge-unknown-result');
-      await runCommand(['attempt', 'cancel-stopped-executor', '--attempt', attempt, '--workflow', question, '--executor', second, '--expected-heartbeat', 'null', '--executor-stopped', '--acknowledge-unknown-result'], client);
-      expect(JSON.parse(String(calls.at(-1)!.init?.body))).toEqual({
-        workflow_id: question,
-        executor_id: second,
-        expected_heartbeat_at: null,
-        executor_stopped: true,
-        acknowledge_unknown_result: true,
-      });
-
-      // 系统健康、提示词、监控源与模型目录
+      // 系统健康、提示词、监控源与API模型目录
       await runCommand(['system', 'health'], client);
       expect(calls.at(-1)!.url.pathname).toBe('/api/health');
       await runCommand(['system', 'prompts', 'show'], client);
@@ -1115,10 +1076,6 @@ describe('网页Agent派发参数', () => {
       ]);
       await runCommand(['models', 'api-catalog'], client);
       expect(calls.at(-1)!.url.pathname).toBe('/api/llm-api/models');
-      await runCommand(['models', 'register', '--file', modelFile], client);
-      expect([calls.at(-1)!.url.pathname, calls.at(-1)!.init?.method]).toEqual(['/api/answer-models', 'POST']);
-      await runCommand(['models', 'toggle', '--model-id', second, '--enabled', 'false'], client);
-      expect([calls.at(-1)!.url.pathname, JSON.parse(String(calls.at(-1)!.init?.body))]).toEqual([`/api/answer-models/${second}`, { enabled: false }]);
       await runCommand(['monitor', 'sources'], client);
       expect(calls.at(-1)!.url.pathname).toBe('/api/monitor-sources');
       await runCommand(['monitor', 'show', '--source', 'local'], client);
@@ -1293,128 +1250,6 @@ describe('网页Agent派发参数', () => {
       if (prevStorage === undefined) delete process.env.STORAGE_DIR;
       else process.env.STORAGE_DIR = prevStorage;
       await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  test('export failed 与 export review 校验版本/SHA256 绑定、幂等复用并不覆盖篡改目录', async () => {
-    const { createHash, randomUUID } = await import('node:crypto');
-    const { rmdir } = await import('node:fs/promises');
-    const { resolve } = await import('node:path');
-    const exportProj = randomUUID();
-    const wfRepair = randomUUID();
-    const wfAccepted = randomUUID();
-    const authorAttemptId = randomUUID();
-    const decRepairId = randomUUID();
-    const decAcceptedId = randomUUID();
-    const modelId = randomUUID();
-    const ansAttemptId = randomUUID();
-    const scoreAttemptId = randomUUID();
-    const artQuestion = randomUUID();
-    const artAnswer = randomUUID();
-    const artScore = randomUUID();
-
-    const answerBytes = new TextEncoder().encode('模型作答完整内容');
-    const answerSha = createHash('sha256').update(answerBytes).digest('hex');
-    const scoreJsonBytes = new TextEncoder().encode('{"score":35}');
-    const questionBytes = new TextEncoder().encode('题面完整文本');
-
-    const exportBaseRoot = resolve(import.meta.dir, '../assets/未达标题目');
-    const projectExportDir = join(exportBaseRoot, exportProj);
-
-    const buildWorkflowPayload = (wfId: string, decisionVal: 'repair' | 'accepted', decAttemptId: string) => ({
-      workflow: { id: wfId, project_id: exportProj, source_key: `测试题_${wfId.slice(0, 6)}` },
-      steps: [
-        { ordinal: 4, status: 'succeeded', result: { question_id: 'Q-1', question_version: 'qv1', rubric_version: 'rv1' } },
-        {
-          ordinal: 6,
-          status: 'succeeded',
-          result: {
-            models: [
-              {
-                model_id: modelId,
-                name: 'Doubao-Pro',
-                answer_attempt_id: ansAttemptId,
-                score_attempt_id: scoreAttemptId,
-                score_status: 'succeeded',
-                valid: true,
-                score: 65,
-                max_score: 100,
-                binding: { answer_sha256: answerSha },
-              },
-            ],
-          },
-        },
-        {
-          ordinal: 7,
-          status: 'succeeded',
-          result: {
-            decision: decisionVal,
-            model_scores: { [modelId]: { score: 65, max_score: 100, percentage: 65, threshold: 50, status: decisionVal === 'repair' ? 'failed' : 'passed' } },
-          },
-        },
-      ],
-      attempts: [
-        { id: authorAttemptId, ordinal: 4, status: 'succeeded' },
-        { id: decAttemptId, ordinal: 7, status: 'succeeded' },
-      ],
-      artifacts: [
-        { id: artQuestion, kind: 'authored_question', attempt_id: authorAttemptId, question_version: 'qv1' },
-        { id: artAnswer, kind: 'model_answer', attempt_id: ansAttemptId, question_version: 'qv1' },
-        { id: artScore, kind: 'score_report', attempt_id: scoreAttemptId, question_version: 'qv1' },
-      ],
-    });
-
-    const client = new ApiClient(undefined, async (input) => {
-      const url = new URL(String(input));
-      if (url.pathname === `/api/projects/${exportProj}/workflow-ids`) {
-        expect(url.searchParams.get('kind')).toBe('question');
-        return Response.json({ items: [{ id: wfRepair, workflow_kind: 'question' }, { id: wfAccepted, workflow_kind: 'question' }], has_more: false });
-      }
-      if (url.pathname === `/api/workflows/${wfRepair}`) return Response.json(buildWorkflowPayload(wfRepair, 'repair', decRepairId));
-      if (url.pathname === `/api/workflows/${wfAccepted}`) return Response.json(buildWorkflowPayload(wfAccepted, 'accepted', decAcceptedId));
-      if (url.pathname === `/api/attempts/${authorAttemptId}`) return Response.json({ id: authorAttemptId, status: 'succeeded', result: { question_version: 'qv1', rubric_version: 'rv1' } });
-      if (url.pathname === `/api/attempts/${scoreAttemptId}`) {
-        return Response.json({
-          id: scoreAttemptId,
-          status: 'succeeded',
-          result: {
-            raw_text: '逐项评分详情',
-            validation: { valid: true },
-            binding: { answer_attempt_id: ansAttemptId, question_version: 'qv1', rubric_version: 'rv1', answer_sha256: answerSha },
-          },
-        });
-      }
-      if (url.pathname === `/api/artifacts/${artQuestion}/download`) return new Response(questionBytes);
-      if (url.pathname === `/api/artifacts/${artAnswer}/download`) return new Response(answerBytes);
-      if (url.pathname === `/api/artifacts/${artScore}/download`) return new Response(scoreJsonBytes);
-      return Response.json({});
-    });
-
-    try {
-      const failedRes = await runCommand(['export', 'failed', '--project', exportProj, '--all'], client);
-      expect(failedRes.outcome).toBe('complete');
-      expect(failedRes.results.map((r: any) => [r.workflow_id, r.status])).toEqual([
-        [wfRepair, 'exported'],
-        [wfAccepted, 'skipped'],
-      ]);
-      const exportedPath = failedRes.results[0].path as string;
-      const manifest = JSON.parse(await readFile(join(exportedPath, '清单.json'), 'utf8'));
-      expect(manifest.decision).toBe('repair');
-      expect(await readFile(join(exportedPath, `模型-${modelId}`, '作答.txt'), 'utf8')).toBe('模型作答完整内容');
-
-      // 重复导出同一未变判定返回 already_exported
-      const repeatRes = await runCommand(['export', 'failed', '--project', exportProj, '--ids', wfRepair], client);
-      expect(repeatRes.results[0].status).toBe('already_exported');
-
-      // export review 支持导出 accepted 题并写入复核用途标记
-      const reviewRes = await runCommand(['export', 'review', '--project', exportProj, '--ids', wfAccepted], client);
-      expect(reviewRes.outcome).toBe('complete');
-      expect(reviewRes.results[0].status).toBe('exported');
-      const reviewManifest = JSON.parse(await readFile(join(reviewRes.results[0].path, '清单.json'), 'utf8'));
-      expect(reviewManifest.export_purpose).toBe('指定题目作答质量复核');
-    } finally {
-      await rm(projectExportDir, { recursive: true, force: true });
-      await rmdir(exportBaseRoot).catch(() => {});
     }
   });
 
@@ -1630,6 +1465,7 @@ describe('网页Agent派发参数', () => {
     const wfCalFailed = '00000000-0000-4000-8000-000000000106';
     const wfAllPassed = '00000000-0000-4000-8000-000000000107';
     const wfSamplingOnly = '00000000-0000-4000-8000-000000000108';
+    const wfLegacy5Plus1Passed = '00000000-0000-4000-8000-000000000109';
     const batchId = '00000000-0000-4000-8000-000000000199';
 
     let submittedManifest: any = null;
@@ -1654,8 +1490,9 @@ describe('网页Agent派发参数', () => {
             { id: wfFresh, title: '刚出完题', authoring_status: 'succeeded', publication_status: 'not_started' },
             { id: wfGatePassed, title: '已过门禁', authoring_status: 'succeeded', publication_status: 'not_started' },
             { id: wfCalFailed, title: '标定失败题', authoring_status: 'succeeded', publication_status: 'not_started' },
-            { id: wfAllPassed, title: '标定已过待归档', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfAllPassed, title: 'formal_5已过待归档', authoring_status: 'succeeded', publication_status: 'not_started' },
             { id: wfSamplingOnly, title: '仅抽测通过题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfLegacy5Plus1Passed, title: '历史5+1已过待归档', authoring_status: 'succeeded', publication_status: 'not_started' },
           ],
         });
       }
@@ -1689,7 +1526,11 @@ describe('网页Agent派发参数', () => {
           return Response.json({
             steps: [
               { step_key: 'ale_verify_gate', status: 'succeeded' },
-              { step_key: 'ale_calibrate_8plus1', status: 'succeeded', summary: { qualification_status: 'formal_qualified' } },
+              {
+                step_key: 'ale_calibrate_8plus1',
+                status: 'succeeded',
+                summary: { mode: 'formal_5', policy: { preset: 'formal_5' }, qualification_status: 'formal_qualified' },
+              },
             ],
           });
         }
@@ -1701,6 +1542,18 @@ describe('网页Agent派发参数', () => {
             ],
           });
         }
+        if (wfId === wfLegacy5Plus1Passed) {
+          return Response.json({
+            steps: [
+              { step_key: 'ale_verify_gate', status: 'succeeded' },
+              {
+                step_key: 'ale_calibrate_8plus1',
+                status: 'succeeded',
+                summary: { mode: 'formal_5plus1', policy: { preset: 'formal_5plus1' }, qualification_status: 'formal_qualified' },
+              },
+            ],
+          });
+        }
       }
       if (url.pathname === '/api/dispatch-batches' && method === 'POST') {
         submittedManifest = JSON.parse(String(init?.body));
@@ -1709,7 +1562,7 @@ describe('网页Agent派发参数', () => {
       return Response.json({});
     });
 
-    // 1) 默认不传 --reset-failed：跳过已归档、出题中、未出题、标定失败题与仅抽测题；锁定 formal_5plus1 = 6 槽
+    // 1) 默认不传 --preset / --reset-failed：锁定默认 formal_5 = 5 槽；已达标 formal_5 与历史 formal_5plus1 均免重跑直通 archive
     const defaultRun = await runCommand(['dispatch', 'pipeline', '--project', project, '--all'], aleClient);
     expect(defaultRun.outcome).toBe('complete');
     expect(defaultRun.data.id).toBe(batchId);
@@ -1721,7 +1574,7 @@ describe('网页Agent派发参数', () => {
       { workflow_id: wfSamplingOnly, title: '仅抽测通过题', reason: 'sampling_only_needs_reset_failed_or_pilot_skip' },
     ]);
     const validated1 = validateManifest(submittedManifest);
-    expect(validated1.tasks).toHaveLength(6); // wfFresh(3) + wfGatePassed(2) + wfAllPassed(1)
+    expect(validated1.tasks).toHaveLength(7); // wfFresh(3) + wfGatePassed(2) + wfAllPassed(1) + wfLegacy5Plus1Passed(1)
     expect(submittedManifest.tasks).toEqual([
       {
         id: 'q04-gate',
@@ -1739,8 +1592,8 @@ describe('网页Agent派发参数', () => {
           project_id: project,
           step_from: 'q04-gate',
           step_key: 'ale_calibrate_8plus1',
-          preset: 'formal_5plus1',
-          max_parallel_subruns: 6,
+          preset: 'formal_5',
+          max_parallel_subruns: 5,
         },
       },
       {
@@ -1759,8 +1612,8 @@ describe('网页Agent派发参数', () => {
           project_id: project,
           workflow_id: wfGatePassed,
           step_key: 'ale_calibrate_8plus1',
-          preset: 'formal_5plus1',
-          max_parallel_subruns: 6,
+          preset: 'formal_5',
+          max_parallel_subruns: 5,
         },
       },
       {
@@ -1777,17 +1630,48 @@ describe('网页Agent派发参数', () => {
         expected_minutes: 1,
         input: { project_id: project, workflow_id: wfAllPassed, mode: 'archive' },
       },
+      {
+        id: 'q09-archive',
+        type: 'deliver',
+        weight: 1,
+        expected_minutes: 1,
+        input: { project_id: project, workflow_id: wfLegacy5Plus1Passed, mode: 'archive' },
+      },
     ]);
 
-    // 2) 传入 --reset-failed：仅失败项和抽测未正式达标项带 options: { reset_failed: true }，未启动项绝不误带 reset_failed
+    // 1b) 显式传 --preset formal_5plus1 --no-deliver：历史预设自动归一为默认 formal_5 = 5 槽；既有 formal_5 与历史 formal_5plus1 已达标题均跳过零重跑
+    const explicit5Plus1 = await runCommand(
+      ['dispatch', 'pipeline', '--project', project, '--all', '--preset', 'formal_5plus1', '--no-deliver'],
+      aleClient,
+    );
+    validateManifest(submittedManifest);
+    expect(submittedManifest.tasks.filter((t: any) => t.id.endsWith('-cal')).map((t: any) => [t.id, t.input.preset, t.input.max_parallel_subruns])).toEqual([
+      ['q04-cal', 'formal_5', 5],
+      ['q05-cal', 'formal_5', 5],
+    ]);
+    expect(explicit5Plus1.data.skipped).toContainEqual({
+      workflow_id: wfAllPassed,
+      title: 'formal_5已过待归档',
+      reason: 'custom_steps_already_succeeded',
+    });
+    expect(explicit5Plus1.data.skipped).toContainEqual({
+      workflow_id: wfLegacy5Plus1Passed,
+      title: '历史5+1已过待归档',
+      reason: 'custom_steps_already_succeeded',
+    });
+
+    // 2) 传入 --reset-failed：仅失败项和抽测未正式达标项按默认 formal_5 = 5 槽带 options: { reset_failed: true }，已达标 formal_5 / formal_5plus1 绝不重跑
     await runCommand(['dispatch', 'pipeline', '--project', project, '--all', '--reset-failed'], aleClient);
     validateManifest(submittedManifest);
     const freshCal = submittedManifest.tasks.find((t: any) => t.id === 'q05-cal');
     const failedCal = submittedManifest.tasks.find((t: any) => t.id === 'q06-cal');
     const samplingCal = submittedManifest.tasks.find((t: any) => t.id === 'q08-cal');
+    expect(freshCal.input).toMatchObject({ preset: 'formal_5', max_parallel_subruns: 5 });
     expect(freshCal.input.options).toBeUndefined();
-    expect(failedCal.input.options).toEqual({ reset_failed: true });
-    expect(samplingCal.input.options).toEqual({ reset_failed: true });
+    expect(failedCal.input).toMatchObject({ preset: 'formal_5', max_parallel_subruns: 5, options: { reset_failed: true } });
+    expect(samplingCal.input).toMatchObject({ preset: 'formal_5', max_parallel_subruns: 5, options: { reset_failed: true } });
+    expect(submittedManifest.tasks.find((t: any) => t.id === 'q07-cal')).toBeUndefined();
+    expect(submittedManifest.tasks.find((t: any) => t.id === 'q09-cal')).toBeUndefined();
 
     // 3) 初牛服务端定制步骤元数据发现 + formal_3models = 3 槽锁死 + --from auto 补出题
     let chuniuManifest: any = null;
@@ -1855,6 +1739,7 @@ describe('网页Agent派发参数', () => {
     const wfReadyRegrade = '00000000-0000-4000-8000-000000000201';
     const wfRunningSubruns = '00000000-0000-4000-8000-000000000202';
     const wfZeroSubruns = '00000000-0000-4000-8000-000000000203';
+    const wfReadyRegrade5Plus1 = '00000000-0000-4000-8000-000000000204';
     const batchId = '00000000-0000-4000-8000-000000000299';
     let submitted: any = null;
 
@@ -1872,9 +1757,10 @@ describe('网页Agent派发参数', () => {
           page: 1,
           has_more: false,
           workflows: [
-            { id: wfReadyRegrade, title: '待重评题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfReadyRegrade, title: '待重评formal_5题', authoring_status: 'succeeded', publication_status: 'not_started' },
             { id: wfRunningSubruns, title: '标定运行中', authoring_status: 'succeeded', publication_status: 'not_started' },
             { id: wfZeroSubruns, title: '无轨迹题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfReadyRegrade5Plus1, title: '待重评历史5+1题', authoring_status: 'succeeded', publication_status: 'not_started' },
           ],
         });
       }
@@ -1882,7 +1768,7 @@ describe('网页Agent派发参数', () => {
         return Response.json({
           steps: [
             { step_key: 'ale_verify_gate', status: 'succeeded' },
-            { step_key: 'ale_calibrate_8plus1', status: 'failed', active_sub_runs: 0, total_sub_runs: 6 },
+            { step_key: 'ale_calibrate_8plus1', status: 'failed', active_sub_runs: 0, total_sub_runs: 5 },
           ],
         });
       }
@@ -1890,7 +1776,7 @@ describe('网页Agent派发参数', () => {
         return Response.json({
           steps: [
             { step_key: 'ale_verify_gate', status: 'succeeded' },
-            { step_key: 'ale_calibrate_8plus1', status: 'running', active_sub_runs: 2, total_sub_runs: 6 },
+            { step_key: 'ale_calibrate_8plus1', status: 'running', active_sub_runs: 2, total_sub_runs: 5 },
           ],
         });
       }
@@ -1902,6 +1788,20 @@ describe('网页Agent派发参数', () => {
           ],
         });
       }
+      if (url.pathname === `/api/workflows/${wfReadyRegrade5Plus1}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'ale_verify_gate', status: 'succeeded' },
+            {
+              step_key: 'ale_calibrate_8plus1',
+              status: 'failed',
+              active_sub_runs: 0,
+              total_sub_runs: 6,
+              summary: { mode: 'formal_5plus1', policy: { preset: 'formal_5plus1' } },
+            },
+          ],
+        });
+      }
       if (url.pathname === '/api/dispatch-batches' && init?.method === 'POST') {
         submitted = JSON.parse(String(init.body));
         return Response.json({ id: batchId, state: 'active' });
@@ -1910,7 +1810,15 @@ describe('网页Agent派发参数', () => {
     });
 
     const res = await runCommand(
-      ['dispatch', 'pipeline', '--project', project, '--ids', `${wfReadyRegrade},${wfRunningSubruns},${wfZeroSubruns}`, '--regrade-only'],
+      [
+        'dispatch',
+        'pipeline',
+        '--project',
+        project,
+        '--ids',
+        `${wfReadyRegrade},${wfRunningSubruns},${wfZeroSubruns},${wfReadyRegrade5Plus1}`,
+        '--regrade-only',
+      ],
       client,
     );
     expect(res.outcome).toBe('complete');
@@ -1929,8 +1837,8 @@ describe('网页Agent派发参数', () => {
           project_id: project,
           workflow_id: wfReadyRegrade,
           step_key: 'ale_calibrate_8plus1',
-          preset: 'formal_5plus1',
-          max_parallel_subruns: 6,
+          preset: 'formal_5',
+          max_parallel_subruns: 5,
           options: { regrade_only: true },
         },
       },
@@ -1942,6 +1850,31 @@ describe('网页Agent派发参数', () => {
         input: {
           project_id: project,
           step_from: 'q01-cal',
+          mode: 'archive',
+        },
+      },
+      {
+        id: 'q04-cal',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 2,
+        input: {
+          project_id: project,
+          workflow_id: wfReadyRegrade5Plus1,
+          step_key: 'ale_calibrate_8plus1',
+          preset: 'formal_5',
+          max_parallel_subruns: 5,
+          options: { regrade_only: true },
+        },
+      },
+      {
+        id: 'q04-archive',
+        type: 'deliver',
+        weight: 1,
+        expected_minutes: 1,
+        input: {
+          project_id: project,
+          step_from: 'q04-cal',
           mode: 'archive',
         },
       },
@@ -1978,8 +1911,6 @@ describe('网页Agent派发参数', () => {
           'projects/ALE/raw-materials/案卷甲,projects/ALE/raw-materials/案卷乙',
           '--skill-path',
           'life_science',
-          '--preset',
-          'formal_5',
           '--agent-limit',
           '12',
           '--dry-run',
@@ -2086,4 +2017,366 @@ describe('网页Agent派发参数', () => {
 
     await expect(runCommand(['dispatch', 'wait', '--batch', batchId, '--timeout', '25h'], mkClient('succeeded'))).rejects.toThrow('24小时');
   });
+
+  test('dispatch pipeline 覆盖 --regrade-only 预设保留/门禁拦截/已归档提示、verify_gate 失败防死循环与 ordinal=8 before 锚点发现', async () => {
+    const wfArchived = '00000000-0000-4000-8000-000000000401';
+    const wfGateUnpassed = '00000000-0000-4000-8000-000000000402';
+    const wfSamplePreset = '00000000-0000-4000-8000-000000000403';
+    const wfSubRunConfigPreset = '00000000-0000-4000-8000-000000000404';
+    const batchId = '00000000-0000-4000-8000-000000000499';
+    let submitted: any = null;
+
+    const client = new ApiClient(undefined, async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/api/projects/${project}/custom-steps`) {
+        return Response.json({
+          project_key: '初牛',
+          steps: [
+            {
+              step_key: 'chuniu_harbor_verify_gate',
+              mode: 'queued_single',
+              lane: 'internal',
+              allow_explicit_pilot_skip: false,
+              anchor: { ordinal: 4, placement: 'after', order: 1 },
+              ui_presets: [],
+            },
+            {
+              step_key: 'chuniu_l4_rollout_3models',
+              mode: 'queued_subruns',
+              lane: 'agent',
+              allow_explicit_pilot_skip: true,
+              anchor: { ordinal: 8, placement: 'before', order: 1 },
+              blocks_downstream_ordinal: 8,
+              ui_presets: [
+                { value: 'formal_3models', default_parallel_slots: 3 },
+                { value: 'sample_2models', default_parallel_slots: 2 },
+                { value: 'pilot_1model', default_parallel_slots: 1 },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.pathname === `/api/projects/${project}/questions`) {
+        return Response.json({
+          project_id: project,
+          page: 1,
+          has_more: false,
+          workflows: [
+            { id: wfArchived, title: '已归档需撤回', authoring_status: 'succeeded', publication_status: 'succeeded' },
+            { id: wfGateUnpassed, title: '门禁失败题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfSamplePreset, title: '摘要预设保留题', authoring_status: 'succeeded', publication_status: 'not_started' },
+            { id: wfSubRunConfigPreset, title: '子运行配置预设保留题', authoring_status: 'succeeded', publication_status: 'not_started' },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfGateUnpassed}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'chuniu_harbor_verify_gate', status: 'failed' },
+            { step_key: 'chuniu_l4_rollout_3models', status: 'failed', active_sub_runs: 0, total_sub_runs: 1 },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfSamplePreset}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'chuniu_harbor_verify_gate', status: 'succeeded' },
+            {
+              step_key: 'chuniu_l4_rollout_3models',
+              status: 'failed',
+              active_sub_runs: 0,
+              total_sub_runs: 2,
+              summary: { preset: 'sample_2models' },
+            },
+          ],
+        });
+      }
+      if (url.pathname === `/api/workflows/${wfSubRunConfigPreset}/custom-steps`) {
+        return Response.json({
+          steps: [
+            { step_key: 'chuniu_harbor_verify_gate', status: 'succeeded' },
+            {
+              step_key: 'chuniu_l4_rollout_3models',
+              status: 'failed',
+              active_sub_runs: 0,
+              total_sub_runs: 1,
+              sub_runs: [{ id: attempt, config: { preset: 'pilot_1model' } }],
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/api/dispatch-batches' && init?.method === 'POST') {
+        submitted = JSON.parse(String(init.body));
+        return Response.json({ id: batchId, state: 'active' });
+      }
+      return Response.json({});
+    });
+
+    // 1) --regrade-only --ids：保留各自原预设（sample_2models=2 槽、pilot_1model=1 槽），拦截未过门禁与已归档题
+    const regradeRes = await runCommand(
+      [
+        'dispatch',
+        'pipeline',
+        '--project',
+        project,
+        '--ids',
+        [wfArchived, wfGateUnpassed, wfSamplePreset, wfSubRunConfigPreset].join(','),
+        '--regrade-only',
+      ],
+      client,
+    );
+    expect(regradeRes.data.skipped).toEqual([
+      { workflow_id: wfArchived, title: '已归档需撤回', reason: 'already_archived_run_workflow_archive_withdraw_first' },
+      { workflow_id: wfGateUnpassed, title: '门禁失败题', reason: 'verify_gate_not_passed' },
+    ]);
+    validateManifest(submitted);
+    expect(submitted.tasks.filter((t: any) => t.type === 'custom_step')).toEqual([
+      {
+        id: 'q03-cal',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 2,
+        input: {
+          project_id: project,
+          workflow_id: wfSamplePreset,
+          step_key: 'chuniu_l4_rollout_3models',
+          preset: 'sample_2models',
+          max_parallel_subruns: 2,
+          options: { regrade_only: true },
+        },
+      },
+      {
+        id: 'q04-cal',
+        type: 'custom_step',
+        weight: 1,
+        expected_minutes: 2,
+        input: {
+          project_id: project,
+          workflow_id: wfSubRunConfigPreset,
+          step_key: 'chuniu_l4_rollout_3models',
+          preset: 'pilot_1model',
+          max_parallel_subruns: 1,
+          options: { regrade_only: true },
+        },
+      },
+    ]);
+
+    // 2) 常规模式不带 --reset-failed：verify_gate=failed 跳过并提示 verify_gate_failed_pass_reset_failed，不死循环重跑坏门禁
+    const normalSkipRes = await runCommand(
+      ['dispatch', 'pipeline', '--project', project, '--ids', wfGateUnpassed],
+      client,
+    );
+    expect(normalSkipRes.data.noop).toBe(true);
+    expect(normalSkipRes.data.skipped).toEqual([
+      { workflow_id: wfGateUnpassed, title: '门禁失败题', reason: 'verify_gate_failed_pass_reset_failed' },
+    ]);
+
+    // 3) 常规模式带 --reset-failed：对失败的 verify_gate 透传 options: { reset_failed: true } 并串联后续步骤
+    await runCommand(
+      ['dispatch', 'pipeline', '--project', project, '--ids', wfGateUnpassed, '--reset-failed'],
+      client,
+    );
+    validateManifest(submitted);
+    expect(submitted.tasks[0]).toMatchObject({
+      id: 'q01-gate',
+      type: 'custom_step',
+      input: {
+        project_id: project,
+        workflow_id: wfGateUnpassed,
+        step_key: 'chuniu_harbor_verify_gate',
+        options: { reset_failed: true },
+      },
+    });
+    expect(submitted.tasks[1]).toMatchObject({
+      id: 'q01-cal',
+      type: 'custom_step',
+      input: {
+        project_id: project,
+        step_from: 'q01-gate',
+        step_key: 'chuniu_l4_rollout_3models',
+        preset: 'formal_3models',
+        max_parallel_subruns: 3,
+        options: { reset_failed: true },
+      },
+    });
+
+    // 4) --no-timeout 与 --execution-timeout 透传至 dispatch pipeline
+    await runCommand(
+      ['dispatch', 'pipeline', '--project', project, '--ids', wfGateUnpassed, '--reset-failed', '--no-timeout'],
+      client,
+    );
+    validateManifest(submitted);
+    expect(submitted.tasks[1].input).toMatchObject({
+      no_timeout: true,
+      timeout_ms: 0,
+    });
+    await runCommand(
+      ['dispatch', 'pipeline', '--project', project, '--ids', wfGateUnpassed, '--reset-failed', '--execution-timeout', '2h'],
+      client,
+    );
+    validateManifest(submitted);
+    expect(submitted.tasks[1].input).toMatchObject({
+      timeout_ms: 7_200_000,
+    });
+  });
+
+  test('workflow material-pdf / material-docx generate 支持交付前模式参数、API 契约映射及 --out-dir 本地防覆盖写出', async () => {
+    const wf = '99999999-1111-4111-8111-222222222222';
+    const calls: Array<{ method: string; path: string; body?: any }> = [];
+    const client = new ApiClient('http://127.0.0.1:3700', async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const path = `${url.pathname}${url.search}`;
+      const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path, body });
+
+      if (method === 'POST' && url.pathname === `/api/workflows/${wf}/material-pdf`) {
+        return new Response(
+          JSON.stringify({
+            mode: body?.mode ?? 'image',
+            combined: body?.combined === true,
+            reused: false,
+            archive_path: '附件库/ALE/第一期/样题',
+            manifest_filename: 'material-pdf-manifest.json',
+            artifacts: [{ filename: '案卷材料_第01册.pdf', sha256: 'a'.repeat(64), size_bytes: 16 }],
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (method === 'POST' && url.pathname === `/api/workflows/${wf}/material-docx`) {
+        return new Response(
+          JSON.stringify({
+            reused: false,
+            archive_path: '附件库/ALE/第一期/样题',
+            artifacts: [{ artifact_id: wf, material_id: wf, filename: '脱敏材料.docx', sha256: 'b'.repeat(64), reused: false }],
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (method === 'GET' && url.pathname === `/api/workflows/${wf}/material-export-file`) {
+        return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected route' }), { status: 404 });
+    });
+
+    // 非法 --mode 在发请求前拒绝
+    await expect(
+      runCommand(['workflow', 'material-pdf', 'generate', '--workflow', wf, '--mode', 'unknown'], client),
+    ).rejects.toThrow(/--mode 须为 image 或 hybrid/);
+    expect(calls).toHaveLength(0);
+
+    const tmpParent = await mkdtemp(join(tmpdir(), 'cli-mat-export-'));
+    try {
+      const pdfOutDir = join(tmpParent, 'pdf-out');
+      const pdfRes = await runCommand(
+        ['workflow', 'material-pdf', 'generate', '--workflow', wf, '--mode', 'hybrid', '--combined', '--out-dir', pdfOutDir],
+        client,
+      );
+      expect(pdfRes.outcome).toBe('complete');
+      expect(calls[0]).toEqual({
+        method: 'POST',
+        path: `/api/workflows/${wf}/material-pdf`,
+        body: { mode: 'hybrid', combined: true },
+      });
+      expect(calls[1]?.path).toBe(`/api/workflows/${wf}/material-export-file?filename=${encodeURIComponent('案卷材料_第01册.pdf')}`);
+      expect((await readFile(join(pdfOutDir, '案卷材料_第01册.pdf'))).subarray(0, 5).toString('utf8')).toBe('%PDF-');
+
+      // 已存在目录禁止覆盖
+      await expect(
+        runCommand(['workflow', 'material-pdf', 'generate', '--workflow', wf, '--out-dir', pdfOutDir], client),
+      ).rejects.toThrow(/输出目录必须不存在/);
+
+      const docxOutDir = join(tmpParent, 'docx-out');
+      const docxRes = await runCommand(
+        ['workflow', 'material-docx', 'generate', '--workflow', wf, '--combined', '--out-dir', docxOutDir],
+        client,
+      );
+      expect(docxRes.outcome).toBe('complete');
+      expect(docxRes.data.exported_files).toHaveLength(1);
+    } finally {
+      await rm(tmpParent, { recursive: true, force: true });
+    }
+  });
+
+  test('workflow ids、workflow authoring recover-draft 与 library name-revision 完整对齐服务端 HTTP 契约', async () => {
+    const proj = '11111111-1111-4111-8111-111111111111';
+    const wf = '22222222-2222-4222-8222-222222222222';
+    const att = '33333333-3333-4333-8333-333333333333';
+    const red = '44444444-4444-4444-8444-444444444444';
+    const calls: Array<{ method: string; path: string; body?: any }> = [];
+    const client = new ApiClient('http://127.0.0.1:3700', async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path: `${url.pathname}${url.search}`, body });
+      return Response.json({ ok: true });
+    });
+
+    await expect(
+      runCommand(['workflow', 'ids', '--project', proj, '--kind', 'invalid'], client),
+    ).rejects.toThrow(/--kind 须为/);
+    await expect(
+      runCommand(['workflow', 'authoring', 'recover-draft', '--workflow', wf, '--attempt', att], client),
+    ).rejects.toThrow(/须且只能指定 --inspect 或 --file/);
+
+    await runCommand(['workflow', 'ids', '--project', proj, '--kind', 'question', '--page', '2', '--page-size', '200'], client);
+    await runCommand(['workflow', 'authoring', 'recover-draft', '--workflow', wf, '--attempt', att, '--inspect'], client);
+
+    const tmpDir = await mkdtemp(join(tmpdir(), 'cli-sync-test-'));
+    try {
+      const draftPath = join(tmpDir, 'recover.json');
+      const reviewPath = join(tmpDir, 'review.json');
+      const applyPath = join(tmpDir, 'apply.json');
+      await writeFile(draftPath, JSON.stringify({ expected_input_digest: 'd1', reason: 'fix', draft: { question: 'q' } }));
+      await writeFile(reviewPath, JSON.stringify({ project_id: proj, redaction_id: red, candidates: [] }));
+      await writeFile(applyPath, JSON.stringify({ project_id: proj, request_key: wf, review_call_id: 'c1', preview_digest: 'p1', reason: 'ok' }));
+
+      await runCommand(['workflow', 'authoring', 'recover-draft', '--workflow', wf, '--attempt', att, '--file', draftPath], client);
+      await runCommand(['library', 'name-revision', 'source', '--redaction', red, '--project', proj], client);
+      await runCommand(['library', 'name-revision', 'review', '--file', reviewPath], client);
+      await runCommand(['library', 'name-revision', 'preview', '--redaction', red, '--project', proj, '--review-call-id', 'call-01'], client);
+      await runCommand(['library', 'name-revision', 'apply', '--redaction', red, '--file', applyPath], client);
+
+      expect(calls).toEqual([
+        { method: 'GET', path: `/api/projects/${proj}/workflow-ids?kind=question&page=2&page_size=200`, body: undefined },
+        { method: 'GET', path: `/api/workflows/${wf}/authoring-results/${att}/recover-draft`, body: undefined },
+        { method: 'POST', path: `/api/workflows/${wf}/authoring-results/${att}/recover-draft`, body: { expected_input_digest: 'd1', reason: 'fix', draft: { question: 'q' } } },
+        { method: 'GET', path: `/api/material-library/redactions/${red}/name-revision-source?project_id=${proj}`, body: undefined },
+        { method: 'POST', path: '/api/material-library/name-revisions/review-mappings', body: { project_id: proj, redaction_id: red, candidates: [] } },
+        { method: 'POST', path: `/api/material-library/redactions/${red}/name-revisions/preview`, body: { project_id: proj, review_call_id: 'call-01' } },
+        { method: 'POST', path: `/api/material-library/redactions/${red}/name-revisions/apply`, body: { project_id: proj, request_key: wf, review_call_id: 'c1', preview_digest: 'p1', reason: 'ok' } },
+      ]);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('材料批次预览 CLI 使用共用HTTP契约且不自动启动', async () => {
+  const dir=await mkdtemp(join(tmpdir(),'material-batch-preview-'));
+  try {
+    const body={id:attempt,kind:'prepare',package_ids:[question],source:'original'};
+    const path=join(dir,'request.json'); await writeFile(path,JSON.stringify(body));
+    const {client,calls}=fixture(()=>({id:attempt,manifest:null,items:[],counts:{ready:0,skipped:1}}));
+    const result=await runCommand(['library','batch','preview','--file',path],client);
+    expect(result.data.id).toBe(attempt); expect(calls).toHaveLength(1);
+    expect(calls[0]!.url.pathname).toBe('/api/material-library/batches/preview');
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual(body);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test('材料预览清单独占导出且已有文件不覆盖', async () => {
+  const dir=await mkdtemp(join(tmpdir(),'material-manifest-export-'));
+  try {
+    const path=join(dir,'request.json'), output=join(dir,'manifest.json');
+    await writeFile(path,JSON.stringify({id:attempt,kind:'extract',package_ids:[question]}));
+    const manifest={version:1,id:attempt,tasks:[]};
+    const {client,calls}=fixture(()=>({id:attempt,manifest}));
+    const args=['library','batch','preview','--file',path,'--manifest-out',output];
+    await runCommand(args,client);
+    expect(JSON.parse(await readFile(output,'utf8'))).toEqual(manifest);
+    await expect(runCommand(args,client)).rejects.toThrow();
+    expect(JSON.parse(await readFile(output,'utf8'))).toEqual(manifest);
+    expect(calls.every(call=>call.url.pathname==='/api/material-library/batches/preview')).toBe(true);
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });

@@ -1,13 +1,13 @@
 <!--
-职责：在项目详情页列出当前版本已达标题目及其材料包，汇总各模型分数并打开全文弹窗。
-关键方法与用法：接收题目、材料包、导出状态与错误，发出 `export` 事件；负责搜索、异常筛选、分页和单题归档入口。
+职责：在项目详情页列出当前已完成出题的可交付题目及其材料包，并打开全文弹窗。
+关键方法与用法：接收题目、材料包、导出状态与错误，发出 `export` 事件；负责搜索、归档筛选、分页和单题归档入口。
 -->
 
 <script setup lang="ts">
 import type { ProjectWorkflowStatus, Workflow } from '../types/api';
 import AcceptedQuestionDetail from './AcceptedQuestionDetail.vue';
 
-const props=defineProps<{workflows:Workflow[];packages:Workflow[];workflowStatus?:Record<string,ProjectWorkflowStatus>;exporting?:boolean;exportError?:string}>();
+const props=defineProps<{workflows:Workflow[];totalQuestions?:number;packages:Workflow[];workflowStatus?:Record<string,ProjectWorkflowStatus>;exporting?:boolean;exportError?:string}>();
 const emit=defineEmits<{export:[]}>();
 const search=shallowRef('');
 const filter=shallowRef<'全部'|'待归档'|'已归档'>('全部');
@@ -16,7 +16,7 @@ const selected=shallowRef<Workflow|null>(null);
 const pageSize=20;
 function isDeliverable(flow:Workflow){
  const step4=props.workflowStatus?.[flow.id]?.steps.find(step=>step.ordinal===4);
- return step4?.status==='succeeded'||flow.current_ordinal===7||flow.publication_status==='succeeded';
+ return step4?.status==='succeeded'||flow.publication_status==='succeeded';
 }
 const accepted=computed(()=>props.workflows.filter(isDeliverable));
 const packageNames=computed(()=>Object.fromEntries(props.packages.map(item=>[item.id,item.title])));

@@ -46,7 +46,8 @@ export async function resumePreparation(pool:Pool,root:string,previousJobId:stri
  if(!previous)throw new HTTPException(404,{message:'原整理任务不存在'});
  if(!['failed','cancelled'].includes(previous.status))throw conflict('仅可显式续作已失败或取消的整理任务');
  const input=previous.input_snapshot;
- return enqueuePreparation(pool,root,previous.revision_id,{request_key:body.request_key,previous_job_id:previousJobId,...(input.redaction_id?{redaction_id:input.redaction_id}:{extraction_job_id:input.extraction_job_id}),...(input.project_id?{project_id:input.project_id}:{}),...(previous.config_snapshot.api?{api_settings:previous.config_snapshot.api}:previous.config_snapshot.web?{web_settings:previous.config_snapshot.web}:{agent_settings:previous.config_snapshot.agent}),execution_timeout_ms:body.execution_timeout_ms===undefined?(previous.config_snapshot.settings?.execution?.task_timeout_ms??30*60*1000):body.execution_timeout_ms});
+ const resolvedTimeout=body.no_timeout===true||body.execution_timeout_ms===null?0:body.execution_timeout_ms===undefined?(previous.config_snapshot.settings?.execution?.task_timeout_ms??30*60*1000):body.execution_timeout_ms;
+ return enqueuePreparation(pool,root,previous.revision_id,{request_key:body.request_key,previous_job_id:previousJobId,...(input.redaction_id?{redaction_id:input.redaction_id}:{extraction_job_id:input.extraction_job_id}),...(input.project_id?{project_id:input.project_id}:{}),...(previous.config_snapshot.api?{api_settings:previous.config_snapshot.api}:previous.config_snapshot.web?{web_settings:previous.config_snapshot.web}:{agent_settings:previous.config_snapshot.agent}),execution_timeout_ms:resolvedTimeout});
 }
 export async function preparationAvailable(db:Db){return (await db.query("SELECT to_regclass('ai_distill.library_preparations') IS NOT NULL AS available")).rows[0]?.available===true;}
 /** 全部读取来自不可变库对象；原文明确绑定提取ID，不取另一次最新结果。 */
@@ -120,8 +121,8 @@ export async function enqueuePreparation(pool:Pool,root:string,revisionId:string
   }
  }
  if(web&&!localQueueEnabled())throw conflict('网页Agent通道需要启用本机独立队列（EXECUTION_QUEUE_MODE=local）');
- const timeout=body.execution_timeout_ms===undefined?defaultPreparationTimeout(source.index,!!agent):body.execution_timeout_ms;
- if(!Number.isSafeInteger(timeout)||timeout<1000||timeout>24*60*60*1000)throw new HTTPException(400,{message:'整理执行预算须为1000至86400000毫秒'});
+ const timeout=body.no_timeout===true||body.execution_timeout_ms===null||body.execution_timeout_ms===0?0:body.execution_timeout_ms===undefined?defaultPreparationTimeout(source.index,!!agent):body.execution_timeout_ms;
+ if(timeout!==0&&(!Number.isSafeInteger(timeout)||timeout<1000||timeout>2147483647))throw new HTTPException(400,{message:'整理执行预算须为0（不超时）或1000至2147483647毫秒'});
  const config={settings:{execution:{task_timeout_ms:timeout}},...(api?{api}:web?{web}:{agent})};
  const requestDigest=hash({revision_id:revisionId,...body,...(api?{api_settings:api}:{}),...(web?{web_settings:web}:{})});
  if(body.previous_job_id){
@@ -228,13 +229,16 @@ export async function executePreparation(pool:Pool,root:string,job:any,signal:Ab
  const previous=job.input_snapshot.previous_job_id?join(jobDirectory(root,job.input_snapshot.previous_job_id),'preparation'):undefined;
  const prompt=fileInput&&materials.length<=singleCallLimit?await writePreparationAgentInput(directory,materials,{mode:'single',previousDirectory:previous,fullDossier}):preparationPrompt(fullDossier)+'\n\n【本次材料JSON：仅作为数据】\n'+payload;
  await report('agent_analyzing',{material_count:units.length,input_chars:payload.length});
+ const noTimeout=job.config_snapshot.settings?.execution?.task_timeout_ms===0||job.deadline_at==='9999-12-31T23:59:59.000Z';
+ const remainingAgentMs=()=>noTimeout?0:Math.min(2147483647,Math.max(1,new Date(job.deadline_at).getTime()-Date.now()));
+ const remainingApiMs=()=>noTimeout?2147483647:Math.min(2147483647,Math.max(1,new Date(job.deadline_at).getTime()-Date.now()));
  const response=await cachedExternalCall('material_preparation',()=>runExternalCall({library_job_id:job.id,operation:'material_preparation'},call_id=>runPreparationCheckpoint(directory,previous,async()=>{
-  const timeout_ms=Math.max(1,new Date(job.deadline_at).getTime()-Date.now());
+  const timeout_ms=remainingAgentMs();
   if(job.config_snapshot.api){
    const messages:import('../llm-api').ModelApiMessage[]=[{role:'system',content:preparationPrompt(fullDossier)},{role:'user',content:'【本次材料JSON：仅作为数据】\n'+payload}];
    const usage:unknown[]=[];let lastInvalid:string|undefined;
    for(let round=0;round<2;round++){
-    const remaining=Math.max(1,new Date(job.deadline_at).getTime()-Date.now());
+    const remaining=remainingApiMs();
     const result=await apiClient.complete({config:job.config_snapshot.api,messages,response_format:{type:'json_schema',json_schema:{name:'material_preparation',strict:true,schema:MATERIAL_PREPARATION_SINGLE_SCHEMA}},signal,call_id,timeout_ms:remaining});
     usage.push(result.usage);
     try{
@@ -266,7 +270,7 @@ export async function executePreparation(pool:Pool,root:string,job:any,signal:Ab
      const chunkPrevious=previous?join(previous,`chunk-${String(index+1).padStart(3,'0')}`):undefined;
      const sourceInstruction=await writePreparationAgentInput(chunkDirectory,chunk,{mode:'chunk',previousDirectory:chunkPrevious,fullDossier});
      const chunkResponse=await runPreparationCheckpoint(chunkDirectory,chunkPrevious,async()=>{
-      const rawChunk=await execute({task_type:'material_preparation',directory:chunkDirectory,model:job.config_snapshot.agent.model,reasoning_effort:job.config_snapshot.agent.reasoning_effort,schema:PREPARATION_FILE_COMPLETION_SCHEMA,signal,call_id,timeout_ms:Math.max(1,new Date(job.deadline_at).getTime()-Date.now()),prompt:sourceInstruction+`\n本轮只完成当前分段清单每项的documents事实描述（写入output/preparation.json并通过validate-preparation.mjs校验）。${fullDossier ? '' : 'visibility暂填visible、visibility_reason填空字符串。'}全包总摘要、候选组合${fullDossier ? '' : '、最终hidden文书判定'}和出题支持度由后续全包汇总统一决定。`,validate:validatePreparationFileDeclaration});
+      const rawChunk=await execute({task_type:'material_preparation',directory:chunkDirectory,model:job.config_snapshot.agent.model,reasoning_effort:job.config_snapshot.agent.reasoning_effort,schema:PREPARATION_FILE_COMPLETION_SCHEMA,signal,call_id,timeout_ms:remainingAgentMs(),prompt:sourceInstruction+`\n本轮只完成当前分段清单每项的documents事实描述（写入output/preparation.json并通过validate-preparation.mjs校验）。${fullDossier ? '' : 'visibility暂填visible、visibility_reason填空字符串。'}全包总摘要、候选组合${fullDossier ? '' : '、最终hidden文书判定'}和出题支持度由后续全包汇总统一决定。`,validate:validatePreparationFileDeclaration});
       const parsed=await readPreparationAgentOutput<{documents:any[]}>(chunkDirectory,rawChunk.result);
       const items=parsed?.documents;
       if(!Array.isArray(items)||items.length!==chunk.length||new Set(items.map((item:any)=>item?.id)).size!==chunk.length||items.some((item:any)=>!chunk.some(source=>source.id===item?.id)||typeof item.summary!=='string'||!item.summary.trim()||/未完成(?:全包|全文).{0,8}(?:核验|阅读)|暂不提交实质摘要/.test(item.summary)))throw new Error('材料整理分段描述缺失或未完成');
@@ -278,7 +282,7 @@ export async function executePreparation(pool:Pool,root:string,job:any,signal:Ab
     const overviewPrevious=previous?join(previous,'overview'):undefined;
     const overviewPrompt=await writePreparationOverviewInput(overviewDirectory,descriptions.map(item=>({id:item.id,title:titleById.get(item.id)??'',document_type:item.document_type,tags:item.tags,summary:item.summary,notes:item.notes})),overviewPrevious,fullDossier ? materials : undefined);
     const overview=await runPreparationCheckpoint(overviewDirectory,overviewPrevious,async()=>{
-     const rawOverview=await execute({task_type:'material_preparation',directory:overviewDirectory,model:job.config_snapshot.agent.model,reasoning_effort:job.config_snapshot.agent.reasoning_effort,schema:PREPARATION_FILE_COMPLETION_SCHEMA,signal,call_id,timeout_ms:Math.max(1,new Date(job.deadline_at).getTime()-Date.now()),prompt:overviewPrompt,validate:validatePreparationFileDeclaration});
+     const rawOverview=await execute({task_type:'material_preparation',directory:overviewDirectory,model:job.config_snapshot.agent.model,reasoning_effort:job.config_snapshot.agent.reasoning_effort,schema:PREPARATION_FILE_COMPLETION_SCHEMA,signal,call_id,timeout_ms:remainingAgentMs(),prompt:overviewPrompt,validate:validatePreparationFileDeclaration});
      const parsedOverview=await readPreparationAgentOutput<any>(overviewDirectory,rawOverview.result);
      const mergedDocs=mergeOverviewHiddenDocuments(descriptions,parsedOverview?.hidden_documents,new Set(unitIds));
      const combined={package_summary:parsedOverview?.package_summary,documents:mergedDocs,combinations:parsedOverview?.combinations,question_support:parsedOverview?.question_support};
@@ -320,7 +324,7 @@ export async function executePreparation(pool:Pool,root:string,job:any,signal:Ab
     await writeFile(imagePath,bytes,{mode:0o600});
     const previousImageDirectory=previous?join(previous,'images',file.file_id,candidate.id):undefined;
     decision=await imageDecisionCheckpoint(imageDirectory,previousImageDirectory,candidate.sha256,async()=>{
-     const answer=await execute({task_type:'material_image_review',directory:imageDirectory,model:job.config_snapshot.agent.model,reasoning_effort:job.config_snapshot.agent.reasoning_effort,signal,timeout_ms:Math.max(1,new Date(job.deadline_at).getTime()-Date.now()),schema:{type:'object',additionalProperties:false,properties:{keep:{type:'boolean'},reason:{type:'string'}},required:['keep','reason']},prompt:`查看当前工作目录中的图片 ${imageName}。逐张检查：无可见文字且无身份信息的独立临床图像（影像、心电图、病理切片、临床照片或诊疗曲线）应保留；有文字但确认仅为非身份诊疗标注的临床图像也可保留。姓名、编号、二维码、印章、整页扫描、标识、页眉及装饰图均不保留；无法确认是否含身份信息或是否有临床判断价值时不保留。只返回 keep 和 reason。`,validate:(value:unknown)=>value as {keep:boolean;reason:string}});
+     const answer=await execute({task_type:'material_image_review',directory:imageDirectory,model:job.config_snapshot.agent.model,reasoning_effort:job.config_snapshot.agent.reasoning_effort,signal,timeout_ms:remainingAgentMs(),schema:{type:'object',additionalProperties:false,properties:{keep:{type:'boolean'},reason:{type:'string'}},required:['keep','reason']},prompt:`查看当前工作目录中的图片 ${imageName}。逐张检查：无可见文字且无身份信息的独立临床图像（影像、心电图、病理切片、临床照片或诊疗曲线）应保留；有文字但确认仅为非身份诊疗标注的临床图像也可保留。姓名、编号、二维码、印章、整页扫描、标识、页眉及装饰图均不保留；无法确认是否含身份信息或是否有临床判断价值时不保留。只返回 keep 和 reason。`,validate:(value:unknown)=>value as {keep:boolean;reason:string}});
      return answer.result;
     });
     decisionsBySha.set(candidate.sha256,decision);
@@ -399,10 +403,10 @@ export async function refreshWorkflowMaterialScope(pool:Pool,workflowId:string){
   if(!current)throw new HTTPException(404,{message:'工作流不存在'});
   if(current.workflow_kind==='material_package')throw conflict('请在题目上同步材料整理范围');
   await supersedeForeignPending(db,{kind:'step',id:workflowId,ordinal:4});
-  if((await db.query("SELECT 1 FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal BETWEEN 4 AND 8 AND status IN ('waiting','running') LIMIT 1",[workflowId])).rowCount)throw conflict('题目存在运行或排队中的步骤任务，请完成后再同步整理范围');
+  if((await db.query("SELECT 1 FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal IN (4,8) AND status IN ('waiting','running') LIMIT 1",[workflowId])).rowCount)throw conflict('题目存在运行或排队中的步骤任务，请完成后再同步整理范围');
   const synced=await syncWorkflowMaterialScope(db,workflowId);
   if(synced.changed){
-   await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal BETWEEN 4 AND 8",[workflowId]);
+   await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal IN (4,8)",[workflowId]);
    await db.query("UPDATE ai_distill.workflows SET status='waiting' WHERE id=$1",[workflowId]);
    await db.query("UPDATE ai_distill.project_exports SET status='stale',error='材料整理范围已更新',finished_at=now() WHERE project_id=$1 AND (status='running' OR (status='succeeded' AND $2::uuid=ANY(workflow_ids)))",[current.project_id,workflowId]);
   }
@@ -419,15 +423,17 @@ export function registerPreparationRoutes(app:import('hono').Hono,pool:Pool,root
  app.post('/api/material-library/revisions/:id/prepare',async c=>{
   const {uuid}=await import('../validation');const revision=uuid(c.req.param('id'));let body:any;
   try{body=await c.req.json();}catch{throw new HTTPException(400,{message:'整理请求需要有效JSON'});}
-  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>!['request_key','redaction_id','extraction_job_id','project_id','agent_settings','api_settings','web_settings','execution_timeout_ms','previous_job_id','force'].includes(k)))throw new HTTPException(400,{message:'材料整理请求字段无效'});
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(k=>!['request_key','redaction_id','extraction_job_id','project_id','agent_settings','api_settings','web_settings','execution_timeout_ms','no_timeout','previous_job_id','force'].includes(k)))throw new HTTPException(400,{message:'材料整理请求字段无效'});
   if(body.force!==undefined&&typeof body.force!=='boolean')throw new HTTPException(400,{message:'force须为布尔值'});
+  if(body.no_timeout!==undefined&&typeof body.no_timeout!=='boolean')throw new HTTPException(400,{message:'no_timeout须为布尔值'});
   uuid(body.request_key);for(const key of ['redaction_id','extraction_job_id','project_id','previous_job_id'])if(body[key]!==undefined)uuid(body[key]);
   const result=await enqueuePreparation(pool,root,revision,body);return c.json(result,result.reused?200:202);
  });
  app.post('/api/material-library/jobs/:id/prepare-resume',async c=>{
   const {uuid}=await import('../validation');let body:any;
   try{body=await c.req.json();}catch{throw new HTTPException(400,{message:'续作请求需要有效JSON'});}
-  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['request_key','execution_timeout_ms'].includes(key)))throw new HTTPException(400,{message:'续作请求字段无效'});
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['request_key','execution_timeout_ms','no_timeout'].includes(key)))throw new HTTPException(400,{message:'续作请求字段无效'});
+  if(body.no_timeout!==undefined&&typeof body.no_timeout!=='boolean')throw new HTTPException(400,{message:'no_timeout须为布尔值'});
   uuid(body.request_key);const result=await resumePreparation(pool,root,uuid(c.req.param('id')),body);return c.json(result,result.reused?200:202);
  });
  app.get('/api/material-library/packages/:id/preparations',async c=>{

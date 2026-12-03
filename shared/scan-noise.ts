@@ -95,7 +95,8 @@ export function findScanNoiseEdits(pages:ScanNoisePage[],sensitiveEdits:Pick<Sca
   // GLM偶尔在页尾追加空的Markdown代码容器；只删除成对且无正文的围栏。
   const next=entry.blocks[entry.index+1];
   if(entry.index===entry.blocks.length-2&&/^```(?:markdown|json|xml)?$/i.test(entry.text.trim())&&next?.kind==='paragraph'&&next.text?.trim()==='```')add(entry);
-  if(entry.index===entry.blocks.length-1&&entry.block.kind==='paragraph'&&entry.text.trim()==='```'&&entry.blocks.at(-2)?.kind==='paragraph'&&/^```(?:markdown|json|xml)?$/i.test(entry.blocks.at(-2)!.text?.trim()??''))add(entry);
+  const previous=entry.blocks.at(-2);
+  if(entry.index===entry.blocks.length-1&&entry.block.kind==='paragraph'&&entry.text.trim()==='```'&&previous?.kind==='paragraph'&&/^```(?:markdown|json|xml)?$/i.test(previous.text?.trim()??''))add(entry);
   // 固定噪声只在单个结构字段内匹配，不能拼接相邻单元格/列表项的业务值。
   for(const field of documentFieldRanges([entry.block])){
    const text=entry.projection.slice(field.start,field.end);

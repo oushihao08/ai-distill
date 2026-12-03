@@ -45,9 +45,9 @@ export function validateProcessingSettings(value:unknown){
   try{redaction.api=resolveModelApiConfig(redaction.api);}catch{throw new HTTPException(400,{message:'材料库 API 模型设置无效'});}
  }
  if(isRegisteredAgentProvider(redaction.provider)&&(typeof redaction.model!=='string'||!redaction.model.trim()||typeof redaction.reasoning_effort!=='string'||redaction.api!==undefined))throw new HTTPException(400,{message:'材料库 Agent 模型设置无效'});
- // 整包脱敏任务允许35分钟；单次请求仍限制30分钟，两类预算分别校验。
+ // 整包脱敏与处理任务支持 0（不超时）或最多 24 小时（2147483647ms 安全上限）；单次 API 请求限制保持。
  if(Object.keys(execution).some(key=>!['task_timeout_ms','request_timeout_ms'].includes(key))||
-  !Number.isSafeInteger(execution.task_timeout_ms)||execution.task_timeout_ms<=0||execution.task_timeout_ms>35*60*1000||
+  !Number.isSafeInteger(execution.task_timeout_ms)||execution.task_timeout_ms<0||(execution.task_timeout_ms>0&&execution.task_timeout_ms<1000)||execution.task_timeout_ms>2147483647||
   !Number.isSafeInteger(execution.request_timeout_ms)||execution.request_timeout_ms<=0||execution.request_timeout_ms>30*60*1000)throw new HTTPException(400,{message:'材料库执行预算无效'});
  if(Object.keys(policy).some(key=>!['preserve_amounts','preserve_dates'].includes(key))||policy.preserve_amounts!==true||policy.preserve_dates!==true)throw new HTTPException(400,{message:'材料库金额和日期策略必须保持原文'});
  if(settings.redaction_templates!==undefined){
@@ -148,6 +148,7 @@ export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:num
    COALESCE((SELECT j.status FROM ai_distill.library_jobs j WHERE j.package_id=page.id AND j.revision_id=page.current_revision_id AND j.kind='intake' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),CASE WHEN page.revision_state='ready' THEN 'succeeded' ELSE 'not_started' END) AS intake_status,
    COALESCE((SELECT j.status FROM ai_distill.library_jobs j WHERE j.package_id=page.id AND j.revision_id=page.current_revision_id AND j.kind='extract' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),'not_started') AS extraction_status,
    COALESCE((SELECT j.status FROM ai_distill.library_jobs j WHERE j.package_id=page.id AND j.revision_id=page.current_revision_id AND j.kind='redact' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),'not_started') AS redaction_status,
+   COALESCE((SELECT j.status FROM ai_distill.library_jobs j WHERE j.package_id=page.id AND j.revision_id=page.current_revision_id AND j.kind='prepare' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),'not_started') AS preparation_status,
    ${needsAvailableFilter?'page.pre_available_count':'available.count'} AS available_redaction_count,
    ${needsExtractedFilter?'page.pre_extracted_count':'extracted.count'} AS available_extraction_count,
    load_check.estimated_page_count AS load_estimated_docx_pages,load_check.load_eligible,

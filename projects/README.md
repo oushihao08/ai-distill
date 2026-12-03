@@ -30,7 +30,7 @@ projects/
 │   ├── materials/                      # 项目方技术规范原文转换稿（受保护哈希子树，禁放 README）
 │   ├── skill/                          # 历史 v1 冻结兼容目录（受保护哈希子树，禁放 README；Order v2 出题请传 skills/legal 或 skills/life_science）
 │   ├── skills/                         # Order v2 多垂类主力出题 Skill（legal/、life_science/；受保护哈希子树，禁放 README）
-│   ├── custom-steps/                   # 项目隔离定制步骤（出题前置锁、反例硬筛与 formal_5plus1=6槽 / formal_5=5槽 / sample_3plus1=4槽 并发标定）
+│   ├── custom-steps/                   # 项目隔离定制步骤（出题前置锁、反例硬筛与默认 formal_5=5槽 / 显式 formal_5plus1=6槽 / sample_3plus1=4槽 / sample_3=3槽 单波并发标定）
 │   ├── scripts/                        # 单题归档（输出 delivery-package.json）、Order v2 容器标定与批次组包工具
 │   └── raw-materials/                  # 本地原件直通多文件材料存放区（供 source_dir 免云端提取直接建题）
 ├── 初牛/                               # 初牛 L0–L4 跨行业工作场景与 Harbor 任务包主项目
@@ -52,6 +52,8 @@ projects/
 树中的期次和题目仅为结构示例，不表示已创建目录或案件附件。`questions/`中只放输入材料；成果由工作台写入 `assets/out/附件库/<主项目>/<期数>/<题目>/`，不会进入题目扫描。`material_root` 指向实际来源位置。旧目录模式中子目录直接对应题目；旧项目内材料包模式先登记材料工作流再冻结脱敏结果建题。当前新期次使用全局材料库，通过本期加载关系选择脱敏结果或已提取原文版本建题，不依赖本期案件来源目录。题目快照位于工作台受管理存储，不回写本目录。
 
 `豆包高经济价值-医疗/`是与法律项目隔离的主项目工作区，维护医疗出题 Skill、项目边界及与法律项目同构的归档交付入口。患者原始材料只放在本地忽略的候选来源目录，不进入版本控制；经授权、去标识化并通过全局材料库入库的版本，由对应期次显式加载。工作台期次（含第九期）不另建本地题目来源目录；第九期对应飞书「第九期-医疗」表，两个主项目的交付目标分别冻结，见 [server/publishing/README.md](../server/publishing/README.md)。
+
+[ALE 专家出题](ALE专家出题/README.md) 单独保存专家平台作业指南、完整转录与立项比较。现有 `ALE/` 继续作为买方技术订单项目，两者分别使用各自的交付与验收口径。
 
 ## 豆包高经济价值当前状态
 
@@ -117,6 +119,6 @@ projects/
 | --- | --- | --- |
 | **Skill 布局** | ① 单目录 `skill/SKILL.md`<br>② 纯多垂类 `skills/<垂类名>/SKILL.md`（无需根 `skill/`）<br>③ 混合 `skill/` + `skills/*` | • 查可用列表：`GET /api/projects/:id/skills` 或 `bun run ai-distill project skills --project <UUID>`<br>• 单题/批量派发：`skill_path`（传相对路径 `projects/ALE/skills/legal`、绝对路径、Skill `name` 或目录短名 `legal` 均可）<br>• CLI：`step dispatch author_question --project <UUID> --ids <UUID> --skill-path life_science`<br>• 批次清单：`author.input.skill_path` |
 | **出题材料输入** | ① **数据库材料包**（`library_v1`：支持 `aliases` 脱敏或 `original` 提取原文）<br>② **指定本地路径直通**（`raw_passthrough`：免云端 OCR、免脱敏，原样保留 `.xlsx`/`.csv`/`.pdf`/`.docx`/`.md` 二进制） | • 数据库材料包：`project materials onboard --project <UUID> --package <UUID>`<br>• 本地路径直通：`POST /api/projects/:id/direct-raw-questions`（JSON `{"source_dir": "projects/ALE/raw-materials/包01", "title": "...", "skill_path": "life_science", "auto_author": true}` 或 `{"file_paths": [...]}`）<br>• CLI：`project materials direct-question --project <UUID> --source-dir <目录> --title <标题> --request-key <UUID> [--skill-path <名>] [--auto-author]`<br>• 批次清单：`author.input.source_dir`（递归扫描时自动对同名子目录文件按 `subdir__filename` 消歧） |
-| **定制步骤与统一交付** | • 多槽位事务运行组（**1 Agent = 1 槽位**：`5+1`=6 槽、`3+1`=4 槽、`4模型`=4 槽）<br>• 第 8 步统一交付回执 `delivery-package.json` | • 定制步骤：`projects/<主项目>/custom-steps/index.ts`（配合 `server/run-group/`），前端按 `ui_presets` 自动渲染按钮<br>• 统一交付：`projects/<主项目>/scripts/delivery.ts` 落盘压缩包并写 `delivery-package.json` → 前端详情页自动展示下载按钮，CLI 运行 `workflow delivery-package download --workflow <UUID> --out <新路径.zip>`，批次清单支持 `deliver.input.mode = "archive"` |
+| **定制步骤与统一交付** | • 多槽位事务运行组（**1 Agent = 1 槽位**：`formal_5`=5 槽、`5+1`=6 槽、`3+1`=4 槽、`3models`=3 槽）<br>• 第 8 步统一交付回执 `delivery-package.json` | • 定制步骤：`projects/<主项目>/custom-steps/index.ts`（配合 `server/run-group/`），前端按 `ui_presets` 自动渲染按钮<br>• 统一交付：`projects/<主项目>/scripts/delivery.ts` 落盘压缩包并写 `delivery-package.json` → 前端详情页自动展示下载按钮，CLI 运行 `workflow delivery-package download --workflow <UUID> --out <新路径.zip>`，批次清单支持 `deliver.input.mode = "archive"` |
 | **底层纯工具单源同步（告别多写）** | • 跨项目唯一零业务规则母版：`server/project-cage/python/{office_lint.py, ooxml_verifier_core.py}` + TS `deterministic-materials.ts`<br>• 项目笼内仅维护买方专属尾文件 `scripts/*_tail.py`（约 200 行）与 `scripts/cage-tools.json` | • **严禁直接手改自动生成的 `scripts/*_lib.py` 或 `skill(s)/*/assets/*_lib.py` 副本**；只改 `scripts/*_tail.py` 或公共母版<br>• 出题派发前由 `ensureCageToolsSyncedForAuthoring()` 自动在计算指纹前原子同步全部垂类副本；手动同步/对账运行 `bun scripts/runtime/sync-cage-tools.ts [--project <名>] [--check]`；结项项目设 `"pinned": true` 即可永久冻结 |
 

@@ -1,10 +1,12 @@
 /**
  * 职责：ALE 出题后第 2 道定制步骤（持久化 `step_key: 'ale_calibrate_8plus1'`，`agent` 通道，每次子运行固定占 1 个槽位）：
- *       全面采用 Order v2 离线容器隔离标定与 `server/agent/runAgent()` 统一调度（旧版 v1 本机 `8+1` 已下线）：
- *       默认 `formal_5plus1`（`5 路标定 + 1 路对照 = 6 槽` 单波齐发），支持 `formal_5`（`5` 槽）、`sample_3plus1`（`4` 槽）、`sample_3`/`sample_5` 及自定义参数，具备超上限/超时熔断/必败自动早停撤单与 `regrade_only` 零模型调用秒级重评。
- * 主要公开入口：`resolveAleCalibrationPolicy()`、`planAleCalibrationSubRuns()`、`executeAleCalibrationSubRun()`。
+ *       全面采用 Order v2 离线容器隔离标定与 `server/agent/runAgent()` 统一调度（旧版 v1 本机 `8+1` 与 `5+1`/`3+1` 对照采集已下线，历史入参自动归一为 `formal_5` / `sample_3`）：
+ *       默认 `formal_5`（`5 路标定 = 5 槽` 单波齐发）与快速抽测 `sample_3`（`3 槽` 单波齐发）；
+ *       具备标定前 0 Token 单飞容器冒烟、买方 5 项定量门控精确对账、数学必败态同组在途 `AbortController` 强杀与 `regrade_only` 零模型调用秒级重评。
+ * 主要公开入口：`resolveAleCalibrationPolicy()`、`planAleCalibrationSubRuns()`、`executeAleCalibrationSubRun()`、`triggerInFlightAleCalibrationAbort()`。
  * 边界：仅操作当前工作流沙盒内已通过 `ale_verify_gate` 的 Order v2 题包，绝不修改其他项目或宿主配置。
  */
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -16,8 +18,22 @@ import type {
   SubRunDecision,
   SubRunPlanContext,
 } from '../../../server/custom-steps/contract';
+import { createCagedStagedDirResolver } from '../../../server/project-cage/staged-lifecycle';
 import { materializeAleTaskFromDraft, resolveAleTaskIdFromDraft } from '../scripts/delivery';
-import { buildOrderV2TaskImage, executeOrderV2SingleRun, regradeOrderV2SavedRun } from '../scripts/order-v2-calibrate';
+import {
+  classifyProfessionalSoftware,
+  evaluateOrderV2BuyerMetrics,
+  hasSubstantiveSolveScript,
+  normalizeOrderV2RunDirName,
+  runOrderV2ContainerSmokeCheck,
+  type OrderV2SoftwareEntry,
+} from '../scripts/order-v2';
+import {
+  buildOrderV2TaskImage,
+  buildOrderV2VerifierImage,
+  executeOrderV2SingleRun,
+  regradeOrderV2SavedRun,
+} from '../scripts/order-v2-calibrate';
 import { prepareStagedMaterialsForAleDraft } from './verify-gate';
 
 export interface AleCalibrationPolicy {
@@ -34,6 +50,7 @@ export interface AleCalibrationPolicy {
   reasoning_effort: string;
   timeout_minutes: number;
   early_stop_impossible: boolean;
+  complete_all_subruns?: boolean;
   is_formal_5?: boolean;
   is_formal_5plus1?: boolean;
   strict_reward_one?: boolean;
@@ -45,19 +62,28 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, Math.trunc(num)));
 }
 
-/** 解析标定策略：默认 `formal_5plus1`（5+1 = 6 槽并发），支持 `formal_5`（5 槽）、`sample_3plus1`（3+1 = 4 槽）、`sample_3`、`sample_5` 或自定义参数。 */
+/** 解析标定策略：默认 `formal_5`（Order v2 标准 5 槽并发）与 `sample_3`（3 槽抽测）；历史 `formal_5plus1`/`sample_3plus1` 自动归一为 `formal_5`/`sample_3`（仅显式传 `enable_legacy_control_run: true` 时保留旧对照分支供单测使用）。 */
 export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): AleCalibrationPolicy {
+  const enableLegacyControl = options?.enable_legacy_control_run === true;
   const rawPreset = typeof options?.preset === 'string' ? options.preset : undefined;
+  const normalizedPreset = !enableLegacyControl
+    ? rawPreset === 'formal_5plus1'
+      ? 'formal_5'
+      : rawPreset === 'sample_3plus1'
+        ? 'sample_3'
+        : rawPreset
+    : rawPreset;
+
   const preset: AleCalibrationPolicy['preset'] =
-    rawPreset === 'formal_5plus1' ||
-    rawPreset === 'formal_5' ||
-    rawPreset === 'sample_3plus1' ||
-    rawPreset === 'sample_3' ||
-    rawPreset === 'sample_5'
-      ? rawPreset
+    normalizedPreset === 'formal_5plus1' ||
+    normalizedPreset === 'formal_5' ||
+    normalizedPreset === 'sample_3plus1' ||
+    normalizedPreset === 'sample_3' ||
+    normalizedPreset === 'sample_5'
+      ? normalizedPreset
       : options?.calibration_runs !== undefined
         ? 'custom'
-        : 'formal_5plus1';
+        : 'formal_5';
 
   const defaultRuns =
     preset === 'sample_3' || preset === 'sample_3plus1'
@@ -78,7 +104,7 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
   const maxPass = clampInt(options?.max_pass, defaultMaxPass, minPass, calibrationRuns);
 
   const defaultDemoReq =
-    preset === 'formal_5plus1' || preset === 'sample_3plus1'
+    enableLegacyControl && (preset === 'formal_5plus1' || preset === 'sample_3plus1')
       ? 1
       : 0;
   const demoRequired = clampInt(options?.demo_required, defaultDemoReq, 0, 3);
@@ -90,7 +116,6 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
     Math.max(1, demoRequired),
     10,
   );
-  // 5+1 严格单波占 6 槽（5 标定 + 1 示范），3+1 严格单波占 4 槽（3 标定 + 1 示范）
   const defaultDemoParallel =
     preset === 'formal_5plus1' || preset === 'sample_3plus1' ? 1 : demoRequired > 0 ? Math.min(3, demoRequired) : 1;
   const demoParallel = clampInt(options?.demo_parallel, defaultDemoParallel, 1, 6);
@@ -112,13 +137,17 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
   const reasoningEffort =
     typeof options?.reasoning_effort === 'string' && options.reasoning_effort.trim()
       ? options.reasoning_effort.trim()
-      : 'xhigh';
-  const timeoutMinutes = clampInt(
-    options?.timeout_minutes,
-    preset === 'formal_5' || preset === 'formal_5plus1' ? 90 : 75,
-    5,
-    480,
-  );
+      : 'high';
+  // 默认回退买方规范 3600s（60 分钟）；传 0 / no_timeout 表示不设墙钟超时上限。
+  const explicitNoTimeout =
+    options?.no_timeout === true ||
+    options?.timeout_ms === 0 ||
+    options?.timeout_ms === null ||
+    options?.timeout_sec === 0 ||
+    options?.timeout_sec === null ||
+    options?.timeout_minutes === 0 ||
+    options?.timeout_minutes === null;
+  const timeoutMinutes = explicitNoTimeout ? 0 : clampInt(options?.timeout_minutes, 60, 1, 1440);
   const isFormal5 =
     preset === 'formal_5' &&
     calibrationRuns === 5 &&
@@ -152,9 +181,18 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
     reasoning_effort: reasoningEffort,
     timeout_minutes: timeoutMinutes,
     early_stop_impossible: earlyStopImpossible,
+    complete_all_subruns: options?.complete_all_subruns === true,
     ...(isFormal5 ? { is_formal_5: true, strict_reward_one: true } : {}),
     ...(isFormal5Plus1 ? { is_formal_5plus1: true, strict_reward_one: true } : {}),
   };
+}
+
+function isCalibrationRunQualifiedPass(r: RecordedSubRun, policy: AleCalibrationPolicy): boolean {
+  if (policy.strict_reward_one) {
+    const score = Number(r.result?.normalized_score ?? 0);
+    return r.result?.run_success === true && r.result?.termination_status !== 'timeout' && Math.abs(score - 1) <= 1e-6;
+  }
+  return r.result?.run_success === true;
 }
 
 /**
@@ -163,8 +201,23 @@ export function resolveAleCalibrationPolicy(options?: Record<string, unknown>): 
  * 只有基建/CLI 崩溃才会使 sub_run.status === 'failed'。
  */
 export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecision {
-  const policy = resolveAleCalibrationPolicy(ctx.options);
-  const relevant = ctx.sub_runs.filter((r) => r.status !== 'skipped' && r.status !== 'cancelled');
+  const relevant = ctx.sub_runs.filter((r) => r.status !== 'skipped');
+  const effectiveOptions =
+    ctx.options?.enable_legacy_control_run === true &&
+    !ctx.options?.preset &&
+    ctx.options?.calibration_runs === undefined &&
+    relevant.some((r) => r.sub_run_key.startsWith('demo_run_'))
+      ? { ...ctx.options, preset: 'formal_5plus1' }
+      : ctx.options;
+  const policy = resolveAleCalibrationPolicy(effectiveOptions);
+  const epochFromRuns = relevant.find(
+    (r) => typeof r.config?.group_epoch === 'string' && String(r.config.group_epoch).trim(),
+  )?.config?.group_epoch;
+  const groupKey = `${ctx.workflow_id}:${ctx.source_digest}:${String(ctx.options?.group_epoch ?? epochFromRuns ?? 'default')}`;
+
+  if (relevant.length === 0) {
+    resetAleCalibrationGroupState(groupKey);
+  }
 
   const calRuns = relevant.filter((r) => r.sub_run_key.startsWith('cal_run_'));
   const demoRuns = relevant.filter((r) => r.sub_run_key.startsWith('demo_run_'));
@@ -172,14 +225,9 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
   const completedCal = calRuns.filter((r) => r.status === 'succeeded');
   const activeCal = calRuns.filter((r) => r.status === 'waiting' || r.status === 'running');
   const calTimeoutCount = completedCal.filter((r) => r.result?.termination_status === 'timeout').length;
-  const calPassCount = completedCal.filter((r) => {
-    if (policy.strict_reward_one) {
-      const score = Number(r.result?.normalized_score ?? 0);
-      return r.result?.run_success === true && r.result?.termination_status !== 'timeout' && Math.abs(score - 1) <= 1e-6;
-    }
-    return r.result?.run_success === true;
-  }).length;
+  const calPassCount = completedCal.filter((r) => isCalibrationRunQualifiedPass(r, policy)).length;
   const calFailCount = completedCal.length - calPassCount;
+  const canConcludeCalibration = !policy.complete_all_subruns || completedCal.length >= policy.calibration_runs;
 
   const completedDemo = demoRuns.filter((r) => r.status === 'succeeded');
   const activeDemo = demoRuns.filter((r) => r.status === 'waiting' || r.status === 'running');
@@ -201,8 +249,10 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
     demo_pass_count: demoPassCount,
   };
 
-  // 0. 任一子任务发生基建/环境故障 -> 立即中止整步并取消所有尚在 waiting 的标定与示范子任务
-  const infraFailed = relevant.find((r) => r.status === 'failed');
+  // 0. 任一子任务发生真实基建/环境故障（忽略因同组其他路触发数学必败早停而被联动取消的伴随子任务）
+  const infraFailed = relevant.find(
+    (r) => r.status === 'failed' && !String(r.error ?? '').includes('同组早停联动取消'),
+  );
   if (infraFailed) {
     const reason = `子任务 ${infraFailed.sub_run_key} 发生执行或环境故障：${infraFailed.error ?? '未知错误'}`;
     return {
@@ -211,12 +261,16 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       progress_label: `故障中止（${infraFailed.sub_run_key}）`,
       cancel_waiting_sub_runs: true,
       summary: { ...baseSummary, infra_failed_sub_run: infraFailed.sub_run_key },
-      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: relevant, policy, reason }),
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: relevant, policy, reason }) ?? undefined,
     };
   }
 
+  const coAbortedRun = relevant.find(
+    (r) => r.status === 'failed' && String(r.error ?? '').includes('同组早停联动取消'),
+  );
+
   // 0.5 formal_5 / formal_5plus1 新标准硬门控：5 次校准中 >=3 次超时即判为 unmeasured，立即中止须重测
-  if ((policy.is_formal_5 || policy.is_formal_5plus1) && calTimeoutCount >= 3) {
+  if (canConcludeCalibration && (policy.is_formal_5 || policy.is_formal_5plus1) && calTimeoutCount >= 3) {
     const reason = `${policy.preset} 已有 ${calTimeoutCount}/5 轮超时（>=3），依规范视为 unmeasured（未测得），须调整后重新校准`;
     return {
       action: 'early_stop_failed',
@@ -224,12 +278,12 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       progress_label: `未测得（超时 ${calTimeoutCount}/5）`,
       cancel_waiting_sub_runs: true,
       summary: { ...baseSummary, unmeasured: true },
-      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }),
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }) ?? undefined,
     };
   }
 
   // 1. 过易早停：一旦已成功次数超出 max_pass，立即熔断取消未开始的排队子任务（同时撤掉未启动的 cal_run 与 demo_run）
-  if (calPassCount > policy.max_pass) {
+  if (canConcludeCalibration && calPassCount > policy.max_pass) {
     const reason = `已完成 ${completedCal.length}/${policy.calibration_runs} 轮中已有 ${calPassCount} 轮成功，超出允许上限 ${policy.max_pass}（题目偏简单），触发早停止损`;
     return {
       action: 'early_stop_failed',
@@ -237,13 +291,13 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       progress_label: `早停淘汰：${calPassCount}/${completedCal.length} 成功（超上限 ${policy.max_pass}）`,
       cancel_waiting_sub_runs: true,
       summary: baseSummary,
-      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }),
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }) ?? undefined,
     };
   }
 
   // 2. 抽测或显式开启必败早停模式下，若剩余轮次全对也已无法达到 min_pass，提前止损并撤掉未启动子任务
   const maxPossiblePasses = calPassCount + (policy.calibration_runs - completedCal.length);
-  if (policy.early_stop_impossible && maxPossiblePasses < policy.min_pass && completedCal.length < policy.calibration_runs) {
+  if (!policy.complete_all_subruns && policy.early_stop_impossible && maxPossiblePasses < policy.min_pass && completedCal.length < policy.calibration_runs) {
     const reason = `已完成 ${completedCal.length}/${policy.calibration_runs} 轮仅成功 ${calPassCount} 轮，剩余轮次即使全过也无法达到下限 ${policy.min_pass}，触发早停止损`;
     return {
       action: 'early_stop_failed',
@@ -251,7 +305,33 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       progress_label: `早停淘汰：${calPassCount}/${completedCal.length} 成功（已无望达标）`,
       cancel_waiting_sub_runs: true,
       summary: baseSummary,
-      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }),
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }) ?? undefined,
+    };
+  }
+
+  // 2.5 全灭收束保护：若已无运行/排队子任务且存在同组早停联动取消记录（无更多 succeeded 可推进）
+  if (activeCal.length === 0 && activeDemo.length === 0 && coAbortedRun && completedCal.length < policy.calibration_runs) {
+    const reason = String(coAbortedRun.error || '同组早停联动取消');
+    return {
+      action: 'early_stop_failed',
+      reason,
+      progress_label: '同组早停联动取消',
+      cancel_waiting_sub_runs: true,
+      summary: { ...baseSummary, aborted_sub_run: coAbortedRun.sub_run_key },
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: relevant, policy, reason }) ?? undefined,
+    };
+  }
+
+  const cancelledRuns = relevant.filter(run => run.status === 'cancelled');
+  const cancelledRequiredRun =
+    (completedCal.length < policy.calibration_runs && cancelledRuns.some(run => run.sub_run_key.startsWith('cal_run_'))) ||
+    (demoPassCount < policy.demo_required && cancelledRuns.some(run => run.sub_run_key.startsWith('demo_run_')));
+  if (cancelledRequiredRun) {
+    return {
+      action: 'failed',
+      reason: '本轮已取消，须显式重新派发才可继续',
+      progress_label: '已取消',
+      summary: {...baseSummary, cancelled: true, cancelled_sub_runs: cancelledRuns.map(run => run.sub_run_key)},
     };
   }
 
@@ -261,18 +341,20 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
   if (completedCal.length < policy.calibration_runs) {
     const existingCalKeys = new Set(calRuns.map((r) => r.sub_run_key));
     const nextSpecs: PlannedSubRunSpec[] = [];
-    for (let i = 1; i <= policy.calibration_runs; i += 1) {
-      const key = `cal_run_${String(i).padStart(2, '0')}`;
-      if (!existingCalKeys.has(key)) {
-        nextSpecs.push({
-          sub_run_key: key,
-          input: { phase: 'calibration', run_index: i, model: policy.calibration_model },
-        });
+    if (!coAbortedRun) {
+      for (let i = 1; i <= policy.calibration_runs; i += 1) {
+        const key = `cal_run_${String(i).padStart(2, '0')}`;
+        if (!existingCalKeys.has(key)) {
+          nextSpecs.push({
+            sub_run_key: key,
+            input: { phase: 'calibration', run_index: i, model: policy.calibration_model },
+          });
+        }
       }
     }
 
     const firstDemoWave = Math.min(policy.demo_parallel, policy.demo_max_attempts);
-    if (policy.concurrent_demo_with_calibration && policy.demo_required > 0 && demoPassCount < policy.demo_required) {
+    if (!coAbortedRun && policy.concurrent_demo_with_calibration && policy.demo_required > 0 && demoPassCount < policy.demo_required) {
       const existingDemoKeys = new Set(demoRuns.map((r) => r.sub_run_key));
       for (let k = 1; k <= firstDemoWave; k += 1) {
         const key = `demo_run_${String(k).padStart(2, '0')}`;
@@ -316,15 +398,81 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
           : `未达标：${calPassCount}/${policy.calibration_runs} 成功`,
       cancel_waiting_sub_runs: true,
       summary: baseSummary,
-      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }),
+      repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }) ?? undefined,
     };
   }
 
-  // 5. 若无需采集额外示范轨迹（如 3 轮/5 轮抽测或 formal_5 demo_required=0），直接判定通过！
+  // 4.5 买方 5 项定量门控对账（仅当 formal_5 / formal_5plus1 且未显式关闭 strict_buyer_metrics，且全部标定子运行携带真实数值遥测时执行；兼容轻量无遥测单测 mock）
+  const hasRealBuyerTelemetry =
+    (policy.is_formal_5 || policy.is_formal_5plus1) &&
+    ctx.options?.strict_buyer_metrics !== false &&
+    completedCal.length === policy.calibration_runs &&
+    completedCal.every((r) => typeof r.result?.total_tokens === 'number' && typeof r.result?.tool_calls === 'number');
+
+  if (hasRealBuyerTelemetry) {
+    const declaredProfSet = new Set<string>();
+    for (const r of completedCal) {
+      if (Array.isArray(r.result?.declared_prof_software)) {
+        for (const sw of r.result.declared_prof_software) {
+          if (typeof sw === 'string' && sw.trim()) declaredProfSet.add(sw.trim());
+        }
+      } else {
+        const bd = (r.result?.professional_software_breakdown ??
+          (r.result?.metadata as any)?.professional_software_breakdown) as Record<string, unknown> | undefined;
+        if (bd && typeof bd === 'object') {
+          for (const k of Object.keys(bd)) {
+            if (k.trim()) declaredProfSet.add(k.trim());
+          }
+        }
+      }
+    }
+    if (Array.isArray(ctx.options?.declared_prof_software)) {
+      for (const sw of ctx.options.declared_prof_software) {
+        if (typeof sw === 'string' && sw.trim()) declaredProfSet.add(sw.trim());
+      }
+    }
+
+    const buyerMetrics = evaluateOrderV2BuyerMetrics({
+      runs: completedCal.map((r) => ({
+        run_id: r.sub_run_key,
+        reward_one: isCalibrationRunQualifiedPass(r, policy),
+        tool_calls: Number(r.result?.tool_calls ?? 0),
+        trajectory_tokens: Number(r.result?.total_tokens ?? 0),
+        professional_software_calls: Number(r.result?.professional_software_calls ?? 0),
+        professional_software_breakdown: ((r.result?.professional_software_breakdown ??
+          (r.result?.metadata as any)?.professional_software_breakdown) ??
+          null) as Record<string, number> | null,
+      })),
+      declaredProfSoftware: [...declaredProfSet],
+    });
+
+    if (!buyerMetrics.passed) {
+      const reason = `买方 5 项定量门控未达标：${buyerMetrics.issues.join('；')}`;
+      return {
+        action: 'early_stop_failed',
+        reason,
+        progress_label: '买方定量门控未达标',
+        cancel_waiting_sub_runs: true,
+        summary: {
+          ...baseSummary,
+          buyer_metrics_passed: false,
+          buyer_metric_issues: buyerMetrics.issues,
+          avg_tool_calls: buyerMetrics.avg_tool_calls,
+          avg_trajectory_tokens: buyerMetrics.avg_trajectory_tokens,
+          avg_professional_software_calls: buyerMetrics.avg_professional_software_calls,
+        },
+        repair_evaluation: buildAleCalibrationRepairEvaluation({ sub_runs: completedCal, policy, reason }) ?? undefined,
+      };
+    }
+  }
+
+  // 5. 若无需采集额外示范轨迹（如 formal_5 默认 demo_required=0 或 3/5 轮抽测），直接判定通过！
   if (policy.demo_required === 0) {
     return {
       action: 'succeeded',
-      progress_label: `抽测达标：${calPassCount}/${policy.calibration_runs} 成功`,
+      progress_label: policy.is_formal_5
+        ? `正式标定达标：${calPassCount}/${policy.calibration_runs} 成功`
+        : `抽测达标：${calPassCount}/${policy.calibration_runs} 成功`,
       cancel_waiting_sub_runs: true,
       summary: {
         ...baseSummary,
@@ -345,7 +493,8 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       cancel_waiting_sub_runs: true,
       summary: {
         ...baseSummary,
-        qualification_status: policy.is_formal_5plus1 ? 'formal_qualified' : 'custom_qualified',
+        qualification_status:
+          policy.is_formal_5plus1 || policy.is_formal_5 ? 'formal_qualified' : 'sampling_qualified',
       },
     };
   }
@@ -360,7 +509,7 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
 
   const remainingAllowed = Math.max(0, policy.demo_max_attempts - demoRuns.length);
   const nextWaveCount = Math.min(policy.demo_parallel, remainingAllowed);
-  if (nextWaveCount > 0) {
+  if (nextWaveCount > 0 && !coAbortedRun) {
     const existingDemoKeys = new Set(demoRuns.map((r) => r.sub_run_key));
     const nextDemoSpecs: PlannedSubRunSpec[] = [];
     for (let idx = 1; idx <= policy.demo_max_attempts && nextDemoSpecs.length < nextWaveCount; idx += 1) {
@@ -393,21 +542,102 @@ export function planAleCalibrationSubRuns(ctx: SubRunPlanContext): SubRunDecisio
       sub_runs: [...completedCal, ...completedDemo],
       policy,
       reason: demoFailReason,
-    }),
+    }) ?? undefined,
   };
 }
 
-const inflightStagedDirs = new Map<string, Promise<string>>();
-const activeAleCalibrationControllers = new Map<string, Set<AbortController>>();
+const ABORTED_CALIBRATION_GROUP_TTL_MS = 30_000;
+const STALE_CALIBRATION_GROUP_TTL_MS = 10 * 60_000;
+const MAX_CALIBRATION_GROUP_ENTRIES = 128;
+const MAX_PASSED_ORDER_V2_SMOKES = 64;
+
+interface AleInFlightCalObservation {
+  passed: boolean;
+  timedOut: boolean;
+}
+
+interface AleCalibrationGroupTracker {
+  controllers: Set<AbortController>;
+  calObservations: Map<string, AleInFlightCalObservation>;
+  lastUpdatedAt: number;
+  sawErrorOrAbort: boolean;
+  groupBuildAbort?: AbortController;
+  imagePairPromise?: Promise<[string, string]>;
+}
+
+const aleStagedDirResolver = createCagedStagedDirResolver();
+const activeCalibrationGroups = new Map<string, AleCalibrationGroupTracker>();
+const abortedCalibrationGroups = new Map<string, { reason: string; expiresAt: number }>();
+
+export function pruneStaleAleCalibrationGroups(nowMs = Date.now()): void {
+  for (const [k, entry] of abortedCalibrationGroups) {
+    if (nowMs > entry.expiresAt) {
+      abortedCalibrationGroups.delete(k);
+    }
+  }
+  while (abortedCalibrationGroups.size > MAX_CALIBRATION_GROUP_ENTRIES) {
+    const oldest = abortedCalibrationGroups.keys().next().value;
+    if (oldest === undefined) break;
+    abortedCalibrationGroups.delete(oldest);
+  }
+
+  for (const [k, group] of activeCalibrationGroups) {
+    if (group.controllers.size === 0 && nowMs - group.lastUpdatedAt > STALE_CALIBRATION_GROUP_TTL_MS) {
+      activeCalibrationGroups.delete(k);
+    }
+  }
+  if (activeCalibrationGroups.size > MAX_CALIBRATION_GROUP_ENTRIES) {
+    const idleEntries = [...activeCalibrationGroups.entries()]
+      .filter(([, g]) => g.controllers.size === 0)
+      .sort((a, b) => a[1].lastUpdatedAt - b[1].lastUpdatedAt);
+    for (const [k] of idleEntries) {
+      if (activeCalibrationGroups.size <= MAX_CALIBRATION_GROUP_ENTRIES) break;
+      activeCalibrationGroups.delete(k);
+    }
+  }
+}
+
+export function resetAleCalibrationGroupState(groupKey: string): void {
+  const resetSingle = (key: string) => {
+    abortedCalibrationGroups.delete(key);
+    const existing = activeCalibrationGroups.get(key);
+    if (existing && existing.controllers.size === 0) {
+      activeCalibrationGroups.delete(key);
+    } else if (existing) {
+      existing.calObservations.clear();
+      existing.sawErrorOrAbort = false;
+      existing.lastUpdatedAt = Date.now();
+    }
+  };
+  resetSingle(groupKey);
+  if (groupKey.split(':').length === 2) {
+    resetSingle(`${groupKey}:default`);
+  }
+}
+
+function getActiveAbortedCalibrationReason(groupKey: string): string | null {
+  const entry = abortedCalibrationGroups.get(groupKey);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    abortedCalibrationGroups.delete(groupKey);
+    return null;
+  }
+  return entry.reason;
+}
 
 export function triggerInFlightAleCalibrationAbort(
   groupKey: string,
+  reason: string,
   excludeController?: AbortController,
 ): number {
-  const set = activeAleCalibrationControllers.get(groupKey);
-  if (!set || set.size === 0) return 0;
+  abortedCalibrationGroups.set(groupKey, {
+    reason,
+    expiresAt: Date.now() + ABORTED_CALIBRATION_GROUP_TTL_MS,
+  });
+  const group = activeCalibrationGroups.get(groupKey);
+  if (!group || group.controllers.size === 0) return 0;
   let abortedCount = 0;
-  for (const ctrl of set) {
+  for (const ctrl of group.controllers) {
     if (ctrl !== excludeController && !ctrl.signal.aborted) {
       ctrl.abort();
       abortedCount += 1;
@@ -416,131 +646,266 @@ export function triggerInFlightAleCalibrationAbort(
   return abortedCount;
 }
 
+function evaluateMathematicalDoomReason(
+  calObservations: ReadonlyMap<string, AleInFlightCalObservation>,
+  policy: AleCalibrationPolicy,
+): string | null {
+  const doneCount = calObservations.size;
+  // 完整观测模式只延后数学裁决，保留单路超时、用户取消与真实基建错误处理。
+  if (policy.complete_all_subruns && doneCount < policy.calibration_runs) return null;
+  let calPassCount = 0;
+  let calTimeoutCount = 0;
+  for (const obs of calObservations.values()) {
+    if (obs.passed) calPassCount += 1;
+    if (obs.timedOut) calTimeoutCount += 1;
+  }
+  const remainingCal = Math.max(0, policy.calibration_runs - doneCount);
+
+  if (calPassCount > policy.max_pass) {
+    return `已完成 ${doneCount}/${policy.calibration_runs} 轮中已有 ${calPassCount} 轮成功，超出上限 ${policy.max_pass}（过易必败）`;
+  }
+  if ((policy.is_formal_5 || policy.is_formal_5plus1) && calTimeoutCount >= 3) {
+    return `${policy.preset} 已有 ${calTimeoutCount}/${policy.calibration_runs} 轮超时（>=3 判 unmeasured 必败）`;
+  }
+  if (policy.early_stop_impossible && doneCount < policy.calibration_runs && calPassCount + remainingCal < policy.min_pass) {
+    return `已完成 ${doneCount}/${policy.calibration_runs} 轮仅成功 ${calPassCount} 轮，剩余 ${remainingCal} 轮全过亦低于下限 ${policy.min_pass}`;
+  }
+  // 5 路标定已全部跑完且未过线（如 0/5），仅当有在途同伴（如 formal_5plus1 仍在空跑的 demo_run）时联动强杀释放槽位；
+  // 注意：0/4 时 doneCount(4) < calibration_runs(5)，绝不触发此分支，保护第 5 路正常冲刺 1/5！
+  if (doneCount >= policy.calibration_runs && (calPassCount < policy.min_pass || calPassCount > policy.max_pass)) {
+    return `标定全部 ${policy.calibration_runs} 轮已完成但成功 ${calPassCount} 轮不在 [${policy.min_pass}, ${policy.max_pass}] 内`;
+  }
+  return null;
+}
+
 async function resolveStagedTaskDir(ctx: IsolatedRunContext): Promise<string> {
-  const cacheKey = `${ctx.project_workflow_dir}:${ctx.source_digest}`;
-  const existing = inflightStagedDirs.get(cacheKey);
-  if (existing) return existing;
-
-  const stagedRoot = join(ctx.project_workflow_dir, 'staged');
-  const stagedTasksBase = join(stagedRoot, 'tasks');
-  const digestStampPath = join(stagedRoot, '.source-digest.json');
-
   let resolvedDraft: { taskId: string; alePkg: any } | null = null;
   try {
     resolvedDraft = resolveAleTaskIdFromDraft(ctx.question_draft, ctx.workflow_id);
   } catch {
     resolvedDraft = null;
   }
+  const expectedInstr = String((ctx.question_draft as any)?.question ?? resolvedDraft?.alePkg?.instruction_md ?? '');
 
-  const expectedInstr = String((ctx.question_draft as any)?.question ?? resolvedDraft?.alePkg?.instruction_md ?? '')
-    .replace(/\r\n/g, '\n')
-    .trim();
-
-  const hasDigestStamp = existsSync(digestStampPath);
-  let digestMatches = true;
-  if (hasDigestStamp) {
-    try {
-      const parsed = JSON.parse(await readFile(digestStampPath, 'utf8'));
-      if (ctx.source_digest && parsed?.source_digest !== ctx.source_digest) {
-        digestMatches = false;
-      }
-    } catch {
-      digestMatches = false;
-    }
-  }
-
-  const verifyCandidateInstructionMatch = async (dirPath: string): Promise<boolean> => {
-    const instrPath = join(dirPath, 'instruction.md');
-    if (!existsSync(instrPath)) {
-      return !expectedInstr;
-    }
-    if (!expectedInstr) return true;
-    const diskInstr = (await readFile(instrPath, 'utf8')).replace(/\r\n/g, '\n').trim();
-    return diskInstr === expectedInstr;
-  };
-
-  if (digestMatches && existsSync(stagedTasksBase)) {
-    if (resolvedDraft) {
-      const exactCandidate = join(stagedTasksBase, resolvedDraft.taskId);
-      if (existsSync(exactCandidate) && (await verifyCandidateInstructionMatch(exactCandidate))) {
-        return exactCandidate;
-      }
-    }
-    if (!hasDigestStamp) {
-      const dirs = (await readdir(stagedTasksBase, { withFileTypes: true })).filter((d) => d.isDirectory());
-      if (dirs.length === 1) {
-        const fallbackCandidate = join(stagedTasksBase, dirs[0]!.name);
-        if (!resolvedDraft || (await verifyCandidateInstructionMatch(fallbackCandidate))) {
-          return fallbackCandidate;
-        }
-      }
-    }
-  }
-
-  const inflightAfterCheck = inflightStagedDirs.get(cacheKey);
-  if (inflightAfterCheck) return inflightAfterCheck;
-
-  const taskPromise = (async () => {
-    await rm(stagedRoot, { recursive: true, force: true });
-    const inputMaterials = await prepareStagedMaterialsForAleDraft(ctx.question_draft, ctx.attachments);
-    const built = await materializeAleTaskFromDraft({
-      draft: ctx.question_draft,
-      taskIdFallback: `ALE-${ctx.workflow_id.slice(0, 8).toUpperCase()}`,
-      inputMaterials,
-      outputParentDir: stagedRoot,
-      executeDynamic: false,
-    });
-    await writeFile(
-      digestStampPath,
-      `${JSON.stringify(
-        {
-          workflow_id: ctx.workflow_id,
-          source_digest: ctx.source_digest,
-          task_id: built.task_id,
-          updated_at: new Date().toISOString(),
-        },
-        null,
-        2,
-      )}\n`,
-      'utf8',
-    );
-    return built.task_dir;
-  })().finally(() => {
-    inflightStagedDirs.delete(cacheKey);
+  return aleStagedDirResolver.resolve({
+    projectWorkflowDir: ctx.project_workflow_dir,
+    workflowId: ctx.workflow_id,
+    sourceDigest: ctx.source_digest,
+    expectedTaskId: resolvedDraft?.taskId ?? null,
+    expectedInstruction: expectedInstr,
+    allowUnstampedSingleSubdirFallback: true,
+    materialize: async (stagedRoot) => {
+      const inputMaterials = await prepareStagedMaterialsForAleDraft(ctx.question_draft, ctx.attachments);
+      const built = await materializeAleTaskFromDraft({
+        draft: ctx.question_draft,
+        taskIdFallback: `ALE-${ctx.workflow_id.slice(0, 8).toUpperCase()}`,
+        inputMaterials,
+        outputParentDir: stagedRoot,
+        executeDynamic: false,
+      });
+      return { taskId: built.task_id, taskDir: built.task_dir };
+    },
   });
-
-  inflightStagedDirs.set(cacheKey, taskPromise);
-  return taskPromise;
 }
 
 const inflightOrderV2Images = new Map<string, Promise<string>>();
+const inflightOrderV2VerifierImages = new Map<string, Promise<string>>();
+const inflightOrderV2Smokes = new Map<string, Promise<void>>();
+const passedOrderV2Smokes = new Set<string>();
 
-async function ensureOrderV2ImageTag(taskDir: string, workflowId: string, sourceDigest: string): Promise<string> {
+export function getAleCalibrationTrackerStatsForTest(): {
+  activeGroups: number;
+  abortedGroups: number;
+  inflightImages: number;
+  inflightVerifierImages: number;
+  inflightSmokes: number;
+  passedSmokes: number;
+} {
+  return {
+    activeGroups: activeCalibrationGroups.size,
+    abortedGroups: abortedCalibrationGroups.size,
+    inflightImages: inflightOrderV2Images.size,
+    inflightVerifierImages: inflightOrderV2VerifierImages.size,
+    inflightSmokes: inflightOrderV2Smokes.size,
+    passedSmokes: passedOrderV2Smokes.size,
+  };
+}
+
+/**
+ * 并发单飞构建答题镜像（默认严格离线锁定基镜，绝不静默回退 ubuntu:22.04；仅显式 allowLocalUbuntuFallback === true 时允许本地开发回退）。
+ */
+export async function ensureOrderV2ImageTag(
+  taskDir: string,
+  workflowId: string,
+  sourceDigest: string,
+  imageBuilder: typeof buildOrderV2TaskImage = buildOrderV2TaskImage,
+  allowLocalUbuntuFallback = false,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (allowLocalUbuntuFallback) throw new Error('正式标定禁止兼容镜像回退；开发构建须显式调用独立构建入口');
   const cacheKey = `${taskDir}:${sourceDigest}`;
   const existing = inflightOrderV2Images.get(cacheKey);
   if (existing) return existing;
 
   const imageTag = `ale-v2-wf-${workflowId.slice(0, 8).toLowerCase()}-${sourceDigest.slice(0, 8).toLowerCase()}`;
-  const buildPromise = (async () => {
-    try {
-      return await buildOrderV2TaskImage(taskDir, { imageTag });
-    } catch {
-      return await buildOrderV2TaskImage(taskDir, {
-        imageTag,
-        localBaseImageOverride: 'ubuntu:22.04',
-      });
-    }
-  })().catch((err) => {
+  const buildPromise = imageBuilder(taskDir, { imageTag, signal }).finally(() => {
     inflightOrderV2Images.delete(cacheKey);
-    throw err;
   });
 
   inflightOrderV2Images.set(cacheKey, buildPromise);
   return buildPromise;
 }
 
-/** 执行单个 1 槽位原子子运行（统一经 Order v2 --network none 容器隔离执行器与 server/agent/runAgent() 调度；支持 regrade_only 秒级重评）。 */
-export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Promise<Record<string, unknown>> {
+/**
+ * 并发单飞构建独立 Verifier 镜像（`tests/Dockerfile`；默认严格离线锁定基镜，仅显式 allowLocalUbuntuFallback === true 时允许本地开发回退）。
+ */
+export async function ensureOrderV2VerifierImageTag(
+  taskDir: string,
+  workflowId: string,
+  sourceDigest: string,
+  verifierBuilder: typeof buildOrderV2VerifierImage = buildOrderV2VerifierImage,
+  allowLocalUbuntuFallback = false,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (allowLocalUbuntuFallback) throw new Error('正式标定禁止兼容镜像回退；开发构建须显式调用独立构建入口');
+  const cacheKey = `${taskDir}:${sourceDigest}:verifier`;
+  const existing = inflightOrderV2VerifierImages.get(cacheKey);
+  if (existing) return existing;
+
+  const imageTag = `ale-v2-ver-${workflowId.slice(0, 8).toLowerCase()}-${sourceDigest.slice(0, 8).toLowerCase()}`;
+  const buildPromise = verifierBuilder(taskDir, { imageTag, signal }).finally(() => {
+    inflightOrderV2VerifierImages.delete(cacheKey);
+  });
+
+  inflightOrderV2VerifierImages.set(cacheKey, buildPromise);
+  return buildPromise;
+}
+
+async function computeOrderV2SmokeScriptsDigest(taskDir: string): Promise<{
+  scriptsDigest: string;
+  solveShText: string;
+}> {
+  const [solveBuf, testShBuf, gradePyBuf, verDfBuf] = await Promise.all([
+    readFile(join(taskDir, 'solution', 'solve.sh')).catch(() => null),
+    readFile(join(taskDir, 'tests', 'test.sh')).catch(() => null),
+    readFile(join(taskDir, 'tests', 'grade.py')).catch(() => null),
+    readFile(join(taskDir, 'tests', 'Dockerfile')).catch(() => null),
+  ]);
+  const hash = createHash('sha256');
+  for (const [label, buf] of [
+    ['solution/solve.sh', solveBuf],
+    ['tests/test.sh', testShBuf],
+    ['tests/grade.py', gradePyBuf],
+    ['tests/Dockerfile', verDfBuf],
+  ] as const) {
+    hash.update(`${label}:`);
+    if (buf) {
+      hash.update(`${buf.byteLength}:`);
+      hash.update(buf);
+    } else {
+      hash.update('missing');
+    }
+    hash.update('\n');
+  }
+  return {
+    scriptsDigest: hash.digest('hex'),
+    solveShText: solveBuf ? solveBuf.toString('utf8') : '',
+  };
+}
+
+/**
+ * 按 `${taskDir}:${sourceDigest}:${imageTag}:${verifierImageTag}:${scriptsDigest}` 单飞缓存标定前双容器冒烟与专业软件四重门禁预检：
+ * 拼入 `solve.sh`、`tests/test.sh`、`tests/grade.py`、`tests/Dockerfile` 的实时 SHA-256 摘要，且已通过缓存最多保留最近 64 项。
+ */
+export async function ensureOrderV2ContainerSmoke(
+  taskDir: string,
+  sourceDigest: string,
+  imageTag: string,
+  smokeRunner: typeof runOrderV2ContainerSmokeCheck = runOrderV2ContainerSmokeCheck,
+  verifierImageTag?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const { scriptsDigest, solveShText } = await computeOrderV2SmokeScriptsDigest(taskDir);
+  signal?.throwIfAborted();
+  const cacheKey = `${taskDir}:${sourceDigest}:${imageTag}:${verifierImageTag ?? ''}:${scriptsDigest}`;
+  if (passedOrderV2Smokes.has(cacheKey)) {
+    passedOrderV2Smokes.delete(cacheKey);
+    passedOrderV2Smokes.add(cacheKey);
+    return;
+  }
+  const existing = inflightOrderV2Smokes.get(cacheKey);
+  if (existing) return existing;
+
+  const isDefaultDockerSmoke = smokeRunner === runOrderV2ContainerSmokeCheck;
+  const smokePromise = (async () => {
+    if (isDefaultDockerSmoke || hasSubstantiveSolveScript(solveShText)) {
+      if (verifierImageTag) {
+        await smokeRunner(taskDir, imageTag, { verifierImageTag, signal });
+      } else {
+        await smokeRunner(taskDir, imageTag, { signal });
+      }
+    }
+    signal?.throwIfAborted();
+    passedOrderV2Smokes.delete(cacheKey);
+    passedOrderV2Smokes.add(cacheKey);
+    while (passedOrderV2Smokes.size > MAX_PASSED_ORDER_V2_SMOKES) {
+      const oldest = passedOrderV2Smokes.keys().next().value;
+      if (oldest === undefined) break;
+      passedOrderV2Smokes.delete(oldest);
+    }
+  })().finally(() => {
+    inflightOrderV2Smokes.delete(cacheKey);
+  });
+
+  inflightOrderV2Smokes.set(cacheKey, smokePromise);
+  return smokePromise;
+}
+
+async function readTaskCardCalibrationConfig(taskDir: string): Promise<{
+  declaredProfSoftware: string[];
+  vmTimeoutSec: number;
+}> {
+  try {
+    const taskCard = JSON.parse(await readFile(join(taskDir, 'task_card.json'), 'utf8'));
+    const softwareList: Array<string | OrderV2SoftwareEntry> = Array.isArray(taskCard?.software)
+      ? taskCard.software
+      : Array.isArray(taskCard?.software_and_tools)
+        ? taskCard.software_and_tools
+        : [];
+    const reqPkgs: string[] | undefined = Array.isArray(taskCard?.requiredSystemPackages)
+      ? taskCard.requiredSystemPackages
+      : undefined;
+    const rawVmTimeout = Number(taskCard?.vm?.timeout);
+    const vmTimeoutSec = Number.isFinite(rawVmTimeout) && rawVmTimeout > 0 ? Math.trunc(rawVmTimeout) : 3600;
+    return {
+      declaredProfSoftware: classifyProfessionalSoftware(softwareList, reqPkgs).map((s) => s.name),
+      vmTimeoutSec,
+    };
+  } catch {
+    return { declaredProfSoftware: [], vmTimeoutSec: 3600 };
+  }
+}
+
+export interface AleCalibrationSubRunDeps {
+  ensureImageTag?: (taskDir: string, workflowId: string, sourceDigest: string) => Promise<string>;
+  ensureVerifierImageTag?: (taskDir: string, workflowId: string, sourceDigest: string) => Promise<string>;
+  ensureContainerSmoke?: (
+    taskDir: string,
+    sourceDigest: string,
+    imageTag: string,
+    verifierImageTag?: string,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  executeSingleRun?: typeof executeOrderV2SingleRun;
+}
+
+/** 执行单个 1 槽位原子子运行（统一经 Order v2 --network none 双容器隔离执行器与 server/agent/runAgent() 调度；支持 regrade_only 秒级重评）。 */
+export async function executeAleCalibrationSubRun(
+  ctx: IsolatedRunContext,
+  deps?: AleCalibrationSubRunDeps,
+): Promise<Record<string, unknown>> {
+  ctx.signal?.throwIfAborted();
   const policy = resolveAleCalibrationPolicy(ctx.run_config);
   const baseSubRunKey = ctx.sub_run_key.replace(/__regrade$/, '');
   const isDemo = baseSubRunKey.startsWith('demo_run_');
@@ -554,23 +919,85 @@ export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Prom
     );
   }
 
+  const { declaredProfSoftware, vmTimeoutSec } = await readTaskCardCalibrationConfig(taskDir);
+  const allowDevUbuntuFallback =
+    ctx.run_config.allow_dev_ubuntu_fallback === true;
+  if (allowDevUbuntuFallback) throw new Error('正式标定禁止开发镜像，必须使用买方固定摘要基础镜像');
+
+  const explicitSubRunNoTimeout =
+    ctx.run_config.no_timeout === true ||
+    ctx.run_config.timeout_ms === 0 ||
+    ctx.run_config.timeout_ms === null ||
+    ctx.run_config.timeout_sec === 0 ||
+    ctx.run_config.timeout_sec === null ||
+    ctx.run_config.timeout_minutes === 0 ||
+    ctx.run_config.timeout_minutes === null;
+  const effectiveTimeoutSec = explicitSubRunNoTimeout
+    ? 0
+    : ctx.run_config.timeout_ms !== undefined && Number.isFinite(Number(ctx.run_config.timeout_ms)) && Number(ctx.run_config.timeout_ms) > 0
+      ? Math.max(1, Math.ceil(Number(ctx.run_config.timeout_ms) / 1000))
+      : ctx.run_config.timeout_sec !== undefined && Number.isFinite(Number(ctx.run_config.timeout_sec))
+        ? Math.max(60, Math.trunc(Number(ctx.run_config.timeout_sec)))
+        : ctx.run_config.timeout_minutes !== undefined && Number.isFinite(Number(ctx.run_config.timeout_minutes))
+          ? policy.timeout_minutes * 60
+          : vmTimeoutSec;
+
   if (ctx.run_config.regrade_only === true || ctx.run_input?.regrade_only === true) {
-    const v2ControlOutDir = join(taskDir, 'control_trajectories', baseSubRunKey, 'artifacts', 'output');
-    const v2TrajOutDir = existsSync(v2ControlOutDir)
-      ? v2ControlOutDir
-      : join(taskDir, 'trajectories', baseSubRunKey, 'artifacts', 'output');
-    if (existsSync(v2TrajOutDir)) {
-      let imageTag: string | undefined;
+    const normRun = normalizeOrderV2RunDirName(baseSubRunKey);
+    const candidateSubmissionDirs = normRun.isControl
+      ? [
+          join(taskDir, 'control_trajectories', baseSubRunKey, 'submission'),
+          join(taskDir, 'control_trajectories', baseSubRunKey, 'artifacts', 'output'),
+          join(taskDir, 'control_trajectories', normRun.dirName, 'submission'),
+          join(taskDir, 'control_trajectories', normRun.dirName, 'artifacts', 'output'),
+        ]
+      : [
+          join(taskDir, 'trajectories', normRun.dirName, 'submission'),
+          join(taskDir, 'trajectories', normRun.dirName, 'artifacts', 'output'),
+          join(taskDir, 'trajectories', baseSubRunKey, 'submission'),
+          join(taskDir, 'trajectories', baseSubRunKey, 'artifacts', 'output'),
+        ];
+    const hasSavedSubmission = candidateSubmissionDirs.some((d) => existsSync(d));
+    if (hasSavedSubmission) {
+      let verifierImageTag: string | undefined;
       try {
-        imageTag = await ensureOrderV2ImageTag(taskDir, ctx.workflow_id, ctx.source_digest);
-      } catch {
-        imageTag = undefined;
+        if (deps?.ensureVerifierImageTag) {
+          verifierImageTag = await deps.ensureVerifierImageTag(taskDir, ctx.workflow_id, ctx.source_digest);
+        } else if (deps?.ensureImageTag) {
+          verifierImageTag = await deps.ensureImageTag(taskDir, ctx.workflow_id, ctx.source_digest);
+        } else {
+          verifierImageTag = await ensureOrderV2VerifierImageTag(
+            taskDir,
+            ctx.workflow_id,
+            ctx.source_digest,
+            buildOrderV2VerifierImage,
+            allowDevUbuntuFallback,
+            ctx.signal,
+          );
+        }
+      } catch (error) {
+        throw error;
       }
       const v2Regraded = await regradeOrderV2SavedRun({
         taskDir,
         runId: baseSubRunKey,
-        imageTag,
+        verifierImageTag,
+        model: targetModel,
+        reasoningEffort: policy.reasoning_effort,
+        timeoutSec: effectiveTimeoutSec,
+        signal: ctx.signal,
       });
+      let savedMeta: any = null;
+      try {
+        savedMeta = JSON.parse(await readFile(join(v2Regraded.run_dir, 'metadata.json'), 'utf8'));
+      } catch {
+        savedMeta = null;
+      }
+      const savedTokens =
+        savedMeta?.trajectory_tokens_cl100k_base_observable ?? savedMeta?.trajectory_tokens_cl100k;
+      const savedProfCalls =
+        savedMeta?.professional_calls ?? savedMeta?.professional_software_calls;
+      const hasSavedTelemetry = typeof savedTokens === 'number' && typeof savedMeta?.tool_calls === 'number';
       return {
         passed: true,
         mode: 'regrade_only',
@@ -583,6 +1010,16 @@ export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Prom
         normalized_score: v2Regraded.normalized_score,
         termination_status: v2Regraded.termination_status,
         failed_items: v2Regraded.failed_items,
+        declared_prof_software: declaredProfSoftware,
+        ...(hasSavedTelemetry
+          ? {
+              tool_calls: savedMeta.tool_calls,
+              professional_software_calls: Number(savedProfCalls ?? 0),
+              professional_software_breakdown: savedMeta.professional_software_breakdown ?? {},
+              total_tokens: savedTokens,
+              metadata: savedMeta,
+            }
+          : {}),
         run_dir: v2Regraded.run_dir,
       };
     }
@@ -598,17 +1035,20 @@ export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Prom
         run_success: false,
         normalized_score: null,
         failed_items: [],
+        declared_prof_software: declaredProfSoftware,
         missing_saved_artifacts: true,
       };
     }
     throw new Error(`未找到可供离线重评的已存产物: ${baseSubRunKey}`);
   }
 
-  const imageTag = await ensureOrderV2ImageTag(taskDir, ctx.workflow_id, ctx.source_digest);
-  const parsedIdx = Number.parseInt(baseSubRunKey.replace(/\D+/g, ''), 10);
-  const runIndex = Number.isFinite(parsedIdx) && parsedIdx > 0 ? parsedIdx : 1;
+  pruneStaleAleCalibrationGroups();
+  const groupKey = `${ctx.workflow_id}:${ctx.source_digest}:${String(ctx.run_config?.group_epoch ?? 'default')}`;
+  const priorAbortReason = getActiveAbortedCalibrationReason(groupKey);
+  if (priorAbortReason) {
+    throw new Error(`同组早停联动取消：${priorAbortReason}`);
+  }
 
-  const groupKey = `${ctx.workflow_id}:${ctx.source_digest}`;
   const subAbort = new AbortController();
   const onParentAbort = () => subAbort.abort();
   if (ctx.signal?.aborted) {
@@ -616,177 +1056,244 @@ export async function executeAleCalibrationSubRun(ctx: IsolatedRunContext): Prom
   } else {
     ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
   }
-  let groupSet = activeAleCalibrationControllers.get(groupKey);
-  if (!groupSet) {
-    groupSet = new Set();
-    activeAleCalibrationControllers.set(groupKey, groupSet);
+
+  let group = activeCalibrationGroups.get(groupKey);
+  if (!group) {
+    group = {
+      controllers: new Set(),
+      calObservations: new Map(),
+      lastUpdatedAt: Date.now(),
+      sawErrorOrAbort: false,
+      groupBuildAbort: new AbortController(),
+    };
+    activeCalibrationGroups.set(groupKey, group);
+  } else {
+    group.lastUpdatedAt = Date.now();
+    if (!group.groupBuildAbort || group.groupBuildAbort.signal.aborted) {
+      group.groupBuildAbort = new AbortController();
+      group.imagePairPromise = undefined;
+    }
   }
-  groupSet.add(subAbort);
+  group.controllers.add(subAbort);
+  const currentGroup = group;
+  const onSubAbortCheckGroup = () => {
+    const anyAlive = [...currentGroup.controllers].some((c) => !c.signal.aborted);
+    if (!anyAlive && currentGroup.groupBuildAbort && !currentGroup.groupBuildAbort.signal.aborted) {
+      currentGroup.groupBuildAbort.abort();
+    }
+  };
+  subAbort.signal.addEventListener('abort', onSubAbortCheckGroup, { once: true });
+
+  const parsedIdx = Number.parseInt(baseSubRunKey.replace(/\D+/g, ''), 10);
+  const runIndex = Number.isFinite(parsedIdx) && parsedIdx > 0 ? parsedIdx : 1;
+
 
   let v2Out: Awaited<ReturnType<typeof executeOrderV2SingleRun>>;
   try {
-    v2Out = await executeOrderV2SingleRun({
+    const useSharedGroupBuild = !deps?.ensureImageTag && !deps?.ensureVerifierImageTag;
+    let imagePairPromise: Promise<[string, string]>;
+    if (useSharedGroupBuild) {
+      if (!currentGroup.imagePairPromise) {
+        const sharedSignal = currentGroup.groupBuildAbort?.signal;
+        currentGroup.imagePairPromise = Promise.all([
+          ensureOrderV2ImageTag(
+            taskDir,
+            ctx.workflow_id,
+            ctx.source_digest,
+            buildOrderV2TaskImage,
+            allowDevUbuntuFallback,
+            sharedSignal,
+          ),
+          ensureOrderV2VerifierImageTag(
+            taskDir,
+            ctx.workflow_id,
+            ctx.source_digest,
+            buildOrderV2VerifierImage,
+            allowDevUbuntuFallback,
+            sharedSignal,
+          ),
+        ]).catch((err) => {
+          currentGroup.imagePairPromise = undefined;
+          throw err;
+        });
+      }
+      imagePairPromise = currentGroup.imagePairPromise;
+    } else {
+      imagePairPromise = Promise.all([
+        deps?.ensureImageTag
+          ? deps.ensureImageTag(taskDir, ctx.workflow_id, ctx.source_digest)
+          : ensureOrderV2ImageTag(
+              taskDir,
+              ctx.workflow_id,
+              ctx.source_digest,
+              buildOrderV2TaskImage,
+              allowDevUbuntuFallback,
+              subAbort.signal,
+            ),
+        deps?.ensureVerifierImageTag
+          ? deps.ensureVerifierImageTag(taskDir, ctx.workflow_id, ctx.source_digest)
+          : deps?.ensureImageTag
+            ? deps.ensureImageTag(taskDir, ctx.workflow_id, ctx.source_digest)
+            : ensureOrderV2VerifierImageTag(
+                taskDir,
+                ctx.workflow_id,
+                ctx.source_digest,
+                buildOrderV2VerifierImage,
+                allowDevUbuntuFallback,
+                subAbort.signal,
+              ),
+      ]);
+    }
+
+    const [imageTag, verifierImageTag] = await Promise.race([
+      imagePairPromise,
+      new Promise<never>((_, reject) => {
+        if (subAbort.signal.aborted) {
+          reject(new Error('标定子任务已取消'));
+          return;
+        }
+        subAbort.signal.addEventListener('abort', () => reject(new Error('标定子任务已取消')), { once: true });
+      }),
+    ]);
+    subAbort.signal.throwIfAborted();
+    const midAbortAfterBuild = getActiveAbortedCalibrationReason(groupKey);
+    if (midAbortAfterBuild) {
+      throw new Error(`同组早停联动取消：${midAbortAfterBuild}`);
+    }
+
+    if (ctx.run_config.skip_container_smoke !== true) {
+      if (deps?.ensureContainerSmoke) {
+        await deps.ensureContainerSmoke(taskDir, ctx.source_digest, imageTag, verifierImageTag, subAbort.signal);
+      } else {
+        await ensureOrderV2ContainerSmoke(taskDir, ctx.source_digest, imageTag, runOrderV2ContainerSmokeCheck, verifierImageTag, subAbort.signal);
+      }
+    }
+
+    subAbort.signal.throwIfAborted();
+    const midAbortAfterSmoke = getActiveAbortedCalibrationReason(groupKey);
+    if (midAbortAfterSmoke) {
+      throw new Error(`同组早停联动取消：${midAbortAfterSmoke}`);
+    }
+
+    v2Out = await (deps?.executeSingleRun ?? executeOrderV2SingleRun)({
       taskDir,
       imageTag,
+      verifierImageTag,
       runIndex,
       runId: baseSubRunKey,
       model: targetModel,
       reasoningEffort: policy.reasoning_effort,
-      timeoutSec: policy.timeout_minutes * 60,
+      timeoutSec: effectiveTimeoutSec,
       abortSignal: subAbort.signal,
     });
+
+    const outReward = Number((v2Out.metadata as any).verifier?.reward ?? (v2Out.metadata as any).reward ?? 0);
+    const outRawScore = Number(
+      (v2Out.metadata as any).verifier?.metrics?.normalized_score ??
+        (v2Out.metadata as any).raw_score ??
+        (outReward === 1 ? 1.0 : 0.0),
+    );
+    const outTimedOut = Boolean(
+      (v2Out.metadata as any).timeout ??
+        (v2Out.metadata as any).timed_out ??
+        v2Out.metadata.termination_status === 'timeout',
+    );
+
+    if (!isDemo) {
+      const passed = policy.strict_reward_one
+        ? outReward === 1 && !outTimedOut && Math.abs(outRawScore - 1) <= 1e-6
+        : outReward === 1;
+      group.calObservations.set(baseSubRunKey, { passed, timedOut: outTimedOut });
+      group.lastUpdatedAt = Date.now();
+
+      const doomReason = evaluateMathematicalDoomReason(group.calObservations, policy);
+      if (doomReason) {
+        // 若是 5/5 刚收官未达标（如 0/5），仅在仍有在途同伴（如 demo_run）时写入联动取消并 abort 同伴
+        const hasOtherInFlight = [...group.controllers].some((c) => c !== subAbort && !c.signal.aborted);
+        if (group.calObservations.size < policy.calibration_runs || hasOtherInFlight) {
+          triggerInFlightAleCalibrationAbort(groupKey, doomReason, subAbort);
+        }
+      }
+    }
+  } catch (err) {
+    group.sawErrorOrAbort = true;
+    group.lastUpdatedAt = Date.now();
+    const groupReason = getActiveAbortedCalibrationReason(groupKey);
+    if (groupReason && !ctx.signal?.aborted) {
+      throw new Error(`同组早停联动取消：${groupReason}`);
+    }
+    throw err;
   } finally {
     ctx.signal?.removeEventListener('abort', onParentAbort);
-    groupSet.delete(subAbort);
-    if (groupSet.size === 0) {
-      activeAleCalibrationControllers.delete(groupKey);
+    group.controllers.delete(subAbort);
+    group.lastUpdatedAt = Date.now();
+    if (group.controllers.size === 0) {
+      const existingAbort = abortedCalibrationGroups.get(groupKey);
+      if (existingAbort) {
+        existingAbort.expiresAt = Math.max(existingAbort.expiresAt, Date.now() + ABORTED_CALIBRATION_GROUP_TTL_MS);
+        activeCalibrationGroups.delete(groupKey);
+      } else if (
+        group.calObservations.size >= policy.calibration_runs ||
+        group.sawErrorOrAbort ||
+        ctx.signal?.aborted ||
+        subAbort.signal.aborted
+      ) {
+        activeCalibrationGroups.delete(groupKey);
+      }
     }
+    pruneStaleAleCalibrationGroups();
   }
+
+  const finalReward: 0 | 1 =
+    ((v2Out.metadata as any).verifier?.reward ?? (v2Out.metadata as any).reward) === 1 ? 1 : 0;
+  const finalScore = Number(
+    (v2Out.metadata as any).verifier?.metrics?.normalized_score ??
+      (v2Out.metadata as any).raw_score ??
+      (finalReward === 1 ? 1.0 : 0.0),
+  );
+  const finalTokens = Number(
+    (v2Out.metadata as any).trajectory_tokens_cl100k_base_observable ??
+      (v2Out.metadata as any).trajectory_tokens_cl100k ??
+      0,
+  );
+  const finalProfCalls = Number(
+    (v2Out.metadata as any).professional_calls ??
+      (v2Out.metadata as any).professional_software_calls ??
+      0,
+  );
+  const finalTimedOut = Boolean(
+    (v2Out.metadata as any).timeout ??
+      (v2Out.metadata as any).timed_out ??
+      v2Out.metadata.termination_status === 'timeout',
+  );
+
   return {
     passed: true,
     sub_run_key: baseSubRunKey,
     phase: role,
     model: targetModel,
     reasoning_effort: policy.reasoning_effort,
-    run_success: v2Out.metadata.reward === 1,
-    reward: v2Out.metadata.reward,
-    normalized_score: v2Out.metadata.raw_score,
+    run_success: finalReward === 1,
+    reward: finalReward,
+    normalized_score: finalScore,
     failed_items: v2Out.failedItems ?? [],
     tool_calls: v2Out.metadata.tool_calls,
-    professional_software_calls: v2Out.metadata.professional_software_calls,
-    total_tokens: v2Out.metadata.trajectory_tokens_cl100k,
-    termination_status: v2Out.metadata.termination_status,
+    professional_software_calls: finalProfCalls,
+    professional_software_breakdown: v2Out.metadata.professional_software_breakdown,
+    declared_prof_software: declaredProfSoftware,
+    total_tokens: finalTokens,
+    termination_status: v2Out.metadata.termination_status ?? (finalTimedOut ? 'timeout' : 'completed'),
     metadata: v2Out.metadata,
     run_dir: v2Out.runDir,
   };
 }
 
+/** 自动程序只保留原始子运行观测，不推断内容错误归因或替用户选择返修范围。 */
 export function buildAleCalibrationRepairEvaluation(params: {
   sub_runs: ReadonlyArray<RecordedSubRun>;
   decision?: SubRunDecision;
   policy?: AleCalibrationPolicy;
   reason?: string | null;
-}): RepairEvaluationJson {
-  const infraFailedRun = params.sub_runs.find(
-    (r) => r.status === 'failed' && (r.sub_run_key.startsWith('cal_run_') || r.sub_run_key.startsWith('demo_run_')),
-  );
-  const calRuns = params.sub_runs.filter((r) => r.sub_run_key.startsWith('cal_run_') && r.status === 'succeeded');
-  const demoRuns = params.sub_runs.filter((r) => r.sub_run_key.startsWith('demo_run_') && r.status === 'succeeded');
-  const policy = params.policy ?? resolveAleCalibrationPolicy(calRuns[0]?.config ?? demoRuns[0]?.config ?? infraFailedRun?.config);
-  const passCount = calRuns.filter((r) => r.result?.run_success === true).length;
-  const totalRuns = calRuns.length;
-
-  if (infraFailedRun) {
-    return {
-      schema_version: 'custom_repair_eval_v1',
-      verdict: 'manual_override',
-      recommended_scope: 'grader_only_regrade',
-      pass_count: passCount,
-      total_runs: totalRuns,
-      target_pass_range: [policy.min_pass, policy.max_pass],
-      failed_criteria_hotspots: [],
-      action_items: [
-        `排查并修复子任务 ${infraFailedRun.sub_run_key} 的执行或环境故障（${infraFailedRun.error ?? '未知错误'}），无需修改题面，恢复环境后重跑`,
-      ],
-      ...(params.reason ? { notes: params.reason } : {}),
-      generated_at: new Date().toISOString(),
-      updated_by: 'auto_diagnostic',
-    };
-  }
-
-  const calBandPassed =
-    totalRuns >= policy.calibration_runs && passCount >= policy.min_pass && passCount <= policy.max_pass;
-  const diagnosticSourceRuns = calBandPassed && demoRuns.length > 0 ? demoRuns : calRuns;
-  const diagnosticDenom = diagnosticSourceRuns.length;
-
-  const failCounts = new Map<string, { count: number; samples: unknown[] }>();
-  for (const run of diagnosticSourceRuns) {
-    const failedItems = Array.isArray(run.result?.failed_items)
-      ? (run.result!.failed_items as Array<{ criterion_id?: unknown; observed?: unknown }>)
-      : [];
-    for (const item of failedItems) {
-      const cid = String(item?.criterion_id ?? 'unknown');
-      const cur = failCounts.get(cid) ?? { count: 0, samples: [] };
-      cur.count += 1;
-      if (cur.samples.length < 3 && item?.observed !== undefined) cur.samples.push(item.observed);
-      failCounts.set(cid, cur);
-    }
-  }
-
-  const hotspots = [...failCounts.entries()]
-    .sort((a, b) => b[1].count - a[1].count)
-    .map(([criterion_id, info]) => ({
-      criterion_id,
-      fail_rate: diagnosticDenom > 0 ? Number((info.count / diagnosticDenom).toFixed(3)) : 0,
-      observed_samples: info.samples,
-    }));
-
-  const tooEasy = passCount > policy.max_pass;
-  const hasUniversalFail = diagnosticDenom >= 2 && hotspots.some((h) => h.fail_rate === 1);
-  const unanimousSameObsIds: string[] = [];
-  if (diagnosticDenom >= 3) {
-    for (const h of hotspots) {
-      if (h.fail_rate === 1 && h.observed_samples.length >= 3) {
-        const serialized = h.observed_samples.map((s) => JSON.stringify(s));
-        if (new Set(serialized).size === 1 && serialized[0] !== 'null' && serialized[0] !== '""') {
-          unanimousSameObsIds.push(h.criterion_id);
-        }
-      }
-    }
-  }
-
-  const verdict: RepairEvaluationJson['verdict'] = tooEasy
-    ? 'too_easy_tighten'
-    : hasUniversalFail
-      ? 'needs_grader_patch'
-      : 'too_hard_relax';
-
-  const recommendedScope: RepairEvaluationJson['recommended_scope'] = tooEasy
-    ? 'incremental_question_patch'
-    : hasUniversalFail
-      ? 'grader_only_regrade'
-      : 'incremental_question_patch';
-
-  const actions: string[] = [];
-  if (unanimousSameObsIds.length > 0) {
-    actions.push(
-      `【同值全灭熔断告警】判据 [${unanimousSameObsIds.join(', ')}] 在 ≥3 路中产出完全一致的同一非空观察值却全部失分：高度疑似题面措辞撞名/断句歧义或 grade.py 工程误杀，请优先核查题面消歧与评分器，切勿误判为模型能力不足`,
-    );
-  }
-  if (tooEasy) {
-    actions.push(
-      `当前 ${passCount}/${totalRuns} 轮通过（超出上限 ${policy.max_pass}）：在现有题包基础上增加 1–2 处跨表隐蔽勾稽或收紧关键门控，无需重写整题`,
-    );
-  } else if (calBandPassed) {
-    const topDemoIds = hotspots.slice(0, 3).map((h) => h.criterion_id).join(', ');
-    actions.push(
-      `标定已达标（${passCount}/${totalRuns}），但示范模型 ${policy.demo_model} 连续 ${demoRuns.length} 次未达标：核查示范高频失分项 [${topDemoIds}] 是否存在判分容差过严或口径歧义`,
-    );
-  } else if (hasUniversalFail) {
-    const universalIds = hotspots.filter((h) => h.fail_rate === 1).map((h) => h.criterion_id);
-    actions.push(
-      `发现全轮次 100% 失分项 [${universalIds.join(', ')}]：优先核查 grade.py 是否存在同义页码/区间正则误杀、标答真值漏页或非核心项一票否决；若题面未改，修补 grade.py 后可直接秒级离线重评已有产物（免重跑模型）`,
-    );
-  } else {
-    actions.push(
-      `当前 ${passCount}/${totalRuns} 轮通过（低于下限 ${policy.min_pass}）：基于现有题包明确热点失分项 [${hotspots
-        .slice(0, 3)
-        .map((h) => h.criterion_id)
-        .join(', ')}] 的口径约定或调整 70/30 门控权重后局部重测`,
-    );
-  }
-
-  return {
-    schema_version: 'custom_repair_eval_v1',
-    verdict,
-    recommended_scope: recommendedScope,
-    pass_count: passCount,
-    total_runs: totalRuns,
-    target_pass_range: [policy.min_pass, policy.max_pass],
-    failed_criteria_hotspots: hotspots,
-    action_items: actions,
-    ...(params.reason ? { notes: params.reason } : {}),
-    generated_at: new Date().toISOString(),
-    updated_by: 'auto_diagnostic',
-  };
+}): RepairEvaluationJson | null {
+  return null;
 }

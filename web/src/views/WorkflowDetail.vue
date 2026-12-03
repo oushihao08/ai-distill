@@ -1,6 +1,6 @@
 <!--
-职责：作为材料包或题目工作流路由，按身份编排步骤操作、材料包建题、附件、模型评测与产物下载。
-关键方法与用法：`intake()`、`redact()`、`author()`、`answer()` 等方法派发对应阶段，`addMaterial()`／`removeMaterial()` 管理附件，`clearGenerated()` 重置生成状态；路由参数 `id` 指定题目工作流。
+职责：作为材料包或题目工作流路由，按身份编排步骤操作、材料包建题、附件、项目定制步骤与产物下载。
+关键方法与用法：`intake()`、`redact()`、`author()`、`publish()` 等方法派发对应阶段，`addMaterial()`／`removeMaterial()` 管理附件，`clearGenerated()` 重置生成状态；路由参数 `id` 指定题目工作流。
 -->
 
 <script setup lang="ts">
@@ -9,7 +9,6 @@ import { api } from '../api/client';
 import { useResource } from '../composables/useResource';
 import {workflowStepDisplay} from '../utils/workflow-status';
 import { dateLabel, fileSize, numberedRubric } from '../utils/format';
-import { isStepSealed } from '@shared/step-registry';
 import { statusLabels, type Attempt, type DeliveryPackageMeta, type ProjectSkillOption, type WorkflowDetail, type Step, type RedactionProgress } from '../types/api';
 import WorkflowCustomSteps from '../components/WorkflowCustomSteps.vue';
 import WorkflowHookRecords from '../components/WorkflowHookRecords.vue';
@@ -47,11 +46,11 @@ const derivedQuestion=computed(()=>Boolean(data.value?.workflow.source_workflow_
 const libraryQuestion=computed(()=>data.value?.question_material_origin?.kind==='library_v1');
 const questionMaterialMode=computed(()=>data.value?.question_material_origin?.kind==='library_v1'?data.value.question_material_origin.material_mode:'redacted');
 const questionMaterialModeLabel=computed(()=>questionMaterialMode.value==='original'?'原文':'脱敏');
-const visibleSteps=computed(()=>data.value?.steps.filter(step=>step.ordinal!==10&&!isStepSealed(step.ordinal)&&(materialPackage.value?[1,9].includes(step.ordinal):derivedQuestion.value?![1,2,9].includes(step.ordinal):true))??[]);
+const visibleSteps=computed(()=>data.value?.steps.filter(step=>![2,3,5,6,7,10].includes(step.ordinal)&&(materialPackage.value?[1,9].includes(step.ordinal):derivedQuestion.value?![1,2,9].includes(step.ordinal):true))??[]);
 const authoredStep=computed(()=>visibleSteps.value.find(step=>step.ordinal===4));
-const activeTask=computed(()=>data.value?.attempts.some(a=>a.ordinal!==10&&!isStepSealed(a.ordinal)&&['waiting','running'].includes(a.status)));
+const activeTask=computed(()=>data.value?.attempts.some(a=>![5,6,7,10].includes(a.ordinal)&&['waiting','running'].includes(a.status)));
 const hasSucceededAuthoring=computed(()=>data.value?.attempts.some(attempt=>attempt.ordinal===4&&attempt.status==='succeeded')??false);
-const visibleAttempts=computed(()=>[...(data.value?.attempts??[])].filter(attempt=>attempt.ordinal!==10&&!isStepSealed(attempt.ordinal)).sort((a,b)=>Date.parse(b.started_at)-Date.parse(a.started_at)));
+const visibleAttempts=computed(()=>[...(data.value?.attempts??[])].filter(attempt=>![5,6,7,10].includes(attempt.ordinal)).sort((a,b)=>Date.parse(b.started_at)-Date.parse(a.started_at)));
 const sortedAttempts=visibleAttempts;
 function materialScopeSelections(step:Step){
  const value=step.result?.material_scope_selection;
@@ -66,7 +65,7 @@ function materialScopeSelections(step:Step){
 }
 
 const materialOpen=shallowRef(false);const deleting=shallowRef<{id:string;original_name:string}|null>(null);
-const currentStep=computed(()=>visibleSteps.value.find(step=>!['succeeded','skipped'].includes(step.status)||(step.ordinal===7&&step.result?.decision==='repair')));
+const currentStep=computed(()=>visibleSteps.value.find(step=>!['succeeded','skipped'].includes(step.status)));
 const currentStepLabel=computed(()=>{
  const step=currentStep.value;
  if(!step)return '全部完成';
@@ -151,7 +150,7 @@ const publishDisabled=computed(()=>archived.value || submitting.value || activeT
 function goToDelivery(){document.getElementById('workflow-step-8')?.scrollIntoView({behavior:'smooth',block:'center'});}
 const deliveryPrerequisiteMessage=computed(()=>{
  if(stepStatus(4)!=='succeeded')return '交付前尚未完成：出题。';
- return '出题已完成，可直接进入交付归档。';
+ return '出题已完成，请核对项目要求的校验与标定结果后归档。';
 });
 const isWorkProject=computed(()=>data.value?.project.parent_name==='Work法律全场景');
 const isChuniuProject=computed(()=>data.value?.project.parent_name==='初牛');
@@ -159,13 +158,9 @@ const isDoubaoProject=computed(()=>['豆包高经济价值','豆包高经济价�
 const archiveIdentityValid=computed(()=>(!archiveTaskId.value.trim()&&!archiveOrg.value.trim())||(/^LAW-\d{3,}$/.test(archiveTaskId.value.trim())&&/^[a-z0-9][a-z0-9-]{1,31}$/.test(archiveOrg.value.trim())));
 const attemptNames:Record<number,string>={1:'入库',2:'PDF文本提取（入库内部）',3:'旧规则绑定（历史）',4:'出题',8:'交付归档',9:'脱敏与检查'};
 function attemptStatusLabel(attempt:Attempt){
- const decision=attempt.ordinal===7&&attempt.result&&typeof attempt.result==='object'&&'decision' in attempt.result?String(attempt.result.decision??''):'';
- return ({accepted:'达标',repair:'未达标',waiting:'等待判定条件',quarantine:'隔离'} as Record<string,string>)[decision]??statusLabels[attempt.status];
+ return statusLabels[attempt.status];
 }
 function attemptStatusColor(attempt:Attempt){
- if(attempt.ordinal===7&&attempt.result&&typeof attempt.result==='object'&&'decision' in attempt.result&&attempt.result.decision==='accepted')return 'success';
- if(attempt.ordinal===7&&attempt.result&&typeof attempt.result==='object'&&'decision' in attempt.result&&attempt.result.decision==='repair')return 'warning';
- if(attempt.ordinal===7&&attempt.result&&typeof attempt.result==='object'&&'decision' in attempt.result&&attempt.result.decision==='quarantine')return 'error';
  return attempt.status==='succeeded'?'success':attempt.status==='failed'?'error':attempt.status==='running'?'primary':'secondary';
 }
 const artifactAttempts:Record<number,number[]>={1:[1,2],9:[9],4:[4],8:[8]};
@@ -187,7 +182,7 @@ function questionSections(step:Step){
  const workSections=result.content_contract==='work_legal_v1'?['task_metadata','input_files','deliverables','reference_outputs','research_records','task_requirements','content_status'].map((key,index)=>({title:['整题信息与等级依据','输入材料清单','成果清单','逐份完整标准成果','作者检索记录','任务能力要求','内容完成状态'][index]!,content:JSON.stringify(result[key],null,2)??'尚未保存'})):[];
  return [{title:'表头',content:headerText},{title:'任务名称',content:text(result.task_name)},{title:'任务类型',content:text(result.task_type)},{title:'题面 prompt',content:text(result.question)},{title:'考点 rubric',content:rubric||'尚未保存'},{title:'作答思路',content:text(result.answer_approach)},{title:'标准答案',content:text(result.reference_answer)},...workSections];
 }
-function artifactLabel(kind:string){return kind==='published_result'?'下载发布成果':kind==='authored_question'?'下载题目包文本':kind==='score_report'?'下载评分报告':kind==='model_answer'?'下载模型答案':kind==='redacted_markdown'?'下载脱敏文本':'下载页码索引';}
+function artifactLabel(kind:string){return kind==='published_result'?'下载发布成果':kind==='authored_question'?'下载题目包文本':kind==='redacted_markdown'?'下载脱敏文本':'下载页码索引';}
 function deliveryLabel(step:Step){const value=step.result?.delivery;return value&&typeof value==='object'&&'mode'in value&&value.mode==='noop'?'项目交付空函数已执行':'项目交付脚本已执行';}
 async function publish(pilotSkipOptional=false){try{submitting.value=true;error.value='';const payload={...(isWorkProject.value&&(archiveTaskId.value.trim()||archiveOrg.value.trim())?{delivery_identity:{task_id:archiveTaskId.value.trim(),org:archiveOrg.value.trim()}}:{}),...(pilotSkipOptional?{pilot_skip_optional:true}:{})};const hasPayload=Object.keys(payload).length>0;const result=await api<{docx_archive_path?:string}>(`/workflows/${route.params.id}/publish`,{method:'POST',...(hasPayload?{headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{})});if(result.docx_archive_path)docxArchivePath.value=`assets/out/${result.docx_archive_path}`;await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:'归档或 DOCX 生成失败';}finally{submitting.value=false;}}
 async function syncFeishu(stage:'draft'|'archived'){try{syncingFeishu.value=true;error.value='';const result=await api<FeishuSyncReceipt>(`/workflows/${route.params.id}/${stage==='draft'?'feishu-draft-sync':'feishu-sync'}`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(stage==='draft')feishuDraftReceipt.value=result;await refresh();if(result.status==='failed')error.value=`飞书同步失败：${result.reason_code||'请查看核对回执'}`;}catch(cause){error.value=cause instanceof Error?cause.message:'飞书同步失败';}finally{syncingFeishu.value=false;}}
@@ -210,19 +205,19 @@ async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArch
    <span v-if="feishuReceipt.verification?.checked_at"> · {{ dateLabel(feishuReceipt.verification.checked_at) }}</span>
    <a v-if="feishuReceipt.url" :href="feishuReceipt.url" target="_blank" rel="noopener noreferrer">查看飞书记录</a>
   </v-alert>
-  <v-alert type="info">{{ materialPackage?'本材料包只执行入库、结构化提取和可选脱敏；成功后可按期次设置选择原文或脱敏版本创建题目。已创建题目的快照不随材料包变化。':derivedQuestion?`本题使用创建时冻结的材料包${questionMaterialModeLabel}快照。出题、作答、评分与交付均按此来源模式读取；更新材料请返回材料包后新建题目。`:'原件保留在本机。PDF/DOCX入库时结构化提取，TXT/MD本地解析；然后按附件脱敏方式处理。请核对提取与脱敏产物。' }}</v-alert>
+  <v-alert type="info">{{ materialPackage?'本材料包只执行入库、结构化提取和可选脱敏；成功后可按期次设置选择原文或脱敏版本创建题目。已创建题目的快照不随材料包变化。':derivedQuestion?`本题使用创建时冻结的材料包${questionMaterialModeLabel}快照。出题与交付均按此来源模式读取；更新材料请返回材料包后新建题目。`:'原件保留在本机。PDF/DOCX入库时结构化提取，TXT/MD本地解析；然后按附件脱敏方式处理。请核对提取与脱敏产物。' }}</v-alert>
   <p v-if="derivedQuestion" class="text-sm text-muted">来源材料包：<RouterLink v-if="data.workflow.source_workflow_id" :to="`/workflows/${data.workflow.source_workflow_id}`" class="link-text">{{ data.source_material_package?.title??'查看材料包' }}</RouterLink><span v-else>{{ data.question_material_origin?.kind==='library_v1'&&data.question_material_origin.bundle_id?'材料包组合':'共享材料包' }}</span> · 冻结来源：{{ questionMaterialModeLabel }}材料{{ data.question_material_origin?.kind==='library_v1'?(data.question_material_origin.bundle_id?` · 组合 ${data.question_material_origin.bundle_id.slice(0,8)} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`:` · 版本 ${data.question_material_origin.revision_id} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`):` · 脱敏尝试 ${data.workflow.source_redaction_attempt_id??'无'}` }} · 下方附件为本题冻结快照</p>
   <LegacyMaterialOrigin :key="data.workflow.id" :workflow-id="data.workflow.id" />
-  <section v-if="data.publication_history?.length" class="surface-card p-16"><Column :gap="12"><h2 class="section-title">归档记录与材料来源</h2><div v-for="event in data.publication_history" :key="event.id" class="border border-surface-border rounded-md p-12"><p class="font-semibold">{{ event.event_type==='archived'?'已归档':'已撤回' }} · {{ event.provenance.project_name??event.project_name }} · {{ event.provenance.workflow_title??event.workflow_title }} · {{ dateLabel(event.created_at) }}</p><p v-if="event.provenance.material_origin.kind==='library_v1'" class="text-sm text-muted break-all">{{ event.provenance.material_origin.bundle_id?'材料包组合':'标准材料包' }} {{ event.provenance.standard_material_package_name??event.provenance.material_origin.bundle_id??event.provenance.material_origin.package_id }} · {{ event.provenance.material_origin.bundle_id?`组合 ID ${event.provenance.material_origin.bundle_id}`:`包 ID ${event.provenance.material_origin.package_id} · 版本 ${event.provenance.material_origin.revision_id}` }} · {{ event.provenance.material_origin.material_mode==='original'?'原文提取':'脱敏' }} · 冻结摘要 {{ event.provenance.material_origin.snapshot_digest }}</p><p v-else class="text-sm text-muted break-all">旧流程脱敏尝试 {{ event.provenance.material_origin.redaction_attempt_id }}</p><p v-for="file in event.provenance.source_files??[]" :key="file.file_id" class="text-xs text-muted break-all">标准材料：{{ file.original_name }} · 文件 {{ file.file_id }} · 原件摘要 {{ file.sha256 }}</p><p class="text-xs text-muted">题目附件摘要：{{ event.provenance.materials.map(item=>`${item.artifact_id}:${item.sha256}`).join('、')||'无' }}</p></div></Column></section>
+  <details v-if="data.publication_history?.length" class="surface-card p-16"><summary class="section-title cursor-pointer">归档记录与材料来源 · {{ data.publication_history.length }} 条</summary><Column :gap="12" class="mt-12"><div v-for="event in data.publication_history" :key="event.id" class="border border-surface-border rounded-md p-12"><p class="font-semibold">{{ event.event_type==='archived'?'已归档':'已撤回' }} · {{ event.provenance.project_name??event.project_name }} · {{ event.provenance.workflow_title??event.workflow_title }} · {{ dateLabel(event.created_at) }}</p><p v-if="event.provenance.material_origin.kind==='library_v1'" class="text-sm text-muted break-all">{{ event.provenance.material_origin.bundle_id?'材料包组合':'标准材料包' }} {{ event.provenance.standard_material_package_name??event.provenance.material_origin.bundle_id??event.provenance.material_origin.package_id }} · {{ event.provenance.material_origin.bundle_id?`组合 ID ${event.provenance.material_origin.bundle_id}`:`包 ID ${event.provenance.material_origin.package_id} · 版本 ${event.provenance.material_origin.revision_id}` }} · {{ event.provenance.material_origin.material_mode==='original'?'原文提取':'脱敏' }} · 冻结摘要 {{ event.provenance.material_origin.snapshot_digest }}</p><p v-else class="text-sm text-muted break-all">旧流程脱敏尝试 {{ event.provenance.material_origin.redaction_attempt_id }}</p><p v-for="file in event.provenance.source_files??[]" :key="file.file_id" class="text-xs text-muted break-all">标准材料：{{ file.original_name }} · 文件 {{ file.file_id }} · 原件摘要 {{ file.sha256 }}</p><p class="text-xs text-muted">题目附件摘要：{{ event.provenance.materials.map(item=>`${item.artifact_id}:${item.sha256}`).join('、')||'无' }}</p></div></Column></details>
   <Row v-if="derivedQuestion&&(data.workflow.question_tags?.length||data.workflow.target_level)" wrap :gap="4"><span class="text-sm text-muted">出题标签：</span><v-chip v-for="tag in data.workflow.question_tags?.length?data.workflow.question_tags:[data.workflow.target_level!]" :key="tag" size="small">{{ tag }}</v-chip></Row>
   <MaterialPackageQuestionForm v-if="materialPackage" :package-id="data.workflow.id" :project-tags="data.project.question_tags??[]" @created="router.push(`/workflows/${$event}`)" />
   <MaterialPackageQuestions v-if="materialPackage&&data.material_package_questions" :project-id="data.project.id" :questions="data.material_package_questions" @refresh="refresh" />
   <p v-else-if="materialPackage" class="text-sm text-muted">题目列表暂不可用，请刷新工作流详情。</p>
-  <section v-if="!materialPackage" class="surface-card p-16"><Column :gap="12"><Row x="between" y="center"><h2 class="section-title">本题出题设置（选填）</h2><v-btn v-if="!directionOpen" color="secondary" variant="text" :disabled="archived" @click="editDirection">修改</v-btn></Row>
-   <template v-if="directionOpen"><Row stack-on-mobile :gap="8"><v-text-field v-model="roleDraft" label="出题角色／视角" :maxlength="180" :disabled="directionSaving" /><v-text-field v-model="scenarioDraft" label="出题场景" :maxlength="180" :disabled="directionSaving" /></Row><v-textarea v-model="directionDraft" label="出题方向" variant="outlined" rows="3" auto-grow :maxlength="4000" counter="4000" :disabled="directionSaving" hint="三个字段均可留空；保存后的设置会用于下一次出题和重新出题。" persistent-hint /><p v-if="designChanged" class="text-sm text-muted">保存修改后，本题已有题目、作答、评分和归档结果将失效；入库和脱敏结果保留。</p><Row x="end" :gap="8"><v-btn :disabled="directionSaving" @click="directionOpen=false">取消</v-btn><v-btn color="primary" :loading="directionSaving" :disabled="directionSaving||!designChanged" @click="saveDirection">保存设置</v-btn></Row></template>
+  <details v-if="!materialPackage" class="surface-card p-16"><summary class="section-title cursor-pointer">本题出题设置（选填）</summary><Column :gap="12" class="mt-12"><Row x="end" y="center"><v-btn v-if="!directionOpen" color="secondary" variant="text" :disabled="archived" @click="editDirection">修改</v-btn></Row>
+   <template v-if="directionOpen"><Row stack-on-mobile :gap="8"><v-text-field v-model="roleDraft" label="出题角色／视角" :maxlength="180" :disabled="directionSaving" /><v-text-field v-model="scenarioDraft" label="出题场景" :maxlength="180" :disabled="directionSaving" /></Row><v-textarea v-model="directionDraft" label="出题方向" variant="outlined" rows="3" auto-grow :maxlength="4000" counter="4000" :disabled="directionSaving" hint="三个字段均可留空；保存后的设置会用于下一次出题和重新出题。" persistent-hint /><p v-if="designChanged" class="text-sm text-muted">保存修改后，本题已有题目和归档结果将失效；入库和脱敏结果保留。</p><Row x="end" :gap="8"><v-btn :disabled="directionSaving" @click="directionOpen=false">取消</v-btn><v-btn color="primary" :loading="directionSaving" :disabled="directionSaving||!designChanged" @click="saveDirection">保存设置</v-btn></Row></template>
    <template v-else><p class="text-sm whitespace-pre-wrap break-words">出题角色／视角：{{ data.workflow.role_perspective || '无' }}</p><p class="text-sm whitespace-pre-wrap break-words">出题场景：{{ data.workflow.scenario || '无' }}</p><p class="text-sm whitespace-pre-wrap break-words">出题方向：{{ data.workflow.authoring_direction || '无' }}</p></template>
-  </Column></section>
-  <section v-if="canExportDocx" class="surface-card p-16"><Column :gap="12"><h2 class="section-title">{{ questionMaterialModeLabel }}材料 DOCX</h2><p class="text-sm text-muted">有可用材料即可生成，无需等待出题、评分、达标或归档。按项目材料布局生成真实文书分件或合册 DOCX，保留文书顺序和表格，写入 <code>assets/out/附件库/</code>。已生成且校验有效的文件会直接复用。</p><p v-if="docxArchivePath" class="text-xs text-muted break-all">本题附件目录：{{ docxArchivePath }}</p><Row wrap :gap="8"><v-btn color="primary" variant="flat" :loading="exportingDocx" :disabled="exportingDocx||!canExportDocx" @click="exportDocx">重新生成{{ questionMaterialModeLabel }} DOCX</v-btn><v-btn v-if="libraryQuestion&&questionMaterialMode==='original'" :href="`/api/workflows/${data.workflow.id}/material-image-docx`" color="secondary" variant="outlined">下载图文材料（需已逐图整理）</v-btn><v-btn v-for="artifact in currentDocxArtifacts" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" color="secondary" variant="text">下载 {{ artifact.filename ?? `${questionMaterialModeLabel}材料.docx` }}</v-btn></Row></Column></section>
+  </Column></details>
+  <section v-if="canExportDocx" class="surface-card p-16"><Column :gap="12"><h2 class="section-title">{{ questionMaterialModeLabel }}材料 DOCX</h2><p class="text-sm text-muted">有可用材料即可生成，无需等待出题或归档。按项目材料布局生成真实文书分件或合册 DOCX，保留文书顺序和表格，写入 <code>assets/out/附件库/</code>。已生成且校验有效的文件会直接复用。</p><p v-if="docxArchivePath" class="text-xs text-muted break-all">本题附件目录：{{ docxArchivePath }}</p><Row wrap :gap="8"><v-btn color="primary" variant="flat" :loading="exportingDocx" :disabled="exportingDocx||!canExportDocx" @click="exportDocx">重新生成{{ questionMaterialModeLabel }} DOCX</v-btn><v-btn v-if="libraryQuestion&&questionMaterialMode==='original'" :href="`/api/workflows/${data.workflow.id}/material-image-docx`" color="secondary" variant="outlined">下载图文材料（需已逐图整理）</v-btn><v-btn v-for="artifact in currentDocxArtifacts" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" color="secondary" variant="text">下载 {{ artifact.filename ?? `${questionMaterialModeLabel}材料.docx` }}</v-btn></Row></Column></section>
   <Row stack-on-mobile y="start" :gap="16">
    <StepTimeline :steps="visibleSteps" class="w-full lg:w-650px lg:flex-none">
     <template #actions="{step}">
@@ -249,7 +244,7 @@ async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArch
       </Column>
      </Column>
 
-     <Row v-if="![4,5,6,9].includes(step.ordinal) && artifactsForStep(step).length" wrap :gap="8" class="mt-8">
+     <Row v-if="![4,9].includes(step.ordinal) && artifactsForStep(step).length" wrap :gap="8" class="mt-8">
       <v-btn v-for="artifact in artifactsForStep(step)" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" color="secondary" variant="tonal">{{artifactLabel(artifact.kind)}} · {{dateLabel(artifact.created_at)}}{{artifact.question_version ? ` · 题目版本 ${artifact.question_version}` : ''}}</v-btn>
      </Row>
     </template>

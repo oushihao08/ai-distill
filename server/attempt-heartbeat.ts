@@ -1,16 +1,16 @@
 /**
- * 职责：共用出题、作答及评分尝试的10秒心跳、写入防重及失败/恢复日志。
- * 入口：startAttemptHeartbeat()由三个jobs消费入口调用，返回finally使用的停止函数。
+ * 职责：出题尝试的10秒心跳、写入防重及失败/恢复日志。
+ * 入口：startAttemptHeartbeat() 由 authoring/jobs 消费入口调用，返回 finally 使用的停止函数。
  * 不改变任务状态或重试模型；停止只清理定时器，已发出的写入按原行为完成。
  */
 import type {Pool} from 'pg';
 import {classifyLogError,logEvent,withLogContext} from './logging';
 
 interface AttemptHeartbeatContext {
- component:'authoring'|'answer'|'scoring';
+ component:'authoring';
  project_id:string;
  workflow_id:string;
- ordinal:4|5|6;
+ ordinal:4;
  attempt_id:string;
 }
 

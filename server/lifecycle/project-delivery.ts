@@ -22,7 +22,7 @@ async function scriptDelivery(context: ProjectDeliveryContext): Promise<void> {
  const prepare = context.prepare ?? (await loadProjectArchive(context.delivery))?.prepare;
  if (prepare) await prepare(context.input, context.archive);
  context.archive.signal?.throwIfAborted();
- await context.checkpoint(() => (context.deliver ?? runProjectDelivery)(context.delivery, context.input, context.outputDir));
+ await context.checkpoint(() => (context.deliver ?? runProjectDelivery)(context.delivery, context.input, context.outputDir, context.archive.signal));
  context.archive.signal?.throwIfAborted();
 }
 // 未单独注册的项目继续使用原有可选项目脚本；没有脚本即原有空实现。

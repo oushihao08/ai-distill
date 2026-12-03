@@ -8,22 +8,15 @@ import type {Pool} from 'pg';
 import {runHookScript} from './workflow-hooks';
 import {classifyLogError,logEvent,withLogContext} from './logging';
 const tableCache=new WeakMap<Pool,{available:boolean;expires:number}>();
-/** 不只检查主尝试成功；上游重出、重新作答及同模型的新尝试都会使旧附加任务失效。 */
+/** 不只检查主尝试成功；上游重新出题会使旧附加任务失效。 */
 export function activeHookParentSql(resume=false){return `EXISTS(
  SELECT 1 FROM ai_distill.step_attempts a JOIN ai_distill.workflows w ON w.id=a.workflow_id
  JOIN ai_distill.projects p ON p.id=w.project_id JOIN ai_distill.steps s ON s.workflow_id=a.workflow_id AND s.ordinal=a.ordinal
  WHERE a.id=h.attempt_id AND a.workflow_id=h.workflow_id AND w.deleted_at IS NULL AND p.deleted_at IS NULL
- AND a.ordinal=CASE h.stage WHEN 'authoring' THEN 4 WHEN 'answer' THEN 5 WHEN 'scoring' THEN 6 END
+ AND h.stage='authoring' AND a.ordinal=4
  AND ${resume?"a.status='failed'":"a.status IN ('running','succeeded') AND (h.position<>'after' OR a.status='succeeded')"} AND s.status IN ('running','succeeded','failed')
- AND NOT EXISTS(SELECT 1 FROM ai_distill.step_attempts newer WHERE newer.workflow_id=a.workflow_id AND newer.ordinal=a.ordinal AND newer.attempt>a.attempt
-  AND (a.ordinal=4 OR (a.ordinal=5 AND newer.input->>'model_id' IS NOT DISTINCT FROM a.input->>'model_id') OR (a.ordinal=6 AND newer.input#>>'{context,binding,answer_attempt_id}' IS NOT DISTINCT FROM a.input#>>'{context,binding,answer_attempt_id}')))
- AND (a.ordinal=4 OR EXISTS(
-  SELECT 1 FROM ai_distill.step_attempts q JOIN ai_distill.steps qs ON qs.workflow_id=q.workflow_id AND qs.ordinal=4 AND qs.status='succeeded'
-  WHERE q.workflow_id=a.workflow_id AND q.ordinal=4 AND q.status='succeeded' AND q.id=(SELECT id FROM ai_distill.step_attempts WHERE workflow_id=a.workflow_id AND ordinal=4 ORDER BY attempt DESC LIMIT 1)
-  AND ((a.ordinal=5 AND a.input->>'question_attempt_id'=q.id::text) OR (a.ordinal=6 AND a.input#>>'{context,binding,question_version}'=q.result->>'question_version'
-   AND EXISTS(SELECT 1 FROM ai_distill.step_attempts ans WHERE ans.id::text=a.input#>>'{context,binding,answer_attempt_id}' AND ans.workflow_id=a.workflow_id AND ans.ordinal=5 AND ans.status='succeeded' AND ans.input->>'question_attempt_id'=q.id::text
-    AND NOT EXISTS(SELECT 1 FROM ai_distill.step_attempts newer_answer WHERE newer_answer.workflow_id=ans.workflow_id AND newer_answer.ordinal=5 AND newer_answer.attempt>ans.attempt AND newer_answer.input->>'model_id' IS NOT DISTINCT FROM ans.input->>'model_id')))))
- ))`;}
+ AND NOT EXISTS(SELECT 1 FROM ai_distill.step_attempts newer WHERE newer.workflow_id=a.workflow_id AND newer.ordinal=4 AND newer.attempt>a.attempt)
+)`;}
 async function available(pool:Pool){
  const cached=tableCache.get(pool);if(cached&&cached.expires>Date.now())return cached.available;
  const exists=(await pool.query("SELECT to_regclass('ai_distill.hook_runs') IS NOT NULL AS available")).rows[0]?.available===true;

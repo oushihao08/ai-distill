@@ -9,7 +9,8 @@ import {writePrivateJson} from './agent-redaction-artifacts';
 /** API没有本地shell；由宿主提供完整文件和执行等价校验。只对校验失败修正，不重试供应商失败。 */
 export function apiMaterialExecutor(config:ModelApiConfig,client=createModelApiClient()){
  return async <T>(task:AgentTask<T>):Promise<AgentResult<T>>=>{
-  const started=performance.now(),deadline=Date.now()+(task.timeout_ms??1200000);
+  const noTimeout=task.timeout_ms===0||task.timeout_ms===null;
+  const started=performance.now(),deadline=noTimeout?Infinity:Date.now()+(task.timeout_ms??1200000);
   const read=async(name:string)=>JSON.parse(await readFile(join(task.directory,name),'utf8'));
   const context=await read('validation-source.json');
   let resume:unknown=null;
@@ -19,7 +20,7 @@ export function apiMaterialExecutor(config:ModelApiConfig,client=createModelApiC
   await mkdir(join(task.directory,'output'),{recursive:true,mode:0o700});
   while(true){
    if(task.signal?.aborted)throw task.signal.reason;
-   const remaining=Math.floor(deadline-Date.now());if(remaining<=0)throw Object.assign(new Error('API化名达到执行预算'),{reason_code:'agent_redaction_timeout'});
+   const remaining=noTimeout?2147483647:Math.min(2147483647,Math.floor(deadline-Date.now()));if(remaining<=0)throw Object.assign(new Error('API化名达到执行预算'),{reason_code:'agent_redaction_timeout'});
    const result=await client.complete({config,messages,response_format:{type:'json_schema',json_schema:{name:'material_plan',strict:true,schema:AGENT_MATERIAL_PLAN_SCHEMA}},timeout_ms:remaining,signal:task.signal,call_id:task.call_id});
    usage.push(result.usage);round++;
    await writePrivateJson(join(task.directory,`api-call-${round}.private.json`),{requested_model:result.requested_model,returned_model:result.model,provider:result.provider,request_id:result.request_id,completion_id:result.completion_id,usage:result.usage,duration_ms:result.duration_ms});

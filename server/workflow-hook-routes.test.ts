@@ -8,7 +8,7 @@ import {Hono} from 'hono';
 const modulePromise=import('./workflow-hook-routes').catch(()=>undefined);
 const id='11111111-1111-4111-8111-111111111111';
 function fixture(options:{status?:string;marker?:string;hooks?:any[];unknownMain?:boolean;active?:boolean;missingCheckpoint?:boolean}={}){
- const calls:{sql:string;values:any[]}[]=[],row={id,workflow_id:'22222222-2222-4222-8222-222222222222',project_id:'project',ordinal:5,status:options.status??'failed',result:{error_code:options.marker??'project_hook_failed'}};
+ const calls:{sql:string;values:any[]}[]=[],row={id,workflow_id:'22222222-2222-4222-8222-222222222222',project_id:'project',ordinal:4,status:options.status??'failed',result:{error_code:options.marker??'project_hook_failed'}};
  const query=async(sql:string,values:any[]=[])=>{
   calls.push({sql,values});
   if(sql.includes('to_regclass'))return {rows:[{available:true}],rowCount:1};
@@ -56,14 +56,15 @@ test('增强重试同步等待，不重派或改写主阶段',async()=>{
  await expect(m.retryAsyncHook(unknown.pool,id,false)).rejects.toThrow('副作用');
  expect(await m.retryAsyncHook(unknown.pool,id,true,async()=>({notes:[],data:{}}))).toMatchObject({id,reused:false});
 });
-test('流程配置局部保存仅合并workflow，不覆盖模型、提示词和作答策略',async()=>{
+test('流程配置局部保存仅合并workflow，不覆盖模型与提示词',async()=>{
  const m=(await modulePromise)!,f=fixture(),app=new Hono();m.registerWorkflowHookRoutes(app,f.pool);
- const response=await app.request(`/api/projects/${id}/steps/5/workflow`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({workflow:{hooks:{}}})});
+ const response=await app.request(`/api/projects/${id}/steps/4/workflow`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({workflow:{hooks:{}}})});
  expect(response.status).toBe(200);
  const saved=f.calls.find(c=>c.sql.startsWith('INSERT INTO ai_distill.project_step_configs'));
  expect(saved?.sql).toContain("current_config.config-'workflow'");
  expect(saved?.values[2]).toBe(JSON.stringify({workflow:{contract:'legacy',rules_text:'',reference_answer:'none',hooks:{before:[],after:[]}}}));
- const invalid=await app.request(`/api/projects/${id}/steps/5/workflow`,{method:'PUT',headers:{'Content-Type':'application/json'},body:'{"model":"other"}'});expect(invalid.status).toBe(400);
+ const invalid=await app.request(`/api/projects/${id}/steps/4/workflow`,{method:'PUT',headers:{'Content-Type':'application/json'},body:'{"model":"other"}'});expect(invalid.status).toBe(400);
+ expect((await app.request(`/api/projects/${id}/steps/5/workflow`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({workflow:{hooks:{}}})})).status).toBe(400);
  const removed=await app.request(`/api/projects/${id}/steps/4/workflow`,{method:'PUT',headers:{'Content-Type':'application/json'},body:'{"workflow":null}'});expect(removed.status).toBe(200);expect(f.calls.at(-1)?.values[2]).toBe('{}');
 });
 test('成功主检查点后尚未登记后置钩子也能续跑，已成功钩子不需再次确认',async()=>{

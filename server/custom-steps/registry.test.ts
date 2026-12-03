@@ -34,9 +34,9 @@ describe('CustomStepRegistry 与笼式物理隔离校验 (T1)', () => {
     }
   });
 
-  test('基础步骤注册表 STEP_REGISTRY 保持既有 9 条原始步骤未改动', () => {
+  test('基础步骤注册表 STEP_REGISTRY 保持当前 6 条有效平台步骤', () => {
     const ordinals = STEP_REGISTRY.map((s) => s.ordinal);
-    expect(ordinals).toEqual([1, 2, 9, 3, 4, 5, 6, 7, 8]);
+    expect(ordinals).toEqual([1, 2, 9, 3, 4, 8]);
   });
 
   test('拒绝重复 step_key、同锚点同 order 冲突、超上限并发窗口及缺失处理器', () => {

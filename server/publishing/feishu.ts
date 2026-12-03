@@ -12,7 +12,6 @@ import {HTTPException} from 'hono/http-exception';
 import {exportCurrentMaterialDocx,readCurrentMaterialDocx,readCurrentRedactionForDocx} from '../materials/redacted-docx-export';
 import {logEvent} from '../logging';
 import {canonicalJson} from '../../shared/workflow-config';
-import {isEvaluationPipelineSealed} from '../../shared/step-registry';
 import {VerificationError} from './feishu-verification';
 import {SyncError,createFeishuTable} from './feishu-api';
 import {readFeishuDeliveryConfig,validateFeishuTarget,type FeishuTarget,type FeishuAttachmentFormat} from './feishu-targets';
@@ -113,7 +112,6 @@ async function syncWorkflowToFeishu(
  combinedMaterial=combinedMaterial||String(context.project_group_id)===DOUBAO_LEGAL_GROUP||String(context.project_group_id)===DOUBAO_REVISION_GROUP;
  const base=resolvedDefaultTarget.base_token;
  let tableId='table_id' in resolvedDefaultTarget?resolvedDefaultTarget.table_id:undefined;
- const sealed=isEvaluationPipelineSealed();
  let db:PoolClient|undefined,connectionHeld=false,transaction=false,archiveId:string|undefined,archiveAttemptId:string|undefined;
  let verification:any={status:'incomplete',checked_at:new Date().toISOString()};
 
@@ -128,16 +126,10 @@ async function syncWorkflowToFeishu(
   db=await pool.connect();connectionHeld=true;
   const snapshot=async()=>{
    const row=stage==='archived'
-    ?(await db!.query(sealed
-     ?`SELECT q.result AS question,a.result AS acceptance,r.result AS archive
-       FROM ai_distill.steps q LEFT JOIN ai_distill.steps a ON a.workflow_id=q.workflow_id AND a.ordinal=7 AND a.status='succeeded' AND a.result->>'decision'='accepted'
+    ?(await db!.query(`SELECT q.result AS question,r.result AS archive
+       FROM ai_distill.steps q
        JOIN ai_distill.steps r ON r.workflow_id=q.workflow_id AND r.ordinal=8
-       WHERE q.workflow_id=$1 AND q.ordinal=4 AND q.status='succeeded' AND r.status='succeeded'`
-     :`SELECT q.result AS question,a.result AS acceptance,r.result AS archive
-       FROM ai_distill.steps q JOIN ai_distill.steps a ON a.workflow_id=q.workflow_id AND a.ordinal=7
-       JOIN ai_distill.steps r ON r.workflow_id=q.workflow_id AND r.ordinal=8
-       WHERE q.workflow_id=$1 AND q.ordinal=4 AND q.status='succeeded' AND a.status='succeeded'
-        AND a.result->>'decision'='accepted' AND r.status='succeeded'`,[workflowId])).rows[0]
+       WHERE q.workflow_id=$1 AND q.ordinal=4 AND q.status='succeeded' AND r.status='succeeded'`,[workflowId])).rows[0]
     :(await db!.query(`SELECT q.result AS question FROM ai_distill.steps q JOIN ai_distill.workflows w ON w.id=q.workflow_id
       WHERE q.workflow_id=$1 AND q.ordinal=4 AND q.status='succeeded' AND w.workflow_kind='question'
        AND NOT EXISTS(SELECT 1 FROM ai_distill.steps archived WHERE archived.workflow_id=$1 AND archived.ordinal=8 AND archived.status='succeeded')`,[workflowId])).rows[0];
@@ -170,9 +162,7 @@ async function syncWorkflowToFeishu(
      WHERE q.workflow_id=$1 AND q.ordinal=4 AND q.status='succeeded'
       ${stage==='draft'?`AND w.workflow_kind='question' AND NOT EXISTS(
        SELECT 1 FROM ai_distill.steps archived WHERE archived.workflow_id=$1 AND archived.ordinal=8 AND archived.status='succeeded')`:
-       `${sealed?'':`AND EXISTS(SELECT 1 FROM ai_distill.steps accepted WHERE accepted.workflow_id=$1 AND accepted.ordinal=7
-         AND accepted.status='succeeded' AND accepted.result->>'decision'='accepted')`}
-        AND EXISTS(SELECT 1 FROM ai_distill.steps archived WHERE archived.workflow_id=$1 AND archived.ordinal=8
+       `AND EXISTS(SELECT 1 FROM ai_distill.steps archived WHERE archived.workflow_id=$1 AND archived.ordinal=8
          AND archived.status='succeeded' AND archived.result->>'source_digest'=$7)
         AND (SELECT id FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=8 AND status='succeeded'
          ORDER BY attempt DESC LIMIT 1)=$8::uuid`}`,

@@ -48,7 +48,7 @@ test('explicit workflow scope is enforced before claim; other queued tasks remai
   const pool={query:async(input:string|{text:string})=>{
    const sql=typeof input==='string'?input:input.text;
    if(sql.includes('to_regclass'))return{rows:[{available:true,app:`ai-distill-executor:${q.executorId}`}]};
-   if(sql.startsWith('SELECT j.id,'))return{rows:[{id:other,job:{workflow_id:randomUUID(),ordinal:5}},{id:own,job:{workflow_id:scope,ordinal:5}}]};
+   if(sql.startsWith('SELECT j.id,'))return{rows:[{id:other,job:{workflow_id:randomUUID(),ordinal:4}},{id:own,job:{workflow_id:scope,ordinal:4}}]};
    if(sql.includes('SELECT j.status'))return{rows:[{status:'running'}]};
    if(sql.includes('to_jsonb'))return{rows:[{job:{}}]};
    return{rows:[]};
@@ -61,13 +61,13 @@ test('explicit workflow scope is enforced before claim; other queued tasks remai
 
 test('local worker modes preserve hook, executor target and scoped step affinity',async()=>{
  const {canRunLocalTask}=await import('./worker');
- const job={kind:'step',lane:'api',route:'answer'} as any;
+ const job={kind:'step',lane:'api',route:'redaction'} as any;
  expect(canRunLocalTask('api',job,{input:{hooks:{}}},'local')).toBe(false);
  expect(canRunLocalTask('local',job,{input:{hooks:{}}},'local')).toBe(true);
  expect(canRunLocalTask('local',job,{},'local')).toBe(false);
  expect(canRunLocalTask('materials',job,{},'server')).toBe(false);
  expect(canRunLocalTask('server',job,{execution_target:'server'},'server')).toBe(true);
- expect(canRunLocalTask('server',{...job,route:'score'},{execution_target:'server'},'server')).toBe(false);
+ expect(canRunLocalTask('server',{...job,route:'authoring'},{execution_target:'server'},'server')).toBe(false);
  expect(canRunLocalTask('api',job,{execution_target:'server'},'local')).toBe(false);
  expect(canRunLocalTask('api',{...job,route:'publish',lane:'internal'},{},'local')).toBe(false);
  expect(canRunLocalTask('local',{...job,route:'publish',lane:'internal'},{workflow_id:'own',ordinal:8},'local',['own'])).toBe(true);
@@ -98,7 +98,7 @@ test('foreign-superseded pending records are settled before workflow affinity wi
   const pool={query:async(input:string|{text:string})=>{
    const sql=typeof input==='string'?input:input.text;
    if(sql.includes('to_regclass'))return{rows:[{available:true,app:`ai-distill-executor:${q.executorId}`}]};
-   if(sql.startsWith('SELECT j.id,'))return{rows:[{id,status:'skipped',job:{workflow_id:randomUUID(),ordinal:5}}]};
+   if(sql.startsWith('SELECT j.id,'))return{rows:[{id,status:'skipped',job:{workflow_id:randomUUID(),ordinal:9}}]};
    if(sql.includes('SELECT j.status'))claims++;
    return{rows:[]};
   }} as unknown as Pool;
@@ -114,11 +114,11 @@ test('batch drain during metadata lookup cannot claim the newly inspected task',
  const lookupStarted=new Promise<void>(resolve=>{entered=resolve;}),lookupGate=new Promise<void>(resolve=>{release=resolve;});
  let running:Promise<void>|undefined;
  try{
-  process.env.EXECUTION_QUEUE_MODE='local';q.intent(id,'step','api','answer');q.confirm(id);
+  process.env.EXECUTION_QUEUE_MODE='local';q.intent(id,'step','api','redaction');q.confirm(id);
   const pool={query:async(input:string|{text:string})=>{
    const sql=typeof input==='string'?input:input.text;
    if(sql.includes('to_regclass'))return{rows:[{available:true,app:`ai-distill-executor:${q.executorId}`}]};
-   if(sql.startsWith('SELECT j.id,')){entered();await lookupGate;return{rows:[{id,status:'waiting',job:{workflow_id:'scope',ordinal:5}}]};}
+   if(sql.startsWith('SELECT j.id,')){entered();await lookupGate;return{rows:[{id,status:'waiting',job:{workflow_id:'scope',ordinal:9}}]};}
    return{rows:[]};
   }} as unknown as Pool;
   running=runLocalQueueWorker(pool,root,work.signal,{agent:1,llmApi:1},async()=>true,'api',['scope'],'local',drain.signal);

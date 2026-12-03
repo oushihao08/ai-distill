@@ -4,7 +4,8 @@
  * 使用场景：由 `app.ts` 的重置接口调用；活动任务存在时拒绝竞争性清理。
  */
 import {resolveProjectPath} from './paths';
-import {adviceAvailable} from './revision-advice/jobs';
+import {customStepRegistry,customStepsTableAvailable,invalidateDownstreamCustomSteps} from './custom-steps';
+import {resolveStepProjectKey} from './lifecycle/steps';
 import type {Pool} from 'pg';
 import {isLibraryDocxPath} from './materials/redacted-docx-export';
 import {HTTPException} from 'hono/http-exception';
@@ -26,7 +27,7 @@ export async function clearGeneratedData(pool:Pool,storageRoot:string,id:string,
  async function discard(){for(const path of trashDirs.values())await rm(path,{recursive:true,force:true});}
  try{
   await db.query('BEGIN');
-  const workflow=(await db.query("SELECT w.id,w.project_id,w.source_manifest,w.source_key,w.workflow_kind,w.source_workflow_id,p.material_root FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id WHERE w.id=$1 FOR UPDATE OF w",[id])).rows[0];
+  const workflow=(await db.query("SELECT w.id,w.project_id,w.source_manifest,w.source_key,w.workflow_kind,w.source_workflow_id,p.material_root,p.name AS project_name,p.parent_name FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id WHERE w.id=$1 FOR UPDATE OF w",[id])).rows[0];
   if(!workflow)throw new HTTPException(404,{message:'题目不存在'});
   if(workflow.source_workflow_id)throw new HTTPException(409,{message:'派生题目的材料快照不可重置；请删除题目后从材料包重新创建'});
   if(workflow.workflow_kind==='material_package'&&(await db.query('SELECT 1 FROM ai_distill.workflows WHERE source_workflow_id=$1 LIMIT 1',[id])).rowCount)throw new HTTPException(409,{message:'材料包仍被题目历史引用，不能清理管理副本'});
@@ -38,8 +39,8 @@ export async function clearGeneratedData(pool:Pool,storageRoot:string,id:string,
   const attempts=(await db.query('SELECT id,status,ordinal FROM ai_distill.step_attempts WHERE workflow_id=$1 FOR UPDATE',[id])).rows;
   const remoteOperation=(await db.query("SELECT id FROM ai_distill.remote_material_operations WHERE workflow_id=$1 AND status IN ('waiting','running') FOR UPDATE",[id])).rows[0];
   if(remoteOperation)throw new HTTPException(409,{message:'远程材料操作正在进行，结束后才能重置工作流'});
-  const hasAdvice=await adviceAvailable(db);
-  if(hasAdvice&&(await db.query("SELECT id FROM ai_distill.revision_advice_attempts WHERE workflow_id=$1 AND status IN ('waiting','running') LIMIT 1",[id])).rowCount)throw new HTTPException(409,{message:'返修建议任务正在排队或执行，不能重置工作流'});
+  const hasCustomSteps=await customStepsTableAvailable(db);
+  if(hasCustomSteps&&(await db.query("SELECT id FROM ai_distill.custom_step_runs WHERE workflow_id=$1 AND status IN ('waiting','running') LIMIT 1",[id])).rowCount)throw new HTTPException(409,{message:'定制步骤任务正在排队或执行，结束后才能重置工作流'});
   if(attempts.some(a=>['waiting','running'].includes(a.status)))throw new HTTPException(409,{message:'题目任务正在排队或运行，结束后才能重置整条工作流'});
   attemptIds=attempts.map(a=>a.id);
   if(attemptIds.some(value=>!uuid.test(value)))throw new Error('invalid persisted attempt ID');
@@ -92,7 +93,10 @@ export async function clearGeneratedData(pool:Pool,storageRoot:string,id:string,
   }
 
   await db.query('DELETE FROM ai_distill.artifacts WHERE workflow_id=$1',[id]);
-  if(hasAdvice)await db.query('DELETE FROM ai_distill.revision_advice_attempts WHERE workflow_id=$1',[id]);
+  if(hasCustomSteps){
+   await invalidateDownstreamCustomSteps(db,storageRoot,customStepRegistry,resolveStepProjectKey({parent_name:workflow.parent_name,project_name:workflow.project_name}),id,1);
+   await db.query('DELETE FROM ai_distill.custom_step_runs WHERE workflow_id=$1',[id]);
+  }
   if(attemptIds.length)await db.query('DELETE FROM ai_distill.step_attempts WHERE workflow_id=$1',[id]);
   await db.query('DELETE FROM ai_distill.materials WHERE workflow_id=$1',[id]);
   for(const exportRow of exports){

@@ -201,11 +201,13 @@ export async function runClaimedJob(pool:Pool,root:string,job:any,signal:AbortSi
  const context={component:'material_library',operation:`library_${job.kind}`,library_package_id:job.package_id,library_revision_id:job.revision_id,library_job_id:job.id};
  const restore=enterLogContext(context);const local=new AbortController(),abort=()=>local.abort(stopReason('worker_shutdown'));signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();
  const agentPlan=job.config_snapshot?.redaction_template?.workflow==='codex_plan';
+ const rawTaskTimeout=job.config_snapshot?.settings?.execution?.task_timeout_ms;
+ const noTimeout=rawTaskTimeout===0||rawTaskTimeout===null;
  const externalExtraction=job.kind==='extract'&&job.input_snapshot?.files?.some((file:any)=>['pdf','docx','png','jpg','jpeg'].includes(String(file.original_name??'').split('.').at(-1)?.toLowerCase()??''));
  const externalFileCount=externalExtraction?job.input_snapshot.files.filter((file:any)=>['pdf','docx','png','jpg','jpeg'].includes(String(file.original_name??'').split('.').at(-1)?.toLowerCase())).length:0;
- const deadline=agentPlan?new Date(job.deadline_at).getTime():Math.min(new Date(job.deadline_at).getTime(),Date.now()+(externalExtraction?libraryExternalExtractionTimeoutMs(externalFileCount):1800000));
- const deadlineTimer=setTimeout(()=>local.abort(stopReason(agentPlan?'agent_redaction_timeout':'deadline_exceeded')),Math.max(0,deadline-Date.now()));
- if(deadline<=Date.now())local.abort(stopReason(agentPlan?'agent_redaction_timeout':'deadline_exceeded'));
+ const deadline=noTimeout?null:(agentPlan||job.kind==='prepare'?new Date(job.deadline_at).getTime():Math.min(new Date(job.deadline_at).getTime(),Date.now()+(externalExtraction?libraryExternalExtractionTimeoutMs(externalFileCount):1800000)));
+ const deadlineTimer=deadline!==null?setTimeout(()=>local.abort(stopReason(agentPlan?'agent_redaction_timeout':'deadline_exceeded')),Math.min(2147483647,Math.max(0,deadline-Date.now()))):undefined;
+ if(deadline!==null&&deadline<=Date.now())local.abort(stopReason(agentPlan?'agent_redaction_timeout':'deadline_exceeded'));
  // 本机队列唯一持有任务归属，不因瞬时远端数据库抖动误杀本机存活子进程；legacy共享队列保留租约到期自停。
  const localOwned=hasActiveLocalExecution();
  let heartbeatRunning=false,settled=false,heartbeatFailed=false,publicationLocked=false;
@@ -277,7 +279,7 @@ export async function runClaimedJob(pool:Pool,root:string,job:any,signal:AbortSi
    }catch(cleanupError){logEvent('library_import.cleanup_failed',{level:'warn',...classifyLogError(cleanupError)});}
   }
   if(cancelled)console.info('材料库任务已取消或 worker 已停止');else console.error('材料库任务失败；未输出原文、提示词或凭证');
- }finally{settled=true;clearInterval(heartbeat);clearTimeout(leaseTimer);clearTimeout(deadlineTimer);signal.removeEventListener('abort',abort);restore();}
+ }finally{settled=true;clearInterval(heartbeat);clearTimeout(leaseTimer);if(deadlineTimer)clearTimeout(deadlineTimer);signal.removeEventListener('abort',abort);restore();}
 }
 
 /** runWorkerPool 的并发循环先取得槽位，再调用本函数领取任务。 */

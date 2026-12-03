@@ -22,8 +22,8 @@ test('a multi-model reservation is all or nothing when capacity is insufficient'
  expect(group.map(item=>a.get(item.id))).toEqual([null,null]);expect(a.capacity('agent',2).reserved).toBe(1);
 }));
 test('mixed lanes do not partially reserve if another lane is full',()=>fixture(a=>{
- const api={...agentIntent(),lane:'api' as const,route:'answer'};a.reserveIntents([api],{api:1});
- const agent=agentIntent(),nextApi={...agentIntent(),lane:'api' as const,route:'answer'};
+ const api={...agentIntent(),lane:'api' as const,route:'redaction'};a.reserveIntents([api],{api:1});
+ const agent=agentIntent(),nextApi={...agentIntent(),lane:'api' as const,route:'redaction'};
  expect(()=>a.reserveIntents([agent,nextApi],{agent:4,api:1})).toThrow(QueueCapacityError);
  expect(a.get(agent.id)).toBeNull();expect(a.capacity('agent',4).waiting).toBe(0);
 }));

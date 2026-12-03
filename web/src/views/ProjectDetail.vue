@@ -10,11 +10,9 @@ import ProjectQuestionRecords from '../components/ProjectQuestionRecords.vue';
 import ProjectMaterialRecords from '../components/ProjectMaterialRecords.vue';
 import PhasePreparation from '../components/PhasePreparation.vue';
 import ProjectLibraryMaterials from '../components/ProjectLibraryMaterials.vue';
-import AcceptedQuestionList from '../components/AcceptedQuestionList.vue';
 import { api } from '../api/client';
-import {dispatchWorkflowBatch} from '../api/batch-dispatch';
+import {previewWorkflowBatch,submitWorkflowBatch,type WorkflowBatchPreview} from '../api/batch-dispatch';
 import {batchStepIssue} from '../utils/workflow-status';
-import {isStepSealed} from '@shared/step-registry';
 import {resolveMaterialProcessingMode,materialProcessingSourceMode} from '@shared/material-library';
 import { useResource } from '../composables/useResource';
 import { type ProjectDetail,type ProjectStage } from '../types/api';
@@ -24,18 +22,23 @@ const {data,error,loading,refresh:refreshFirstPage}=useResource<ProjectDetail>(`
 const loadingMore=shallowRef(false);
 let nextWorkflowPage=2;
 async function refresh(){
- const loadedPages=Math.max(1,nextWorkflowPage-1);
- await refreshFirstPage();
- if(!data.value||loadedPages<=1)return;
- let workflows=[...data.value.workflows],workflowStatus={...data.value.workflow_status},lastPage=data.value.workflow_page??1,hasMore=Boolean(data.value.workflow_has_more);
- for(let page=2;page<=loadedPages&&hasMore;page++){
-  const next=await api<ProjectDetail>(`/projects/${route.params.id}?workflow_page=${page}&workflow_page_size=100`);
-  if(data.value?.project.id!==next.project.id)return;
-  workflows=[...workflows,...next.workflows];workflowStatus={...workflowStatus,...next.workflow_status};
-  lastPage=next.workflow_page??page;hasMore=Boolean(next.workflow_has_more);
- }
- data.value={...data.value,workflows,workflow_status:workflowStatus,workflow_page:lastPage,workflow_has_more:hasMore};
- nextWorkflowPage=lastPage+1;
+ if(loadingMore.value)return;
+ loadingMore.value=true;
+ try{
+  const loadedPages=Math.max(1,nextWorkflowPage-1);
+  await refreshFirstPage();
+  if(!data.value||error.value)return;
+  let workflows=[...data.value.workflows],workflowStatus={...data.value.workflow_status},lastPage=data.value.workflow_page??1,hasMore=Boolean(data.value.workflow_has_more);
+  for(let page=2;page<=loadedPages&&hasMore;page++){
+   const next=await api<ProjectDetail>(`/projects/${route.params.id}?workflow_page=${page}&workflow_page_size=100`);
+   if(data.value?.project.id!==next.project.id)return;
+   workflows=[...workflows,...next.workflows];workflowStatus={...workflowStatus,...next.workflow_status};
+   lastPage=next.workflow_page??page;hasMore=Boolean(next.workflow_has_more);
+  }
+  data.value={...data.value,workflows,workflow_status:workflowStatus,workflow_page:lastPage,workflow_has_more:hasMore};
+  nextWorkflowPage=lastPage+1;
+ }catch(cause){error.value=cause instanceof Error?cause.message:'刷新题目失败';}
+ finally{loadingMore.value=false;}
 }
 async function loadMoreWorkflows(){
  if(!data.value?.workflow_has_more||loadingMore.value)return;
@@ -53,15 +56,17 @@ async function loadAllWorkflows(){
   const currentProjectId=data.value.project.id;
   let workflows=[...data.value.workflows],workflowStatus={...data.value.workflow_status},lastPage=data.value.workflow_page??1,hasMore=Boolean(data.value.workflow_has_more);
   const seen=new Set(workflows.map(item=>item.id));
+  let page=lastPage+1;
   while(hasMore){
-   const next=await api<ProjectDetail>(`/projects/${route.params.id}?workflow_page=${nextWorkflowPage}&workflow_page_size=100`);
+   const next=await api<ProjectDetail>(`/projects/${route.params.id}?workflow_page=${page}&workflow_page_size=100`);
    if(data.value?.project.id!==currentProjectId||next.project.id!==currentProjectId)return;
    for(const item of next.workflows)if(!seen.has(item.id)){seen.add(item.id);workflows.push(item);}
    workflowStatus={...workflowStatus,...next.workflow_status};
-   lastPage=next.workflow_page??nextWorkflowPage;hasMore=Boolean(next.workflow_has_more);
-   nextWorkflowPage++;
+   lastPage=next.workflow_page??page;hasMore=Boolean(next.workflow_has_more);
+   page=lastPage+1;
   }
   data.value={...data.value,workflows,workflow_status:workflowStatus,workflow_page:lastPage,workflow_has_more:false};
+  nextWorkflowPage=lastPage+1;
  }catch(cause){error.value=cause instanceof Error?cause.message:'读取全部题目失败';}
  finally{loadingMore.value=false;}
 }
@@ -92,6 +97,8 @@ const submittedMaterialCount=shallowRef<number|null>(null);
 function loadedMaterials(count:number,usable:number|null,summary?:{inUse:number;submitted:number}){loadedMaterialCount.value=count;usableMaterialCount.value=usable;inUseMaterialCount.value=summary?.inUse??null;submittedMaterialCount.value=summary?.submitted??null;}
 function openAuthoringSettings(){const stage=data.value?.steps.find(step=>step.ordinal===4);if(stage)settings.value=stage;}
 function viewPhaseMaterials(){document.getElementById('phase-materials')?.scrollIntoView({behavior:'smooth',block:'start'});}
+const batchId=shallowRef('');
+const pendingStep=shallowRef<{step:ProjectStage;fromPackages:boolean;plan?:WorkflowBatchPreview;packages:ProjectDetail['workflows']}|null>(null);
 const batchFailures=shallowRef<{workflow_id:string;title:string;reason:string}[]>([]);
 const syncMessage=shallowRef('');const syncError=shallowRef('');
 const materialPackages=computed(()=>data.value?.workflows.filter(flow=>flow.workflow_kind==='material_package')??[]);
@@ -112,17 +119,10 @@ const recordsWorkflows=computed(()=>recordsStep.value&&[1,9].includes(recordsSte
 async function exportProject(){
  try{
   exportError.value='';feedbackOrdinal.value=null;busy.value='export';
-  let allQuestions=questionWorkflows.value;
-  if(data.value?.workflow_has_more){
-   const collected=[...allQuestions],seen=new Set(collected.map(flow=>flow.id));
-   for(let page=nextWorkflowPage;;page++){
-    const next=await api<ProjectDetail>(`/projects/${route.params.id}?workflow_page=${page}&workflow_page_size=200`);
-    for(const flow of next.workflows)if(flow.workflow_kind!=='material_package'&&!seen.has(flow.id)){seen.add(flow.id);collected.push(flow);}
-    if(!next.workflow_has_more)break;
-   }
-   allQuestions=collected;
-  }
-  const deliverable=allQuestions.filter(flow=>flow.current_ordinal===7||flow.publication_status==='succeeded'||data.value?.workflow_status?.[flow.id]?.steps.find(item=>item.ordinal===4)?.status==='succeeded');
+  await loadAllWorkflows();
+  if(data.value?.workflow_has_more)throw new Error('全部题目尚未读取完成，请重试导出');
+  const allQuestions=questionWorkflows.value;
+  const deliverable=allQuestions.filter(flow=>flow.publication_status==='succeeded'||data.value?.workflow_status?.[flow.id]?.steps.find(item=>item.ordinal===4)?.status==='succeeded');
   let generated=0,reused=0;
   for(let index=0;index<deliverable.length;index++){
    const flow=deliverable[index]!;message.value=`正在检查并准备当前材料 DOCX（${index+1}/${deliverable.length}）：${flow.title}`;
@@ -131,21 +131,40 @@ async function exportProject(){
   }
   message.value=`当前材料附件已准备（新生成 ${generated} 题，复用 ${reused} 题），正在生成 Excel…`;
   const result=await api<{id:string;workflow_count:number}>(`/projects/${route.params.id}/export`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-  message.value=`Excel 已生成，包含 ${result.workflow_count} 道可交付题目，正在下载`;window.location.assign(`/api/exports/${result.id}/download`);
+  message.value=`Excel 已生成，包含 ${result.workflow_count} 道已出题记录，正在下载`;window.location.assign(`/api/exports/${result.id}/download`);
  }catch(cause){exportError.value=cause instanceof Error?cause.message:'导出失败';}finally{busy.value=null;}
 }
 const visibleSteps=computed(()=>data.value?.steps
- .filter(step=>step.ordinal!==10&&!isStepSealed(step.ordinal)&&(!isGroupedMaterialPhase.value||![1,9].includes(step.ordinal)))
+ .filter(step=>![2,3,5,6,7,10].includes(step.ordinal)&&(!isGroupedMaterialPhase.value||![1,9].includes(step.ordinal)))
  .map(step=>step.ordinal===4?{...step,ready:typeof step.unauthored_ready==='number'?step.unauthored_ready:questionWorkflows.value.filter(flow=>{
   const current=data.value?.workflow_status?.[flow.id]?.steps.find(item=>item.ordinal===4);
   return current?.ready===true&&current.status!=='succeeded';
  }).length}:step)??[]);
-async function runStep(step:ProjectStage,fromPackages=false){
+async function previewStep(step:ProjectStage,fromPackages=false){
+ if(busy.value!==null||loadingMore.value||loading.value)return;
+ busy.value='preview';actionError.value='';feedbackOrdinal.value=step.ordinal;batchId.value='';
+ try{
+  await loadAllWorkflows();
+  if(data.value?.workflow_has_more)throw new Error('全部题目尚未读取完成，请重新预览');
+  const packages=fromPackages?[...authorablePackages.value]:[];
+  const workflowIds=([1,9].includes(step.ordinal)?materialPackages.value:questionWorkflows.value)
+   .filter(flow=>{
+    const current=data.value?.workflow_status?.[flow.id]?.steps.find(item=>item.ordinal===step.ordinal);
+    return current?.ready===true&&(step.ordinal!==4||current.status!=='succeeded');
+   }).map(flow=>flow.id);
+  const plan=fromPackages?undefined:await previewWorkflowBatch(String(route.params.id),step.ordinal,workflowIds,{titles:Object.fromEntries(questionWorkflows.value.map(flow=>[flow.id,flow.title]))});
+  pendingStep.value={step,fromPackages,plan,packages};
+ }catch(cause){actionError.value=cause instanceof Error?cause.message:'读取操作范围失败';}
+ finally{busy.value=null;}
+}
+async function runStep(){
+ const pending=pendingStep.value;if(!pending||busy.value!==null)return;
+ const {step,fromPackages}=pending;
  try{
   busy.value=step.ordinal;feedbackOrdinal.value=step.ordinal;message.value=`正在提交${step.name}任务，请稍候…`;actionError.value='';error.value='';batchFailures.value=[];
   const createdIds:string[]=[];
-  if(step.ordinal===4&&fromPackages){
-   for(const pkg of authorablePackages.value){
+  if(step.ordinal===4&&fromPackages&&!pending.plan){
+   for(const pkg of pending.packages){
     try{
      const versions=await api<{id:string}[]>(`/material-packages/${pkg.id}/versions`);
      if(!versions[0])throw new Error('没有可用的成功脱敏版本');
@@ -154,19 +173,15 @@ async function runStep(step:ProjectStage,fromPackages=false){
     }catch(cause){batchFailures.value.push({workflow_id:pkg.id,title:pkg.title,reason:cause instanceof Error?cause.message:'建题失败'});}
    }
   }
-  const workflowIds=fromPackages?createdIds:([1,9].includes(step.ordinal)?materialPackages.value:questionWorkflows.value)
-   .filter(flow=>{
-    const current=data.value?.workflow_status?.[flow.id]?.steps.find(item=>item.ordinal===step.ordinal);
-    return step.ordinal===4?current?.ready===true&&current.status!=='succeeded':current?.ready!==false;
-   })
-   .map(flow=>flow.id);
-  const result=await dispatchWorkflowBatch(String(route.params.id),step.ordinal,workflowIds,(receipts,total)=>{
-   const queued=receipts.filter(item=>item.status==='queued').length;
-   message.value=`${step.name}正在派发：已取得 ${receipts.length}/${total} 道题回执，已入队 ${queued} 道。`;
+  const plan=pending.plan??await previewWorkflowBatch(String(route.params.id),step.ordinal,createdIds);
+  pendingStep.value={...pending,plan};
+  const result=await submitWorkflowBatch(plan,(receipts,total)=>{
+   message.value=`${step.name}正在提交，已取得 ${receipts.length}/${total} 道题回执`;
   });
+  batchId.value=result.batchId??'';pendingStep.value=null;
   const queued=result.results.filter(item=>item.status==='queued').length;
   const completed=result.results.filter(item=>item.status==='succeeded').length;
-  const acceptedSkipped=result.results.filter(item=>item.status==='already_accepted').length;
+  const archivedSkipped=result.results.filter(item=>item.status==='already_archived').length;
   const notReady=result.results.filter(item=>item.status==='not_ready').length;
   const capacityExceeded=result.results.filter(item=>item.status==='capacity_exceeded').length;
   const failed=result.results.filter(item=>item.status==='failed'||item.status==='not_found').length;
@@ -174,7 +189,7 @@ async function runStep(step:ProjectStage,fromPackages=false){
   const newTasks=result.results.filter(item=>item.status==='queued'&&!item.reused).reduce((sum,item)=>sum+taskCount(item),0);
   const reusedTasks=result.results.filter(item=>item.status==='queued'&&item.reused).reduce((sum,item)=>sum+taskCount(item),0);
   batchFailures.value.push(...result.results.filter(item=>batchStepIssue(item)!==null).map(item=>({workflow_id:item.workflow_id,title:data.value?.workflows.find(workflow=>workflow.id===item.workflow_id)?.title??item.workflow_id,reason:batchStepIssue(item)!})));
-  message.value=`${fromPackages?'从材料包建题并出题':step.name}批量执行结果：新建 ${createdIds.length} 道题，新派发 ${newTasks} 个任务（${queued} 道题），复用 ${reusedTasks} 个已有任务，已完成 ${completed} 道，已归档跳过 ${acceptedSkipped} 道，未就绪 ${notReady} 道，容量不足未派发 ${capacityExceeded} 道，失败 ${failed+batchFailures.value.filter(item=>materialPackages.value.some(pkg=>pkg.id===item.workflow_id)).length} 道。`;
+  message.value=result.batchId?`批次已保存，包含 ${result.results.filter(item=>item.status==='scheduled').length} 道出题任务。后台按可用槽位续派，可关闭页面。跳过 ${result.results.filter(item=>item.status!=='scheduled').length} 道。`:`${fromPackages?'从材料包建题并出题':step.name}批量执行结果：新建 ${createdIds.length} 道题，新派发 ${newTasks} 个任务（${queued} 道题），复用 ${reusedTasks} 个已有任务，已完成 ${completed} 道，已归档跳过 ${archivedSkipped} 道，未就绪 ${notReady} 道，容量不足未派发 ${capacityExceeded} 道，失败 ${failed+batchFailures.value.filter(item=>materialPackages.value.some(pkg=>pkg.id===item.workflow_id)).length} 道。`;
   await refresh();
  }catch(cause){actionError.value=cause instanceof Error?cause.message:'执行失败';await refresh();}finally{busy.value=null;}
 }
@@ -199,12 +214,12 @@ async function savedTags(){tagsOpen.value=false;await refresh();}
  <p v-if="previewLoading&&!preview&&!data" class="text-muted">正在读取项目…</p>
  <Column v-if="preview&&!data" :gap="8"><h1 class="text-2xl font-bold text-ink-heading break-words">{{ preview.project.name }}</h1><p class="text-xs text-muted">第 {{ preview.project.phase_no??'—' }} 期 · 正在读取题目和步骤状态…</p></Column>
  <template v-if="data">
-  <Row x="between" wrap :gap="12"><Column :gap="6" class="min-w-0"><h1 class="text-2xl font-bold text-ink-heading break-words">{{ data.project.name }}</h1><p class="text-xs text-muted">第 {{ data.project.phase_no??'—' }} 期 · 出题后直接进入交付归档（作答、评分与达标判断已暂时封存）</p><p v-if="data.project.description" class="text-sm text-muted">{{ data.project.description }}</p></Column><Row wrap :gap="8"><v-btn @click="openMaterialsSettings">主项目资料与 skill</v-btn><v-btn :disabled="busy!==null" @click="editOpen=true">编辑本期配置</v-btn><v-btn :loading="loading" @click="refresh()">刷新</v-btn><v-btn color="error" :disabled="busy!==null" @click="deleteOpen=true">删除本期</v-btn></Row></Row>
+  <Row x="between" wrap :gap="12"><Column :gap="6" class="min-w-0"><h1 class="text-2xl font-bold text-ink-heading break-words">{{ data.project.name }}</h1><p class="text-xs text-muted">第 {{ data.project.phase_no??'—' }} 期 · 查看出题、项目校验与交付进度</p><p v-if="data.project.description" class="text-sm text-muted">{{ data.project.description }}</p></Column><Row wrap :gap="8"><v-btn @click="openMaterialsSettings">主项目资料与 skill</v-btn><v-btn :disabled="busy!==null" @click="editOpen=true">编辑本期配置</v-btn><v-btn :loading="loading" @click="refresh()">刷新</v-btn><v-btn color="error" :disabled="busy!==null" @click="deleteOpen=true">删除本期</v-btn></Row></Row>
   <Row class="surface-card p-12" x="between" wrap y="center" :gap="8"><Row wrap y="center" :gap="6"><span class="text-sm font-medium text-ink-heading">本期题目标签</span><v-chip v-for="tag in data.project.question_tags??[]" :key="tag" size="small" color="primary" variant="tonal">{{ tag }}</v-chip><span v-if="!data.project.question_tags?.length" class="text-sm text-muted">尚未创建</span></Row><v-btn size="small" variant="outlined" :disabled="busy!==null" @click="tagsOpen=true">{{ data.project.question_tags?.length?'管理标签':'创建标签' }}</v-btn></Row>
   <section class="surface-card p-16" aria-label="本期材料包与交付概览"><Column :gap="12">
    <Row wrap :gap="12">
     <Column class="surface-panel p-12 flex-1 min-w-180px" :gap="4"><span class="text-xs text-muted">本期材料包</span><strong class="text-xl text-ink-heading">{{ loadedMaterialCount ?? data.project.material_package_count ?? '—' }} 包</strong><span class="text-xs text-muted">{{ usableMaterialCount === null ? '可用状态读取中' : `匹配本期且可用 ${usableMaterialCount} 包` }}{{ inUseMaterialCount !== null ? ` · 使用中 ${inUseMaterialCount} · 已提交 ${submittedMaterialCount ?? 0}` : '' }}</span></Column>
-    <Column class="surface-panel p-12 flex-1 min-w-180px" :gap="4"><span class="text-xs text-muted">出题进度</span><strong class="text-xl text-ink-heading">{{ authoredQuestionCount }} / {{ questionCount }} 题</strong><span class="text-xs text-muted">出题完成后可直接进入交付归档</span></Column>
+    <Column class="surface-panel p-12 flex-1 min-w-180px" :gap="4"><span class="text-xs text-muted">出题进度</span><strong class="text-xl text-ink-heading">{{ authoredQuestionCount }} / {{ questionCount }} 题</strong><span class="text-xs text-muted">项目校验通过后方可归档</span></Column>
     <Column class="surface-panel p-12 flex-1 min-w-180px" :gap="4"><span class="text-xs text-muted">交付归档进度</span><Row x="between" y="center" :gap="8"><strong class="text-xl text-success">{{ deliveredQuestionCount }} / {{ questionCount }} 题</strong><span class="text-sm font-semibold text-success">{{ deliveryProgressPercent }}%</span></Row><v-progress-linear class="mt-4" color="success" :model-value="deliveryProgressPercent" rounded aria-label="本期题目交付归档百分比" /></Column>
    </Row>
   </Column></section>
@@ -213,12 +228,24 @@ async function savedTags(){tagsOpen.value=false;await refresh();}
   <v-alert v-if="actionError&&feedbackOrdinal===null" type="error" role="alert">{{ actionError }}</v-alert>
   <v-alert v-if="message&&feedbackOrdinal===null" type="info" role="status"><Column :gap="6"><span>{{ message }}</span><details v-if="batchFailures.length"><summary class="cursor-pointer">查看未完成原因</summary><ul class="my-0 pl-20"><li v-for="item in batchFailures" :key="item.workflow_id">{{ item.title }}（{{ item.workflow_id }}）：{{ item.reason }}</li></ul></details></Column></v-alert>
    <ProjectCodexSettings :key="data.project.id" :project-id="data.project.id" />
-  <p class="text-xs text-muted">状态在打开页面、提交操作或手动刷新时更新；有活动任务时，可见页面每10秒自动更新。“出题就绪”只统计未成功且可派发的题目；已成功题目如需重出，请使用单题“重新生成题目”。作答、评分与达标判断已暂时封存，出题完成后可直接交付归档。</p>
-   <Column :gap="10"><section v-for="step in visibleSteps" :key="step.ordinal" class="surface-card p-16"><Row x="between" wrap :gap="12"><Row :gap="12"><v-avatar color="primary" variant="tonal" size="32"><span class="text-sm">{{ step.position }}</span></v-avatar><Column :gap="6"><button type="button" class="bg-transparent border-none p-0 text-left text-sm font-semibold text-ink-heading hover:text-primary cursor-pointer" @click="recordsStep=step">{{ step.name }}</button><Row wrap :gap="12" class="text-xs text-muted"><span class="text-primary">就绪 {{ step.ready }}</span><span v-if="step.ordinal===4&&data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'&&!isGroupedMaterialPhase" class="text-muted">可建题材料包 {{ authorablePackages.length }}</span><span>排队 {{ step.queued }}</span><span>运行 {{ step.running }}</span><span class="text-success">成功 {{ step.succeeded }}</span><span :class="step.failed?'text-danger':''">失败 {{ step.failed }}</span></Row></Column></Row><Row :gap="8"><v-btn @click="recordsStep=step">{{ data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'&&[1,9].includes(step.ordinal)?'查看材料包':'查看题目' }}</v-btn><v-btn v-if="([9,4].includes(step.ordinal)||(step.ordinal===8&&isDoubaoProject))&&!(isGroupedMaterialPhase&&step.ordinal===9)" @click="settings=step">{{ step.ordinal===8?'飞书交付设置':'设置' }}</v-btn><v-btn color="primary" variant="flat" :loading="busy===step.ordinal" :disabled="busy!==null||!step.implemented||step.ready===0" @click="runStep(step)">{{ step.implemented?`执行就绪 ${step.ready}`:'尚未接入' }}</v-btn><v-btn v-if="step.ordinal===4&&data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'&&!isGroupedMaterialPhase" color="primary" variant="outlined" :loading="busy===4" :disabled="busy!==null||authorablePackages.length===0" @click="runStep(step,true)">从材料包建题并出题 {{ authorablePackages.length }}</v-btn></Row></Row><Column v-if="feedbackOrdinal===step.ordinal" :gap="8" class="mt-12"><v-alert v-if="actionError" type="error" role="alert">{{ actionError }}</v-alert><v-alert v-else-if="message" type="info" role="status" aria-live="polite">{{ message }}</v-alert><details v-if="batchFailures.length"><summary class="cursor-pointer text-sm">查看未完成原因（{{ batchFailures.length }}）</summary><ul class="my-0 pl-20"><li v-for="item in batchFailures" :key="item.workflow_id">{{ item.title }}：{{ item.reason }}</li></ul></details></Column></section></Column>
+  <p class="text-xs text-muted">状态在打开页面、提交操作或手动刷新时更新；有活动任务时，可见页面每10秒自动更新。“出题就绪”只统计未成功且可派发的题目；已成功题目如需重出，请使用单题“重新生成题目”。归档须满足项目定制步骤与交付要求。</p>
+   <Column :gap="10"><section v-for="step in visibleSteps" :key="step.ordinal" class="surface-card p-16"><Row x="between" wrap :gap="12"><Row :gap="12"><v-avatar color="primary" variant="tonal" size="32"><span class="text-sm">{{ step.position }}</span></v-avatar><Column :gap="6"><button type="button" class="bg-transparent border-none p-0 text-left text-sm font-semibold text-ink-heading hover:text-primary cursor-pointer" @click="recordsStep=step">{{ step.name }}</button><Row wrap :gap="12" class="text-xs text-muted"><span class="text-primary">就绪 {{ step.ready }}</span><span v-if="step.ordinal===4&&data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'&&!isGroupedMaterialPhase" class="text-muted">可建题材料包 {{ authorablePackages.length }}</span><span>排队 {{ step.queued }}</span><span>运行 {{ step.running }}</span><span class="text-success">成功 {{ step.succeeded }}</span><span :class="step.failed?'text-danger':''">失败 {{ step.failed }}</span></Row></Column></Row><Row :gap="8"><v-btn @click="recordsStep=step">{{ data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'&&[1,9].includes(step.ordinal)?'查看材料包':'查看题目' }}</v-btn><v-btn v-if="([9,4].includes(step.ordinal)||(step.ordinal===8&&isDoubaoProject))&&!(isGroupedMaterialPhase&&step.ordinal===9)" @click="settings=step">{{ step.ordinal===8?'飞书交付设置':'设置' }}</v-btn><v-btn color="primary" variant="flat" :loading="busy===step.ordinal" :disabled="busy!==null||loadingMore||loading||!step.implemented||step.ready===0" @click="previewStep(step)">{{ step.implemented?`执行就绪 ${step.ready}`:'尚未接入' }}</v-btn><v-btn v-if="step.ordinal===4&&data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'&&!isGroupedMaterialPhase" color="primary" variant="outlined" :loading="busy===4" :disabled="busy!==null||loadingMore||loading||authorablePackages.length===0" @click="previewStep(step,true)">从材料包建题并出题 {{ authorablePackages.length }}</v-btn></Row></Row><Column v-if="feedbackOrdinal===step.ordinal" :gap="8" class="mt-12"><RouterLink v-if="batchId" :to="{path:'/monitor',query:{batch:batchId}}" class="link-text">查看批次进度 · {{ batchId }}</RouterLink><v-alert v-if="actionError" type="error" role="alert">{{ actionError }}</v-alert><v-alert v-else-if="message" type="info" role="status" aria-live="polite">{{ message }}</v-alert><details v-if="batchFailures.length"><summary class="cursor-pointer text-sm">查看未完成原因（{{ batchFailures.length }}）</summary><ul class="my-0 pl-20"><li v-for="item in batchFailures" :key="item.workflow_id">{{ item.title }}：{{ item.reason }}</li></ul></details></Column></section></Column>
+   <Row x="end" y="center" :gap="8"><v-btn :loading="busy==='export'" :disabled="busy!==null||loadingMore||!authoredQuestionCount" @click="exportProject">导出全部已出题记录 Excel</v-btn></Row>
+   <v-alert v-if="exportError" type="error" role="alert">{{ exportError }}</v-alert>
    <ProjectQuestionRecords :project-id="data.project.id" :workflows="questionWorkflows" :total-questions="data.steps.find(step=>step.ordinal===4)?.total" :packages="materialPackages" :workflow-status="data.workflow_status" :material-packages-enabled="data.project.material_mode==='material_packages'" :has-more="Boolean(data.workflow_has_more)" :loading-more="loadingMore" @load-all="loadAllWorkflows" @refresh="refresh" />
    <Row v-if="data.workflow_has_more" x="center"><v-btn :loading="loadingMore" @click="loadMoreWorkflows">加载更多题目与旧材料包</v-btn></Row>
    <details v-if="data.project.material_mode==='material_packages'&&data.project.material_backend!=='library_v1'"><summary class="text-sm text-muted cursor-pointer">旧流程材料包与执行历史（{{ materialPackages.length }}）</summary><p class="text-xs text-muted">保留旧题的入库、脱敏及来源记录；新库关联和跨期使用状态在“本期材料”管理。</p><ProjectMaterialRecords :project-id="data.project.id" :packages="materialPackages" :questions="questionWorkflows" @refresh="refresh" /></details>
-   <AcceptedQuestionList :workflows="questionWorkflows" :total-questions="data.steps.find(step=>step.ordinal===4)?.total" :packages="materialPackages" :workflow-status="data.workflow_status" :exporting="busy==='export'" :export-error="exportError" @export="exportProject" />
+  <v-dialog :model-value="pendingStep!==null" max-width="640" persistent>
+   <Column v-if="pendingStep" class="surface-card p-20" :gap="12">
+    <h2 class="section-title">确认批量{{ pendingStep.step.name }}</h2>
+    <p class="text-sm">{{ pendingStep.fromPackages?`已冻结 ${pendingStep.packages.length} 个材料包，创建题目后出题`:`已读取全期题目，冻结 ${pendingStep.plan?.dispatchIds.length??0} 道就绪题目` }}</p>
+    <p v-if="pendingStep.plan?.results.length" class="text-sm text-muted">预览时跳过 {{ pendingStep.plan.results.length }} 道，状态以后台提交时核验为准。</p>
+    <p v-if="pendingStep.step.ordinal===4" class="text-sm text-muted">出题清单交由后台持续派发。已成功题目保持当前版本，重出请使用单题操作。</p>
+    <Column class="max-h-240px overflow-y-auto" :gap="4"><span v-for="id in pendingStep.plan?.dispatchIds??pendingStep.packages.map(item=>item.id)" :key="id" class="text-sm">{{ data.workflows.find(item=>item.id===id)?.title??id }}</span></Column>
+    <v-alert v-if="actionError" type="error">{{ actionError }}</v-alert>
+    <Row x="end" :gap="8"><v-btn :disabled="busy!==null" @click="pendingStep=null">取消</v-btn><v-btn color="primary" :loading="busy===pendingStep.step.ordinal" :disabled="busy!==null||!(pendingStep.plan?.dispatchIds.length||pendingStep.packages.length)" @click="runStep">确认提交</v-btn></Row>
+   </Column>
+  </v-dialog>
   <v-dialog :model-value="recordsStep!==null" max-width="1280" @update:model-value="recordsStep=null"><ProjectStepRecords v-if="recordsStep" :key="`${data.project.id}-${recordsStep.ordinal}`" :step="recordsStep" :workflows="recordsWorkflows" @close="recordsStep=null" /></v-dialog>
   <v-dialog v-model="editOpen" max-width="560"><ProjectForm v-if="editOpen" :project="data.project" @created="savedProject" @close="editOpen=false" /></v-dialog>
   <v-dialog v-model="tagsOpen" max-width="560"><ProjectForm v-if="tagsOpen" :project="data.project" tags-only @created="savedTags" @close="tagsOpen=false" /></v-dialog>
@@ -243,6 +270,6 @@ async function savedTags(){tagsOpen.value=false;await refresh();}
    </v-card>
   </v-dialog>
   <v-dialog :model-value="settings!==null" max-width="520" @update:model-value="settings=null"><StepSettings v-if="settings" :key="settings.ordinal" :project-id="data.project.id" :step="settings" :material-source-mode="questionMaterialMode" :allow-original-material-mode="supportsOriginalMaterialMode" @saved="refresh" @close="settings=null" /></v-dialog>
-  <v-dialog v-model="deleteOpen" max-width="560"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">删除本期及其题目数据</h2><p class="text-sm text-muted">将从工作台移除本期，并删除本期数据库中的题目、附件记录、步骤结果、答案、评分、执行历史和导出记录。主项目的材料使用历史会保留，不会因此释放材料供同主项目其他期次重用。项目模型与步骤配置、skill 生成历史、全局模型配置、本地来源材料和 skill 文件均保留；此操作无法在页面恢复。</p><Row x="end" :gap="8"><v-btn :disabled="busy==='delete'" @click="deleteOpen=false">取消</v-btn><v-btn color="error" variant="flat" :loading="busy==='delete'" @click="removeProject">删除本期</v-btn></Row></Column></v-dialog>
+  <v-dialog v-model="deleteOpen" max-width="560"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">删除本期及其题目数据</h2><p class="text-sm text-muted">将从工作台移除本期，并删除本期数据库中的题目、附件记录、步骤结果、执行历史和导出记录。主项目的材料使用历史会保留，不会因此释放材料供同主项目其他期次重用。项目模型与步骤配置、skill 生成历史、全局模型配置、本地来源材料和 skill 文件均保留；此操作无法在页面恢复。</p><Row x="end" :gap="8"><v-btn :disabled="busy==='delete'" @click="deleteOpen=false">取消</v-btn><v-btn color="error" variant="flat" :loading="busy==='delete'" @click="removeProject">删除本期</v-btn></Row></Column></v-dialog>
  </template>
 </Column></template>

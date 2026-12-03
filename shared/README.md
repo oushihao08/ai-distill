@@ -7,7 +7,6 @@
 | --- | --- |
 | `material-filenames.ts` | DOCX导出和飞书DOCX/PDF交付共用名称净化；去掉历史摘要/UUID片段，同名以顺序号消歧，不修改来源摘要与正文 |
 | `material-paragraph-filter.ts` | 材料入库与材料DOCX导出共用的整段英文过滤；清理完整纯英文句和至少八词、含小写字母的纯英文OCR截断段；保留全大写标题、网址、邮箱、编号、单位和中英混排，表格逐单元格处理 |
-| `score.ts` | 后端达标与前端评分展示共用百分制换算；无效分数或满分返回空值 |
 | `workflow-config.ts` | 项目阶段扩展配置及旧钩子声明的结构校验（历史 async 兼容读取，新执行统一同步）；缺省不添加字段，不解释业务规则。钩子执行由 server/lifecycle 统一接入，启用所需表仍需按环境核实 |
 | `types.ts` | 项目材料模式、材料包／派生题目身份、材料、步骤、执行尝试与 API 返回类型，含跨项目成果库摘要 |
 | `material-library.ts` | 独立材料库、项目加载关系、材料任务状态和题目材料来源（兼容单包与 `bundle_id` 组合包）的 DTO；不替代旧材料类型 |
@@ -15,24 +14,19 @@
 | `material-bundle.ts` | 一等公民【材料包组合】（`MaterialBundle`）参考模板目录、开放蓝图校验、`applyBundleAliasOverridesToMember()` 结构与隐藏段落同步置换器及作者单向可见上下文投影 |
 | `material-markup.ts` | 材料文本去HTML/XML标签、多层实体及文字转义的精确编辑；保留标签内正文、法规名称与比较符号，不处理DOCX |
 | `material-preparation.ts` | CLI与服务端共用的精确编辑、分册范围和完整覆盖校验；不判断主体或法律内容，不访问数据库 |
-| `workflow-results.ts` | 当前答案、评分、达标汇总的共享类型与 JSON 读取边界；不改变历史存储格式 |
-| `step-prompts.ts` | 脱敏、出题、作答和评分的系统提示词；出题另提供固定通用规则，作者任务单独冻结该规则与项目可配置提示词 |
-| `step-registry.ts` | 步骤 key、持久化 ordinal、可见 position、默认启用项、`SEALED_STEP_ORDINALS` 评测封存开关与脱敏默认提示词 |
+| `step-prompts.ts` | 脱敏与出题的系统提示词；出题另提供固定通用规则，作者任务单独冻结该规则与项目可配置提示词 |
+| `step-registry.ts` | 步骤 key、持久化 ordinal、可见 position、默认启用项与脱敏默认提示词 |
 | `web-agent.ts` | 网页 Agent（DeepSeek/Gemini）通道的提供方枚举、冻结配置校验 `validateWebAgentSettings()` 与独立槽位上限 |
-| `score.test.ts` | 新评分指标与原始分、否决项之间的百分制转换边界 |
 | `step-registry.test.ts` | legacy、library_v1及旧材料包的可见步骤身份兼容 |
-| `workflow-results.test.ts` | 答案/评分摘要读取时的形状校验与非法字段拒绝 |
 | `agent-text-material-plan.test.ts` | 新ID文本字段归属、原ID复用、空行/合并单元格、跨文件隔离及非法返回ID边界；不调用模型/数据库 |
 
-`web/src/types/api.ts` 转出共享类型；后端材料接收、项目步骤汇总和执行器使用注册表。新增步骤应定义独立持久化身份，不重编号历史尝试。ordinal 2 仍用于旧目录流程的 PDF/DOCX 内部提取；3（旧规则绑定）和 10（旧独立审查）保留历史兼容；ordinal 4 为出题，七个可见步骤的位置为 1 至 7。
-
-`workflow-results.ts` 定义当前作答、评分和达标摘要，并提供读取未知 JSON 的运行时边界函数；旧记录缺少可选字段时继续可读，不据此推断为成功。它只约束前后端对已有结果的读取，不添加数据库字段或改变 Agent 可见输入。
+`web/src/types/api.ts` 转出共享类型；后端材料接收、项目步骤汇总和执行器使用注册表。新增步骤应定义独立持久化身份，不重编号历史尝试。ordinal 2 仍用于旧目录流程的 PDF/DOCX 内部提取；3（旧规则绑定）保留历史兼容；可见步骤为 ordinal 1（入库）、9（脱敏）、4（出题）、8（交付归档），界面位置为 1 至 4。
 
 类型声明不代替服务端运行时校验；修改字段须检查 Hono 返回值、前端消费者和已有任务快照。页面状态名、步骤顺序与数据库序号是不同概念。
 
 `CreateLibraryQuestionRequest.copy_originals` 在脱敏来源中缺省为不复制原件，按正文和结构建题并在私有快照标记未复制原件；显式true才保存原始二进制副本。原文来源始终复制原件。HTTP创建入口执行校验。
 
-`types.ts` 共用 `ModelApiProvider` / `ModelApiConfig`（含 SiliconFlow），脱敏步骤配置支持嵌套 `api` 配置；`RedactionProgress` 只包含阶段、字段计数、批次与请求计数、期限和耗时统计，不含正文或模型配置；`Step.ready` 与 `Step.ready_reason` 由服务端统一计算并供逐题步骤表展示；`Project.workflow_count` 保留总数，`material_package_count` 与 `question_count` 分别供项目列表展示；`ProjectDetail.workflow_status` 是项目详情首屏共用的轻量步骤状态与已出题标记快照，供步骤摘要和题目表复用；`Project.question_tags` 是本期可选目录，`Workflow.question_tags` 是题目创建时的标签快照，旧 `target_level` 仍可读；项目 `Workflow` 的达标判定、逐模型分数及发布／导出状态用于达标题目表；`ResultLibraryItem` 包含跨项目达标题目的来源材料包 ID 与名称；`WorkflowDetail.material_package_questions` 仅在材料包详情列出未删除派生题目的轻量摘要，`source_material_package` 提供派生题目来源标题；新材料库项目显式携带 `material_backend/workspace_path`，新题私有 artifact 的 `attempt_id` 可空并由类型化 `question_material_origin` 绑定；密钥不得进入这些公开类型或配置。
+`types.ts` 共用 `ModelApiProvider` / `ModelApiConfig`（含 SiliconFlow），脱敏步骤配置支持嵌套 `api` 配置；`RedactionProgress` 只包含阶段、字段计数、批次与请求计数、期限和耗时统计，不含正文或模型配置；`Step.ready` 与 `Step.ready_reason` 由服务端统一计算并供逐题步骤表展示；`Project.workflow_count` 保留总数，`material_package_count` 与 `question_count` 分别供项目列表展示；`ProjectDetail.workflow_status` 是项目详情首屏共用的轻量步骤状态与已出题标记快照，供步骤摘要和题目表复用；`Project.question_tags` 是本期可选目录，`Workflow.question_tags` 是题目创建时的标签快照，旧 `target_level` 仍可读；项目 `Workflow` 的出题与发布／导出状态用于已出题题目表；`ResultLibraryItem` 包含跨项目已出题题目的来源材料包 ID 与名称；`WorkflowDetail.material_package_questions` 仅在材料包详情列出未删除派生题目的轻量摘要，`source_material_package` 提供派生题目来源标题；新材料库项目显式携带 `material_backend/workspace_path`，新题私有 artifact 的 `attempt_id` 可空并由类型化 `question_material_origin` 绑定；密钥不得进入这些公开类型或配置。
 
 `material-library.ts` 的 job 状态只描述持久化材料任务；`MaterialLibraryPackageSummary.material_uses` 是列表页当前分页的轻量使用账摘要，含主项目、所属期和状态，不含历史事件。排队资源、worker 租约、取消和来源校验由服务端实现，不能仅凭 DTO 推断任务已执行或结果可用于建题。
 
@@ -40,13 +34,13 @@
 
 WorkflowDetail 的 artifacts 可带 filename，供逐附件脱敏 DOCX 下载链接显示文件名；不返回存储绝对路径。
 
-`score.ts` 的 `evaluationPercentage()` 对 model_report_v1 直接使用明确的 evaluation_percent，空指标不回退至 raw_score；旧结果仍用 scorePercentage。workflow 配置的 `input_purpose` 只声明同步前置补充说明用途，不授权更改作答输入或核心成果。
+workflow 配置的 `input_purpose` 只声明同步前置补充说明用途，不授权更改核心成果。
 
 `Material.redaction_mode` 由服务端附件详情返回，`model` 为默认；DOCX 的 `declared_redacted` 是操作者声明，前端需按当前附件 SHA-256 提交变更。
 
-workflow-config.ts 的可选 content_contract=work_legal_v1 供出题阶段显式绑定内容结构，与评分 contract 分开；未提供时不增加默认键。
+workflow-config.ts 的可选 `content_contract=work_legal_v1` 供出题阶段显式绑定内容结构；未提供时不增加默认键。
 
-结果读取函数只做关键形状检查，并保留传入对象的其他字段；它们不是敏感字段过滤器，也不证明模型数量、来源版本或业务达标。输入隔离和达标校验由后端执行器及判断模块负责。
+结果读取函数只做关键形状检查，并保留传入对象的其他字段；它们不是敏感字段过滤器，也不证明来源版本或业务验收通过。输入隔离与版本绑定由后端执行器负责。
 
 `redaction-templates.ts`维护模板身份、Agent化名流程和默认代称提示词；`document-structure.ts`是共用结构类型和唯一文字投影，旧server/materials/pdf继续兼容导出；`prepared-structure.ts`通过`documentBlockFields()`唯一枚举段落、列表、表格单元格/表题/脚注的字段路径和精确坐标（含空行分隔符），供脱敏、格式清理和结构回填共用；校验字段内修改、结构分册和投影覆盖，不运行模型或存储。
 
@@ -73,7 +67,7 @@ API供应商标识唯一枚举为types.ts的MODEL_API_PROVIDERS；钩子配置�
 
 `project-creation.ts`由服务端只读回执接口复用的创建参数匹配器（目录先由服务端规范化），按主项目/期号查候选后严格比较关键参数，冲突不冒记成功；无网络和写入副作用。
 
-`execution-state.ts`是本机/其他执行端/未归属的轻量步骤投影契约，`revision-advice.ts`是手动建议历史与当前有效标记契约；不替代共享题目/答案/评分结果，不携带租约、检查点或凭证。
+`execution-state.ts`是本机/其他执行端/未归属的轻量步骤投影契约，不携带租约、检查点或凭证。
 
 `Attempt.heartbeat_at`为可选诊断元数据；当前attempt状态HTTP返回数据库最后心跳，旧详情/历史读取可能不提供此字段。它不改变完成/成功判据，也不授权失租重派。
 
@@ -91,8 +85,8 @@ Agent计划中的unresolved仅保存语义疑点，不因blocking标记或缺少
 
 单次材料整理协议由MATERIAL_PREPARATION_SINGLE_SCHEMA定义，仅允许元数据和候选组合，不返回正文边界或完整文书分类；compileFixedPreparation的inheritKindsOnly用于新任务继承来源类别。visiblePreparationContext保留基于可见材料生成的总摘要、可见文书与全可见候选组合，不向出题端透传`question_support`。
 
-模型正文统一入口为document-structure.ts的documentPagesToModelText：从blocks或structure生成带页码、标题、列表和HTML表格的正文，保留rowspan/colspan、表题与脚注，转义单元格文字；无结构的历史页保留text。材料整理直接内联该正文；question-materials.ts在出题及新作答的模型附件投影中共用该方法，评分继续读取作答冻结的同一正文。documentBlocksToText仍是旧稳定投影，用于摘要指纹、脱敏坐标和结构校验，不改变历史字节；原结构与DOCX排版不变。
+模型正文统一入口为document-structure.ts的documentPagesToModelText：从blocks或structure生成带页码、标题、列表和HTML表格的正文，保留rowspan/colspan、表题与脚注，转义单元格文字；无结构的历史页保留text。材料整理直接内联该正文；question-materials.ts在出题的模型附件投影中共用该方法。documentBlocksToText仍是旧稳定投影，用于摘要指纹、脱敏坐标和结构校验，不改变历史字节；原结构与DOCX排版不变。
 
-`workflow-results.ts` 的答案模型摘要中，`minimum_score` 允许 `null`，与现有项目模型设置的未设置门槛值保持一致；它不在读取或聚合时转换为默认阈值。
+`MaterialScopeSelection`兼容保留business_goal/core_work/deliverable_use内部元数据；旧结果可缺失。出题端不生成跨题`batch-context.json`设计摘要。
 
-`MaterialScopeSelection`兼容保留business_goal/core_work/deliverable_use内部元数据；旧结果可缺失。出题端不生成跨题`batch-context.json`设计摘要，内部选择元数据亦不向作答或评分传递。
+MaterialLibraryPackageSummary.preparation_status 可选，表示当前 revision 最近一次整理任务。旧响应缺字段显示待核实；具体期次/来源可用性由批次预览判断。

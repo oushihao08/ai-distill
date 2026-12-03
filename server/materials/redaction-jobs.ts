@@ -43,7 +43,7 @@ async function currentSources(db:Pool|PoolClient,id:string){
  * 仅在入库及文本提取完成、脱敏步骤启用且全部人工声明时创建任务并冻结材料指纹。
  * 仅人工声明任务可按同输入复用；旧字段映射请求明确拒绝，不返回可继续执行的旧回执。
  */
-export async function enqueueRedaction(pool:Pool,id:string,executionTarget:'local'|'server'='local'){
+export async function enqueueRedaction(pool:Pool,id:string,executionTarget:'local'|'server'='local',options?:{timeout_ms?:number|null}){
  const db=await pool.connect();
  try{
   await db.query('BEGIN');
@@ -68,7 +68,9 @@ export async function enqueueRedaction(pool:Pool,id:string,executionTarget:'loca
   // The workflow lock serializes dispatch. Never let changed inputs start a second writer while
   // the previous attempt is active; retry after it finishes or has been explicitly cancelled.
   if(active)throw new HTTPException(409,{message:'当前脱敏任务尚未结束，请先等待或取消，再派发新输入'});
-  const execution={task_timeout_ms:1200000};
+  const resolvedTaskTimeout=options?.timeout_ms===undefined?1200000:(options.timeout_ms===null?0:options.timeout_ms);
+  if(!Number.isSafeInteger(resolvedTaskTimeout)||resolvedTaskTimeout<0||(resolvedTaskTimeout>0&&resolvedTaskTimeout<1000)||resolvedTaskTimeout>2147483647)throw new HTTPException(400,{message:'脱敏处理时限须为 0（不超时）或 1000 至 2147483647 毫秒'});
+  const execution={task_timeout_ms:resolvedTaskTimeout};
   const attempt=crypto.randomUUID();
   await db.query("INSERT INTO ai_distill.step_attempts(id,workflow_id,ordinal,attempt,status,input,config,execution_target) SELECT $2,$1::uuid,9,COALESCE(max(attempt),0)+1,'waiting',$3,$4,$5 FROM ai_distill.step_attempts WHERE workflow_id=$1::uuid AND ordinal=9",[id,attempt,JSON.stringify({...input,digest,execution}),JSON.stringify(config),executionTarget]);
   await db.query("UPDATE ai_distill.steps SET status='waiting',implemented=true,result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal=9",[id]);
@@ -119,6 +121,7 @@ export async function runNextRedaction(pool:Pool,root:string,signal?:AbortSignal
  let taskPolicy:{task_timeout_ms:number}|undefined;const taskStarted=performance.now(),taskStartedAt=Date.now();
  const remainingTask=()=>{
   if(!taskPolicy)throw new Error('脱敏执行预算无效');
+  if(taskPolicy.task_timeout_ms===0)return 2147483647;
   const remaining=Math.floor(taskPolicy.task_timeout_ms-Math.max(performance.now()-taskStarted,Date.now()-taskStartedAt));
   if(remaining<=0)throw Object.assign(new Error('脱敏整题时限已到'),{kind:'timeout',reason_code:'redaction_task_timeout',retryable:false});
   return remaining;
@@ -132,7 +135,7 @@ export async function runNextRedaction(pool:Pool,root:string,signal?:AbortSignal
   await emitLifecycle(pool,'before', {stage:'redact',execution_id:job.id,workflow_id:job.workflow_id,project_id:job.project_id,signal});
   if(job.config?.provider!=='manual'||!Array.isArray(job.input?.materials)||job.input.materials.some((item:RedactionSource)=>item.redaction_mode!=='declared_redacted'))throw Object.assign(new Error('字段映射脱敏已删除，请使用共享材料库Agent化名或提取原文'),{reason_code:'field_mapping_removed',retryable:false});
   const timeout=job.input?.execution?.task_timeout_ms??1200000;
-  if(!Number.isSafeInteger(timeout)||timeout<1||timeout>2147483647)throw new Error('人工声明处理时限无效');
+  if(!Number.isSafeInteger(timeout)||timeout<0||timeout>2147483647)throw new Error('人工声明处理时限无效');
   taskPolicy={task_timeout_ms:timeout};
   if(job.config?.text_layout!==REDACTION_PROTOCOL_VERSION)throw Object.assign(new Error('脱敏任务协议已更新，请重新派发'),{reason_code:'redaction_protocol_mismatch'});
   const {digest,...input}=job.input;

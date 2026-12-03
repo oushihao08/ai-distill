@@ -12,7 +12,6 @@ import { runAgent, type ArtifactsOutputPayload } from './index';
 import { runCodex } from '../codex/client';
 import { runAgy } from '../antigravity/client';
 import { runAuthoring } from '../authoring/executor';
-import { createAnswerClient } from '../answer-models/dispatch';
 
 setDefaultTimeout(20000);
 
@@ -477,51 +476,6 @@ await new Promise(() => {});
       expect(receivedTask.capabilities.skills_mode).toBe('scoped');
       expect(receivedTask.prompt).toContain('skill：skills/legal/SKILL.md');
       expect(authorRes.draft.task_name).toBe('破产债权清偿核算');
-
-      // 验证 answer-models/dispatch.ts 正确透传 provider 并提取 telemetry 的 tool_calls 与 reasoning_tokens
-      const { configureAgentAdapter } = await import('./runner');
-      configureAgentAdapter(async (task) => ({
-        result: task.validate('盲作答结论'),
-        session_id: 'ans-sess-1',
-        usage: { input_tokens: 50, output_tokens: 20, reasoning_output_tokens: 8 },
-        diagnostic_path: '/tmp/events.jsonl',
-        duration_ms: 15,
-        provider: task.provider ?? 'codex',
-        model: task.model,
-        returned_model: 'gemini-4-carbon-high',
-        telemetry: {
-          termination_status: 'completed',
-          exit_code: 0,
-          timed_out: false,
-          model_turns: 3,
-          tool_calls: 4,
-          input_tokens: 50,
-          cached_input_tokens: 10,
-          uncached_input_tokens: 40,
-          output_tokens: 20,
-          reasoning_output_tokens: 8,
-          total_tokens: 70,
-          model_context_window: null,
-          effective_compaction_window: null,
-          peak_call_input_tokens: null,
-          resume_count: 0,
-        },
-      }));
-      try {
-        const client = createAnswerClient();
-        const ans = await client.answer({
-          config: { provider: 'agy', model: 'agy:gemini-4-carbon', reasoning_effort: 'high' } as any,
-          question: '请核算',
-          materials: [{ name: '附件1', text: '100万' }],
-          directory: join(root, 'blind-ans'),
-        });
-        expect(ans.execution_mode).toBe('agent');
-        expect(ans.model).toBe('gemini-4-carbon-high');
-        expect(ans.completed_tool_calls).toBe(4);
-        expect(ans.reasoning_tokens).toBe(8);
-      } finally {
-        configureAgentAdapter(null);
-      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -3,7 +3,7 @@
 [AUTO-GENERATED FILE — DO NOT EDIT THIS BUNDLE DIRECTLY]
 生成来源：server/project-cage/python/ooxml_verifier_core.py + scripts/ale_grader_tail.py
 同步方式：修改上述源文件后自动同步，或手动运行 bun scripts/runtime/sync-cage-tools.ts
-职责：ALE 标准公共判分底座库（由 server/project-cage/python/ooxml_verifier_core.py + scripts/ale_grader_tail.py 自动组装，请勿直接手改生成副本；随每题自动打入私有 tests/ale_grader_lib.py）。
+ALE deterministic offline grading library (OOXML formula evaluator, document extractor, frozen input hash verifier, and GradeReporter).
 """
 from __future__ import annotations
 
@@ -1159,7 +1159,12 @@ class ExcelEvaluator:
             out[sh] = sh_res
         return out
 
-    def _parse_ref_spec(self, ref_text: str, current_sheet: str) -> RangeValue:
+    def _parse_ref_bounds(
+        self,
+        ref_text: str,
+        current_sheet: str,
+    ) -> tuple[str, int, int, int, int, int]:
+        """解析引用文本的 (target_sheet, c_min, r_min, c_max, r_max, raw_r_max)，不触发单元格求值。"""
         target_sheet = current_sheet
         coord_part = ref_text.strip()
         if "!" in coord_part:
@@ -1173,17 +1178,80 @@ class ExcelEvaluator:
             if m_col1 and m_col2:
                 c1 = col_to_index(m_col1.group(2))
                 c2 = col_to_index(m_col2.group(2))
-                r1, r2 = 1, max(1, sh_model.max_row)
+                r_min, r_max = 1, max(1, sh_model.max_row)
+                raw_r_max = 1048576
             else:
                 c1, r1, _, _ = split_cell_coord(left_s)
                 c2, r2, _, _ = split_cell_coord(right_s)
-                r2 = min(r2, max(r1, sh_model.max_row + 50))
+                r_lo, r_hi = min(r1, r2), max(r1, r2)
+                raw_r_max = r_hi
+                r_min = r_lo
+                r_max = min(r_hi, max(r_lo, sh_model.max_row + 50))
         else:
             c1, r1, _, _ = split_cell_coord(coord_part)
-            c2, r2 = c1, r1
+            c2 = c1
+            r_min = r_max = raw_r_max = r1
 
         c_min, c_max = min(c1, c2), max(c1, c2)
-        r_min, r_max = min(r1, r2), max(r1, r2)
+        return target_sheet, c_min, r_min, c_max, r_max, raw_r_max
+
+    def _resolve_ref_bounds(
+        self,
+        node: tuple[Any, ...],
+        current_sheet: str,
+        env: dict[str, Any] | None = None,
+        _depth: int = 0,
+    ) -> tuple[str, int, int, int, int] | None:
+        """在不求值区间内单元格的前提下，将 ref 或指向 ref 的命名区域解析为 (sheet, c_min, r_min, c_max, r_max)。"""
+        b_full = self._resolve_ref_bounds_with_raw(node, current_sheet, env, _depth)
+        return b_full[:5] if b_full is not None else None
+
+    def _resolve_ref_bounds_with_raw(
+        self,
+        node: tuple[Any, ...],
+        current_sheet: str,
+        env: dict[str, Any] | None = None,
+        _depth: int = 0,
+    ) -> tuple[str, int, int, int, int, int] | None:
+        if _depth > 8 or not node:
+            return None
+        kind = node[0]
+        if kind == "ref":
+            return self._parse_ref_bounds(node[1], current_sheet)
+        if kind == "name":
+            nm = str(node[1]).upper()
+            if env and nm in env:
+                return None
+            if nm in self.defined_names:
+                scope_sh, target_expr = self.defined_names[nm]
+                dn_key = f"__dn__:{target_expr}"
+                ast_dn = self._ast_cache.get(dn_key)
+                if ast_dn is None:
+                    ast_dn = FormulaParser(tokenize_excel_formula(target_expr)).parse()
+                    self._ast_cache[dn_key] = ast_dn
+                return self._resolve_ref_bounds_with_raw(ast_dn, scope_sh or current_sheet, None, _depth + 1)
+        return None
+
+    def _eval_single_coord(self, target_sheet: str, col_idx: int, row_idx: int) -> Any:
+        """按 (sheet, col_idx, row_idx) 按需惰性求值单个单元格，不预热整块矩形区域。"""
+        if col_idx < 1 or row_idx < 1:
+            raise ExcelError("#REF!")
+        norm_c = f"{index_to_col(col_idx)}{row_idx}"
+        ck = (target_sheet, norm_c)
+        if ck in self._eval_cache:
+            return self._eval_cache[ck]
+        sh_model = self.sheets[target_sheet]
+        cd = sh_model.cells.get(norm_c)
+        if cd is None:
+            return None
+        if cd.formula is None:
+            self._eval_cache[ck] = cd.value
+            return cd.value
+        return self.evaluate_cell(target_sheet, norm_c)
+
+    def _parse_ref_spec(self, ref_text: str, current_sheet: str) -> RangeValue:
+        target_sheet, c_min, r_min, c_max, r_max, _ = self._parse_ref_bounds(ref_text, current_sheet)
+        sh_model = self.sheets[target_sheet]
         rc_key = (target_sheet, c_min, r_min, c_max, r_max)
         cached_rng = self._range_cache.get(rc_key)
         if cached_rng is not None:
@@ -1260,10 +1328,16 @@ class ExcelEvaluator:
             op = node[1]
             raw_v = self._eval_node(node[2], current_sheet, current_coord, env)
             if isinstance(raw_v, RangeValue) and (len(raw_v.values) > 1 or (raw_v.values and len(raw_v.values[0]) > 1)):
-                mat_u = [
-                    [(-coerce_to_number(cell) if op == "-" else coerce_to_number(cell)) for cell in row_vals]
-                    for row_vals in raw_v.values
-                ]
+                mat_u: list[list[Any]] = []
+                for row_vals in raw_v.values:
+                    row_u: list[Any] = []
+                    for cell in row_vals:
+                        try:
+                            num_c = coerce_to_number(cell)
+                            row_u.append(-num_c if op == "-" else num_c)
+                        except ExcelError as e:
+                            row_u.append(e.code)
+                    mat_u.append(row_u)
                 return RangeValue(
                     sheet=raw_v.sheet,
                     c1=1,
@@ -1300,7 +1374,15 @@ class ExcelEvaluator:
                     for cc in range(out_cols):
                         cell_l = l_mat[rr if l_rows > 1 else 0][cc if l_cols > 1 else 0]
                         cell_r = r_mat[rr if r_rows > 1 else 0][cc if r_cols > 1 else 0]
-                        out_row.append(self._eval_scalar_binop(op, cell_l, cell_r))
+                        try:
+                            cell_res = self._eval_scalar_binop(op, cell_l, cell_r)
+                        except ExcelError as e:
+                            cell_res = e.code
+                        except ZeroDivisionError:
+                            cell_res = "#DIV/0!"
+                        except OverflowError:
+                            cell_res = "#NUM!"
+                        out_row.append(cell_res)
                     out_mat.append(out_row)
                 return RangeValue(sheet=current_sheet, c1=1, r1=1, c2=out_cols, r2=out_rows, values=out_mat)
             lv = self._scalar(raw_lv)
@@ -1316,11 +1398,10 @@ class ExcelEvaluator:
         raise ExcelError("#SYNTAX!", f"Unknown AST node: {kind}")
 
     def _eval_scalar_binop(self, op: str, lv: Any, rv: Any) -> Any:
-        err_codes = ("#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#NULL!", "#CYCLE!", "#SYNTAX!")
-        if isinstance(lv, str) and lv in err_codes:
-            raise ExcelError(lv)
-        if isinstance(rv, str) and rv in err_codes:
-            raise ExcelError(rv)
+        if is_excel_error(lv):
+            raise ExcelError(str(lv))
+        if is_excel_error(rv):
+            raise ExcelError(str(rv))
         if op == "&":
             ls = "" if lv is None else (str(int(lv)) if isinstance(lv, float) and lv.is_integer() else str(lv))
             rs = "" if rv is None else (str(int(rv)) if isinstance(rv, float) and rv.is_integer() else str(rv))
@@ -1684,19 +1765,47 @@ class ExcelEvaluator:
             return float(sum(math.prod(col) for col in zip(*arrays)))
 
         if fn in ("SUMIF", "COUNTIF", "AVERAGEIF"):
+            if len(args) < 2:
+                raise ExcelError("#SYNTAX!")
             rng = ev(0)
             pred = _compile_criteria(ev_s(1))
-            crit_cells = rng.flat() if isinstance(rng, RangeValue) else [rng]
             if fn == "COUNTIF":
+                crit_cells = rng.flat() if isinstance(rng, RangeValue) else [rng]
                 return float(sum(1 for c in crit_cells if pred(c)))
-            val_rng = ev(2) if len(args) >= 3 else rng
-            val_cells = val_rng.flat() if isinstance(val_rng, RangeValue) else [val_rng]
             matched_nums: list[float] = []
-            for idx, c in enumerate(crit_cells):
-                if pred(c) and idx < len(val_cells):
-                    vc = val_cells[idx]
-                    if isinstance(vc, (int, float)) and not isinstance(vc, bool):
-                        matched_nums.append(float(vc))
+            has_val_arg = len(args) >= 3 and args[2] != ("lit", None)
+            if has_val_arg:
+                val_bounds = self._resolve_ref_bounds(args[2], sh, env)
+                if val_bounds is not None:
+                    val_sh, val_c_min, val_r_min, _, _ = val_bounds
+                    rng_rows = rng.values if isinstance(rng, RangeValue) else [[rng]]
+                    for dr, row_vals in enumerate(rng_rows):
+                        for dc, c in enumerate(row_vals):
+                            if pred(c):
+                                vc = self._eval_single_coord(val_sh, val_c_min + dc, val_r_min + dr)
+                                if is_excel_error(vc):
+                                    raise ExcelError(str(vc))
+                                if isinstance(vc, (int, float)) and not isinstance(vc, bool):
+                                    matched_nums.append(float(vc))
+                else:
+                    crit_cells = rng.flat() if isinstance(rng, RangeValue) else [rng]
+                    val_rng = ev(2)
+                    val_cells = val_rng.flat() if isinstance(val_rng, RangeValue) else [val_rng]
+                    for idx, c in enumerate(crit_cells):
+                        if pred(c) and idx < len(val_cells):
+                            vc = val_cells[idx]
+                            if is_excel_error(vc):
+                                raise ExcelError(str(vc))
+                            if isinstance(vc, (int, float)) and not isinstance(vc, bool):
+                                matched_nums.append(float(vc))
+            else:
+                crit_cells = rng.flat() if isinstance(rng, RangeValue) else [rng]
+                for c in crit_cells:
+                    if pred(c):
+                        if is_excel_error(c):
+                            raise ExcelError(str(c))
+                        if isinstance(c, (int, float)) and not isinstance(c, bool):
+                            matched_nums.append(float(c))
             if fn == "SUMIF":
                 return float(sum(matched_nums))
             if not matched_nums:
@@ -1704,27 +1813,93 @@ class ExcelEvaluator:
             return sum(matched_nums) / len(matched_nums)
 
         if fn in ("SUMIFS", "COUNTIFS", "AVERAGEIFS", "MAXIFS", "MINIFS"):
-            if fn == "COUNTIFS":
-                pairs = [(ev(i), _compile_criteria(ev_s(i + 1))) for i in range(0, len(args), 2)]
-                lists = [r.flat() if isinstance(r, RangeValue) else [r] for r, _ in pairs]
-                preds = [p for _, p in pairs]
-                if not lists or len({len(x) for x in lists}) > 1:
-                    raise ExcelError("#VALUE!")
-                n_pairs = len(preds)
-                return float(sum(1 for row_idx in range(len(lists[0])) if all(preds[p](lists[p][row_idx]) for p in range(n_pairs))))
-            target_rng = ev(0)
-            t_cells = target_rng.flat() if isinstance(target_rng, RangeValue) else [target_rng]
-            pairs = [(ev(i), _compile_criteria(ev_s(i + 1))) for i in range(1, len(args), 2)]
-            lists = [r.flat() if isinstance(r, RangeValue) else [r] for r, _ in pairs]
-            preds = [p for _, p in pairs]
-            if any(len(lst) != len(t_cells) for lst in lists):
+            is_countifs = fn == "COUNTIFS"
+            if is_countifs:
+                if len(args) < 2 or len(args) % 2 != 0:
+                    raise ExcelError("#SYNTAX!")
+                pair_start = 0
+            else:
+                if len(args) < 3 or len(args) % 2 != 1:
+                    raise ExcelError("#SYNTAX!")
+                pair_start = 1
+
+            def _prep_ifs_range(ast_node: tuple[Any, ...]) -> tuple[str, Any, int, int, int, int, int]:
+                b = self._resolve_ref_bounds_with_raw(ast_node, sh, env)
+                if b is not None:
+                    b_sh, c1, r1, c2, r2, raw_r2 = b
+                    return ("bounds", b_sh, c1, r1, r2 - r1 + 1, c2 - c1 + 1, raw_r2 - r1 + 1)
+                rv = self._eval_node(ast_node, sh, coord, env)
+                mat = rv.values if isinstance(rv, RangeValue) else [[rv]]
+                rows_n = len(mat)
+                cols_n = len(mat[0]) if mat else 0
+                return ("mat", mat, 0, 0, rows_n, cols_n, rows_n)
+
+            t_spec = None if is_countifs else _prep_ifs_range(args[0])
+            crit_specs: list[tuple[tuple[str, Any, int, int, int, int, int], Callable[[Any], bool]]] = []
+            for i in range(pair_start, len(args), 2):
+                r_spec = _prep_ifs_range(args[i])
+                pred = _compile_criteria(ev_s(i + 1))
+                crit_specs.append((r_spec, pred))
+
+            all_specs = [s for s, _ in crit_specs] if t_spec is None else [t_spec, *(s for s, _ in crit_specs)]
+            cols_set = {s[5] for s in all_specs}
+            if not all_specs or len(cols_set) != 1 or 0 in cols_set:
                 raise ExcelError("#VALUE!")
-            n_pairs = len(preds)
+            eff_cols = next(iter(cols_set))
+
+            clamped_rows_set = {s[4] for s in all_specs}
+            if len(clamped_rows_set) == 1:
+                eff_rows = next(iter(clamped_rows_set))
+            elif all(s[0] == "bounds" for s in all_specs) and len({s[6] for s in all_specs}) == 1:
+                eff_rows = max(s[4] for s in all_specs)
+            else:
+                raise ExcelError("#VALUE!")
+            if eff_rows <= 0:
+                raise ExcelError("#VALUE!")
+
+            if is_countifs:
+                cnt_matched = 0
+                for dr in range(eff_rows):
+                    for dc in range(eff_cols):
+                        ok = True
+                        for r_spec, pred in crit_specs:
+                            cv = (
+                                self._eval_single_coord(r_spec[1], r_spec[2] + dc, r_spec[3] + dr)
+                                if r_spec[0] == "bounds"
+                                else r_spec[1][dr][dc]
+                            )
+                            if not pred(cv):
+                                ok = False
+                                break
+                        if ok:
+                            cnt_matched += 1
+                return float(cnt_matched)
+
+            assert t_spec is not None
             matched_nums = []
-            for idx, tv in enumerate(t_cells):
-                if all(preds[p](lists[p][idx]) for p in range(n_pairs)):
-                    if isinstance(tv, (int, float)) and not isinstance(tv, bool):
-                        matched_nums.append(float(tv))
+            for dr in range(eff_rows):
+                for dc in range(eff_cols):
+                    ok = True
+                    for r_spec, pred in crit_specs:
+                        cv = (
+                            self._eval_single_coord(r_spec[1], r_spec[2] + dc, r_spec[3] + dr)
+                            if r_spec[0] == "bounds"
+                            else r_spec[1][dr][dc]
+                        )
+                        if not pred(cv):
+                            ok = False
+                            break
+                    if ok:
+                        tv = (
+                            self._eval_single_coord(t_spec[1], t_spec[2] + dc, t_spec[3] + dr)
+                            if t_spec[0] == "bounds"
+                            else t_spec[1][dr][dc]
+                        )
+                        if is_excel_error(tv):
+                            raise ExcelError(str(tv))
+                        if isinstance(tv, (int, float)) and not isinstance(tv, bool):
+                            matched_nums.append(float(tv))
+
             if fn == "SUMIFS":
                 return float(sum(matched_nums))
             if fn == "MAXIFS":
@@ -2010,9 +2185,25 @@ class ExcelEvaluator:
             return 1.0
 
         if fn == "INDEX":
-            arr = ev(0)
+            if not args:
+                raise ExcelError("#SYNTAX!")
             r_num = int(math.trunc(coerce_to_number(ev_s(1)))) if len(args) >= 2 and args[1] != ("lit", None) else 1
             c_num = int(math.trunc(coerce_to_number(ev_s(2)))) if len(args) >= 3 and args[2] != ("lit", None) else 1
+            if r_num < 0 or c_num < 0:
+                raise ExcelError("#VALUE!")
+            t_bounds = self._resolve_ref_bounds(args[0], sh, env)
+            if t_bounds is not None and r_num >= 1 and c_num >= 1:
+                t_sh, c_min, r_min, c_max, r_max = t_bounds
+                rows_cnt = r_max - r_min + 1
+                cols_cnt = c_max - c_min + 1
+                if rows_cnt == 1 and len(args) == 2 and r_num > 1:
+                    if r_num > cols_cnt:
+                        raise ExcelError("#REF!")
+                    return self._eval_single_coord(t_sh, c_min + r_num - 1, r_min)
+                if r_num > rows_cnt or c_num > cols_cnt:
+                    raise ExcelError("#REF!")
+                return self._eval_single_coord(t_sh, c_min + c_num - 1, r_min + r_num - 1)
+            arr = ev(0)
             if not isinstance(arr, RangeValue):
                 if r_num in (0, 1) and c_num in (0, 1):
                     return arr
@@ -2025,6 +2216,129 @@ class ExcelEvaluator:
             if r_idx >= rows_cnt or c_idx >= cols_cnt:
                 raise ExcelError("#REF!")
             return arr.values[r_idx][c_idx]
+
+        if fn == "LOOKUP":
+            if len(args) < 2:
+                raise ExcelError("#SYNTAX!")
+            lookup = ev_s(0)
+            if lookup is None:
+                lookup = 0.0
+
+            def _lookup_le(item: Any) -> bool:
+                if item is None or is_excel_error(item):
+                    return False
+                if isinstance(lookup, bool):
+                    return isinstance(item, bool) and item <= lookup
+                if isinstance(lookup, (int, float)) and not isinstance(lookup, bool):
+                    if isinstance(item, (int, float)) and not isinstance(item, bool):
+                        return self._compare_values(item, lookup, "<=")
+                    if isinstance(item, str) and try_parse_date_text(item) is not None:
+                        return self._compare_values(item, lookup, "<=")
+                    return False
+                if isinstance(lookup, str):
+                    if isinstance(item, str):
+                        return self._compare_values(item, lookup, "<=")
+                    if isinstance(item, (int, float)) and not isinstance(item, bool) and try_parse_date_text(lookup) is not None:
+                        return self._compare_values(item, lookup, "<=")
+                    return False
+                return False
+
+            if len(args) >= 3 and args[2] != ("lit", None):
+                l_arr = ev(1)
+                l_seq = l_arr.flat() if isinstance(l_arr, RangeValue) else [l_arr]
+                best_idx: int | None = None
+                for idx, item in enumerate(l_seq):
+                    if _lookup_le(item):
+                        best_idx = idx
+                if best_idx is None:
+                    raise ExcelError("#N/A")
+                r_bounds = self._resolve_ref_bounds(args[2], sh, env)
+                if r_bounds is not None:
+                    r_sh, rc_min, rr_min, rc_max, rr_max = r_bounds
+                    if rc_min == rc_max and rr_min == rr_max:
+                        if best_idx != 0:
+                            raise ExcelError("#N/A")
+                        res = self._eval_single_coord(r_sh, rc_min, rr_min)
+                    elif rc_min == rc_max:
+                        if rr_min + best_idx > rr_max:
+                            raise ExcelError("#N/A")
+                        res = self._eval_single_coord(r_sh, rc_min, rr_min + best_idx)
+                    elif rr_min == rr_max:
+                        if rc_min + best_idx > rc_max:
+                            raise ExcelError("#N/A")
+                        res = self._eval_single_coord(r_sh, rc_min + best_idx, rr_min)
+                    else:
+                        r_arr = ev(2)
+                        r_seq = r_arr.flat() if isinstance(r_arr, RangeValue) else [r_arr]
+                        if best_idx >= len(r_seq):
+                            raise ExcelError("#N/A")
+                        res = r_seq[best_idx]
+                else:
+                    r_arr = ev(2)
+                    r_seq = r_arr.flat() if isinstance(r_arr, RangeValue) else [r_arr]
+                    if best_idx >= len(r_seq):
+                        raise ExcelError("#N/A")
+                    res = r_seq[best_idx]
+                if is_excel_error(res):
+                    raise ExcelError(str(res))
+                return res
+
+            a_bounds = self._resolve_ref_bounds(args[1], sh, env)
+            if a_bounds is not None:
+                a_sh, ac_min, ar_min, ac_max, ar_max = a_bounds
+                rows_cnt = ar_max - ar_min + 1
+                cols_cnt = ac_max - ac_min + 1
+                if rows_cnt == 0 or cols_cnt == 0:
+                    raise ExcelError("#N/A")
+                if cols_cnt > rows_cnt:
+                    l_seq = [self._eval_single_coord(a_sh, ac_min + dc, ar_min) for dc in range(cols_cnt)]
+                    best_idx = None
+                    for idx, item in enumerate(l_seq):
+                        if _lookup_le(item):
+                            best_idx = idx
+                    if best_idx is None:
+                        raise ExcelError("#N/A")
+                    res = self._eval_single_coord(a_sh, ac_min + best_idx, ar_max)
+                else:
+                    l_seq = [self._eval_single_coord(a_sh, ac_min, ar_min + dr) for dr in range(rows_cnt)]
+                    best_idx = None
+                    for idx, item in enumerate(l_seq):
+                        if _lookup_le(item):
+                            best_idx = idx
+                    if best_idx is None:
+                        raise ExcelError("#N/A")
+                    res = self._eval_single_coord(a_sh, ac_max, ar_min + best_idx)
+                if is_excel_error(res):
+                    raise ExcelError(str(res))
+                return res
+
+            arr = ev(1)
+            if not isinstance(arr, RangeValue):
+                if _lookup_le(arr):
+                    if is_excel_error(arr):
+                        raise ExcelError(str(arr))
+                    return arr
+                raise ExcelError("#N/A")
+            rows_cnt = len(arr.values)
+            cols_cnt = len(arr.values[0]) if rows_cnt else 0
+            if rows_cnt == 0 or cols_cnt == 0:
+                raise ExcelError("#N/A")
+            if cols_cnt > rows_cnt:
+                l_seq = arr.values[0]
+                r_seq = arr.values[-1]
+            else:
+                l_seq = [r[0] for r in arr.values]
+                r_seq = [r[-1] for r in arr.values]
+            best_idx = None
+            for idx, item in enumerate(l_seq):
+                if _lookup_le(item):
+                    best_idx = idx
+            if best_idx is None:
+                raise ExcelError("#N/A")
+            res = r_seq[best_idx]
+            if is_excel_error(res):
+                raise ExcelError(str(res))
+            return res
 
         if fn == "MATCH":
             lookup = ev_s(0)
@@ -2325,110 +2639,60 @@ class ExcelEvaluator:
         self,
         keys: str | Sequence[str],
         sheet: str | None = None,
-        target_col_aliases: Sequence[str] = (
-            "复核", "校正后", "核定", "补偿后", "审定", "重算", "定稿", "结果", "数值", "值",
-            "adjusted", "corrected", "recalculated", "final", "value",
-        ),
-        exclude_col_aliases: Sequence[str] = (
-            "原报告", "供方", "初筛", "前手", "校正前", "未校正", "补偿前", "送审", "原值", "旧值",
-            "raw", "vendor", "unadjusted", "before", "original",
-        ),
+        target_col_aliases: Sequence[str] = (),
+        exclude_col_aliases: Sequence[str] = (),
         prefer_formula: bool = False,
+        *,
+        header_row: int = 1,
     ) -> tuple[str, str, Any, str | None] | None:
-        """
-        表头语义感知指标提取：在多列对比表（如「指标 | 原报告值 | 复核校正值 | 备注」）中，
-        优先提取表头含 target_col_aliases 且不含 exclude_col_aliases 的数值列，彻底消除误抓首列原报告诱饵值。
-        若所在表无匹配表头，则仅在未命中 exclude_col_aliases 的列中回退取首个数值格。
+        """按显式表头和行键取唯一数值；保留入口名，不推断列的业务含义。
+
+        调用方须提供完整表头名称和表头行。缺失、重复或歧义返回 None。
+        文本内容的正确性由调用方之外的专业审查处理。
         """
         aliases = [keys] if isinstance(keys, str) else list(keys)
-        norm_targets = {_norm_label(_strip_unit_paren(a)) for a in aliases if str(a).strip()}
-        raw_targets = {_norm_label(a) for a in aliases if str(a).strip()}
-        tgt_toks = tuple(_norm_label(t) for t in target_col_aliases if _norm_label(t))
-        exc_toks = tuple(_norm_label(t) for t in exclude_col_aliases if _norm_label(t))
-        search_sheets = [self.resolve_sheet_name(sheet)] if sheet else list(self.sheet_order)
-
-        best_fallback: tuple[str, str, Any, str | None] | None = None
-
+        row_keys = {str(value).strip() for value in aliases}
+        targets = {str(value).strip() for value in target_col_aliases}
+        excluded = {str(value).strip() for value in exclude_col_aliases}
+        if not targets or header_row < 1:
+            return None
+        matches: list[tuple[str, str, Any, str | None]] = []
+        search_sheets = [self.resolve_sheet_name(sheet)] if sheet else self.sheet_order
         for sh in search_sheets:
-            sh_model = self.sheets[sh]
-            rows_map: dict[int, list[tuple[int, str, CellData]]] = {}
-            for coord, cd in sh_model.cells.items():
-                c_i, r_i, _, _ = split_cell_coord(coord)
-                rows_map.setdefault(r_i, []).append((c_i, coord, cd))
-            sorted_r = sorted(rows_map)
-            # 收集每个列最近的上方文本表头（最多扫前 8 行或目标行上方 5 行）
-            col_headers_by_row: dict[int, dict[int, str]] = {}
-            running_headers: dict[int, str] = {}
-            for r_i in sorted_r:
-                col_headers_by_row[r_i] = dict(running_headers)
-                row_strs = 0
-                temp_hdr: dict[int, str] = {}
-                for c_i, coord, _ in rows_map[r_i]:
-                    v = self.evaluate_cell(sh, coord)
-                    if isinstance(v, str) and not is_excel_error(v) and v.strip():
-                        nv = _norm_label(v)
-                        if nv:
-                            row_strs += 1
-                            temp_hdr[c_i] = nv
-                if row_strs >= 2:
-                    running_headers.update(temp_hdr)
-
-            for r_i in sorted_r:
-                row_cells = sorted(rows_map[r_i], key=lambda x: x[0])
-                hit_col_idx: int | None = None
-                for c_i, coord, _ in row_cells[:4]:
-                    val = self.evaluate_cell(sh, coord)
-                    if not isinstance(val, str) or is_excel_error(val):
-                        continue
-                    nl = _norm_label(val)
-                    nl_clean = _norm_label(_strip_unit_paren(val))
-                    if nl in raw_targets or nl_clean in norm_targets:
-                        hit_col_idx = c_i
-                        break
-                if hit_col_idx is None:
+            rows: dict[int, list[tuple[int, str]]] = {}
+            for coord in self.sheets[sh].cells:
+                col, row, _, _ = split_cell_coord(coord)
+                rows.setdefault(row, []).append((col, coord))
+            target_cols = [
+                col for col, coord in rows.get(header_row, [])
+                if str(self.evaluate_cell(sh, coord)).strip() in targets - excluded
+            ]
+            if len(target_cols) != 1:
+                continue
+            for row, cells in rows.items():
+                if row <= header_row:
                     continue
-
-                hdr_map = col_headers_by_row.get(r_i, {})
-                numeric_cands: list[tuple[int, str, float, str | None, str]] = []
-                for c_i, coord, _ in row_cells:
-                    if c_i <= hit_col_idx:
-                        continue
-                    ev_val = self.evaluate_cell(sh, coord)
-                    f_str = self.get_formula(sh, coord)
-                    num_v: float | None = None
-                    if isinstance(ev_val, (int, float)) and not isinstance(ev_val, bool):
-                        num_v = float(ev_val)
-                    elif isinstance(ev_val, str) and not is_excel_error(ev_val):
-                        try:
-                            num_v = coerce_to_number(ev_val, blank_as_zero=False)
-                        except ExcelError:
-                            num_v = None
-                    if num_v is not None:
-                        numeric_cands.append((c_i, coord, num_v, f_str, hdr_map.get(c_i, "")))
-
-                if not numeric_cands:
+                key_hits = [
+                    coord for col, coord in cells if col != target_cols[0]
+                    and str(self.evaluate_cell(sh, coord)).strip() in row_keys
+                ]
+                if len(key_hits) != 1:
                     continue
-
-                def _score_col(hdr: str) -> int:
-                    if hdr and any(ex in hdr for ex in exc_toks):
-                        return -10
-                    if hdr and any(tg in hdr for tg in tgt_toks):
-                        return 10
-                    return 0
-
-                ranked = sorted(
-                    [( _score_col(h), idx, sh, coord, num_v, f_str) for idx, (_, coord, num_v, f_str, h) in enumerate(numeric_cands)],
-                    key=lambda item: (-item[0], item[1]),
-                )
-                for sc_rank, _, s_name, c_coord, n_val, f_s in ranked:
-                    if sc_rank < 0 and len(ranked) > 1:
+                for col, coord in cells:
+                    if col != target_cols[0]:
                         continue
-                    cand = (s_name, c_coord, n_val, f_s)
-                    if not prefer_formula or f_s is not None:
-                        return cand
-                    if best_fallback is None:
-                        best_fallback = cand
-        return best_fallback
+                    value = self.evaluate_cell(sh, coord)
+                    formula = self.get_formula(sh, coord)
+                    if isinstance(value, bool) or is_excel_error(value):
+                        continue
+                    try:
+                        number = coerce_to_number(value, blank_as_zero=False)
+                    except ExcelError:
+                        continue
+                    if prefer_formula and formula is None:
+                        continue
+                    matches.append((sh, coord, number, formula))
+        return matches[0] if len(matches) == 1 else None
 
     def clone_with_overrides(
         self,
@@ -2676,56 +2940,31 @@ class DocxExtractor:
     def extract_key_number(
         self,
         keys: str | Sequence[str],
-        allow_paragraph_fallback: bool = True,
+        allow_paragraph_fallback: bool = False,
     ) -> float | None:
-        """
-        按主键（或别名列表）提取数值：
-        1. 优先扫描全部表格：匹配第 1 列（或前 2 列标签格），从其右侧逐列寻找首个数值单元格
-           ——天然兼容模型自加第 3 列“备注/计算公式/证据页码/单位”的异构三列/四列表格！
-        2. 若表格未命中且 allow_paragraph_fallback=True，扫描包含该键名的键值段落提取紧邻数值。
+        """读取显式键值表中相邻数值字段；可选解析完整的“键: 数值”行。
+
+        不从备注或散文中猜测金额，冲突值返回 None。
         """
         aliases = [keys] if isinstance(keys, str) else list(keys)
-        norm_targets = {_norm_label(_strip_unit_paren(a)) for a in aliases if str(a).strip()}
-        raw_targets = {_norm_label(a) for a in aliases if str(a).strip()}
-
-        for tbl in self.tables:
-            for row in tbl:
-                hit_idx: int | None = None
-                for col_i, cell_txt in enumerate(row[:2]):
-                    nl = _norm_label(cell_txt)
-                    nl_clean = _norm_label(_strip_unit_paren(cell_txt))
-                    if nl in raw_targets or nl_clean in norm_targets:
-                        hit_idx = col_i
-                        break
-                if hit_idx is None:
-                    continue
-                # 优先找纯净数值格（兼容第 3 列备注）
-                for val_cell in row[hit_idx + 1 :]:
-                    parsed = self._parse_pure_or_currency_cell(val_cell)
-                    if parsed is not None:
-                        return parsed
-                # 次优：若第 2 列写成 "125,000.00 元（详见底稿表2）"
-                for val_cell in row[hit_idx + 1 :]:
-                    m = _NUM_IN_CELL_RE.search(val_cell)
-                    if m:
-                        val = float(m.group(1).replace(",", ""))
-                        return val / 100.0 if (m.group(2) in ("%", "％")) else val
-
+        targets = {_norm_label(_strip_unit_paren(a)) for a in aliases}
+        values: list[float] = []
+        for table in self.tables:
+            for row in table:
+                if len(row) >= 2 and _norm_label(_strip_unit_paren(row[0])) in targets:
+                    parsed = self._parse_pure_or_currency_cell(row[1])
+                    if parsed is None:
+                        return None
+                    values.append(parsed)
         if allow_paragraph_fallback:
-            for para in self.paragraphs:
-                for alias in aliases:
-                    idx = para.find(alias)
-                    if idx >= 0:
-                        tail = para[idx + len(alias) :]
-                        # 跳过紧邻序号，只提取冒号/等号/空格后的数值或金额
-                        m = re.search(
-                            rf"[:：=为即系\s]\s*(?:人民币|RMB|¥|￥)?\s*([+-]?(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d+)?)\s*({_CELL_UNIT_OPT_RE})",
-                            tail,
-                        )
-                        if m:
-                            val = float(m.group(1).replace(",", ""))
-                            return val / 100.0 if ((m.group(2) or "").strip() in ("%", "％")) else val
-        return None
+            for paragraph in self.paragraphs:
+                match = re.fullmatch(r"([^:：=]+)[:：=](.+)", paragraph.strip())
+                if match and _norm_label(_strip_unit_paren(match[1])) in targets:
+                    parsed = self._parse_pure_or_currency_cell(match[2])
+                    if parsed is None:
+                        return None
+                    values.append(parsed)
+        return values[0] if values and len(set(values)) == 1 else None
 
     def extract_key_cell_text(self, keys: str | Sequence[str]) -> str | None:
         """按行首主键提取第 2 列（首个非空值列）原始文本；兼容首行为表头列名（如 ['指标', '金额', '报价判断']）的纵列结论。"""
@@ -2755,112 +2994,27 @@ class DocxExtractor:
         keys: str | Sequence[str] | None,
         allowed_codes: Sequence[str],
     ) -> str | None:
-        """
-        安全提取固定枚举结论（自动剥离标点、书名号、引号及句末解释句，拒绝 `^` 行首截断误杀；
-        兼容公文复选框 `☒ 保留待复核 ☐ 确认已结清`、`已选：A；未选：B` 及两列勾选表；
-        同时识别“不采纳 A，应采纳 B”中的否定前文，避免反转结论 M03 混水摸鱼）。
-        """
-        def _clean(s: str) -> str:
-            return re.sub(r"[\s`'\"“”‘’《》【】\[\]()（），,。；;：:!！?？·—\-☒☑✓✔☐□]+", "", s).lower()
-
-        checked_re = re.compile(r"(?:[☒☑✓✔]|\[[xX✓✔]\])")
-        unchecked_re = re.compile(r"(?:[☐□]|\[\s*\])")
-
-        # 1. 优先识别两列/多列公文勾选表（例如 ['保留待复核', '☒'] 与 ['确认已结清', '☐']）
-        checked_table_hits: list[str] = []
-        unchecked_table_seen = False
+        """读取显式键值表中的完整枚举字段，不解释自然语言、否定词或勾选上下文。"""
+        if keys is None:
+            return None
+        aliases = {str(value).strip() for value in ([keys] if isinstance(keys, str) else keys)}
+        allowed = {str(value).strip() for value in allowed_codes}
+        matches: list[str] = []
         for table in self.tables:
             for row in table:
-                if len(row) < 2:
-                    continue
-                row_has_checked = any(bool(checked_re.search(c)) for c in row)
-                row_has_unchecked = any(bool(unchecked_re.search(c)) for c in row)
-                if row_has_checked and not row_has_unchecked:
-                    row_norm = _clean(" ".join(row))
-                    for code in allowed_codes:
-                        nc = _clean(code)
-                        if nc and nc in row_norm:
-                            checked_table_hits.append(code)
-                elif row_has_unchecked and not row_has_checked:
-                    row_norm = _clean(" ".join(row))
-                    if any(_clean(code) in row_norm for code in allowed_codes if _clean(code)):
-                        unchecked_table_seen = True
-        unique_tbl_hits = list(dict.fromkeys(checked_table_hits))
-        if len(unique_tbl_hits) == 1 and unchecked_table_seen:
-            return unique_tbl_hits[0]
-
-        scope_texts: list[str] = []
-        if keys is not None:
-            cell_txt = self.extract_key_cell_text(keys)
-            if cell_txt:
-                scope_texts.append(cell_txt)
-            aliases = [keys] if isinstance(keys, str) else list(keys)
-            for idx, p in enumerate(self.paragraphs):
-                if any(a in p for a in aliases):
-                    scope_texts.append(p)
-                    # 兼容“签批结论”独立做小标题段、紧邻下一段写复选框或结论词的公文排版
-                    if idx + 1 < len(self.paragraphs):
-                        scope_texts.append(self.paragraphs[idx + 1])
-                    if idx + 2 < len(self.paragraphs) and len(_clean(p)) <= 12:
-                        scope_texts.append(self.paragraphs[idx + 2])
-        if not scope_texts:
-            scope_texts = [self.full_text]
-
-        neg_tokens = ("不", "非", "未", "拒绝", "排除", "否定", "错误", "偏离", "舍弃")
-        code_alt = "|".join(re.escape(c) for c in sorted(allowed_codes, key=len, reverse=True) if c)
-
-        for raw_txt in scope_texts:
-            # 2a. 行内复选框优先：先抓唯一带实心勾选符的选项（如 `☒ 保留待复核 ☐ 确认已结清`）
-            if code_alt and checked_re.search(raw_txt):
-                inline_checked = re.findall(
-                    rf"(?:[☒☑✓✔]|\[[xX✓✔]\])\s*(?:[「『\"'“”《》【】]?\s*)?({code_alt})",
-                    raw_txt,
-                )
-                inline_checked += re.findall(
-                    rf"({code_alt})\s*(?:[」』\"'“”《》【】]?\s*)?(?:[☒☑✓✔]|\[[xX✓✔]\])",
-                    raw_txt,
-                )
-                unique_checked = list(dict.fromkeys(inline_checked))
-                if len(unique_checked) == 1:
-                    return unique_checked[0]
-
-            # 2b. 剥离未勾选选项与“未选：...”片段后再做常规肯定/否定匹配
-            cleaned_raw = raw_txt
-            if code_alt:
-                cleaned_raw = re.sub(
-                    rf"(?:[☐□]|\[\s*\])\s*(?:[「『\"'“”《》【】]?\s*)?(?:{code_alt})",
-                    " ",
-                    cleaned_raw,
-                )
-                cleaned_raw = re.sub(
-                    rf"(?:{code_alt})\s*(?:[」』\"'“”《》【】]?\s*)?(?:[☐□]|\[\s*\])",
-                    " ",
-                    cleaned_raw,
-                )
-            cleaned_raw = re.sub(r"未选\s*[：:]\s*[^。；;\n]+", " ", cleaned_raw)
-
-            affirmed: list[str] = []
-            clauses = [ _clean(seg) for seg in re.split(r"[。，,；;！!\n]+", cleaned_raw) if _clean(seg) ]
-            for code in allowed_codes:
-                norm_code = _clean(code)
-                if not norm_code:
-                    continue
-                for cl in clauses:
-                    pos = cl.find(norm_code)
-                    hit_pos = False
-                    while pos >= 0:
-                        prefix_win = cl[max(0, pos - 14) : pos]
-                        if not any(neg in prefix_win for neg in neg_tokens):
-                            affirmed.append(code)
-                            hit_pos = True
-                            break
-                        pos = cl.find(norm_code, pos + len(norm_code))
-                    if hit_pos:
-                        break
-            unique_hits = list(dict.fromkeys(affirmed))
-            if len(unique_hits) == 1:
-                return unique_hits[0]
-        return None
+                if len(row) >= 2 and row[0].strip() in aliases:
+                    value = row[1].strip()
+                    if value not in allowed:
+                        return None
+                    matches.append(value)
+            if len(table) >= 2:
+                columns = [i for i, name in enumerate(table[0]) if name.strip() in aliases]
+                if len(columns) == 1:
+                    for row in table[1:]:
+                        if columns[0] >= len(row) or row[columns[0]].strip() not in allowed:
+                            return None
+                        matches.append(row[columns[0]].strip())
+        return matches[0] if matches and len(set(matches)) == 1 else None
 
 
 # ---------------------------------------------------------------------------
@@ -3262,8 +3416,51 @@ def sha256_file(path: str | Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# ALE 项目专属只读输入防篡改校验与第 7 节标准 GradeReporter（唯一维护源：ale_grader_tail.py）
+# ALE readonly input integrity check & standard GradeReporter
 # ---------------------------------------------------------------------------
+
+_LAST_PARSED_REWARD_FILE: str | None = None
+
+
+def _strip_known_input_prefix(rel_name: str) -> str:
+    norm = str(rel_name).replace("\\", "/").lstrip("/")
+    for prefix in ("environment/data/", "environment/input/", "data/", "input/"):
+        if norm.startswith(prefix):
+            return norm[len(prefix) :]
+    return norm
+
+
+def _resolve_frozen_input_dir(
+    input_dir: str | Path | None = None,
+    tests_dir: str | Path | None = None,
+) -> Path | None:
+    explicit_str = str(input_dir).strip() if input_dir is not None else ""
+    if explicit_str:
+        explicit_path = Path(explicit_str)
+        if explicit_path.is_dir():
+            return explicit_path
+
+    candidates: list[Path] = [
+        Path("/workspace/data"),
+        Path("/workspace/input"),
+        Path("/tests/runtime/data"),
+    ]
+    if tests_dir is not None and str(tests_dir).strip():
+        resolved_tests = Path(tests_dir).resolve()
+        candidates.append(resolved_tests / "runtime" / "data")
+        candidates.append(resolved_tests.parent / "environment" / "data")
+        candidates.append(resolved_tests.parent / "environment" / "input")
+
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+
+    if explicit_str:
+        return Path(explicit_str)
+    if tests_dir is not None and str(tests_dir).strip():
+        return Path(tests_dir).resolve().parent / "environment" / "data"
+    return None
+
 
 def verify_frozen_inputs(
     expected_hashes: Mapping[str, str],
@@ -3273,23 +3470,39 @@ def verify_frozen_inputs(
 ) -> tuple[bool, dict[str, str]]:
     """
     校验只读输入文件 SHA-256（拦截 M07 篡改只读输入作弊）：
-    - 若 artifacts_dir 内混入同名 input/<file> 篡改副本，优先检出并拦截；
-    - 否则核验显式传入的 input_dir 或默认 environment/input 目录。
+    - 若 artifacts_dir 内混入同名 data/<file> 或 input/<file> 篡改副本，优先检出并拦截；
+    - 否则按 --input-dir -> /workspace/data -> /workspace/input -> /tests/runtime/data -> environment/data -> environment/input 顺序核验。
     """
     mismatches: dict[str, str] = {}
-    resolved_in = Path(input_dir) if input_dir else (Path(tests_dir).resolve().parent / "environment" / "input" if tests_dir else None)
+    resolved_in = _resolve_frozen_input_dir(input_dir=input_dir, tests_dir=tests_dir)
 
     for rel_name, exp_sha in expected_hashes.items():
-        clean_name = Path(rel_name).name
-        if artifacts_dir is not None:
-            tampered_cand = Path(artifacts_dir) / "input" / clean_name
-            if tampered_cand.is_file():
-                actual = sha256_file(tampered_cand)
-                if actual.lower() != exp_sha.lower():
-                    mismatches[clean_name] = f"tampered_in_artifacts:{actual[:16]}"
-                    continue
+        rel_sub = _strip_known_input_prefix(rel_name)
+        clean_name = Path(rel_sub).name
+        if artifacts_dir is not None and str(artifacts_dir).strip():
+            art_path = Path(artifacts_dir)
+            tampered_hit = False
+            for base_cand in (art_path, art_path / "submission", art_path / "output"):
+                for sub_dir in ("data", "input"):
+                    for sub_rel in (rel_sub, clean_name):
+                        tampered_cand = base_cand / sub_dir / sub_rel
+                        if tampered_cand.is_file():
+                            actual = sha256_file(tampered_cand)
+                            if actual.lower() != exp_sha.lower():
+                                mismatches[clean_name] = f"tampered_in_artifacts:{actual[:16]}"
+                                tampered_hit = True
+                                break
+                    if tampered_hit:
+                        break
+                if tampered_hit:
+                    break
+            if tampered_hit:
+                continue
+
         if resolved_in is not None:
-            src_cand = resolved_in / clean_name
+            src_cand = resolved_in / rel_sub
+            if not src_cand.is_file():
+                src_cand = resolved_in / clean_name
             if not src_cand.is_file():
                 mismatches[clean_name] = "missing_input"
             else:
@@ -3310,7 +3523,7 @@ class SubCheck:
 
 
 class GradeReporter:
-    """统一读取 rubric.json 门控配置并生成符合规范第 7 节的 grade.json。"""
+    """统一读取 rubric.json 门控配置并生成兼容 Harbor v2.0 与规范第 7 节的评分报告。"""
 
     def __init__(
         self,
@@ -3319,6 +3532,7 @@ class GradeReporter:
         pass_threshold: float | None = None,
         grader_version: str = "1.0.0",
         run_id: str | None = None,
+        reward_file: str | Path | None = None,
     ) -> None:
         self.rubric_meta: dict[str, dict[str, Any]] = {}
         inferred_task_id = task_id or "UNKNOWN-TASK"
@@ -3327,7 +3541,7 @@ class GradeReporter:
 
         if rubric_path and Path(rubric_path).is_file():
             rub = json.loads(Path(rubric_path).read_text("utf-8"))
-            inferred_task_id = task_id or str(rub.get("task_id") or inferred_task_id)
+            inferred_task_id = task_id or str(rub.get("taskId") or rub.get("task_id") or inferred_task_id)
             if pass_threshold is None and isinstance(rub.get("scale", {}).get("pass_threshold"), (int, float)):
                 inferred_threshold = float(rub["scale"]["pass_threshold"])
             if isinstance(rub.get("canary"), str):
@@ -3341,6 +3555,7 @@ class GradeReporter:
         self.pass_threshold = inferred_threshold
         self.grader_version = grader_version
         self.run_id = run_id
+        self.reward_file = Path(reward_file) if reward_file else None
         self.items: list[dict[str, Any]] = []
 
     def add_item(
@@ -3403,7 +3618,7 @@ class GradeReporter:
             rec["passed"] = False
         return rec
 
-    def fail_all_missing(self, reason: str = "missing_required_deliverables", evidence_path: str = "output/") -> dict[str, Any]:
+    def fail_all_missing(self, reason: str = "missing_required_deliverables", evidence_path: str = "submission/") -> dict[str, Any]:
         """当被测提交为空（B02 no-op）或核心产物缺失时，为全部 rubric 项登记 0 分并正常退出 0 码。"""
         self.items.clear()
         for cid, meta in self.rubric_meta.items():
@@ -3426,11 +3641,14 @@ class GradeReporter:
         if force_fail_reason:
             key_gates_passed = False
         success = (normalized + 1e-9 >= self.pass_threshold) and key_gates_passed and (force_fail_reason is None)
+        reward = 1 if (key_gates_passed and normalized >= 1.0 - 1e-9 and force_fail_reason is None) else 0
         return {
+            "taskId": self.task_id,
             "task_id": self.task_id,
             "run_id": self.run_id,
             "grader_version": self.grader_version,
             "status": "GRADED",
+            "reward": reward,
             "normalized_score": round(normalized, 6),
             "raw_score": round(raw_score, 6),
             "max_score": round(max_score, 6),
@@ -3442,18 +3660,31 @@ class GradeReporter:
             "judge_usage": None,
         }
 
-    def write(self, output_path: str | Path, force_fail_reason: str | None = None) -> dict[str, Any]:
+    def write(
+        self,
+        output_path: str | Path,
+        force_fail_reason: str | None = None,
+        reward_file: str | Path | None = None,
+    ) -> dict[str, Any]:
         report = self.build_report(force_fail_reason=force_fail_reason)
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        target_reward = Path(reward_file) if reward_file else (self.reward_file or (Path(_LAST_PARSED_REWARD_FILE) if _LAST_PARSED_REWARD_FILE else None))
+        if target_reward is not None:
+            target_reward.parent.mkdir(parents=True, exist_ok=True)
+            target_reward.write_text("1.000000\n" if report["reward"] == 1 else "0.000000\n", encoding="utf-8")
         return report
 
 
 def parse_grade_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    global _LAST_PARSED_REWARD_FILE
     parser = argparse.ArgumentParser(description="ALE Deterministic Task Grader")
-    parser.add_argument("--artifacts-dir", required=True, help="Directory containing output/ deliverables")
-    parser.add_argument("--output", required=True, help="Output path for grade.json")
+    parser.add_argument("--artifacts-dir", default="/workspace", help="Directory containing submission/ or output/ deliverables")
+    parser.add_argument("--output", default="/logs/verifier/metrics.json", help="Output path for metrics/grade JSON")
     parser.add_argument("--input-dir", default=None, help="Optional readonly input directory")
     parser.add_argument("--run-id", default=None, help="Optional run identifier")
-    return parser.parse_args(argv)
+    parser.add_argument("--reward-file", default=None, help="Optional path for Harbor reward.txt (1.000000 or 0.000000)")
+    ns = parser.parse_args(argv)
+    _LAST_PARSED_REWARD_FILE = ns.reward_file
+    return ns

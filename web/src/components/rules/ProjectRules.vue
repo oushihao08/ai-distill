@@ -57,7 +57,7 @@ async function saved(){editing.value=undefined;await refresh();message.value='�
   <v-alert v-else-if="data" type="error" density="compact" role="alert">当前接口没有返回有效的 Skill 绑定信息，无法确认本期是否回退使用主项目 Skill；为避免用错 Skill，已暂时关闭候选生成。请刷新页面并确认后端已加载最新规则接口。</v-alert>
   <v-alert v-if="data.workspace.issues.some(issue=>issue!=='缺少主项目共享规则资料')" type="warning" density="compact"><p v-for="issue in data.workspace.issues.filter(issue=>issue!=='缺少主项目共享规则资料')" :key="issue" class="text-sm break-words">{{ issue }}</p></v-alert>
   <Column v-if="data.workspace.unresolved.length" :gap="6"><h3 class="text-sm font-medium">已登记的待核事项</h3><p v-for="issue in data.workspace.unresolved" :key="issue.id" class="text-sm text-muted">{{ issue.detail||issue.id }}</p></Column>
-  <p class="text-xs text-muted">新建出题任务时会冻结当前生效 Skill 的文件指纹。若文件在排队期间变化，任务会停止并要求重新派发；已完成题目保留原始输入快照。作答不读取 Skill，独立评分按现行隔离规则执行。</p>
+  <p class="text-xs text-muted">新建出题任务时会冻结当前生效 Skill 的文件指纹。若文件在排队期间变化，任务会停止并要求重新派发；已完成题目保留原始输入快照。</p>
  </template>
  <v-dialog :model-value="editing!==undefined" max-width="880" persistent><RuleFileEditor v-if="editing!==undefined" :key="editing?.path??'new'" :project-id="projectId" :file="editing" @saved="saved" @close="editing=undefined" /></v-dialog>
  <v-dialog :model-value="removing!==null" max-width="460" :persistent="busy" @update:model-value="removing=null"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">删除主项目共享规则资料</h2><p class="text-sm break-all">{{ removing?.path }}</p><p class="text-xs text-muted">删除主项目共享目录中的文件；后续任务将读取其余共享资料。</p><Row x="end" :gap="8"><v-btn :disabled="busy" @click="removing=null">取消</v-btn><v-btn color="error" variant="flat" :loading="busy" @click="remove">删除</v-btn></Row></Column></v-dialog>

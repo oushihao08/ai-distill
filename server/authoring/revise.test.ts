@@ -19,7 +19,7 @@ function fixture(options:{question?:any;active?:boolean;archived?:boolean;parent
   if(sql.startsWith('SELECT w.project_id'))return rows([{project_id:'project',title:'题目1',parent_name:options.parent??'豆包高经济价值'}]);
   if(sql.startsWith('SELECT pg_try_advisory'))return rows([{locked:true}]);
   if(sql.includes("ordinal=8 AND status='succeeded'"))return options.archived?rows([{}]):rows();
-  if(sql.includes("ordinal BETWEEN 4 AND 8")&&sql.includes("status IN ('waiting','running')"))return options.active?rows([{}]):rows();
+  if(sql.includes("ordinal IN (4,8)")&&sql.includes("status IN ('waiting','running')"))return options.active?rows([{}]):rows();
   if(sql.includes("ordinal=4 AND status='succeeded' FOR UPDATE"))return rows([{result:options.question??current}]);
   if(sql.startsWith('SELECT id,input,config FROM ai_distill.step_attempts'))return rows([{id:sourceId,input:{title:'题目1',source_files:[]},config:{model:'fixture'}}]);
   return rows();
@@ -52,15 +52,15 @@ test('题面和任务类型都未变化时幂等提交，不制造新版本或�
  expect(f.calls.some(call=>/^(INSERT|UPDATE)/.test(call.sql))).toBe(false);
 });
 
-test('真实修订复用冻结输入、生成新attempt并仅失效5至8步',async()=>{
+test('真实修订复用冻结输入、生成新attempt并仅失效第8步归档',async()=>{
  const f=fixture();
  const result=await reviseQuestionOpening(f.pool,workflowId,body({task_type:'判断'}));
- expect(result).toMatchObject({changed:true,attempt_id:expect.any(String),question_version:expect.any(String),rubric_version:'r1',invalidated_ordinals:[5,6,7,8]});
+ expect(result).toMatchObject({changed:true,attempt_id:expect.any(String),question_version:expect.any(String),rubric_version:'r1',invalidated_ordinals:[8]});
  const attempt=f.calls.find(call=>call.sql.startsWith('INSERT INTO ai_distill.step_attempts'))!;
  expect(JSON.parse(String(attempt.values?.[2]))).toEqual({title:'题目1',source_files:[]});
  expect(JSON.parse(String(attempt.values?.[3]))).toMatchObject({model:'fixture',execution_kind:'manual_revision'});
  expect(JSON.parse(String(attempt.values?.[4]))).toMatchObject({question:'请依据所附材料完成审查。',task_type:'判断',manual_revision:{source_attempt_id:sourceId,previous_question_version:'q1'}});
- expect(f.calls.some(call=>call.sql.includes("ordinal BETWEEN 5 AND 8"))).toBe(true);
+ expect(f.calls.some(call=>call.sql.includes("ordinal=8")&&call.sql.includes("result=NULL"))).toBe(true);
  expect(f.calls.some(call=>call.sql.startsWith('UPDATE ai_distill.project_exports'))).toBe(true);
  expect(f.calls.at(-1)?.sql).toBe('COMMIT');
 });

@@ -1,5 +1,5 @@
 /**
- * 1—7步骤的项目策略门面。公共步骤传身份和执行点，注册装配集中到projects目录。
+ * 出题与归档步骤的项目策略门面。公共步骤传身份和执行点，注册装配集中到 projects 目录。
  * 这里只提供通用默认值；纯策略同步返回并传播错误，不创建队列/事务或修改业务状态。
  * 原有数据契约标识保留在快照，历史兼容的识别规则由项目注册声明。
  */
@@ -25,12 +25,9 @@ export const projectStepPolicies:StepRegistries={
  normalize:new SyncProjectImplementations(({value})=>value),
  packageProjection:new SyncProjectImplementations(input=>defaultPackageProjection(input)),
  authoringVersion:new SyncProjectImplementations(()=>({})),
- answerIssue:new SyncProjectImplementations(()=>null),
- scoreProtocol:new SyncProjectImplementations(({frozen})=>frozen?.candidate_quote_check===undefined),
  publicationFields:new SyncProjectImplementations(()=>({})),
  archiveDownload:new SyncProjectImplementations(()=>false),
 };
 registerWorkSteps(projectStepPolicies,projectKeys);
 registerDoubaoProjections(projectStepPolicies);
 registerSkillDependencySteps(projectStepPolicies);
-// 豆包定制阅读稿投影及新题可声明的受控作答能力；飞书仍在独立交付注册中维护。

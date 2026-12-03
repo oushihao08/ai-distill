@@ -76,7 +76,7 @@ async function listAllFiles(root: string): Promise<{ rel: string; abs: string; s
     }
   };
   await walk(root);
-  return entries.sort((a, b) => a.rel.localeCompare(b.rel, 'en'));
+  return entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }
 
 function csvEscape(val: string | number | null): string {
@@ -470,21 +470,33 @@ with zipfile.ZipFile(zip_target, 'r') as zf:
   };
 }
 
-function resolveArchivedDeliveryDir(outputPath: string): string {
+async function resolveArchivedDeliveryDir(outputPath: string): Promise<string> {
   const trimmed = outputPath.trim();
+  if (!trimmed) {
+    throw new Error('归档成果目录路径为空');
+  }
+  if (!isAbsolute(trimmed) && trimmed.split(/[\\/]/).some((seg) => seg === '..')) {
+    throw new Error(`归档成果目录相对路径包含非法越界片段: ${trimmed}`);
+  }
   const storageRoot = resolve(process.env.STORAGE_DIR || join(REPO_ROOT, '.storage'));
   const candidates = [
-    ...(isAbsolute(trimmed) ? [trimmed] : []),
-    ...(process.env.AI_DISTILL_OUT_DIR ? [join(resolve(process.env.AI_DISTILL_OUT_DIR), trimmed)] : []),
+    ...(!isAbsolute(trimmed) && process.env.AI_DISTILL_OUT_DIR
+      ? [join(resolve(process.env.AI_DISTILL_OUT_DIR), trimmed)]
+      : []),
+    ...(!isAbsolute(trimmed) && process.env.ASSET_EXPORT_ROOT
+      ? [join(resolve(process.env.ASSET_EXPORT_ROOT), trimmed)]
+      : []),
+    ...(isAbsolute(trimmed) ? [resolve(trimmed)] : []),
     join(REPO_ROOT, 'assets', 'out', trimmed),
     join(REPO_ROOT, trimmed),
     join(storageRoot, 'out', trimmed),
     join(storageRoot, trimmed),
   ];
   for (const cand of candidates) {
-    if (existsSync(cand)) return resolve(cand);
+    const st = await lstat(cand).catch(() => null);
+    if (st && st.isDirectory() && !st.isSymbolicLink()) return resolve(cand);
   }
-  throw new Error(`未在磁盘定位到已归档成果目录 (${trimmed})，已检查: ${candidates.slice(0, 3).join(', ')}`);
+  throw new Error(`未在磁盘定位到已归档成果目录 (${trimmed})，已检查: ${candidates.slice(0, 4).join(', ')}`);
 }
 
 async function resolveAleTaskFromArchivedDir(
@@ -492,31 +504,70 @@ async function resolveAleTaskFromArchivedDir(
   hintTaskId?: string,
 ): Promise<{ taskId: string; taskDir: string }> {
   const tasksBase = join(deliveryOutDir, 'tasks');
-  if (hintTaskId && existsSync(join(tasksBase, hintTaskId))) {
-    return { taskId: hintTaskId, taskDir: join(tasksBase, hintTaskId) };
+  const isValidTaskDir = async (dir: string): Promise<boolean> => {
+    const st = await lstat(dir).catch(() => null);
+    if (!st || !st.isDirectory() || st.isSymbolicLink()) return false;
+    return existsSync(join(dir, 'task.toml')) || existsSync(join(dir, 'task_card.json'));
+  };
+
+  if (hintTaskId) {
+    if (hintTaskId.includes('/') || hintTaskId.includes('\\') || hintTaskId.includes('..')) {
+      throw new Error(`非法 task_id: ${hintTaskId}`);
+    }
+    const selfContainedDir = join(deliveryOutDir, hintTaskId);
+    if (await isValidTaskDir(selfContainedDir)) {
+      return { taskId: hintTaskId, taskDir: selfContainedDir };
+    }
+    const legacyTargetDir = join(tasksBase, hintTaskId);
+    const st = await lstat(legacyTargetDir).catch(() => null);
+    if (!st || !st.isDirectory() || st.isSymbolicLink()) {
+      throw new Error(`归档目录缺少声明的 ALE 任务目录: ${selfContainedDir}`);
+    }
+    return { taskId: hintTaskId, taskDir: legacyTargetDir };
   }
+
   const pkgMetaPath = join(deliveryOutDir, 'delivery-package.json');
   if (existsSync(pkgMetaPath)) {
     try {
       const pkgMeta = JSON.parse(await readFile(pkgMetaPath, 'utf8'));
       const metaId = String(pkgMeta?.metadata?.task_id ?? '').trim();
-      if (metaId && existsSync(join(tasksBase, metaId))) {
-        return { taskId: metaId, taskDir: join(tasksBase, metaId) };
+      if (metaId && !metaId.includes('/') && !metaId.includes('\\') && !metaId.includes('..')) {
+        const selfContainedDir = join(deliveryOutDir, metaId);
+        if (await isValidTaskDir(selfContainedDir)) {
+          return { taskId: metaId, taskDir: selfContainedDir };
+        }
+        const targetDir = join(tasksBase, metaId);
+        const st = await lstat(targetDir).catch(() => null);
+        if (st && st.isDirectory() && !st.isSymbolicLink()) {
+          return { taskId: metaId, taskDir: targetDir };
+        }
       }
     } catch {
-      // fallback to tasks/ directory scan
+      // fallback to directory scan
     }
   }
+
+  const reservedNames = new Set(['tasks', 'shared', 'reports', 'rights', 'evidence', 'trajectories']);
+  const rootEntries = (await readdir(deliveryOutDir, { withFileTypes: true }).catch(() => [])).filter(
+    (d) => d.isDirectory() && !d.name.startsWith('.') && !reservedNames.has(d.name),
+  );
+  for (const ent of rootEntries) {
+    const candidateDir = join(deliveryOutDir, ent.name);
+    if (await isValidTaskDir(candidateDir)) {
+      return { taskId: ent.name, taskDir: candidateDir };
+    }
+  }
+
   if (existsSync(tasksBase)) {
     const entries = (await readdir(tasksBase, { withFileTypes: true })).filter((d) => d.isDirectory());
     for (const ent of entries) {
       const candidateDir = join(tasksBase, ent.name);
-      if (existsSync(join(candidateDir, 'task_card.json')) || existsSync(join(candidateDir, 'task.toml'))) {
+      if (await isValidTaskDir(candidateDir)) {
         return { taskId: ent.name, taskDir: candidateDir };
       }
     }
   }
-  throw new Error(`归档目录缺少有效 ALE tasks/<task_id> 子目录: ${deliveryOutDir}`);
+  throw new Error(`归档目录缺少有效 ALE <task_id> 或 tasks/<task_id> 子目录: ${deliveryOutDir}`);
 }
 
 export async function runAleProjectBatchCli(args: string[]): Promise<unknown> {
@@ -535,7 +586,7 @@ export async function runAleProjectBatchCli(args: string[]): Promise<unknown> {
   const apiBase = (
     getOpt('--api') ||
     process.env.AI_DISTILL_API_URL ||
-    `http://127.0.0.1:${process.env.PORT || '3000'}`
+    `http://127.0.0.1:${process.env.PORT || '3700'}`
   ).replace(/\/+$/, '');
   const filterIdsRaw = getOpt('--ids');
   const filterIds = filterIdsRaw
@@ -556,73 +607,133 @@ export async function runAleProjectBatchCli(args: string[]): Promise<unknown> {
     throw new Error(`不支持的 --mode 参数(${modeRaw})，可选值: auto | order-v2 | v1`);
   }
 
-  const qResp = await fetch(`${apiBase}/api/projects/${encodeURIComponent(projectId)}/questions`);
-  if (!qResp.ok) {
-    throw new Error(`获取项目题目列表失败 (${qResp.status}): ${await qResp.text()}`);
+  const rawList: any[] = [];
+  let page = 1;
+  while (true) {
+    const qResp = await fetch(
+      `${apiBase}/api/projects/${encodeURIComponent(projectId)}/questions?page=${page}&limit=200`,
+    );
+    if (!qResp.ok) {
+      throw new Error(`获取项目题目列表失败 (${qResp.status}): ${await qResp.text()}`);
+    }
+    const qPayload = (await qResp.json()) as any;
+    const batch: any[] = Array.isArray(qPayload)
+      ? qPayload
+      : Array.isArray(qPayload?.workflows)
+        ? qPayload.workflows
+        : Array.isArray(qPayload?.questions)
+          ? qPayload.questions
+          : Array.isArray(qPayload?.items)
+            ? qPayload.items
+            : [];
+    rawList.push(...batch);
+    if (Array.isArray(qPayload) || !qPayload?.has_more || batch.length === 0) {
+      break;
+    }
+    page += 1;
   }
-  const qPayload = (await qResp.json()) as any;
-  const rawList: any[] = Array.isArray(qPayload)
-    ? qPayload
-    : Array.isArray(qPayload?.questions)
-      ? qPayload.questions
-      : Array.isArray(qPayload?.items)
-        ? qPayload.items
-        : [];
+
+  const projectWfById = new Map<string, any>();
+  for (const wf of rawList) {
+    const wfId = String(wf?.workflow_id || wf?.id || '').trim();
+    const qId = String(wf?.id || wfId).trim();
+    if (!wfId) continue;
+    if (wf?.project_id !== undefined && String(wf.project_id).trim() !== projectId) {
+      throw new Error(`项目题目列表返回了跨项目工作流 ${wfId} (project_id=${wf.project_id}, 期望=${projectId})`);
+    }
+    projectWfById.set(wfId, wf);
+    if (qId && qId !== wfId) {
+      projectWfById.set(qId, wf);
+    }
+  }
 
   const workflowIds: string[] = [];
   const seenWfIds = new Set<string>();
-  for (const q of rawList) {
-    const wfId = String(q?.workflow_id || q?.id || '').trim();
-    const qId = String(q?.id || wfId).trim();
-    if (!wfId) continue;
-    if (filterIds && !filterIds.has(wfId) && !filterIds.has(qId)) continue;
-    if (!seenWfIds.has(wfId)) {
-      seenWfIds.add(wfId);
-      workflowIds.push(wfId);
-    }
-  }
   if (filterIds) {
-    for (const id of filterIds) {
-      if (!seenWfIds.has(id)) {
-        seenWfIds.add(id);
-        workflowIds.push(id);
+    for (const reqId of filterIds) {
+      const matched = projectWfById.get(reqId);
+      if (!matched || (matched.project_id !== undefined && String(matched.project_id).trim() !== projectId)) {
+        throw new Error(`指定的工作流 ID (${reqId}) 不属于当前项目 (${projectId}) 或不存在`);
+      }
+      const canonicalWfId = String(matched?.workflow_id || matched?.id || reqId).trim();
+      if (!seenWfIds.has(canonicalWfId)) {
+        seenWfIds.add(canonicalWfId);
+        workflowIds.push(canonicalWfId);
+      }
+    }
+  } else {
+    for (const wf of rawList) {
+      const wfId = String(wf?.workflow_id || wf?.id || '').trim();
+      if (wfId && !seenWfIds.has(wfId)) {
+        seenWfIds.add(wfId);
+        workflowIds.push(wfId);
       }
     }
   }
 
   const discoveredTasks: Array<{ workflowId: string; taskId: string; taskDir: string; isOrderV2: boolean }> = [];
   for (const wfId of workflowIds) {
-    const wfResp = await fetch(`${apiBase}/api/workflows/${encodeURIComponent(wfId)}`);
-    if (!wfResp.ok) {
-      if (filterIds) {
-        throw new Error(`读取工作流 ${wfId} 失败 (${wfResp.status}): ${await wfResp.text()}`);
+    let outputPath = '';
+    let hintId: string | undefined;
+    let step8Done = false;
+
+    const metaResp = await fetch(`${apiBase}/api/workflows/${encodeURIComponent(wfId)}/delivery-package/meta`);
+    if (metaResp.ok) {
+      const meta = (await metaResp.json()) as any;
+      if (meta?.archived === false) {
+        if (filterIds) {
+          throw new Error(`工作流 ${wfId} 尚未完成第 8 步归档交付`);
+        }
+        continue;
       }
-      continue;
+      if (meta?.has_package === false) {
+        throw new Error(`工作流 ${wfId} 的归档交付包回执缺失或版本哈希不匹配，请重新执行第 8 步归档`);
+      }
+      outputPath = typeof meta?.archive_path === 'string' ? meta.archive_path.trim() : '';
+      hintId = typeof meta?.metadata?.task_id === 'string' ? meta.metadata.task_id.trim() || undefined : undefined;
+      step8Done = Boolean(outputPath);
+    } else if (metaResp.status !== 404) {
+      throw new Error(`读取工作流 ${wfId} 交付包元数据失败 (${metaResp.status}): ${await metaResp.text()}`);
     }
-    const wfData = (await wfResp.json()) as any;
-    const stepsRaw = wfData?.steps ?? wfData?.workflow?.steps;
-    const step8 = Array.isArray(stepsRaw)
-      ? stepsRaw.find((s: any) => Number(s?.ordinal ?? s?.step_number) === 8)
-      : stepsRaw?.[8] ?? stepsRaw?.['8'];
-    const outputPath = String(
-      step8?.result?.delivery?.output_path ??
-        step8?.result?.output_path ??
-        step8?.output?.delivery?.output_path ??
-        step8?.output?.output_path ??
-        '',
-    ).trim();
-    const step8Done = step8?.status === 'succeeded' || step8?.status === 'completed';
+
+    if (!outputPath) {
+      const wfResp = await fetch(`${apiBase}/api/workflows/${encodeURIComponent(wfId)}`);
+      if (!wfResp.ok) {
+        if (filterIds) {
+          throw new Error(`读取工作流 ${wfId} 失败 (${wfResp.status}): ${await wfResp.text()}`);
+        }
+        continue;
+      }
+      const wfData = (await wfResp.json()) as any;
+      const wfProjId = wfData?.project_id ?? wfData?.workflow?.project_id;
+      if (wfProjId !== undefined && String(wfProjId).trim() !== projectId) {
+        throw new Error(`工作流 ${wfId} 归属项目 (${wfProjId}) 与指定项目 (${projectId}) 不一致`);
+      }
+      const stepsRaw = wfData?.steps ?? wfData?.workflow?.steps;
+      const step8 = Array.isArray(stepsRaw)
+        ? stepsRaw.find((s: any) => Number(s?.ordinal ?? s?.step_number) === 8)
+        : stepsRaw?.[8] ?? stepsRaw?.['8'];
+      outputPath = String(
+        step8?.result?.delivery?.output_path ??
+          step8?.result?.output_path ??
+          step8?.output?.delivery?.output_path ??
+          step8?.output?.output_path ??
+          '',
+      ).trim();
+      step8Done = step8?.status === 'succeeded' || step8?.status === 'completed';
+      if (!hintId && typeof step8?.result?.delivery?.task_id === 'string') {
+        hintId = step8.result.delivery.task_id.trim() || undefined;
+      }
+    }
 
     if (!step8Done || !outputPath) {
       if (filterIds) {
-        throw new Error(`工作流 ${wfId} 尚未完成第 8 步归档或缺少 delivery.output_path`);
+        throw new Error(`工作流 ${wfId} 尚未完成第 8 步归档或缺少归档目录路径`);
       }
       continue;
     }
 
-    const deliveryDir = resolveArchivedDeliveryDir(outputPath);
-    const hintId =
-      typeof step8?.result?.delivery?.task_id === 'string' ? step8.result.delivery.task_id.trim() : undefined;
+    const deliveryDir = await resolveArchivedDeliveryDir(outputPath);
     const resolved = await resolveAleTaskFromArchivedDir(deliveryDir, hintId);
     const isOrderV2 =
       existsSync(join(resolved.taskDir, 'task.toml')) &&
@@ -660,9 +771,9 @@ export async function runAleProjectBatchCli(args: string[]): Promise<unknown> {
       create_zip: true,
       allow_pilot: allowPilot,
       rights: {
-        sources_statement: 'Authorized enterprise source materials processed through ai-distill pipeline.',
-        license_statement: 'Authorized for model training and commercial evaluation under project agreement.',
-        closed_source_authorizations: 'All required source and software authorizations verified per task provenance.',
+        sources_statement: 'See per-task rights/sources.json. No batch-wide source authorization was provided.',
+        license_statement: 'Batch-wide training and commercial permissions: unknown / not provided.',
+        closed_source_authorizations: 'unknown / not provided',
       },
       tasks: discoveredTasks.map((t) => ({
         task_id: t.taskId,
@@ -717,8 +828,33 @@ if (import.meta.main) {
     const res = await runAleProjectBatchCli(args);
     console.log(JSON.stringify(res, null, 2));
   } else {
-    const spec = JSON.parse(await readFile(resolve(args[0]!), 'utf8')) as BatchBuildSpec;
-    const result = await buildAleBatchPackage(spec);
-    console.log(JSON.stringify(result, null, 2));
+    const rawSpec = JSON.parse(await readFile(resolve(args[0]!), 'utf8')) as any;
+    const isOrderV2Spec =
+      Boolean(rawSpec?.rights) ||
+      (Array.isArray(rawSpec?.tasks) &&
+        rawSpec.tasks.length > 0 &&
+        rawSpec.tasks.every(
+          (t: any) => typeof t?.task_dir === 'string' && existsSync(join(resolve(t.task_dir), 'task.toml')),
+        ));
+    if (isOrderV2Spec) {
+      const stmt = String(rawSpec?.license_and_authorization?.statement ?? '').trim();
+      const result = await buildOrderV2BatchPackage({
+        batch_id: String(rawSpec.batch_id || ''),
+        batch_version: String(rawSpec.batch_version || '2.0.0'),
+        output_dir: String(rawSpec.output_dir || rawSpec.output_parent_dir || ''),
+        create_zip: rawSpec.create_zip,
+        allow_pilot: rawSpec.allow_pilot ?? (rawSpec.require_runs === false),
+        rights: rawSpec.rights ?? {
+          sources_statement: stmt || 'unknown / not provided',
+          license_statement: stmt || 'unknown / not provided',
+          closed_source_authorizations: 'unknown / not provided',
+        },
+        tasks: rawSpec.tasks,
+      });
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      const result = await buildAleBatchPackage(rawSpec as BatchBuildSpec);
+      console.log(JSON.stringify(result, null, 2));
+    }
   }
 }

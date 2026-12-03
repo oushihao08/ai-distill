@@ -1,4 +1,4 @@
-<!-- 职责：声明式展示与操控当前项目注册的专属定制步骤（自动读取服务端下发的 section_title 与 ui_presets，支持 5+1 = 6 槽、3+1 = 4 槽、异构多模型面板、结构化 JSON 返修评价与秒级离线重评；未注册项目零渲染、无硬编码项目分支）。 -->
+<!-- 职责：声明式展示与操控当前项目注册的专属定制步骤（自动读取服务端下发的 section_title 与 ui_presets，支持 5 路标定全并发占 5 槽、3 路/异构多模型占 3 槽、结构化 JSON 返修评价与秒级离线重评；未注册项目零渲染、无硬编码项目分支）。 -->
 <script setup lang="ts">
 import { api } from '../api/client';
 import { dateLabel } from '../utils/format';
@@ -81,7 +81,6 @@ const notice = shallowRef('');
 const steps = shallowRef<CustomStepView[]>([]);
 
 const presetByStep = ref<Record<string, string>>({});
-const parallelByStep = ref<Record<string, number>>({});
 
 const editingRepairStep = shallowRef<string | null>(null);
 const repairJsonDraft = shallowRef('');
@@ -90,65 +89,52 @@ const sectionTitle = computed(
   () => steps.value.find((s) => s.section_title)?.section_title ?? '项目专属质检、多路事务标定与返修诊断',
 );
 
-const FALLBACK_PRESETS: PresetOption[] = [
-  {
-    value: 'formal_5plus1',
-    title: '正式 5+1 标定（5 标定 + 1 对照 = 6 槽并发）',
-    default_parallel_slots: 6,
-    total_units: 6,
-  },
-  {
-    value: 'sample_3plus1',
-    title: '快速 3+1 抽测（3 标定 + 1 对照 = 4 槽并发）',
-    default_parallel_slots: 4,
-    total_units: 4,
-  },
-  {
-    value: 'sample_3',
-    title: '3 轮快速抽测（3 槽并发）',
-    default_parallel_slots: 3,
-    total_units: 3,
-  },
-];
-
 function presetsForStep(step: CustomStepView): PresetOption[] {
-  return step.ui_presets && step.ui_presets.length > 0 ? step.ui_presets : FALLBACK_PRESETS;
+  return step.ui_presets ?? [];
 }
 
-function parallelOptionsForStep(step: CustomStepView): Array<{ title: string; value: number }> {
-  const maxSlots = Math.max(1, Math.min(12, step.max_parallel_subruns ?? 12));
-  const candidates = [12, 11, 8, 6, 5, 4, 3, 2, 1].filter((n) => n <= maxSlots);
-  const selectedPreset = presetsForStep(step).find((p) => p.value === presetByStep.value[step.step_key]);
-  if (selectedPreset && selectedPreset.default_parallel_slots <= maxSlots && !candidates.includes(selectedPreset.default_parallel_slots)) {
-    candidates.push(selectedPreset.default_parallel_slots);
-    candidates.sort((a, b) => b - a);
-  }
-  return candidates.map((n) => {
-    const isDefault = selectedPreset?.default_parallel_slots === n;
-    const hint =
-      n === 6
-        ? '（5+1 全并发占 6 槽）'
-        : n === 4
-          ? '（3+1 / 四模型占 4 槽）'
-          : n === 3
-            ? '（3 路 / 三模型占 3 槽）'
-            : n === 1
-              ? '（单路串行占 1 槽）'
-              : '';
-    return {
-      value: n,
-      title: `${n} 槽并发${hint}${isDefault ? ' · 推荐' : ''}`,
-    };
-  });
+function selectedPreset(step: CustomStepView) {
+  return presetsForStep(step).find((preset) => preset.value === presetByStep.value[step.step_key])
+    ?? presetsForStep(step)[0];
+}
+
+function parallelSlots(step: CustomStepView) {
+  const preset = selectedPreset(step);
+  return preset?.default_parallel_slots ?? step.max_parallel_subruns ?? 1;
 }
 
 function onPresetChange(step: CustomStepView, nextPreset: string) {
   presetByStep.value[step.step_key] = nextPreset;
-  const hit = presetsForStep(step).find((p) => p.value === nextPreset);
-  const maxSlots = Math.max(1, Math.min(12, step.max_parallel_subruns ?? 12));
-  if (hit) {
-    parallelByStep.value[step.step_key] = Math.min(maxSlots, Math.max(1, hit.default_parallel_slots));
-  }
+}
+
+function groupResult(step: CustomStepView) {
+  const qualification = step.summary?.qualification_status;
+  if (qualification === 'formal_qualified' || qualification === 'formal_l4_qualified') return '正式达标';
+  if (qualification === 'sampling_qualified') return '抽测达标';
+  if (step.status === 'failed') return '未通过';
+  return statusText[step.status] ?? step.status;
+}
+
+function subResult(sub: SubRunRecord) {
+  if (sub.status !== 'succeeded') return statusText[sub.status] ?? sub.status;
+  if (sub.result?.reward === 1) return '执行完成 · 作答通过';
+  if (sub.result?.reward === 0) return '执行完成 · 作答未通过';
+  return '执行完成';
+}
+
+function summaryMetrics(step: CustomStepView) {
+  const summary = step.summary;
+  if (!summary) return [];
+  const labels: Record<string, string> = {
+    calibration_completed: '已完成作答', calibration_total: '计划作答',
+    calibration_pass_count: '作答通过', calibration_fail_count: '作答未通过',
+    calibration_timeout_count: '超时', avg_tool_calls: '平均工具调用',
+    avg_professional_software_calls: '平均专业软件调用', avg_trajectory_tokens: '平均轨迹 Token',
+    avg_rollout_minutes: '平均作答分钟', avg_rollout_steps: '平均作答轮次',
+  };
+  return Object.entries(labels).flatMap(([key, label]) =>
+    typeof summary[key] === 'number' ? [{ label, value: (summary[key] as number).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }] : [],
+  );
 }
 
 const statusText: Record<string, string> = {
@@ -156,7 +142,7 @@ const statusText: Record<string, string> = {
   waiting: '排队中',
   running: '执行中',
   succeeded: '已通过',
-  failed: '未通过',
+  failed: '执行失败',
   cancelled: '已取消',
   skipped: '已失效',
 };
@@ -181,24 +167,28 @@ function laneLabel(step: CustomStepView) {
   return 'Agent 队列';
 }
 
+let loadGeneration = 0;
+let disposed = false;
+let refreshTimer: ReturnType<typeof setInterval> | undefined;
 async function load() {
+  const generation = ++loadGeneration;
   try {
     refreshing.value = true;
     error.value = '';
     const res = await api<{ available: boolean; steps: CustomStepView[] }>(`/workflows/${props.workflowId}/custom-steps`);
+    if (disposed || generation !== loadGeneration) return;
     available.value = res.available;
     steps.value = res.steps ?? [];
     for (const s of steps.value) {
       if (s.mode !== 'queued_subruns') continue;
       if (!presetByStep.value[s.step_key]) {
-        const first = presetsForStep(s)[0]!;
-        const maxSlots = Math.max(1, Math.min(12, s.max_parallel_subruns ?? 12));
-        presetByStep.value[s.step_key] = first.value;
-        parallelByStep.value[s.step_key] = Math.min(maxSlots, Math.max(1, first.default_parallel_slots));
+        const first = presetsForStep(s)[0];
+        if (first) presetByStep.value[s.step_key] = first.value;
       }
     }
     loaded.value = true;
   } catch (cause) {
+    if (disposed || generation !== loadGeneration) return;
     if (cause instanceof Error && cause.message === '接口不存在') {
       steps.value = [];
       loaded.value = true;
@@ -207,7 +197,7 @@ async function load() {
     error.value = cause instanceof Error ? cause.message : '读取项目专属步骤失败';
     loaded.value = true;
   } finally {
-    refreshing.value = false;
+    if (generation === loadGeneration) refreshing.value = false;
   }
 }
 
@@ -219,12 +209,11 @@ async function triggerStep(step: CustomStepView, regradeOnly = false) {
     const payload =
       step.mode === 'queued_subruns'
         ? {
-            preset: presetByStep.value[step.step_key] ?? presetsForStep(step)[0]!.value,
-            max_parallel_subruns:
-              parallelByStep.value[step.step_key] ?? presetsForStep(step)[0]!.default_parallel_slots,
-            ...(regradeOnly ? { regrade_only: true } : {}),
+            ...(selectedPreset(step) ? { preset: selectedPreset(step)!.value } : {}),
+            max_parallel_subruns: parallelSlots(step),
+            ...(regradeOnly ? { regrade_only: true } : ['failed', 'cancelled'].includes(step.status) ? { reset_failed: true } : {}),
           }
-        : {};
+        : ['failed', 'cancelled'].includes(step.status) ? { reset_failed: true } : {};
     const res = await api<{ enqueued_ids: string[]; progress_label: string | null }>(
       `/workflows/${props.workflowId}/custom-steps/${step.step_key}/run`,
       {
@@ -303,17 +292,25 @@ async function cancelStep(step: CustomStepView) {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  refreshTimer = setInterval(() => {
+    if (!document.hidden && !refreshing.value && !busyStep.value && steps.value.some(step => step.active_sub_runs > 0)) void load();
+  }, 10000);
+});
+onUnmounted(() => { disposed = true; loadGeneration++; clearInterval(refreshTimer); });
 watch(
   () => [props.workflowId, props.authoringStatus],
   () => {
-    load();
+    steps.value = [];
+    presetByStep.value = {};
+    void load();
   },
+  { immediate: true },
 );
 </script>
 
 <template>
-  <section v-if="loaded && steps.length > 0" class="surface-card p-16">
+  <section v-if="loaded && (steps.length > 0 || error)" class="surface-card p-16">
     <Column :gap="12">
       <Row x="between" y="center" wrap :gap="8">
         <Row y="center" :gap="8">
@@ -339,7 +336,7 @@ watch(
               {{ step.anchor.placement === 'before' ? `步骤 ${step.anchor.ordinal} 前` : `出题后 #${step.anchor.order}` }}
             </v-chip>
             <v-chip size="x-small" variant="tonal" color="secondary">{{ laneLabel(step) }}</v-chip>
-            <v-chip size="small" :color="statusColor(step.status)">{{ statusText[step.status] ?? step.status }}</v-chip>
+            <v-chip size="small" :color="statusColor(step.status)">{{ groupResult(step) }}</v-chip>
           </Row>
 
           <Row y="center" wrap :gap="8">
@@ -380,7 +377,7 @@ watch(
 
         <p class="text-xs text-muted">{{ step.description }}</p>
 
-        <Row v-if="step.mode === 'queued_subruns'" stack-on-mobile :gap="8">
+        <Row v-if="step.mode === 'queued_subruns' && presetsForStep(step).length" stack-on-mobile y="center" :gap="8">
           <v-select
             :model-value="presetByStep[step.step_key]"
             :items="presetsForStep(step)"
@@ -392,25 +389,21 @@ watch(
             :disabled="step.active_sub_runs > 0 || !!busyStep"
             @update:model-value="(val) => onPresetChange(step, String(val))"
           />
-          <v-select
-            v-model="parallelByStep[step.step_key]"
-            :items="parallelOptionsForStep(step)"
-            item-title="title"
-            item-value="value"
-            label="并发槽位数（1 Agent = 1 槽）"
-            density="compact"
-            hide-details
-            :disabled="step.active_sub_runs > 0 || !!busyStep"
-          />
+          <span class="text-sm text-muted">单波 {{ parallelSlots(step) }} 槽并发</span>
         </Row>
 
+        <Row v-if="summaryMetrics(step).length" wrap :gap="12" class="text-sm">
+          <span v-for="metric in summaryMetrics(step)" :key="metric.label">{{ metric.label }} {{ metric.value }}</span>
+        </Row>
         <p v-if="step.progress_label" class="text-xs">{{ step.progress_label }}</p>
         <p v-if="!step.ready && step.ready_reason && step.status !== 'succeeded'" class="text-xs text-muted">
           前置说明：{{ step.ready_reason }}
         </p>
         <p v-if="step.error" class="text-xs text-danger whitespace-pre-wrap break-words">{{ step.error }}</p>
 
-        <Column v-if="step.repair_evaluation || step.status === 'failed'" class="rounded border border-line-subtle p-12" :gap="8">
+        <details v-if="step.repair_evaluation || step.status === 'failed'" class="rounded border border-line-subtle p-12">
+          <summary class="text-xs cursor-pointer">返修诊断与高级编辑</summary>
+          <Column :gap="8" class="mt-8">
           <Row x="between" y="center" wrap :gap="8">
             <span class="text-xs font-semibold">
               返修评价（JSON）：{{
@@ -459,6 +452,7 @@ watch(
             </p>
           </template>
         </Column>
+        </details>
 
         <details v-if="step.sub_runs.length > 0">
           <summary class="text-xs cursor-pointer text-muted">
@@ -467,7 +461,7 @@ watch(
           <Column :gap="4" class="mt-8">
             <Row v-for="sub in step.sub_runs" :key="sub.id" x="between" wrap :gap="8" class="text-xs">
               <span>
-                <code>{{ sub.sub_run_key }}</code> · {{ statusText[sub.status] ?? sub.status }}
+                <code>{{ sub.sub_run_key }}</code> · {{ subResult(sub) }}
                 <template v-if="sub.result && typeof sub.result.score_100 === 'number'">
                   · 得分率 {{ sub.result.score_100 }} 分
                 </template>
@@ -475,7 +469,15 @@ watch(
                   · 得分 {{ sub.result.normalized_score }}
                 </template>
               </span>
+              <span v-if="sub.result" class="text-muted">
+                <template v-if="typeof sub.result.reward === 'number'">reward {{ sub.result.reward }} · </template>
+                <template v-if="typeof sub.result.tool_calls === 'number'">工具 {{ sub.result.tool_calls }} · </template>
+                <template v-if="typeof sub.result.professional_software_calls === 'number'">专业调用 {{ sub.result.professional_software_calls }} · </template>
+                <template v-if="typeof sub.result.total_tokens === 'number'">Token {{ sub.result.total_tokens.toLocaleString('zh-CN') }}</template>
+              </span>
               <span class="text-muted">{{ dateLabel(sub.started_at) }}</span>
+              <span v-if="sub.error" class="text-danger whitespace-pre-wrap break-words w-full">{{ sub.error }}</span>
+              <code class="text-muted select-all w-full">{{ sub.id }}</code>
             </Row>
           </Column>
         </details>

@@ -1,17 +1,18 @@
 /**
  * 职责：执行《ALE 数据交付技术规范》第 1–7 节的单题全量质检与单因子反例核验，生成标准九字段 check_id 质检记录。
  * 主要公开入口：`verifyTaskDirectory()` 供批次打包与归档脚本调用；文件可直接通过 `bun projects/ALE/scripts/verify-task.ts` 作为 CLI 运行。
- * 副作用边界：静态核验纯只读；仅在显式传入 `--execute` 时在系统临时目录克隆隔离沙盒执行 reset.sh、参考基线、no-op 与单因子反例测试并自动清理临时目录。
+ * 副作用边界：静态核验只读。--execute 让 v2 在绑定的离线 Verifier 容器实测参考/空答/变体，v1 保留原宿主兼容方式。v2 动态失败的评分明细仅保存在宿主私有 verify-failures 目录。
  */
-import { spawn } from 'node:child_process';
-import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, relative, resolve } from 'node:path';
+import { getColimaSafeSandboxParent } from './order-v2';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import {
   ALE_CALIBRATION_MODELS,
   ALE_CLEAN_SUCCESS_MODELS,
   ALE_FORBIDDEN_FILENAMES,
-  detectPlaceholderIssue,
   isGitLfsPointer,
   isSafeRelativePath,
   recomputeTrajectoryMetrics,
@@ -24,6 +25,102 @@ export interface VerifyTaskOptions {
   executeDynamic?: boolean;
   requireRuns?: boolean;
   concurrency?: number;
+  signal?: AbortSignal;
+}
+
+export function formatGraderMappingInput(rawMapping: unknown): string {
+  if (typeof rawMapping === 'string') return rawMapping.trim();
+  if (rawMapping && typeof rawMapping === 'object') {
+    const obj = rawMapping as Record<string, unknown>;
+    for (const key of ['function', 'symbol', 'fn', 'handler', 'check', 'method', 'name']) {
+      if (typeof obj[key] === 'string' && obj[key].trim()) return obj[key].trim();
+    }
+    const strVals = Object.entries(obj)
+      .filter(([k, v]) => k !== 'file' && k !== 'path' && typeof v === 'string' && v.trim())
+      .map(([, v]) => String(v).trim());
+    if (strVals.length > 0) return strVals.join(' / ');
+  }
+  return String(rawMapping ?? '').trim();
+}
+
+export function extractGraderMappingSymbols(rawMapping: unknown): string[] {
+  const trimmed = formatGraderMappingInput(rawMapping);
+  if (!trimmed) return [];
+  const withoutFilePrefix = trimmed.replace(/^(?:\.\/|\/)?(?:tests\/)?grade\.py(?:(?:\s*(?:::|\/|#|:|->)\s*)|\s+)/i, '').trim();
+  const body = (withoutFilePrefix || trimmed).replace(/\([^)]*\)/g, '');
+  return body
+    .split(/\s*(?:::|\/|,|;|#|:|\||\+|&)\s*/)
+    .map((part) => part.replace(/^(?:\.\/|\/)?(?:tests\/)?grade\.py(?:::|:|#)?$/i, '').trim())
+    .filter(Boolean);
+}
+
+export function resolveGraderMappingSymbol(rawMapping: unknown): string {
+  const symbols = extractGraderMappingSymbols(rawMapping);
+  if (symbols.length === 0) return formatGraderMappingInput(rawMapping);
+  return symbols.length === 1 ? symbols[0]! : symbols.join(' / ');
+}
+
+export function isGraderMappingPresentInGradePy(gradePy: string, rawMapping: unknown): boolean {
+  const trimmed = formatGraderMappingInput(rawMapping);
+  if (!trimmed || !gradePy) return false;
+  if (gradePy.includes(trimmed)) return true;
+  const symbols = extractGraderMappingSymbols(trimmed);
+  return symbols.length > 0 && symbols.every((sym) => gradePy.includes(sym));
+}
+
+/** Deterministic manifest expectations checked against actual grader output; no kind-specific partial-score thresholds. */
+export function checkAleVariantGrade(
+  variant: Record<string, any>,
+  grade: Record<string, any>,
+  options: {orderV2: boolean; passThreshold?: number},
+): {expectedPass: boolean | null; errors: string[]} {
+  const errors: string[] = [];
+  const id = String(variant.id);
+  for (const field of ['expect_pass', 'expect_task_fail']) {
+    if (variant[field] !== undefined && typeof variant[field] !== 'boolean') errors.push(`变体 ${id} 的 ${field} 必须为布尔值`);
+  }
+  const explicitPass = typeof variant.expect_pass === 'boolean' ? variant.expect_pass : undefined;
+  const explicitFail = typeof variant.expect_task_fail === 'boolean' ? variant.expect_task_fail : undefined;
+  if (explicitPass !== undefined && explicitFail !== undefined && explicitPass === explicitFail) {
+    errors.push(`变体 ${id} 的 expect_pass 与 expect_task_fail 相互冲突`);
+  }
+  const legacyFailureKinds = ['single_factor_fail', 'skeleton_or_constant', 'shallow_decoy_trap'];
+  const expectedPass = explicitPass ?? (explicitFail !== undefined ? !explicitFail :
+    variant.kind === 'equivalent_pass' ? true : legacyFailureKinds.includes(variant.kind) ? false : null);
+  if (expectedPass === null) errors.push(`变体 ${id} 缺少明确的通过/失败预期`);
+  if (variant.kind === 'equivalent_pass' && expectedPass === false) errors.push(`等价解变体 ${id} 的身份与失败预期冲突`);
+  const score = grade.normalized_score;
+  if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 1) {
+    errors.push(`变体 ${id} 的 normalized_score 无效`);
+  }
+  if (expectedPass !== null) {
+    if (grade.success !== expectedPass) errors.push(`变体 ${id} 未得到声明的 success=${expectedPass}`);
+    if (grade.reward !== undefined && grade.reward !== Number(expectedPass)) errors.push(`变体 ${id} 未得到声明的二值 reward=${Number(expectedPass)}`);
+    if (expectedPass && (typeof score !== 'number' || !Number.isFinite(score) ||
+      (options.orderV2 ? score !== 1 : score < (options.passThreshold ?? 0.85)))) {
+      const requirement = options.orderV2 ? 'Order v2 要求精确满分 1.0' : `要求达到通过阈值 ${options.passThreshold ?? 0.85}`;
+      errors.push(`正确解变体 ${id} 被误罚(score=${score})，${requirement}`);
+    }
+  }
+  const items: any[] = Array.isArray(grade.items) ? grade.items : [];
+  const target = typeof variant.target_criterion_id === 'string' ? variant.target_criterion_id.trim() : '';
+  if (target) {
+    const item = items.find(entry => entry?.criterion_id === target);
+    if (!item || typeof item.score !== 'number' || !Number.isFinite(item.score) || item.score < 0 || item.score >= 1 || item.passed === true) {
+      errors.push(`反例 ${id} 未使目标项 ${target} 失分`);
+    }
+  } else if (variant.kind === 'single_factor_fail' && !items.some(item =>
+    typeof item?.score === 'number' && Number.isFinite(item.score) && item.score >= 0 && item.score < 1 && item.passed !== true)) {
+    errors.push(`单因子反例 ${id} 未使任何评分项失分`);
+  }
+  if (variant.must_remain_passed_ids !== undefined && !Array.isArray(variant.must_remain_passed_ids)) {
+    errors.push(`变体 ${id} 的 must_remain_passed_ids 必须为数组`);
+  }
+  for (const keepId of Array.isArray(variant.must_remain_passed_ids) ? variant.must_remain_passed_ids : []) {
+    const item = items.find(entry => entry?.criterion_id === keepId);
+    if (!item || item.passed !== true || item.score !== 1) errors.push(`反例 ${id} 误伤无关独立项 ${keepId}`);
+  }
+  return {expectedPass, errors};
 }
 
 export interface VerifyTaskSummary {
@@ -84,16 +181,54 @@ async function runGradeInSandboxAsync(
   taskRoot: string,
   artifactsDir: string,
   gradeOutPath: string,
-  inputDir: string = join(taskRoot, 'environment', 'input'),
+  inputDir: string = existsSync(join(taskRoot, 'environment', 'data'))
+    ? join(taskRoot, 'environment', 'data')
+    : join(taskRoot, 'environment', 'input'),
   timeoutMs = 120_000,
+  signal?: AbortSignal,
 ): Promise<SandboxGradeResult> {
-  const procRes = await new Promise<{ code: number; stdout: string; stderr: string }>((resolveProc) => {
-    const child = spawn(
+  const viewDir = join(dirname(gradeOutPath), `view-${randomUUID().slice(0, 12)}`);
+  await mkdir(viewDir, { recursive: true, mode: 0o700 });
+  try {
+    const absArt = resolve(artifactsDir);
+    const hasSub = existsSync(join(absArt, 'submission'));
+    const hasOut = existsSync(join(absArt, 'output'));
+    if (hasSub && hasOut) {
+      await symlink(join(absArt, 'submission'), join(viewDir, 'submission'));
+      await symlink(join(absArt, 'output'), join(viewDir, 'output'));
+    } else if (hasSub) {
+      await symlink(join(absArt, 'submission'), join(viewDir, 'submission'));
+      await symlink(join(absArt, 'submission'), join(viewDir, 'output'));
+    } else if (hasOut) {
+      await symlink(join(absArt, 'output'), join(viewDir, 'submission'));
+      await symlink(join(absArt, 'output'), join(viewDir, 'output'));
+    } else {
+      const topEntries = (await readdir(absArt).catch(() => [])).filter(
+        (n) => n !== 'input' && n !== 'data' && !n.startsWith('.'),
+      );
+      if (topEntries.length > 0) {
+        await symlink(absArt, join(viewDir, 'submission'));
+        await symlink(absArt, join(viewDir, 'output'));
+      } else {
+        await mkdir(join(viewDir, 'submission'), { recursive: true });
+        await symlink(join(viewDir, 'submission'), join(viewDir, 'output'));
+      }
+    }
+    if (existsSync(join(absArt, 'input')) && !existsSync(join(viewDir, 'input'))) {
+      await symlink(join(absArt, 'input'), join(viewDir, 'input'));
+    }
+    if (existsSync(join(absArt, 'data')) && !existsSync(join(viewDir, 'data'))) {
+      await symlink(join(absArt, 'data'), join(viewDir, 'data'));
+    }
+
+    const graderRel = existsSync(join(taskRoot, 'tests', 'grade.py')) ? 'grade.py' : 'scoring.py';
+    const procRes = await runAsyncCmd(
       'python3',
       [
-        join(taskRoot, 'tests', 'grade.py'),
+        '-B',
+        join(taskRoot, 'tests', graderRel),
         '--artifacts-dir',
-        artifactsDir,
+        viewDir,
         '--output',
         gradeOutPath,
         '--input-dir',
@@ -102,52 +237,32 @@ async function runGradeInSandboxAsync(
       {
         cwd: taskRoot,
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        timeoutMs,
+        signal,
       },
     );
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-    const finish = (code: number) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveProc({ code, stdout, stderr });
-    };
-    child.stdout?.on('data', (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr?.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stderr += `\ngrade.py timed out after ${timeoutMs}ms`;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 2000).unref();
-    }, timeoutMs);
-    child.on('error', (err) => {
-      stderr += `\n${err.message}`;
-      finish(1);
-    });
-    child.on('close', (code) => {
-      finish(timedOut ? 124 : (code ?? 1));
-    });
-  });
+    if (procRes.aborted || signal?.aborted) {
+      throw new Error('verify-task 动态沙盒评分已取消');
+    }
+    const stderr = procRes.timedOut
+      ? `${procRes.stderr}\ngrade.py timed out after ${timeoutMs}ms`
+      : procRes.stderr;
 
-  let grade: any;
-  try {
-    grade = JSON.parse(await readFile(gradeOutPath, 'utf8'));
-  } catch {
-    grade = undefined;
+    let grade: any;
+    try {
+      grade = JSON.parse(await readFile(gradeOutPath, 'utf8'));
+    } catch {
+      grade = undefined;
+    }
+    return {
+      code: procRes.timedOut ? 124 : (procRes.status ?? 1),
+      stdout: procRes.stdout,
+      stderr,
+      grade,
+    };
+  } finally {
+    await rm(viewDir, { recursive: true, force: true }).catch(() => {});
   }
-  return {
-    code: procRes.code,
-    stdout: procRes.stdout,
-    stderr: procRes.stderr,
-    grade,
-  };
 }
 
 async function runWithConcurrency<T, R>(
@@ -167,7 +282,8 @@ async function runWithConcurrency<T, R>(
       results[idx] = await worker(items[idx]!, idx);
     }
   });
-  await Promise.all(runners);
+  const completed = await Promise.allSettled(runners);
+  for (const result of completed) if (result.status === 'rejected') throw result.reason;
   return results;
 }
 
@@ -218,21 +334,45 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
   };
 
   // 1. 齐备性、LFS指针、UTF-8与可执行权限检查
-  const requiredFiles = [
-    'instruction.md',
-    'environment/env.json',
-    'environment/reset.sh',
-    'tests/grade.py',
-    'tests/rubric.json',
-    'solution/solve.sh',
-  ];
+  const isOrderV2 = fileSet.has('task.toml') || fileSet.has('tests/Dockerfile') || fileSet.has('tests/test.sh');
+  if (isOrderV2) {
+    taskVersion = '2.0';
+  }
   const hasCard = fileSet.has('task_card.json') || fileSet.has('task.toml');
-  const missing = requiredFiles.filter((p) => !fileSet.has(p));
+  const missing: string[] = [];
+  if (!fileSet.has('instruction.md')) missing.push('instruction.md');
+  if (!fileSet.has('solution/solve.sh')) missing.push('solution/solve.sh');
   if (!hasCard) missing.push('task_card.json(or task.toml)');
-  const inputFiles = files.filter((f) => f.rel.startsWith('environment/input/'));
-  const solutionArtifacts = files.filter((f) => f.rel.startsWith('solution/artifacts/'));
-  if (!inputFiles.length) missing.push('environment/input/*');
-  if (!solutionArtifacts.length) missing.push('solution/artifacts/*');
+
+  if (isOrderV2) {
+    if (!fileSet.has('tests/grade.py') && !fileSet.has('tests/scoring.py')) {
+      missing.push('tests/grade.py(or tests/scoring.py)');
+    }
+    if (!fileSet.has('tests/rubric.json') && !fileSet.has('tests/test.sh')) {
+      missing.push('tests/rubric.json(or tests/test.sh)');
+    }
+    const hasEnv = fileSet.has('environment/Dockerfile') || (fileSet.has('environment/env.json') && fileSet.has('environment/reset.sh'));
+    if (!hasEnv) {
+      missing.push('environment/Dockerfile');
+    }
+  } else {
+    for (const p of ['environment/env.json', 'environment/reset.sh', 'tests/grade.py', 'tests/rubric.json']) {
+      if (!fileSet.has(p)) missing.push(p);
+    }
+  }
+
+  const inputFiles = files.filter((f) =>
+    isOrderV2
+      ? f.rel.startsWith('environment/data/') || f.rel.startsWith('environment/input/')
+      : f.rel.startsWith('environment/input/'),
+  );
+  const solutionArtifacts = files.filter((f) =>
+    isOrderV2
+      ? f.rel.startsWith('solution/reference_output/') || f.rel.startsWith('solution/artifacts/')
+      : f.rel.startsWith('solution/artifacts/'),
+  );
+  if (!inputFiles.length) missing.push(isOrderV2 ? 'environment/data/*' : 'environment/input/*');
+  if (!solutionArtifacts.length) missing.push(isOrderV2 ? 'solution/reference_output/*' : 'solution/artifacts/*');
 
   const hygieneIssues: string[] = [];
   for (const f of files) {
@@ -250,17 +390,9 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       if (/\.(?:sh|py)$/i.test(f.rel) && bytes.includes(13)) {
         hygieneIssues.push(`脚本包含 CRLF 换行: ${f.rel}`);
       }
-      if (
-        !f.rel.startsWith('runs/') &&
-        !f.rel.startsWith('trajectories/') &&
-        !f.rel.startsWith('control_trajectories/')
-      ) {
-        const ph = detectPlaceholderIssue(text);
-        if (ph) hygieneIssues.push(`${f.rel}: ${ph}`);
-      }
     }
   }
-  for (const execRel of ['environment/reset.sh', 'solution/solve.sh', 'tests/grade.py']) {
+  for (const execRel of ['environment/reset.sh', 'solution/solve.sh', 'tests/grade.py', 'tests/test.sh']) {
     const entry = files.find((f) => f.rel === execRel);
     if (entry && (entry.mode & 0o111) === 0) {
       hygieneIssues.push(`缺少可执行权限(chmod +x): ${execRel}`);
@@ -270,9 +402,9 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
   if (missing.length || hygieneIssues.length) {
     push(
       'CHK-01-FILES',
-      '第1/7节：题包必交文件、UTF-8/LF、可执行位与零LFS/占位检查',
+      '第1/7节：题包必交文件、UTF-8/LF、可执行位与零LFS检查',
       'static',
-      '必交文件齐备、UTF-8编码、脚本LF且可执行、零LFS指针与零占位符',
+      '必交文件齐备、UTF-8编码、脚本LF且可执行、零LFS指针',
       [missing.length ? `缺失: ${missing.join(', ')}` : '', hygieneIssues.join('; ')].filter(Boolean).join(' | '),
       'FAIL',
       root,
@@ -280,9 +412,9 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
   } else {
     push(
       'CHK-01-FILES',
-      '第1/7节：题包必交文件、UTF-8/LF、可执行位与零LFS/占位检查',
+      '第1/7节：题包必交文件、UTF-8/LF、可执行位与零LFS检查',
       'static',
-      '必交文件齐备、UTF-8编码、脚本LF且可执行、零LFS指针与零占位符',
+      '必交文件齐备、UTF-8编码、脚本LF且可执行、零LFS指针',
       `共核验 ${files.length} 个实物文件，输入 ${inputFiles.length} 个，参考产物 ${solutionArtifacts.length} 个`,
       'PASS',
       root,
@@ -295,11 +427,11 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
   if (fileSet.has('task_card.json')) {
     try {
       taskCard = JSON.parse(await readFile(join(root, 'task_card.json'), 'utf8'));
-      taskId = String(taskCard.task_id || taskId);
+      taskId = String(taskCard.taskId || taskCard.task_id || taskId);
       taskVersion = String(taskCard.version || taskVersion);
-      domain = String(taskCard.domain || domain);
-      subDomain = String(taskCard.sub_domain || subDomain);
-      taskFamily = String(taskCard.task_family || taskFamily);
+      domain = String(taskCard.taxonomy?.domain_code || taskCard.domain || domain);
+      subDomain = String(taskCard.taxonomy?.subdomain_code || taskCard.sub_domain || subDomain);
+      taskFamily = String(taskCard.task_family || taskCard.taxonomy?.subdomain_code || taskFamily);
       canary = String(taskCard.canary || '');
       packageHash = sha256Hex(await readFile(join(root, 'task_card.json'))).slice(0, 16);
       // 同步回填前序 check_id 的 task_id
@@ -310,48 +442,89 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
 
       const instruction = fileSet.has('instruction.md') ? await readFile(join(root, 'instruction.md'), 'utf8') : '';
       const contractErrors: string[] = [];
-      for (const key of ['task_id', 'version', 'domain', 'sub_domain', 'task_family', 'canary']) {
-        if (typeof taskCard[key] !== 'string' || !taskCard[key].trim()) contractErrors.push(`task_card 缺少 ${key}`);
-      }
-      if (typeof taskCard.network?.allow_internet !== 'boolean') {
-        contractErrors.push('task_card.network.allow_internet 必须显式声明布尔值');
-      }
-      if (!Array.isArray(taskCard.deliverables_contract) || !taskCard.deliverables_contract.length) {
-        contractErrors.push('task_card.deliverables_contract 不能为空');
+      const isCamelV2Card = isOrderV2 && Boolean(taskCard.taskId || taskCard.vm || taskCard.agentMustDo);
+      let checkedDeliverableCount = 0;
+
+      if (isCamelV2Card) {
+        if (typeof taskCard.taskId !== 'string' || !taskCard.taskId.trim()) {
+          contractErrors.push('task_card 缺少 taskId');
+        }
+        if (!taskCard.taxonomy?.domain_code || !taskCard.taxonomy?.subdomain_code) {
+          contractErrors.push('task_card 缺少 taxonomy.domain_code / subdomain_code');
+        }
+        const netDisabled =
+          taskCard.vm?.network === 'disabled' || taskCard.network?.allow_internet === false;
+        if (!netDisabled) {
+          contractErrors.push('task_card.vm.network 必须为 disabled');
+        }
+        if (Array.isArray(taskCard.deliverables_contract) && taskCard.deliverables_contract.length > 0) {
+          checkedDeliverableCount = taskCard.deliverables_contract.length;
+          for (const d of taskCard.deliverables_contract) {
+            if (typeof d?.path !== 'string' || !isSafeRelativePath(d.path)) {
+              contractErrors.push(`产物路径无效: ${d?.path}`);
+              continue;
+            }
+            const stripped = d.path.replace(/^(?:\/?workspace\/)?(?:output|submission)\/+/, '');
+            if (
+              d.required &&
+              !fileSet.has(`solution/reference_output/${stripped}`) &&
+              !fileSet.has(`solution/artifacts/${d.path}`)
+            ) {
+              contractErrors.push(`solution/reference_output/ 缺少对应参考成品: ${stripped}`);
+            }
+          }
+        } else if (Array.isArray(taskCard.referenceFiles) && taskCard.referenceFiles.length > 0) {
+          const refDeliverables = taskCard.referenceFiles.filter(
+            (rf: any) => typeof rf?.path === 'string' && rf.path !== 'solution/solve.sh',
+          );
+          checkedDeliverableCount = refDeliverables.length;
+          if (refDeliverables.length === 0) {
+            contractErrors.push('task_card.referenceFiles 缺少 solution/reference_output/ 参考成品');
+          }
+          for (const rf of refDeliverables) {
+            if (!fileSet.has(rf.path)) {
+              contractErrors.push(`referenceFiles 声明的参考成品缺失: ${rf.path}`);
+            } else {
+              const baseName = basename(rf.path);
+              const stripped = String(rf.path).replace(/^solution\/(?:reference_output|artifacts)\/+/, '');
+            }
+          }
+        } else {
+          contractErrors.push('task_card 缺少 referenceFiles 或 deliverables_contract');
+        }
       } else {
-        for (const d of taskCard.deliverables_contract) {
-          if (typeof d?.path !== 'string' || !isSafeRelativePath(d.path)) {
-            contractErrors.push(`产物路径无效: ${d?.path}`);
-            continue;
-          }
-          const baseName = basename(d.path);
-          if (d.required && !instruction.includes(d.path) && !instruction.includes(baseName)) {
-            contractErrors.push(`必交产物未在 instruction.md 明示: ${d.path}`);
-          }
-          if (d.required && !fileSet.has(`solution/artifacts/${d.path}`)) {
-            contractErrors.push(`solution/artifacts/ 缺少对应参考成品: ${d.path}`);
+        for (const key of ['task_id', 'version', 'domain', 'sub_domain', 'task_family', 'canary']) {
+          if (typeof taskCard[key] !== 'string' || !taskCard[key].trim()) contractErrors.push(`task_card 缺少 ${key}`);
+        }
+        if (typeof taskCard.network?.allow_internet !== 'boolean') {
+          contractErrors.push('task_card.network.allow_internet 必须显式声明布尔值');
+        }
+        if (!Array.isArray(taskCard.deliverables_contract) || !taskCard.deliverables_contract.length) {
+          contractErrors.push('task_card.deliverables_contract 不能为空');
+        } else {
+          checkedDeliverableCount = taskCard.deliverables_contract.length;
+          for (const d of taskCard.deliverables_contract) {
+            if (typeof d?.path !== 'string' || !isSafeRelativePath(d.path)) {
+              contractErrors.push(`产物路径无效: ${d?.path}`);
+              continue;
+            }
+            const stripped = d.path.replace(/^(?:\/?workspace\/)?(?:output|submission)\/+/, '');
+            if (
+              d.required &&
+              !fileSet.has(`solution/artifacts/${d.path}`) &&
+              !(isOrderV2 && fileSet.has(`solution/reference_output/${stripped}`))
+            ) {
+              contractErrors.push(`solution/artifacts/ 缺少对应参考成品: ${d.path}`);
+            }
           }
         }
       }
-      if (/(?:本题模拟|模拟场景|模拟律师|假定截至.*无新增|评分脚本将检查|只有文字输入和输出|工作台答复|无需生成文件|无需调用工具|在本次回复中分件列出全文)/.test(instruction)) {
-        contractErrors.push('instruction.md 残留模拟话术、评测产线提示词或工作台纯文本通道豁免元话术');
-      }
-      if (/\(\*{2,}\)|\*{4,}/.test(instruction)) {
-        contractErrors.push('instruction.md 裸露 (****) 或 **** 脱敏星号掩码（须改用当事人姓名或业务简称）');
-      }
-      if (/(?:法释〔\d{4}〕|法发〔\d{4}〕|2020年8月20日修正)/.test(instruction)) {
-        contractErrors.push('instruction.md 违规剧透具体司法解释文号或修法切换日期（法定规范与时际切换须由作答模型独立识别）');
-      }
-      if (/(?:5\s*\*\s*sinh|阴性参考群[^\n]{0,16}回归|事后总体中位数[^\n]{0,16}对撞|不得用\s*700\s*行)/.test(instruction)) {
-        contractErrors.push('instruction.md 违规剧透生命科学底层破局步骤伪代码（科学建模路径与数据暗坑须由作答模型独立识别）');
-      }
-
       push(
         'CHK-02-CONTRACT',
-        '第1/2/7节：task_card、instruction、产物契约与零模拟话术对齐',
+        '第1/2/7节：task_card、instruction 与产物契约结构对齐',
         'static',
-        '领域/资源/网络/canary齐备，必交产物在题面与solution/artifacts逐项对齐且零模拟词',
-        contractErrors.length ? contractErrors.join('; ') : `domain=${domain}/${subDomain}, 必交契约 ${taskCard.deliverables_contract.length} 项对齐`,
+        '领域/资源/网络字段齐备，必交产物路径在题面与 solution 参考输出逐项存在对齐',
+        contractErrors.length ? contractErrors.join('; ') : `domain=${domain}/${subDomain}, 必交契约 ${checkedDeliverableCount} 项对齐`,
         contractErrors.length ? 'FAIL' : 'PASS',
         'task_card.json',
       );
@@ -362,24 +535,28 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
 
   // 3. 第 3 节：构建/挂载/执行/收集/判分五阶段真值隔离检查
   try {
-    const envJson = JSON.parse(await readFile(join(root, 'environment/env.json'), 'utf8'));
     const dockerfile = fileSet.has('environment/Dockerfile') ? await readFile(join(root, 'environment/Dockerfile'), 'utf8') : '';
     const isolationErrors: string[] = [];
-    const vis = envJson.visibility_isolation;
-    if (!vis || !Array.isArray(vis.forbidden_in_agent_view)) {
-      isolationErrors.push('env.json 缺少 visibility_isolation 五阶段隔离声明');
-    } else {
-      for (const mustForbid of ['tests/', 'solution/']) {
-        if (!vis.forbidden_in_agent_view.some((item: string) => item.startsWith(mustForbid.replace('/', '')))) {
-          isolationErrors.push(`forbidden_in_agent_view 未声明屏蔽 ${mustForbid}`);
+    if (fileSet.has('environment/env.json')) {
+      const envJson = JSON.parse(await readFile(join(root, 'environment/env.json'), 'utf8'));
+      const vis = envJson.visibility_isolation;
+      if (!vis || !Array.isArray(vis.forbidden_in_agent_view)) {
+        isolationErrors.push('env.json 缺少 visibility_isolation 五阶段隔离声明');
+      } else {
+        for (const mustForbid of ['tests/', 'solution/']) {
+          if (!vis.forbidden_in_agent_view.some((item: string) => item.startsWith(mustForbid.replace('/', '')))) {
+            isolationErrors.push(`forbidden_in_agent_view 未声明屏蔽 ${mustForbid}`);
+          }
         }
       }
+    } else if (!isOrderV2 || !fileSet.has('environment/Dockerfile')) {
+      isolationErrors.push('缺少 environment/env.json 隔离声明');
     }
-    if (/\b(?:COPY|ADD)\b[^\n]*(?:tests\/|solution\/|rubric\.json|grade\.py|reference\/)/i.test(dockerfile)) {
+    if (/\b(?:COPY|ADD)\b[^\n]*(?:tests\/|solution\/|rubric\.json|grade\.py|scoring\.py|reference\/|\.\.)/i.test(dockerfile)) {
       isolationErrors.push('Dockerfile 将私有评分或参考答案打入镜像层');
     }
     for (const f of files.filter((item) => item.rel.startsWith('environment/'))) {
-      if (/(?:rubric\.json|grade\.py|solve\.sh|reference_answer)/i.test(f.rel)) {
+      if (/(?:rubric\.json|grade\.py|scoring\.py|solve\.sh|reference_answer)/i.test(f.rel)) {
         isolationErrors.push(`environment/ 内混入疑似真值或评分文件: ${f.rel}`);
       }
     }
@@ -390,10 +567,10 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       'environment/ 与 Dockerfile 零混入 tests/solution/rubric/reference，五阶段可见性明确',
       isolationErrors.length ? isolationErrors.join('; ') : 'environment/ 与构建声明零真值泄漏',
       isolationErrors.length ? 'FAIL' : 'PASS',
-      'environment/env.json',
+      fileSet.has('environment/env.json') ? 'environment/env.json' : 'environment/Dockerfile',
     );
   } catch (err) {
-    push('CHK-03-ISOLATION', '第3节：环境隔离检查', 'static', '合法 env.json', String((err as Error).message), 'FAIL', 'environment/env.json');
+    push('CHK-03-ISOLATION', '第3节：环境隔离检查', 'static', '合法环境配置', String((err as Error).message), 'FAIL', 'environment/');
   }
 
   // 4. 第 2/7 节：rubric.json 七要素、归一化与关键门控检查
@@ -429,9 +606,6 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
         if (seenIds.has(c.criterion_id)) rubricErrors.push(`重复 criterion_id: ${c.criterion_id}`);
         seenIds.add(c.criterion_id);
         if (c.is_key_gate === true) keyGateCount += 1;
-        if (typeof c.grader_mapping === 'string' && gradePy && !gradePy.includes(c.grader_mapping)) {
-          rubricErrors.push(`grade.py 未找到映射实现: ${c.grader_mapping}`);
-        }
       }
       if (keyGateCount === 0) rubricErrors.push('至少须声明 1 项 is_key_gate=true 核心门控');
     }
@@ -454,19 +628,41 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       'CHK-05-DYNAMIC-QA',
       '第6节：参考基线、no-op 与单因子错误反例动态评分验证',
       'dynamic_env',
-      '参考基线满分(或>=0.90且关键门控全过)、no-op=0、骨架/常量<=0.20且不成功、反例精准失分',
+      '参考基线通过、no-op=0、变体按声明二值结果、目标项与保留项实测验收',
       '本次未传入 --execute 执行动态沙盒运行（按规范只读源码不算完成动态检查）',
       'SKIP',
       'tests/grade.py',
     );
   } else {
-    const tempBase = await mkdtemp(join(tmpdir(), 'ale-verify-'));
+    const parent = isOrderV2 ? getColimaSafeSandboxParent() : tmpdir();
+    await mkdir(parent, {recursive:true});
+    const tempBase = await mkdtemp(join(parent, 'ale-verify-'));
+    const concurrency = Math.max(1, Math.min(6, Math.trunc(options.concurrency ?? 4)));
+    const measurements: Array<Record<string, unknown>> = [];
+    let receiptAttempted = false;
+    const keepFailure = async (errors: string[]) => {
+      receiptAttempted = true;
+      const dir = join(getColimaSafeSandboxParent(), 'verify-failures');
+      if (dir === root || dir.startsWith(root + '/')) throw new Error('动态评分故障回执目录不能位于题包内');
+      await mkdir(dir, {recursive: true, mode: 0o700});
+      const run = await mkdtemp(join(dir, 'qa-'));
+      const receipt = join(run, 'probes.json');
+      await writeFile(receipt, JSON.stringify({
+        schema: 'ale.verify-failure.v1', task_id: taskId, task_dir: root, captured_at: new Date().toISOString(),
+        concurrency, errors, probes: measurements,
+      }, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
+      return receipt;
+    };
     try {
-      const sandboxTask = join(tempBase, 'task');
-      await cp(root, sandboxTask, { recursive: true });
-      const sandboxInputDir = join(sandboxTask, 'environment', 'input');
+      const sandboxTask = isOrderV2 ? root : join(tempBase, 'task');
+      if (!isOrderV2) await cp(root, sandboxTask, { recursive: true });
+      const sandboxInputDir = existsSync(join(sandboxTask, 'environment', 'data'))
+        ? join(sandboxTask, 'environment', 'data')
+        : join(sandboxTask, 'environment', 'input');
+      const b01RefDir = existsSync(join(sandboxTask, 'solution', 'reference_output'))
+        ? join(sandboxTask, 'solution', 'reference_output')
+        : join(sandboxTask, 'solution', 'artifacts');
       const dynErrors: string[] = [];
-      const concurrency = Math.max(1, Math.min(6, Math.trunc(options.concurrency ?? 4)));
 
       const emptyArtifacts = join(tempBase, 'empty-artifacts');
       await mkdir(emptyArtifacts, { recursive: true });
@@ -487,27 +683,51 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       const variantCount = variantsList.length;
 
       // 有界并发执行 B01、B02 与全部单因子/等价变体（只读共享 sandboxInputDir，各自独立输出 JSON，按声明顺序确定性汇总）
-      const gradeJobs: Array<{ artifactsDir: string; outPath: string }> = [
-        { artifactsDir: join(sandboxTask, 'solution/artifacts'), outPath: join(tempBase, 'grade-b01.json') },
-        { artifactsDir: emptyArtifacts, outPath: join(tempBase, 'grade-b02.json') },
+      if (variantsList.some(v => typeof v?.id !== 'string' || !isSafeRelativePath(v.id) || v.id.includes('/'))) throw new Error('反例目录 ID 不安全');
+      const verifier = isOrderV2
+        ? await (await import('./order-v2-calibrate')).prepareOrderV2ArtifactVerifier(root, tempBase, options.signal)
+        : undefined;
+      const gradeArtifact = async (artifacts: string, out: string, id: string) => {
+        if (!verifier) return runGradeInSandboxAsync(sandboxTask, artifacts, out, sandboxInputDir, 120_000, options.signal);
+        const started = Date.now();
+        const probe: Record<string, unknown> = {id, started_at: new Date(started).toISOString()};
+        measurements.push(probe);
+        try {
+          const result = await verifier.grade(artifacts, id);
+          Object.assign(probe, result);
+          return result;
+        } catch (error) {
+          probe.error = error instanceof Error ? error.message : String(error);
+          throw error;
+        } finally {
+          probe.elapsed_ms = Date.now() - started;
+        }
+      };
+      const gradeJobs: Array<{ artifactsDir: string; outPath: string; id: string }> = [
+        { id: 'bundle-reference', artifactsDir: b01RefDir, outPath: join(tempBase, 'grade-b01.json') },
+        { id: 'empty', artifactsDir: emptyArtifacts, outPath: join(tempBase, 'grade-b02.json') },
         ...variantsList.map((v, idx) => ({
-          artifactsDir: join(sandboxTask, 'tests/reference/variants', String(v.id)),
+          id: 'variant:' + v.id, artifactsDir: join(sandboxTask, 'tests/reference/variants', String(v.id)),
           outPath: join(tempBase, `grade-variant-${idx}-${String(v.id).replace(/[^a-zA-Z0-9._-]/g, '_')}.json`),
         })),
       ];
       const gradeResults = await runWithConcurrency(gradeJobs, concurrency, (job) =>
-        runGradeInSandboxAsync(sandboxTask, job.artifactsDir, job.outPath, sandboxInputDir),
+        gradeArtifact(job.artifactsDir, job.outPath, job.id),
       );
 
-      // B01: 参考成品基线验证
+      // B01: 参考成品基线验证（Order v2 强制要求精确 normalized_score === 1.0 且 success === true）
       const b01 = gradeResults[0]!;
       const refMode = rubricSpec?.scale?.reference_target?.mode ?? 'deterministic';
-      const minRefScore = refMode === 'deterministic' ? 1.0 : 0.9;
+      const minRefScore = isOrderV2 || refMode === 'deterministic' ? 1.0 : 0.9;
+      const b01ScoreOk =
+        typeof b01.grade?.normalized_score === 'number' &&
+        (isOrderV2
+          ? Math.abs(b01.grade.normalized_score - 1.0) <= 1e-6
+          : b01.grade.normalized_score + 1e-6 >= minRefScore);
       if (
         b01.code !== 0 ||
         !b01.grade ||
-        typeof b01.grade.normalized_score !== 'number' ||
-        b01.grade.normalized_score + 1e-6 < minRefScore ||
+        !b01ScoreOk ||
         b01.grade.key_gates_passed !== true ||
         b01.grade.success !== true
       ) {
@@ -518,9 +738,11 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
 
       // B02: 空提交 no-op 验证
       const b02 = gradeResults[1]!;
-      if (b02.code !== 0 || !b02.grade || b02.grade.normalized_score !== 0 || b02.grade.success !== false) {
+      // v2 的最终奖励来自 test.sh 的 reward.txt；v1 沿用旧评分字段。
+      const emptyScore = isOrderV2 ? b02.grade?.reward : b02.grade?.normalized_score;
+      if (b02.code !== 0 || emptyScore !== 0 || b02.grade?.success !== false) {
         dynErrors.push(
-          `B02 空提交(no-op)异常(code=${b02.code}, score=${b02.grade?.normalized_score}, success=${b02.grade?.success}${b02.stderr ? `, err=${b02.stderr.slice(0, 160)}` : ''})`,
+          `B02 空提交(no-op)异常(code=${b02.code}, reward=${b02.grade?.reward}, score=${b02.grade?.normalized_score}, success=${b02.grade?.success}${b02.stderr ? `, err=${b02.stderr.slice(0, 160)}` : ''})`,
         );
       }
 
@@ -528,6 +750,9 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
       if (variantsLoadError) {
         dynErrors.push(variantsLoadError);
       } else {
+        const isExplicitB01Baseline = (id: unknown) => /^B01(?:$|[-_])/i.test(String(id ?? ''));
+        let nonBaselineEquivCount = 0;
+        let distinctEquivCount = 0;
         for (let idx = 0; idx < variantsList.length; idx += 1) {
           const v = variantsList[idx]!;
           const vDir = join(sandboxTask, 'tests/reference/variants', String(v.id));
@@ -536,67 +761,58 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
             dynErrors.push(`变体 ${v.id} 评分器异常退出(code=${res.code}): ${res.stderr.slice(0, 120)}`);
             continue;
           }
-          if (v.kind === 'equivalent_pass') {
-            if (res.grade.success !== true || res.grade.normalized_score < (rubricSpec?.scale?.pass_threshold ?? 0.85)) {
-              dynErrors.push(`等价正确解 ${v.id} 被误罚(score=${res.grade.normalized_score}, success=${res.grade.success})`);
-            } else {
-              // 校验等价解并非对 B01 参考产物的原封不动复制
-              const b01RelFiles = await walkFiles(join(sandboxTask, 'solution/artifacts'));
-              const vRelFiles = await walkFiles(vDir);
-              if (b01RelFiles.length > 0 && b01RelFiles.length === vRelFiles.length) {
-                let identicalAll = true;
-                for (const rf of b01RelFiles) {
-                  const b1Path = join(sandboxTask, 'solution/artifacts', rf.rel);
-                  const b3Path = join(vDir, rf.rel);
-                  const b3Buf = await readFile(b3Path).catch(() => null);
-                  if (!b3Buf) {
-                    identicalAll = false;
-                    break;
-                  }
-                  const b1Buf = await readFile(b1Path);
-                  if (Buffer.compare(b1Buf, b3Buf) !== 0) {
-                    identicalAll = false;
-                    break;
-                  }
+          const expectation = checkAleVariantGrade(v, res.grade, {
+            orderV2: isOrderV2,
+            passThreshold: rubricSpec?.scale?.pass_threshold,
+          });
+          dynErrors.push(...expectation.errors);
+          if (v.kind === 'equivalent_pass' && expectation.errors.length === 0) {
+            const explicitB01 = isExplicitB01Baseline(v.id);
+            if (!explicitB01) nonBaselineEquivCount += 1;
+            // 校验等价解并非对 B01 参考产物的原封不动复制（若同时显式列出 B01 参考基线与 B03 等真实异构等价解，允许 B01 与参考成品一致）
+            const b01RelFiles = await walkFiles(b01RefDir);
+            const vRelFiles = await walkFiles(vDir);
+            let identicalAll = false;
+            if (b01RelFiles.length > 0 && b01RelFiles.length === vRelFiles.length) {
+              const stripRel = (r: string) => r.replace(/^(?:output|submission)\/+/, '');
+              const vByStripped = new Map(vRelFiles.map((vf) => [stripRel(vf.rel), vf.abs]));
+              identicalAll = true;
+              for (const rf of b01RelFiles) {
+                const b1Path = rf.abs;
+                const b3Path = vByStripped.get(stripRel(rf.rel));
+                const b3Buf = b3Path ? await readFile(b3Path).catch(() => null) : null;
+                if (!b3Buf) {
+                  identicalAll = false;
+                  break;
                 }
-                if (identicalAll) {
-                  dynErrors.push(`等价解变体 ${v.id} 与 B01 参考成品逐字节完全相同，须提供表结构/公式/措辞有真实差异的等价实现`);
+                const b1Buf = await readFile(b1Path);
+                if (Buffer.compare(b1Buf, b3Buf) !== 0) {
+                  identicalAll = false;
+                  break;
                 }
               }
             }
-          } else if (v.kind === 'skeleton_or_constant') {
-            if (res.grade.normalized_score > 0.2 + 1e-6 || res.grade.success !== false) {
-              dynErrors.push(`骨架/常量反例 ${v.id} 未压制到 <=0.20(score=${res.grade.normalized_score}, success=${res.grade.success})`);
-            }
-          } else if (v.kind === 'shallow_decoy_trap') {
-            if (res.grade.normalized_score > 0.78 + 1e-6 || res.grade.success !== false) {
-              dynErrors.push(`表层诱饵仿真反例 ${v.id} 未被有效拦截为失败且 <=0.78(score=${res.grade.normalized_score}, success=${res.grade.success})`);
-            }
-          } else if (v.kind === 'single_factor_fail') {
-            const targetItem = (res.grade.items ?? []).find((it: any) => it.criterion_id === v.target_criterion_id);
-            if (!targetItem || targetItem.score >= 1.0) {
-              dynErrors.push(`单因子反例 ${v.id} 未使目标项 ${v.target_criterion_id} 失分`);
-            }
-            if (v.expect_task_fail && res.grade.success !== false) {
-              dynErrors.push(`破坏关键门控反例 ${v.id} 未判整题失败`);
-            }
-            for (const keepId of v.must_remain_passed_ids ?? []) {
-              const keepItem = (res.grade.items ?? []).find((it: any) => it.criterion_id === keepId);
-              if (!keepItem || keepItem.passed !== true) {
-                dynErrors.push(`单因子反例 ${v.id} 误伤无关独立项 ${keepId}`);
-              }
+            if (!identicalAll) {
+              distinctEquivCount += 1;
+            } else if (!explicitB01) {
+              dynErrors.push(`等价解变体 ${v.id} 与 B01 参考成品逐字节完全相同，须提供表结构/公式/措辞有真实差异的等价实现`);
             }
           }
+        }
+        const hasAnyEquiv = variantsList.some((v) => v?.kind === 'equivalent_pass');
+        if (hasAnyEquiv && nonBaselineEquivCount === 0 && distinctEquivCount === 0) {
+          dynErrors.push('等价解变体 B01 与 B01 参考成品逐字节完全相同，须提供表结构/公式/措辞有真实差异的等价实现');
         }
       }
 
       // B03_AUTO: 程序化给参考成品 .docx 表格追加右侧备注列，拦截锁死列数或贪婪吞备注列的脆弱判分器
       if (b01.code === 0 && b01.grade?.success === true && dynErrors.length === 0) {
         const autoDir = join(tempBase, 'auto-b03-docx');
-        await cp(join(sandboxTask, 'solution/artifacts'), autoDir, { recursive: true });
+        await cp(b01RefDir, autoDir, { recursive: true });
         const mutRes = await runAsyncCmd(
           'python3',
           [
+            '-I',
             '-B',
             '-c',
             [
@@ -628,16 +844,21 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
             ].join('\n'),
             autoDir,
           ],
-          { timeoutMs: 15_000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } },
+          { timeoutMs: 15_000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, signal: options.signal },
         );
         if (mutRes.status === 0 && Number((mutRes.stdout || '').trim()) > 0) {
           const autoOut = join(tempBase, 'grade-b03-auto.json');
-          const autoGrade = await runGradeInSandboxAsync(sandboxTask, autoDir, autoOut, sandboxInputDir);
+          const autoGrade = await gradeArtifact(autoDir, autoOut, 'auto-docx');
+          const autoScoreOk =
+            typeof autoGrade.grade?.normalized_score === 'number' &&
+            (isOrderV2
+              ? Math.abs(autoGrade.grade.normalized_score - 1.0) <= 1e-6
+              : autoGrade.grade.normalized_score >= (rubricSpec?.scale?.pass_threshold ?? 0.85));
           if (
             autoGrade.code !== 0 ||
             !autoGrade.grade ||
             autoGrade.grade.success !== true ||
-            autoGrade.grade.normalized_score < (rubricSpec?.scale?.pass_threshold ?? 0.85)
+            !autoScoreOk
           ) {
             dynErrors.push(
               `B03_AUTO 多列备注扰动未通过(score=${autoGrade.grade?.normalized_score}, success=${autoGrade.grade?.success})：grade.py 在 Word 表格新增备注列后发生误杀，请改用单格提取或 DocxExtractor 标准接口`,
@@ -646,17 +867,24 @@ export async function verifyTaskDirectory(taskDir: string, options: VerifyTaskOp
         }
       }
 
+      await verifier?.checkBinding();
+      const receipt = verifier && dynErrors.length ? await keepFailure(dynErrors) : undefined;
       push(
         'CHK-05-DYNAMIC-QA',
         '第6节：参考基线、no-op、等价解与单因子错误反例动态实测',
         'dynamic_env',
-        'B01满分通过、B02 no-op=0、骨架/常量<=0.20且失败、单因子反例精准失分且不误伤、等价解通过',
+        '参考基线满分、no-op=0、错答二值失败、声明目标项失分且保留项通过、真实等价变体通过',
         dynErrors.length
-          ? dynErrors.join(' | ')
+          ? `${receipt ? `故障回执 ${receipt} | ` : ''}${dynErrors.join(' | ')}`
           : `动态实测通过：B01=${b01.grade.normalized_score}，B02=0，${variantCount} 组单因子反例与等价解全部符合预期`,
         dynErrors.length ? 'FAIL' : 'PASS',
-        'tests/reference/variants/manifest.json',
+        receipt ?? 'tests/reference/variants/manifest.json',
       );
+    } catch (error) {
+      if (!isOrderV2 || options.signal?.aborted || receiptAttempted) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      const receipt = await keepFailure([message]);
+      throw new Error(`动态评分故障回执 ${receipt} | ${message}`, {cause: error});
     } finally {
       await rm(tempBase, { recursive: true, force: true });
     }

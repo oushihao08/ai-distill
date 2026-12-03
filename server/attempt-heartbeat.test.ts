@@ -46,7 +46,7 @@ test('非running只报告一次警告，恢复后下次失败重新报告',async
  const pool={query:async()=>({rowCount})} as unknown as Pool;
  let stop:(()=>void)|undefined;
  try{
-  stop=startAttemptHeartbeat(pool,{...context,component:'answer',ordinal:5},'作答任务心跳写入失败');
+  stop=startAttemptHeartbeat(pool,context,'第四步任务心跳写入失败');
   f.fire();await f.flush();f.fire();await f.flush();
   expect(f.events).toHaveBeenCalledTimes(1);
   expect(f.events.mock.calls[0]).toEqual(['heartbeat.write_failed',expect.objectContaining({level:'warn',reason_code:'attempt_not_running',last_heartbeat_at:expect.any(String)})]);
@@ -56,19 +56,18 @@ test('非running只报告一次警告，恢复后下次失败重新报告',async
  }finally{stop?.();f.restore();}
 });
 
-test('查询异常去重且不泄露原文，恢复后释放防重锁；三阶段保留自己的消息',async()=>{
- for(const [component,ordinal,message] of [['authoring',4,'第四步任务心跳写入失败'],['answer',5,'作答任务心跳写入失败'],['scoring',6,'评分心跳写入失败']] as const){
-  const f=fixture();let fail=true;
-  const pool={query:async()=>{if(fail)throw new Error('PRIVATE DATABASE ERROR');return{rowCount:1};}} as unknown as Pool;
-  let stop:(()=>void)|undefined;
-  try{
-   stop=startAttemptHeartbeat(pool,{...context,component,ordinal},message);
-   f.fire();await f.flush();f.fire();await f.flush();
-   expect(f.events).toHaveBeenCalledTimes(1);expect(f.stderr.mock.calls).toEqual([[message]]);
-   expect(JSON.stringify(f.events.mock.calls)).not.toContain('PRIVATE DATABASE ERROR');
-   expect(f.events.mock.calls[0]?.[1]).toMatchObject({level:'error',error_kind:'unknown'});
-   fail=false;f.fire();await f.flush();expect(f.events.mock.calls[1]?.[0]).toBe('heartbeat.write_recovered');
-   expect(f.contexts.mock.calls[0]?.[0]).toMatchObject({component,ordinal,attempt_id:'attempt'});
-  }finally{stop?.();f.restore();}
- }
+test('查询异常去重且不泄露原文，恢复后释放防重锁并保留错误消息',async()=>{
+ const [component,ordinal,message]=['authoring',4,'第四步任务心跳写入失败'] as const;
+ const f=fixture();let fail=true;
+ const pool={query:async()=>{if(fail)throw new Error('PRIVATE DATABASE ERROR');return{rowCount:1};}} as unknown as Pool;
+ let stop:(()=>void)|undefined;
+ try{
+  stop=startAttemptHeartbeat(pool,{...context,component,ordinal},message);
+  f.fire();await f.flush();f.fire();await f.flush();
+  expect(f.events).toHaveBeenCalledTimes(1);expect(f.stderr.mock.calls).toEqual([[message]]);
+  expect(JSON.stringify(f.events.mock.calls)).not.toContain('PRIVATE DATABASE ERROR');
+  expect(f.events.mock.calls[0]?.[1]).toMatchObject({level:'error',error_kind:'unknown'});
+  fail=false;f.fire();await f.flush();expect(f.events.mock.calls[1]?.[0]).toBe('heartbeat.write_recovered');
+  expect(f.contexts.mock.calls[0]?.[0]).toMatchObject({component,ordinal,attempt_id:'attempt'});
+ }finally{stop?.();f.restore();}
 });

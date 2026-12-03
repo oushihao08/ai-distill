@@ -19,8 +19,6 @@ function fixture(){
   [`${phaseA}:4`,{prompt:'旧提示词',model:'phase-a-model',reasoning_effort:'high',material_processing_mode:'original'}],
   [`${phaseA2}:4`,{prompt:'旧提示词',model:'phase-a2-model',reasoning_effort:'low',material_processing_mode:'aliases'}],
   [`${phaseB}:4`,{prompt:'其他项目提示词',model:'phase-b-model',reasoning_effort:'medium'}],
-  [`${phaseA}:5`,{prompt:'旧作答提示词',workflow:{hooks:{}}}],
-  [`${phaseA2}:5`,{prompt:'旧作答提示词',answer_generation_policy:{request_timeout_ms:1000}}],
  ]);
  const calls:string[]=[];
  const query=async(sql:string,values:unknown[]=[]):Promise<{rows:any[];rowCount:number}>=>{
@@ -91,20 +89,20 @@ test('旧客户端只改模型时保留主项目提示词且不影响其他期�
 
 test('旧弹窗保存返回冲突且不覆盖新提示词或当前草稿目标',async()=>{
  const {app,configs}=fixture();
- configs.set(`${phaseA}:5`,{...configs.get(`${phaseA}:5`),prompt:'外部已更新'});
- configs.set(`${phaseA2}:5`,{...configs.get(`${phaseA2}:5`),prompt:'外部已更新'});
- const response=await app.request(`/api/projects/${phaseA}/steps/5/prompt`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:'弹窗里的未保存草稿',expected_prompt:'旧作答提示词'})});
+ configs.set(`${phaseA}:4`,{...configs.get(`${phaseA}:4`),prompt:'外部已更新'});
+ configs.set(`${phaseA2}:4`,{...configs.get(`${phaseA2}:4`),prompt:'外部已更新'});
+ const response=await app.request(`/api/projects/${phaseA}/steps/4/prompt`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:'弹窗里的未保存草稿',expected_prompt:'旧提示词'})});
  expect(response.status).toBe(409);
  expect((await response.json() as {error:string}).error).toContain('当前草稿未保存');
- expect(configs.get(`${phaseA}:5`)?.prompt).toBe('外部已更新');
- expect(configs.get(`${phaseA2}:5`)?.prompt).toBe('外部已更新');
+ expect(configs.get(`${phaseA}:4`)?.prompt).toBe('外部已更新');
+ expect(configs.get(`${phaseA2}:4`)?.prompt).toBe('外部已更新');
 });
 
-test('新期继承读取主项目当前三段提示词，不读取其他主项目或系统默认',async()=>{
+test('新期继承读取主项目当前出题提示词，不读取其他主项目或系统默认',async()=>{
  let values:unknown[]|undefined;
- const prompts=await readProjectGroupPrompts({query:async(_sql,input)=>{values=input;return{rows:[{ordinal:4,prompt:'组内出题'},{ordinal:5,prompt:'组内作答'},{ordinal:6,prompt:'组内评分'}],rowCount:3};}},groupA);
- expect(values).toEqual([groupA,[4,5,6]]);
- expect(prompts).toEqual({4:'组内出题',5:'组内作答',6:'组内评分'});
+ const prompts=await readProjectGroupPrompts({query:async(_sql,input)=>{values=input;return{rows:[{ordinal:4,prompt:'组内出题'}],rowCount:1};}},groupA);
+ expect(values).toEqual([groupA,[4]]);
+ expect(prompts).toEqual({4:'组内出题'});
 });
 
 test('恢复默认只清除当前期非提示词覆盖，不让共享提示词分叉',async()=>{

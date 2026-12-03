@@ -3,7 +3,7 @@ import type {MaterialLibraryFile,MaterialLibraryJob,MaterialLibraryRedactionSumm
 export type LibraryFile=Pick<MaterialLibraryFile,'id'|'original_name'|'sha256'|'size_bytes'|'image_review_required'>;
 export type LibraryJobSummary=Pick<MaterialLibraryJob,'id'|'kind'|'status'|'origin'|'created_at'|'finished_at'>;
 export type LibraryRedaction=Omit<Pick<MaterialLibraryRedactionSummary,'id'|'extraction_job_id'|'redaction_job_id'|'redaction_template_name'|'usable_for_question'|'created_at'|'output_digest'>,'usable_for_question'>&{usable_for_question:boolean|string};
-export type LibraryRevision=Pick<MaterialLibraryRevision,'id'|'state'|'file_count'|'created_at'>&{files:LibraryFile[];jobs:LibraryJobSummary[];redactions:LibraryRedaction[]};
+export type LibraryRevision=Pick<MaterialLibraryRevision,'id'|'package_id'|'state'|'file_count'|'created_at'>&{load_eligible?:boolean|null;load_estimated_docx_pages?:number|null;files:LibraryFile[];jobs:LibraryJobSummary[];redactions:LibraryRedaction[]};
 export interface PublicationEvent {
  id:string;project_id:string;project_name:string;workflow_id:string;workflow_title:string|null;workflow_exists:boolean;
  event_type:'archived'|'withdrawn';current_publication_event:'archived'|'withdrawn'|'superseded'|'workflow_deleted';created_at:string;

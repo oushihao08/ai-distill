@@ -18,7 +18,7 @@ export const ALE_CUSTOM_STEPS = defineProjectCustomSteps(ALE_PROJECT_KEY, [
   {
     step_key: 'ale_pre_authoring_lock',
     name: 'ALE 出题前输入哈希锁定',
-    description: '出题派发前自动校验材料非空并锁定挂载进 environment/input/ 的精确文件名与 SHA-256。',
+    description: '出题派发前自动校验材料非空并锁定挂载进 environment/data/ 的精确文件名与 SHA-256。',
     anchor: { ordinal: 4, placement: 'before', order: 1 },
     mode: 'inline_before_gate',
     lane: 'internal',
@@ -38,32 +38,20 @@ export const ALE_CUSTOM_STEPS = defineProjectCustomSteps(ALE_PROJECT_KEY, [
   },
   {
     step_key: 'ale_calibrate_8plus1',
-    name: 'ALE 事务式难度标定与对照采集（默认 5+1 = 6 槽并发，支持 5 槽 / 3+1）',
-    section_title: '项目专属质检、5+1 / 3+1 事务标定与返修诊断',
+    name: 'ALE 事务式难度标定（默认 5 槽并发）',
+    section_title: '项目专属质检、5 槽事务标定与返修诊断',
     description:
-      '每个 Agent 子任务固定占 1 个并发槽位，默认 5+1 单波原子入队 6 个槽位并在全员屏障收齐后统一裁决；统一启用 Order v2 --network none 容器隔离执行与 server/agent/runAgent() 调度，超上限/超时熔断/必败时立即早停撤单并输出结构化返修评价 JSON。',
+      '每个 Agent 子任务固定占 1 个并发槽位，默认 formal_5 单波原子入队 5 个槽位并在全员屏障收齐后统一裁决（历史 formal_5plus1 / sample_3plus1 入参自动归一为 formal_5 / sample_3）；统一启用 Order v2 --network none 容器隔离执行与 server/agent/runAgent() 调度，超上限/超时熔断/必败时立即早停强杀并输出结构化返修评价 JSON。',
     ui_presets: [
       {
-        value: 'formal_5plus1',
-        title: '正式 5+1 标定（Order v2 默认：5x gpt-6.1-sol + 1x gpt-5.6-sol = 6 槽并发，过 1–3/5 + 对照）',
-        default_parallel_slots: 6,
-        total_units: 6,
-      },
-      {
         value: 'formal_5',
-        title: '正式 5 路纯标定（Order v2 标准：5x gpt-6.1-sol xhigh = 5 槽并发，过 1–3/5）',
+        title: '正式 5 路标定（默认：5x gpt-6.1-sol high = 5 槽并发，过 1–3/5）',
         default_parallel_slots: 5,
         total_units: 5,
       },
       {
-        value: 'sample_3plus1',
-        title: '快速 3+1 抽测（3 标定 + 1 对照 = 4 槽并发，过 1–2/3 + 对照）',
-        default_parallel_slots: 4,
-        total_units: 4,
-      },
-      {
         value: 'sample_3',
-        title: '3 轮快速抽测（3 槽并发，通过 1–2 次达标）',
+        title: '快速 3 路抽测（3x gpt-6.1-sol high = 3 槽并发，过 1–2/3）',
         default_parallel_slots: 3,
         total_units: 3,
       },

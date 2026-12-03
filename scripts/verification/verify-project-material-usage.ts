@@ -22,9 +22,7 @@ import {STEP_BY_ORDINAL} from '../../shared/step-registry';
 import {canonicalJson} from '../../shared/workflow-config';
 import {runNextAuthoring} from '../../server/authoring/jobs';
 import {inputDigest as authoringInputDigest} from '../../server/authoring/jobs';
-import {runNextAnswer} from '../../server/answer-models/jobs';
 import {runNextPublication} from '../../server/publishing/tasks';
-import {runNextScore} from '../../server/scoring/jobs';
 
 // 本验证器仅直接消费随机schema内合成任务，不启动本机SQLite消费者；禁止继承工作台local模式。
 process.env.EXECUTION_QUEUE_MODE='legacy';
@@ -202,14 +200,10 @@ try{
  const exportsA=await request(`/projects/${winner.id}/exports`,undefined,'GET'),exportsB=await request(`/projects/${loser.id}/exports`,undefined,'GET');
  check('导出历史按期次隔离',exportsA.status===200&&exportsA.body.some((item:any)=>item.id===exportA)&&!exportsA.body.some((item:any)=>item.id===exportB)&&exportsB.body.some((item:any)=>item.id===exportB)&&!exportsB.body.some((item:any)=>item.id===exportA));
  check('串期加载ID不能建题',(await request(`/projects/${loser.id}/loaded-materials/${link.id}/questions`,{...questionBody,request_key:randomUUID()})).status===404);
- check('新题只创建4至8步骤',(await pool.query('SELECT ordinal FROM ai_distill.steps WHERE workflow_id=$1 ORDER BY ordinal',[questionId])).rows.map(r=>r.ordinal).join(',')==='4,5,6,7,8');
+ check('新题只创建出题与归档步骤',(await pool.query('SELECT ordinal FROM ai_distill.steps WHERE workflow_id=$1 ORDER BY ordinal',[questionId])).rows.map(r=>r.ordinal).join(',')==='4,8');
  await mkdir(join(root,'skill'),{recursive:true});await writeFile(join(root,'skill','SKILL.md'),'---\nname: synthetic-period-flow\ndescription: Synthetic queue verification only\n---\n只使用本次附件，生成文字计算题。');
  await pool.query('UPDATE ai_distill.projects SET local_skill_path=$2 WHERE id=$1',[winner.id,join(root,'skill')]);
- await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2),($1,6,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config",[winner.id,JSON.stringify({provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low'})]);
- const modelId=randomUUID(),answerConfig={provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-plus'};
- await pool.query("INSERT INTO ai_distill.system_answer_models(id,name,provider,base_url,model,config) VALUES($1,'合成测试模型','openrouter',$2,$3,$4)",[modelId,answerConfig.base_url,answerConfig.model,JSON.stringify(answerConfig)]);
- const redactedModelSelection=await request(`/projects/${winner.id}/answer-models`,{models:[{model_id:modelId,minimum_score:55}]},'PUT');
- check('脱敏测试期仅选择一个合成作答模型',redactedModelSelection.status===200);
+ await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config",[winner.id,JSON.stringify({provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low'})]);
  const author=await request(`/workflows/${questionId}/author`,{});
  check('出题经真实HTTP入队',author.status===202);
  await runNextAuthoring(pool,root,async options=>{
@@ -222,26 +216,6 @@ try{
   throw new Error(`合成作者失败：${JSON.stringify({attempt_id:author.body.id,status:authored.status,result:authored.result,input_digest_matches:authoringInputDigest(frozen)===digest,material_mode:authored.input?.material_origin?.material_mode,authoring_contract:authored.input?.authoring_contract})}`);
  }
  check('合成作者经正式提交路径保存到本期',authored.status==='succeeded');
- const answer=await request(`/workflows/${questionId}/answer`,{});
- check('作答经真实HTTP入队',answer.status===202);
- await runNextAnswer(pool,root,async input=>{
-  check('脱敏模式候选只接收脱敏附件，不含思路标答或Rubric',!Object.hasOwn(input,'rubric')&&!Object.hasOwn(input,'reference_answer')&&!Object.hasOwn(input,'answer_approach')&&input.materials[0]?.text.includes('138******00')&&!input.materials[0]?.text.includes('13800138000')&&input.question==='附件金额是多少？');
-  return{text:'金额100元。',requested_model:input.config.model,model:'synthetic',request_id:null,completion_id:'fixture',usage:{total_tokens:1},started_at:new Date().toISOString(),finished_at:new Date().toISOString(),duration_ms:1};
- });
- const score=await request(`/workflows/${questionId}/score`,{});
- if(score.status!==202){const state=(await pool.query("SELECT ordinal,status,error FROM ai_distill.steps WHERE workflow_id=$1 ORDER BY ordinal",[questionId])).rows;const attempts=(await pool.query("SELECT ordinal,status,error FROM ai_distill.step_attempts WHERE workflow_id=$1 ORDER BY ordinal,attempt",[questionId])).rows;throw new Error('合成评分派发失败：'+JSON.stringify({http_status:score.status,response:score.body,state,attempts}));}
- check('评分经真实HTTP入队',score.status===202);
- await runNextScore(pool,root,async context=>{
-  check('脱敏模式评分上下文标记正确',context.material_mode==='redacted'&&context.materials[0]?.text.includes('138******00')&&!context.materials[0]?.text.includes('13800138000'));
-  return{raw_text:'R1：5 / 10 分，答案证据：“金额100元。”\n最终总分：5 / 10 分',report:{binding:context.binding,assessment_valid:true,items:[{id:'R1',score:5,reason:'合成答案覆盖部分要求',evidence:[{source:'answer',quote:'金额100元。'}]}],total:5,max_score:10,disputes:[]},session_id:'synthetic-scorer',usage:null,duration_ms:1};
- });
- const judged=await request(`/workflows/${questionId}/accept`,{});
- const state=(await pool.query('SELECT ordinal,status,result FROM ai_distill.steps WHERE workflow_id=$1 ORDER BY ordinal',[questionId])).rows;
- if(state.find(s=>s.ordinal===7)?.result?.decision!=='accepted'){
-  const scoreRow=(await pool.query("SELECT status,result->'validation' AS validation,result->'report' AS report FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=6 ORDER BY attempt DESC LIMIT 1",[questionId])).rows[0];
-  console.log('DIAGNOSTIC redacted acceptance',JSON.stringify({accept_http_status:judged.status,decision:judged.body.decision,reasons:judged.body.reasons,score_step_status:state.find(s=>s.ordinal===6)?.status,score_status:scoreRow?.status,score_validation:scoreRow?.validation,score_total:scoreRow?.report?.total,score_max:scoreRow?.report?.max_score}));
- }
- check('作答评分成功且本期达标为accepted',state.find(s=>s.ordinal===5)?.status==='succeeded'&&state.find(s=>s.ordinal===6)?.status==='succeeded'&&state.find(s=>s.ordinal===7)?.result?.decision==='accepted');
  const archive=await request(`/workflows/${questionId}/publish`);
  if(archive.status!==202)throw new Error(`合成归档失败 ${archive.status}: ${archive.body.error}`);
  await runNextPublication(pool,root,new AbortController().signal,[questionId]);
@@ -254,9 +228,7 @@ try{
  const originalPhase=await phase('原文模式验收项目',1);
  await pool.query('UPDATE ai_distill.projects SET local_skill_path=$2 WHERE id=$1',[originalPhase.id,join(root,'skill')]);
  const originalConfig={provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low',material_source_mode:'original'};
- await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2),($1,6,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now()",[originalPhase.id,JSON.stringify(originalConfig)]);
- const originalModelSelection=await request(`/projects/${originalPhase.id}/answer-models`,{models:[{model_id:modelId,minimum_score:55}]},'PUT');
- check('原文测试期仅选择一个合成作答模型',originalModelSelection.status===200);
+ await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now()",[originalPhase.id,JSON.stringify(originalConfig)]);
  const originalLoad=await request(`/projects/${originalPhase.id}/loaded-materials`,{package_id:pkg,revision_id:rev});
  check('原文项目加载原文提取版本而非脱敏结果',originalLoad.status===201&&originalLoad.body.selected_revision_id===rev&&originalLoad.body.selected_redaction_id===null);
  const originalQuestion=await request(`/projects/${originalPhase.id}/loaded-materials/${originalLoad.body.id}/questions`,{request_key:randomUUID(),revision_id:rev,expected_link_version:Number(originalLoad.body.lock_version),title:'原文模式合成题',question_tags:[]});
@@ -270,21 +242,9 @@ try{
  });
  const originalAuthored=(await pool.query('SELECT status,input FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1',[originalQuestionId])).rows[0];
  check('出题尝试冻结material_mode=original且来源指纹有效',originalAuthored?.status==='succeeded'&&originalAuthored.input?.material_origin?.material_mode==='original'&&originalAuthored.input.material_origin.redaction_id===null);
- const originalAnswer=await request(`/workflows/${originalQuestionId}/answer`,{});check('原文作答经HTTP入队',originalAnswer.status===202);
- await runNextAnswer(pool,root,async input=>{
-  check('原文模式作答只收到原文source_markdown，不带Rubric标答或思路',input.materials[0]?.text.includes('13800138000')&&!input.materials[0]?.text.includes('138******00')&&!Object.hasOwn(input,'rubric')&&!Object.hasOwn(input,'reference_answer')&&!Object.hasOwn(input,'answer_approach'));
-  return{text:'金额100元。',requested_model:input.config.model,model:'synthetic',request_id:null,completion_id:'fixture-original',usage:{total_tokens:1},started_at:new Date().toISOString(),finished_at:new Date().toISOString(),duration_ms:1};
- });
- const originalScore=await request(`/workflows/${originalQuestionId}/score`,{});check('原文评分经HTTP入队',originalScore.status===202);
- await runNextScore(pool,root,async context=>{
-  check('原文评分读取同一原文快照',context.material_mode==='original'&&context.materials.some(item=>item.text.includes('13800138000')&&!item.text.includes('138******00')));
-  return{raw_text:'R1：5 / 10 分，答案证据：“金额100元。”\n最终总分：5 / 10 分',report:{binding:context.binding,assessment_valid:true,items:[{id:'R1',score:5,reason:'合成答案覆盖部分要求',evidence:[{source:'answer',quote:'金额100元。'}]}],total:5,max_score:10,disputes:[]},session_id:'synthetic-scorer-original',usage:null,duration_ms:1};
- });
- const originalAcceptance=(await pool.query("SELECT status,result FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=7",[originalQuestionId])).rows[0];
- check('原文评分后达标判断低于55并accepted',originalAcceptance?.status==='succeeded'&&originalAcceptance.result?.decision==='accepted'&&originalAcceptance.result?.model_scores?.[modelId]?.percentage===50);
  const originalPublish=await request(`/workflows/${originalQuestionId}/publish`);
  await runNextPublication(pool,root,new AbortController().signal,[originalQuestionId]);
- check('原文题达标后归档成功',originalPublish.status===202&&(await pool.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=8',[originalQuestionId])).rows[0].status==='succeeded');
+ check('原文题出题后归档成功',originalPublish.status===202&&(await pool.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=8',[originalQuestionId])).rows[0].status==='succeeded');
  const originalDocx=await request(`/workflows/${originalQuestionId}/material-docx`,{});
  const originalDocxRow=(await pool.query("SELECT kind,storage_path FROM ai_distill.artifacts WHERE workflow_id=$1 AND kind IN ('redacted_docx','original_docx')",[originalQuestionId])).rows[0];
  const originalManifest=(await pool.query("SELECT content FROM ai_distill.artifacts WHERE workflow_id=$1 AND kind='redacted_docx_manifest'",[originalQuestionId])).rows[0]?.content;
@@ -296,31 +256,26 @@ try{
  check('期次切换化名后旧题仍读取冻结原文',modeChange.status===200&&frozenAfterModeChange.origin.kind==='library_v1'&&frozenAfterModeChange.origin.material_mode==='original'&&frozenAfterModeChange.attachments[0]?.content.includes('13800138000'));
  const originalWorkbook=await request(`/projects/${originalPhase.id}/export`,{});
  check('原文题生成项目XLSX导出',originalWorkbook.status===201&&originalWorkbook.body.status==='succeeded'&&originalWorkbook.body.workflow_count===1);
- const originalAnswerInput=(await pool.query('SELECT input FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=5 ORDER BY attempt DESC LIMIT 1',[originalQuestionId])).rows[0]?.input;
- const originalAnswerArtifact=(await pool.query('SELECT kind,sha256 FROM ai_distill.artifacts WHERE workflow_id=$1 AND id=$2',[originalQuestionId,originalAnswerInput?.attachments?.[0]?.id])).rows[0];
- check('最终作答尝试保留原文模式及正确附件ID和摘要',originalAnswerInput?.material_origin?.material_mode==='original'&&originalAnswerArtifact?.kind==='source_markdown'&&originalAnswerArtifact.sha256===originalAnswerInput.attachments[0].sha256);
  const opposite=await request(`/projects/${loser.id}`,undefined,'GET');check('另一期间列表和计数不包含本期题目',opposite.status===200&&!opposite.body.workflows.some((w:any)=>w.id===questionId));
- check('本期尝试和产物均绑定原题及期次',(await pool.query('SELECT count(*)::int AS n FROM ai_distill.step_attempts a JOIN ai_distill.workflows w ON w.id=a.workflow_id WHERE a.workflow_id=$1 AND w.project_id=$2',[questionId,winner.id])).rows[0].n>=4);
+ check('本期尝试和产物均绑定原题及期次',(await pool.query('SELECT count(*)::int AS n FROM ai_distill.step_attempts a JOIN ai_distill.workflows w ON w.id=a.workflow_id WHERE a.workflow_id=$1 AND w.project_id=$2',[questionId,winner.id])).rows[0].n>=2);
  if(process.env.VERIFY_EVIDENCE_DIR)await cp(join(root,'exports'),process.env.VERIFY_EVIDENCE_DIR,{recursive:true,errorOnExist:true,force:false});
- // 真正删除发生在注入作答返回之前；step_attempts按真实契约写skipped，不允许晚到结果重新发布。
+ // 真正删除发生在注入出题返回之前；step_attempts按真实契约写skipped，不允许晚到结果重新发布。
  const currentLink=(await pool.query('SELECT lock_version FROM ai_distill.project_library_packages WHERE id=$1',[link.id])).rows[0];
  const cancelQuestion=await request(`/projects/${winner.id}/loaded-materials/${link.id}/questions`,{...questionBody,request_key:randomUUID(),expected_link_version:Number(currentLink.lock_version),title:'取消验收合成题'});
  check('创建取消验收题目',cancelQuestion.status===201);
  const cancelAuthor=await request(`/workflows/${cancelQuestion.body.id}/author`,{});check('取消验收出题经HTTP入队',cancelAuthor.status===202);
- await runNextAuthoring(pool,root,async options=>({question_id:'cancel-fixture',draft:{task_name:'取消核对',task_type:'计算',header:{industry_l1:'合成',industry_l2:'合成',task_form:'single_round',occupation_l1:'合成',occupation_l2:'合成'},question:'附件金额是多少？',attachment_ids:options.materials.map(m=>m.id),answer_approach:'读金额',reference_answer:'100元',answer_requirements:{input_mode:'text',output_mode:'text',tools:[]},rubric:[{id:'R1',criterion:'写明金额',max_score:10}]},question_version:'cancel-qv',rubric_version:'cancel-rv',package_text:'fixture',codex:{session_id:'synthetic-cancel-author',usage:null,duration_ms:1}}));
- const cancelAnswer=await request(`/workflows/${cancelQuestion.body.id}/answer`,{});check('取消验收作答经HTTP入队',cancelAnswer.status===202);
- await runNextAnswer(pool,root,async input=>{
-  check('模型返回前删除仅本轮取消验收题目',(await request(`/workflows/${cancelQuestion.body.id}`,undefined,'DELETE')).status===200);
-  return{text:'不应发布的晚到合成答案',requested_model:input.config.model,model:'synthetic',request_id:null,completion_id:'cancel-fixture',usage:{total_tokens:1},started_at:new Date().toISOString(),finished_at:new Date().toISOString(),duration_ms:1};
+ await runNextAuthoring(pool,root,async options=>{
+  check('出题返回前删除仅本轮取消验收题目',(await request(`/workflows/${cancelQuestion.body.id}`,undefined,'DELETE')).status===200);
+  return{question_id:'cancel-fixture',draft:{task_name:'取消核对',task_type:'计算',header:{industry_l1:'合成',industry_l2:'合成',task_form:'single_round',occupation_l1:'合成',occupation_l2:'合成'},question:'附件金额是多少？',attachment_ids:options.materials.map(m=>m.id),answer_approach:'读金额',reference_answer:'100元',answer_requirements:{input_mode:'text',output_mode:'text',tools:[]},rubric:[{id:'R1',criterion:'写明金额',max_score:10}]},question_version:'cancel-qv',rubric_version:'cancel-rv',package_text:'fixture',codex:{session_id:'synthetic-cancel-author',usage:null,duration_ms:1}};
  });
- const cancelled=(await pool.query('SELECT status FROM ai_distill.step_attempts WHERE id=$1',[cancelAnswer.body.id])).rows[0];
- check('取消状态skipped不被晚到答案覆盖',cancelled?.status==='skipped');
- check('取消后的晚到答案不发布附件',(await pool.query("SELECT count(*)::int AS n FROM ai_distill.artifacts WHERE attempt_id=$1 AND kind='model_answer'",[cancelAnswer.body.id])).rows[0].n===0);
+ const cancelled=(await pool.query('SELECT status FROM ai_distill.step_attempts WHERE id=$1',[cancelAuthor.body.id])).rows[0];
+ check('取消状态skipped不被晚到出题覆盖',cancelled?.status==='skipped');
+ check('取消后的晚到出题不发布附件',(await pool.query("SELECT count(*)::int AS n FROM ai_distill.artifacts WHERE attempt_id=$1 AND kind='authored_question'",[cancelAuthor.body.id])).rows[0].n===0);
  if(servePort){
   previewServer=Bun.serve({hostname:'127.0.0.1',port:servePort,fetch:request=>app.fetch(request)});
   await writeFile(evidencePath+'.session.json',JSON.stringify({pid:process.pid,api_port:servePort,schema,project_id:winner.id,original_project_id:originalPhase.id,package_id:pkg,question_id:questionId,original_question_id:originalQuestionId,stage:'awaiting_browser_readonly',synthetic_only:true},null,2));
   console.log(`隔离API已就绪：127.0.0.1:${servePort}；页面核对完成后仅向本进程发送SIGUSR1继续清理。`);
-  await new Promise<void>(resolve=>process.once('SIGUSR1',resolve));
+  await new Promise<void>(resolve=>{process.once('SIGUSR1',()=>resolve());});
   await previewServer.stop(true);previewServer=undefined;
  }
  // 删除和归档必须保留主项目永久占用；全部操作仍限于本次随机schema。

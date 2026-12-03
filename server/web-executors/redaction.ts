@@ -42,7 +42,7 @@ export function offlineMaterialExecutor(settings:WebAgentSettings){
     await mkdir(join(task.directory,'output'),{recursive:true,mode:0o700});
     let parsed:unknown;
     const chat=await runWebJsonChat({
-      transport:webTransportFor(settings),settings,label:'material_redaction',timeout_ms:task.timeout_ms??1200000,signal:task.signal,onRound:roundRecorder(task.directory),first:{prompt,files:bundle.files},
+      transport:webTransportFor(settings),settings,label:'material_redaction',timeout_ms:task.timeout_ms===null?0:(task.timeout_ms??1200000),signal:task.signal,onRound:roundRecorder(task.directory),first:{prompt,files:bundle.files},
       check:async value=>{
         const expanded=expandSparsePlanTexts(value,source);
         await writePrivateJson(join(task.directory,'output/material-plan.json'),expanded);

@@ -2,14 +2,12 @@
 import {planLibraryBatch,runLibraryBatch} from './library-batch';
 
 import {prepareLibraryFiles} from '../server/materials/prepare-library-files';
-import {readFile} from 'node:fs/promises';
-import {basename,dirname,resolve} from 'node:path';
+import {mkdir,readFile,rm} from 'node:fs/promises';
+import {basename,dirname,join,resolve} from 'node:path';
 import {getStepDefinition, STEP_REGISTRY} from '../shared/step-registry';
-import {readAcceptanceResult} from '../shared/workflow-results';
 import {ApiClient, CliError} from './client';
 import {diagnoseQueue} from './queue-diagnostics';
 import {batchSize,batchView,createBatch,readBatch,skipBatch} from './batches';
-import {exportFailedQuestions} from './failed-export';
 import {exportPreparedMaterials} from './material-export';
 import {feishuAttachmentFormat,feishuTarget,readFeishuConfig,syncFeishuBatch,FEISHU_CONFIG_TIMEOUT_MS,FEISHU_REQUEST_TIMEOUT_MS} from './feishu';
 import {syncLocalFeishu} from './feishu-local';
@@ -23,6 +21,7 @@ import {
   fetchAllProjectWorkflowItems,
   mapWithConcurrency,
   readJsonObjectFile,
+  writeExclusiveJson,
 } from './shared';
 import {validateMaterialPreparationPlan} from '../shared/material-preparation';
 import {WEB_AGENT_PROVIDERS,validateWebAgentSettings,type WebAgentSettings} from '../shared/web-agent';
@@ -35,7 +34,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   project create --name 名称 [--material-backend library_v1 --workspace-path 相对路径 | --material-backend legacy --material-root 相对路径] [--parent-name 主项目 --phase-name 期名 --phase-no N] [--project-group UUID] [--skill-path 相对路径] [--settings-file JSON]
   project update --project UUID [--name|--parent-name|--phase-name|--description|--workspace-path|--material-root|--skill-path ...]
   project phase-update --project UUID --phase-no N --phase-name 期名 --expected-name 当前全名 | project delete --project UUID --confirm-name 精确全名
-  project settings show --project UUID | project settings apply --project UUID --file JSON | project prompt update --project UUID --ordinal 4|5|6 --file 提示词文件 [--expected-prompt-file 旧文本] | project sync --project UUID
+  project settings show --project UUID | project settings apply --project UUID --file JSON | project prompt update --project UUID --ordinal 4 --file 提示词文件 [--expected-prompt-file 旧文本] | project sync --project UUID
   project-group list | project-group phases --group UUID | project-group rename|archive|restore --group UUID [--name 名称]
   rules list --project UUID | rules file --project UUID --path 路径 | rules update --project UUID --path materials/文件名 --file 本地文件 [--expected-sha256 SHA|null] | rules delete --project UUID --path materials/文件名 --expected-sha256 SHA
   project skill list --project UUID | project skill generate --project UUID --file JSON | project skill adopt --project UUID --attempt UUID | project skills --project UUID
@@ -45,14 +44,16 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   library package list [--q 词] [--page N] [--page-size N] [--ready-only] [--redaction-state all|ready|not_ready] [--preparation-state all|ready|not_ready] [--archived-only] [--project UUID]
   library package show|usage --package UUID | library package revisions --package UUID [--page N] [--page-size N]
   library package update --package UUID --version N --file JSON | library package archive|restore --package UUID --version N | library package create（已停用410）
-  library job start --revision UUID --kind intake|extract|redact --target local|server --request-key UUID [--pdf-provider ...] [--extraction-job UUID] [--previous-job UUID] [--template ID] [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON]
+  library job start --revision UUID --kind intake|extract|redact --target local|server --request-key UUID [--pdf-provider ...] [--extraction-job UUID] [--previous-job UUID] [--template ID] [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON] [--execution-timeout 30m|0 | --no-timeout]
   library job show|cancel --job UUID | library job wait --job UUID [--timeout 1h]
-  library prepare start --revision UUID (--redaction UUID | --extraction-job UUID) --request-key UUID [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 30m] [--force]
-  library prepare resume --job UUID --request-key UUID [--execution-timeout 30m] | library prepare diagnose --job UUID
+  library prepare start --revision UUID (--redaction UUID | --extraction-job UUID) --request-key UUID [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 30m|0 | --no-timeout] [--force]
+  library prepare resume --job UUID --request-key UUID [--execution-timeout 30m|0 | --no-timeout] | library prepare diagnose --job UUID
   library prepare list --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N] [--page-size N] [--summary-only] | library prepare show --preparation UUID [--content]
-  library batch plan --kind intake|extract|redact|prepare (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json
+  library batch preview --file 请求.json [--manifest-out 新清单.json]  # 返回冻结 manifest，用 dispatch start --file 提交并由 Worker 持久运行
+  library batch plan --kind intake|extract|redact|prepare (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json [--execution-timeout 30m|0 | --no-timeout]
   library documents show --revision UUID --extraction-job UUID [--file UUID] | library documents export --plan JSON --out 新目录 | library documents import --plan JSON --request-key UUID
   library redaction show --redaction UUID [--file UUID] [--metadata-only] | library redaction revalidate --redaction UUID | library file download --file UUID --out 新路径
+  library name-revision source --redaction UUID --project UUID | library name-revision review --file JSON | library name-revision preview --redaction UUID --project UUID --review-call-id ID | library name-revision apply --redaction UUID --file JSON
   library bundle templates | library bundle inspect --packages UUID,... [--project UUID] [--source-mode redacted|original]
   library bundle list [--q 词] [--page N] [--page-size N] [--archived-only] [--source-mode redacted|original] [--project UUID] | library bundle show --bundle UUID
   library bundle create --file JSON [--request-key UUID] | library bundle update --bundle UUID --version N --file JSON | library bundle archive|restore --bundle UUID --version N
@@ -72,22 +73,21 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   material-package list --project UUID [--page N] [--page-size N] | material-package versions --workflow UUID | project material-mode --project UUID --clear-existing
 【工作流、定制步骤、队列与通道】
   question list --project UUID [--page N] [--limit N] | question show --workflow UUID [--status] | question create --material-package UUID --redaction-attempt UUID --title 名称 [...] | question delete --project UUID --workflow UUID --confirm-title 精确名
-  workflow status --project UUID (--ids UUID,... | --all) | workflow attempts --workflow UUID --ordinal N [--offset N] | workflow delivery show (--workflow UUID | --project UUID (--ids UUID,... | --all) [--base-token BASE --table TABLE])
+  workflow ids --project UUID [--kind all|question|material_package] [--page N] [--page-size N] | workflow status --project UUID (--ids UUID,... | --all) | workflow attempts --workflow UUID --ordinal N [--offset N] | workflow delivery show (--workflow UUID | --project UUID (--ids UUID,... | --all) [--base-token BASE --table TABLE])
   workflow design update --workflow UUID [--direction 文本] [--scenario 文本] [--role 文本] | workflow opening revise --workflow UUID --file JSON | workflow material-scope sync --workflow UUID
-  workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID | workflow answer-score restore --workflow UUID [--answer-only]
+  workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID | workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)
   workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
   workflow delivery-package meta --workflow UUID | workflow delivery-package download --workflow UUID --out 新路径
   workflow deleted-sources --project UUID --ids UUID,... | workflow restore-deleted --project UUID --deleted-after ISO --expected-count N
-  workflow material-docx generate --workflow UUID | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
-  custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
+  workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录] | workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录] | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
+  custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] [--execution-timeout 2h|0 | --no-timeout] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
   workflow hooks show --workflow UUID | hook retry --hook UUID [--acknowledge-side-effects] | attempt resume-hooks --attempt UUID [--acknowledge-side-effects]
   material text --workflow UUID --material UUID --redacted-only | material download --material UUID --out 新路径
-  models catalog | models api-catalog | models show --project UUID | models register --file JSON | models toggle --model-id UUID --enabled true|false
-  step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]]
-  attempt show --attempt UUID | attempt wait --ids UUID,... [--timeout 1h] [--full] | attempt cancel-waiting-score --attempt UUID --workflow UUID --executor UUID | attempt cancel-stopped-executor --attempt UUID --workflow UUID --executor UUID --expected-heartbeat ISO|null --executor-stopped --acknowledge-unknown-result
-  advice show --workflow UUID | advice generate (--workflow UUID | --project UUID (--ids UUID,... | --all))
+  models api-catalog
+  step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 1h|0 | --no-timeout]
+  attempt show --attempt UUID | attempt wait --ids UUID,... [--timeout 1h] [--full]
   batch create --project UUID (--ids UUID,... | --all) --size N --to STEP_KEY --out 新路径 | batch show --file 路径 | batch skip --file 路径 --ids UUID,... --reason 原因
-  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--preset 预设] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
+  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--preset 预设] [--execution-timeout 2h|0 | --no-timeout] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
   dispatch preview (--file 清单.json | --url https://清单地址) | dispatch start (--file 清单.json | --url https://清单地址) [--wait [--timeout 6h]] | dispatch wait --batch UUID [--timeout 6h]
   dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
   system health | monitor sources | monitor show [--source ID] | queue show [--history] | queue diagnose | queue cancel --job UUID | queue adopt --file JSON | queue abandon-job --job UUID --acknowledge-unknown-result | queue abandon-import --job UUID --acknowledge-unknown-result | queue reconcile-failed --job UUID --event UUID --instance UUID
@@ -95,10 +95,9 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   web status | web doctor | web login --provider deepseek|gemini | web close
   offline export --stage redact|prepare|author --out 目录 [--count N] [--web deepseek|gemini] [--project UUID] [--ids UUID,...] | offline import --out 目录 | offline status --out 目录
   remote material run|start --workflow UUID --mode intake|redact|intake-redact --request-key UUID | remote material status|sync (--operation UUID | --workflow UUID --request-key UUID)
-  remote answer run|start|status --workflow UUID --request-key UUID
 【成果、导出与飞书交付】
   result list [--page N] [--page-size N] [--q 词] [--publication all|archived|pending] | result show --workflow UUID
-  export list --project UUID [--page N] [--page-size N] | export create --project UUID [--batch 批次] | export failed --project UUID (--ids UUID,... | --all) | export review --project UUID --ids UUID,...
+  export list --project UUID [--page N] [--page-size N] | export create --project UUID [--batch 批次]
   artifact download --artifact UUID --out 新路径 | export download --export UUID --out 新路径 | siriser download --workflow UUID --out 新路径 | skill-dependency download --workflow UUID --out 新路径
   feishu config show --project UUID | feishu config set --project UUID [--base-token BASE --table TABLE] [--attachment-format docx|pdf] | feishu table create --project UUID --name 表名 [--base-token BASE]
   feishu draft-sync --workflow UUID [--base-token BASE --table TABLE] [--revision-attempt UUID | --replace-record-id recID] [--attachment-format docx|pdf] [--combined-material]
@@ -115,7 +114,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','answer-only','executor-stopped','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','no-deliver','dry-run'].includes(key)) flags.set(key,true);
+    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','no-deliver','dry-run','no-timeout'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -131,8 +130,18 @@ function duration(value: string,maximum=3600000) {
   if(!Number.isFinite(ms)||ms<0||ms>maximum) throw new CliError(`时间须为0至${maximum/3600000}小时，如 30s、10m、1h`);
   return ms;
 }
+function parseExecutionTimeout(value: string): number {
+  const normalized=value.trim().toLowerCase();
+  if(['0','0ms','0s','0m','0h','none','off','no-timeout','infinite'].includes(normalized)) return 0;
+  const ms=duration(value,2147483647);
+  const rounded=Math.round(ms);
+  if(rounded!==0&&(!Number.isSafeInteger(rounded)||rounded<1000||rounded>2147483647)) {
+    throw new CliError('--execution-timeout 须为 0/none（不超时）或 1s 至 596h（如 30m、2h、0）');
+  }
+  return rounded;
+}
 const object = ensurePlainObject;
-const dispatchStatuses=new Set(['queued','succeeded','not_ready','failed','not_found','capacity_exceeded','already_accepted','already_archived']);
+const dispatchStatuses=new Set(['queued','succeeded','not_ready','failed','not_found','capacity_exceeded','already_archived']);
 /**
  * 批量派发回执是 CLI 判断“哪些题已受理”的唯一依据，因此必须逐项绑定本次请求身份。
  * 这里只验证 workflow/attempt ID、唯一性和状态枚举；就绪、版本、队列容量及业务结果仍由 API 决定，
@@ -203,45 +212,43 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'library package usage':['package'],'library package revisions':['package','page','page-size'],'library package create':['name','description','tags'],
       'library package update':['package','version','file'],'library package archive':['package','version'],'library package restore':['package','version'],
       'library files prepare':['manifest','out'],'library import':['name','manifest','request-key','pdf-provider','preserve-images'],'library imports list':['page','page-size'],
+      'library batch preview':['file','manifest-out'],
       'library batch plan':['kind','project','project-query','q','redaction-state','preparation-state','extraction-state','out'],
-      'library batch run':['file'],
+      'library batch run':['file','execution-timeout','no-timeout'],
       'library revision create':['package','version','request-key','manifest','pdf-provider','preserve-images'],
-      'library job start':['revision','kind','target','request-key','pdf-provider','extraction-job','previous-job','template','project','agent-model','reasoning-effort','api-provider','api-model','api-base-url','api-thinking','api-settings-file','web','web-thinking','web-model-label'],
+      'library job start':['revision','kind','target','request-key','pdf-provider','extraction-job','previous-job','template','project','agent-model','reasoning-effort','api-provider','api-model','api-base-url','api-thinking','api-settings-file','web','web-thinking','web-model-label','execution-timeout','no-timeout'],
       'library job show':['job'],'library job cancel':['job'],'library job wait':['job','timeout'],
-      'library prepare start':['revision','redaction','extraction-job','request-key','project','agent-model','reasoning-effort','api-provider','api-model','api-base-url','api-thinking','api-settings-file','execution-timeout','force','web','web-thinking','web-model-label'],'library prepare resume':['job','request-key','execution-timeout'],'library prepare diagnose':['job'],'library prepare list':['package','revision','redaction','project','page','page-size','summary-only'],'library prepare show':['preparation','content'],
+      'library prepare start':['revision','redaction','extraction-job','request-key','project','agent-model','reasoning-effort','api-provider','api-model','api-base-url','api-thinking','api-settings-file','execution-timeout','no-timeout','force','web','web-thinking','web-model-label'],'library prepare resume':['job','request-key','execution-timeout','no-timeout'],'library prepare diagnose':['job'],'library prepare list':['package','revision','redaction','project','page','page-size','summary-only'],'library prepare show':['preparation','content'],
       'library template list':[],'library template show':['template'],
       'library redaction revalidate':['redaction'],
+      'library name-revision source':['redaction','project'],'library name-revision review':['file'],'library name-revision preview':['redaction','project','review-call-id'],'library name-revision apply':['redaction','file'],
       'library documents show':['revision','extraction-job','file'],'library documents export':['plan','out'],'library documents import':['plan','request-key'],'library redaction show':['redaction','file','metadata-only'],
       'library file download':['file','out'],
       'library processing show':[],'library processing update':['version','file'],
       'material-package list':['project','page','page-size'],'material-package versions':['workflow'],
-      'question list':['project','limit','page'],'question show':['workflow','status'],'question delete':['project','workflow','confirm-title'],'question create':['material-package','redaction-attempt','title','scenario','role','level','direction'],'workflow status':['project','ids','all'],
+      'question list':['project','limit','page'],'question show':['workflow','status'],'question delete':['project','workflow','confirm-title'],'question create':['material-package','redaction-attempt','title','scenario','role','level','direction'],'workflow ids':['project','kind','page','page-size'],'workflow status':['project','ids','all'],
       'workflow attempts':['workflow','ordinal','offset'],
       'workflow design update':['workflow','direction','scenario','role'],
       'workflow opening revise':['workflow','file'],'workflow material-scope sync':['workflow'],
-      'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],
-      'workflow answer-score restore':['workflow','answer-only'],
+      'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],'workflow authoring recover-draft':['workflow','attempt','inspect','file'],
       'workflow publish':['workflow','task-id','org','pilot-skip-optional'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
       'workflow delivery-package meta':['workflow'],'workflow delivery-package download':['workflow','out'],
       'workflow deleted-sources':['project','ids'],'workflow restore-deleted':['project','deleted-after','expected-count'],
-      'workflow material-docx generate':['workflow'],'workflow redacted-docx generate':['workflow'],
+      'workflow material-docx generate':['workflow','combined','out-dir'],'workflow material-pdf generate':['workflow','mode','combined','out-dir'],'workflow redacted-docx generate':['workflow'],
       'workflow material-image-docx download':['workflow','out','preparation'],
       'workflow archive-xlsx download':['workflow','out'],
-      'custom-step list':['workflow'],'custom-step run':['workflow','step','file'],'custom-step wait':['workflow','step','timeout'],'custom-step cancel':['workflow','step'],'custom-step repair-evaluation':['workflow','step','file'],
+      'custom-step list':['workflow'],'custom-step run':['workflow','step','file','execution-timeout','no-timeout'],'custom-step wait':['workflow','step','timeout'],'custom-step cancel':['workflow','step'],'custom-step repair-evaluation':['workflow','step','file'],
       'workflow hooks show':['workflow'],'workflow delivery show':['workflow','project','ids','all','base-token','table'],
       'hook retry':['hook','acknowledge-side-effects'],'attempt resume-hooks':['attempt','acknowledge-side-effects'],
       'material text':['workflow','material','redacted-only'],'material download':['material','out'],
       'rules list':['project'],'rules file':['project','path'],
       'rules update':['project','path','file','expected-sha256'],'rules delete':['project','path','expected-sha256'],
-      'models catalog':[],'models api-catalog':[],'models show':['project'],'models register':['file'],'models toggle':['model-id','enabled'],
+      'models api-catalog':[],
       'attempt show':['attempt'],'attempt wait':['ids','timeout','full'],
-      'attempt cancel-waiting-score':['attempt','workflow','executor'],
-      'attempt cancel-stopped-executor':['attempt','workflow','executor','expected-heartbeat','executor-stopped','acknowledge-unknown-result'],
       'queue show':['history'],'queue diagnose':[],'queue cancel':['job'],'queue adopt':['file'],'queue abandon-job':['job','acknowledge-unknown-result'],'queue abandon-import':['job','acknowledge-unknown-result'],'queue reconcile-failed':['job','event','instance'],
       'system health':[],'system concurrency show':[],'system concurrency update':['file'],'system prompts show':[],'system prompts update':['file'],
       'agent config show':[],'agent config update':['file'],'agent test':[],
-      'advice show':['workflow'],'advice generate':['workflow','project','ids','all'],
-      'result list':['page','page-size','q','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
+      'result list':['page','page-size','q','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label','execution-timeout','no-timeout'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
@@ -249,9 +256,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'feishu table create':['project','name','base-token'],'feishu sync':['workflow','base-token','table','attachment-format','combined-material'],
       'feishu sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
       'feishu draft-sync':['workflow','base-token','table','revision-attempt','replace-record-id','attachment-format','combined-material'],'feishu draft-sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
-      'export failed':['project','ids','all'],
-      'export review':['project','ids'],
-      'dispatch pipeline':['project','all','ids','from','packages','count','q','require-prepared','allow-short','bundles','source-dirs','skill-path','level','direction','provider','model','reasoning-effort','preset','reset-failed','regrade-only','pilot-skip-optional','no-deliver','agent-limit','delivery-limit','dry-run','out','wait','timeout'],
+      'dispatch pipeline':['project','all','ids','from','packages','count','q','require-prepared','allow-short','bundles','source-dirs','skill-path','level','direction','provider','model','reasoning-effort','preset','execution-timeout','no-timeout','reset-failed','regrade-only','pilot-skip-optional','no-deliver','agent-limit','delivery-limit','dry-run','out','wait','timeout'],
       'dispatch preview':['file','url'],'dispatch start':['file','url','wait','timeout'],'dispatch wait':['batch','timeout'],'dispatch list':[],'dispatch show':['batch','summary','state'],'dispatch limits':['batch','file'],'dispatch stop':['batch'],'dispatch events':['batch','after'],
       'artifact download':['artifact','out'],'monitor sources':[],'monitor show':['source'],
       'batch create':['project','ids','all','size','to','out'],'batch show':['file'],'batch skip':['file','ids','reason'],
@@ -283,6 +288,12 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       const raw=required(key).trim();
       if(!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(raw))throw new CliError(`--${key} 标识符无效`);
       return raw;
+    };
+    const executionTimeout=():number|undefined=>{
+      if(flags.has('no-timeout')&&flags.has('execution-timeout'))throw new CliError('--no-timeout 与 --execution-timeout 不能同时提供');
+      if(flags.has('no-timeout'))return 0;
+      if(flags.has('execution-timeout'))return parseExecutionTimeout(required('execution-timeout'));
+      return undefined;
     };
     /** 读取 --web/--web-thinking/--web-model-label；任一网页参数出现但缺 --web 即拒绝。 */
     const webSettings=():WebAgentSettings|undefined=>{
@@ -359,28 +370,22 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       return api.form(`/api/material-library/packages/${packageId}/revisions`,'POST',form,signal,versionHeader(required('version')));
     };
     const applySettings=async(projectId:string,settings:any)=>{
-      const allowedFields=['codex','models','steps','answer_generation_policy','answer_tools'];
+      const allowedFields=['codex','steps'];
       if(Object.keys(settings).some(key=>!allowedFields.includes(key)))throw new CliError('设置文件含不支持的字段');
       const operations:{key:string;path:string;method:'PUT'|'DELETE';body?:unknown}[]=[];
       if(Object.hasOwn(settings,'codex')){
         if(settings.codex===null)operations.push({key:'codex',path:`/api/projects/${projectId}/agent-settings`,method:'DELETE'});
         else operations.push({key:'codex',path:`/api/projects/${projectId}/agent-settings`,method:'PUT',body:object(settings.codex,'Codex设置')});
       }
-      if(Object.hasOwn(settings,'models')){
-        if(!Array.isArray(settings.models)||!settings.models.length)throw new CliError('models须包含至少一个模型及其分数上限；项目模型集合不能为空');
-        operations.push({key:'models',path:`/api/projects/${projectId}/answer-models`,method:'PUT',body:{models:settings.models}});
-      }
       if(Object.hasOwn(settings,'steps')){
         const steps=object(settings.steps,'步骤设置');
         for(const [key,value] of Object.entries(steps)){
           const step=getStepDefinition(key);
-          if(!step?.visible||![4,5,6,7].includes(step.ordinal))throw new CliError(`不支持通过设置文件修改步骤：${key}`);
-          if(value===null){if(![4,6].includes(step.ordinal))throw new CliError(`步骤 ${key} 不支持恢复默认`);operations.push({key:`steps.${key}`,path:`/api/projects/${projectId}/steps/${step.ordinal}/config`,method:'DELETE'});}
+          if(!step?.visible||step.ordinal!==4)throw new CliError(`不支持通过设置文件修改步骤：${key}`);
+          if(value===null)operations.push({key:`steps.${key}`,path:`/api/projects/${projectId}/steps/${step.ordinal}/config`,method:'DELETE'});
           else operations.push({key:`steps.${key}`,path:`/api/projects/${projectId}/steps/${step.ordinal}/config`,method:'PUT',body:object(value,`步骤 ${key} 设置`)});
         }
       }
-      if(Object.hasOwn(settings,'answer_generation_policy'))operations.push({key:'answer_generation_policy',path:`/api/projects/${projectId}/answer-generation-policy`,method:'PUT',body:object(settings.answer_generation_policy,'作答时长策略')});
-      if(Object.hasOwn(settings,'answer_tools'))operations.push({key:'answer_tools',path:`/api/projects/${projectId}/answer-tools`,method:'PUT',body:object(settings.answer_tools,'OpenRouter作答工具策略')});
       const applied:string[]=[];
       for(const operation of operations){
         try{if(operation.method==='DELETE')await del(operation.path);else await put(operation.path,operation.body);applied.push(operation.key);}
@@ -389,14 +394,12 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       return{outcome:'complete',applied,note:'项目配置按顺序写入；每项结果来自对应服务端接口。'};
     };
     const projectSettings=async(projectId:string)=>{
-      const [detail,codex,models,answerPolicy,answerTools]=await Promise.all([
-        get(`/api/projects/${projectId}?workflow_page=1&workflow_page_size=1`),get(`/api/projects/${projectId}/agent-settings`),get(`/api/projects/${projectId}/answer-models`),get(`/api/projects/${projectId}/answer-generation-policy`),get(`/api/projects/${projectId}/answer-tools`),
+      const [detail,codex]=await Promise.all([
+        get(`/api/projects/${projectId}?workflow_page=1&workflow_page_size=1`),get(`/api/projects/${projectId}/agent-settings`),
       ]);
-      const selected=Array.isArray(models)?models:[];
-      const completeModelSet=selected.length>0&&selected.every((model:any)=>typeof model.minimum_score==='number'&&Number.isFinite(model.minimum_score)&&model.minimum_score>=0&&model.minimum_score<=100);
       const codexReady=typeof codex.model==='string'&&typeof codex.reasoning_effort==='string';
       const skillReady=detail.project?.skill_exists===true;
-      return{project:detail.project,codex,answer_models:selected,answer_generation_policy:answerPolicy,answer_tools:answerTools,steps:detail.steps??[],readiness:{codex_ready:codexReady,answer_model_set_ready:completeModelSet,skill_ready:skillReady,project_configuration_ready:codexReady&&completeModelSet&&skillReady},readiness_scope:'仅为配置检查；不验证 API、worker、凭证或模型服务是否可用。',notes:[...(selected.length?[]:['尚未选择作答模型；出题可继续，但完整作答与评分达标链需要配置模型及百分制上限。']),...(selected.length&&!completeModelSet?['至少一个模型缺少有效的0至100分数上限，评分后无法完成有效达标判断。']:[]),...(skillReady?[]:['项目当前目录没有可用的 SKILL.md；出题前需要准备项目 skill。'])]};
+      return{project:detail.project,codex,steps:detail.steps??[],readiness:{codex_ready:codexReady,skill_ready:skillReady,project_configuration_ready:codexReady&&skillReady},readiness_scope:'仅为配置检查；不验证 API、worker、凭证或模型服务是否可用。',notes:[...(skillReady?[]:['项目当前目录没有可用的 SKILL.md；出题前需要准备项目 skill。'])]};
     };
     const scope=async(ordinal?:number)=>{
       const project=uuid('project');
@@ -427,8 +430,66 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'workflow material-scope sync': data=await post(`/api/workflows/${uuid('workflow')}/material-scope`);break;
       case 'workflow authoring restore': data=await post(`/api/workflows/${uuid('workflow')}/authoring-results/${uuid('attempt')}/restore`);break;
       case 'workflow authoring select': data=await post(`/api/workflows/${uuid('workflow')}/authoring-results/${uuid('attempt')}/select`,{expected_latest_attempt_id:uuid('expected-latest-attempt')});break;
-      case 'workflow answer-score restore': data=await post(`/api/workflows/${uuid('workflow')}/answer-score-results/restore`,flags.has('answer-only')?{answer_only:true}:{});break;
-      case 'workflow material-docx generate': data=await post(`/api/workflows/${uuid('workflow')}/material-docx`);break;
+      case 'workflow authoring recover-draft': {
+        const wf=uuid('workflow'),att=uuid('attempt');
+        if(flags.has('inspect')===flags.has('file'))throw new CliError('须且只能指定 --inspect 或 --file JSON');
+        data=flags.has('inspect')
+          ?await get(`/api/workflows/${wf}/authoring-results/${att}/recover-draft`)
+          :await post(`/api/workflows/${wf}/authoring-results/${att}/recover-draft`,await readJsonFile(required('file'),'显式题包恢复'));
+        break;
+      }
+      case 'workflow ids': {
+        const kind=flags.has('kind')?required('kind'):undefined;
+        if(kind&&!['all','question','material_package'].includes(kind))throw new CliError('--kind 须为 all、question 或 material_package');
+        const page=flags.has('page')?positiveInteger(required('page'),'页码'):undefined;
+        const pageSize=flags.has('page-size')?positiveInteger(required('page-size'),'每页数量'):undefined;
+        if(pageSize!==undefined&&pageSize>1000)throw new CliError('--page-size 最大为 1000');
+        const query=queryString([['kind',kind],['page',page===undefined?undefined:String(page)],['page_size',pageSize===undefined?undefined:String(pageSize)]]);
+        data=await get(`/api/projects/${uuid('project')}/workflow-ids${query}`);
+        break;
+      }
+      case 'workflow material-docx generate': {
+        const wf=uuid('workflow');
+        const body=flags.has('combined')?{combined:true}:undefined;
+        const generated=await post(`/api/workflows/${wf}/material-docx`,body);
+        if(flags.has('out-dir')){
+          const outDir=resolve(required('out-dir'));
+          try{await mkdir(outDir,{mode:0o700});}catch{throw new CliError('输出目录必须不存在，且父目录须已建立',{kind:'file_error'});}
+          const downloaded:Array<{filename:string;path:string;bytes:number}>=[];
+          try{
+            for(const item of Array.isArray(generated?.artifacts)?generated.artifacts:[]){
+              const fname=String(item?.filename??'');
+              if(!fname||fname.includes('/')||fname.includes('\\'))throw new CliError('服务端返回的材料文件名无效',{kind:'invalid_response'});
+              const saved=await api.downloadTo(`/api/workflows/${wf}/material-export-file?filename=${encodeURIComponent(fname)}`,join(outDir,fname),signal);
+              downloaded.push({filename:fname,...saved});
+            }
+          }catch(err){await rm(outDir,{recursive:true,force:true}).catch(()=>{});throw err;}
+          data={...generated,exported_directory:outDir,exported_files:downloaded};
+        }else data=generated;
+        break;
+      }
+      case 'workflow material-pdf generate': {
+        const wf=uuid('workflow');
+        const mode=flags.get('mode')??'image';
+        if(mode!=='image'&&mode!=='hybrid')throw new CliError('--mode 须为 image 或 hybrid');
+        const body={...(flags.has('mode')?{mode}:{}),...(flags.has('combined')?{combined:true}:{})};
+        const generated=await api.json(`/api/workflows/${wf}/material-pdf`,'POST',Object.keys(body).length?body:{},signal,{},600000);
+        if(flags.has('out-dir')){
+          const outDir=resolve(required('out-dir'));
+          try{await mkdir(outDir,{mode:0o700});}catch{throw new CliError('输出目录必须不存在，且父目录须已建立',{kind:'file_error'});}
+          const downloaded:Array<{filename:string;path:string;bytes:number}>=[];
+          try{
+            for(const item of Array.isArray(generated?.artifacts)?generated.artifacts:[]){
+              const fname=String(item?.filename??'');
+              if(!fname||fname.includes('/')||fname.includes('\\'))throw new CliError('服务端返回的 PDF 文件名无效',{kind:'invalid_response'});
+              const saved=await api.downloadTo(`/api/workflows/${wf}/material-export-file?filename=${encodeURIComponent(fname)}`,join(outDir,fname),signal);
+              downloaded.push({filename:fname,...saved});
+            }
+          }catch(err){await rm(outDir,{recursive:true,force:true}).catch(()=>{});throw err;}
+          data={...generated,exported_directory:outDir,exported_files:downloaded};
+        }else data=generated;
+        break;
+      }
       case 'workflow redacted-docx generate': data=await post(`/api/workflows/${uuid('workflow')}/redacted-docx`);break;
       case 'workflow material-image-docx download': data=await api.downloadTo(`/api/workflows/${uuid('workflow')}/material-image-docx${queryString([['preview_preparation_id',flags.has('preparation')?uuid('preparation'):undefined]])}`,required('out'),signal);break;
       case 'workflow archive-xlsx download': data=await api.downloadTo(`/api/workflows/${uuid('workflow')}/archive-xlsx`,required('out'),signal);break;
@@ -456,7 +517,9 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'custom-step list': data=await get(`/api/workflows/${uuid('workflow')}/custom-steps`);break;
       case 'custom-step run': {
         const body=flags.has('file')?await readJsonFile(required('file'),'定制步骤参数'):{};
-        data=await post(`/api/workflows/${uuid('workflow')}/custom-steps/${encodeURIComponent(stepSlug('step'))}/run`,body);break;
+        const execTimeout=executionTimeout();
+        const mergedBody=execTimeout===0?{...body,no_timeout:true,timeout_ms:0}:execTimeout!==undefined?{...body,timeout_ms:execTimeout}:body;
+        data=await post(`/api/workflows/${uuid('workflow')}/custom-steps/${encodeURIComponent(stepSlug('step'))}/run`,mergedBody);break;
       }
       case 'custom-step cancel': data=await post(`/api/workflows/${uuid('workflow')}/custom-steps/${encodeURIComponent(stepSlug('step'))}/cancel`);break;
       case 'custom-step repair-evaluation': data=await put(`/api/workflows/${uuid('workflow')}/custom-steps/${encodeURIComponent(stepSlug('step'))}/repair-evaluation`,await readJsonFile(required('file'),'返修评价'));break;
@@ -478,7 +541,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       case 'workflow attempts': {
         const ordinal=positiveInteger(required('ordinal'),'步骤ordinal');
-        if(![1,4,5,6,7,8,9].includes(ordinal))throw new CliError('--ordinal 须为可见步骤 ordinal（1,4,5,6,7,8,9）');
+        if(![1,4,8,9].includes(ordinal))throw new CliError('--ordinal 须为可见步骤 ordinal（1,4,8,9）');
         const rawOffset=flags.has('offset')?required('offset'):undefined;
         if(rawOffset!==undefined&&(!/^\d+$/.test(rawOffset)||!Number.isSafeInteger(Number(rawOffset))))throw new CliError('--offset 须为非负整数');
         data=await get(`/api/workflows/${uuid('workflow')}/steps/${ordinal}/attempts${queryString([['offset',rawOffset]])}`);break;
@@ -577,7 +640,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         const detail=await get(`/api/workflows/${workflow}?view=status`),project=id(detail.workflow?.project_id,'项目');
         await readFeishuConfig(api,project,signal,true,attachmentFormat!==undefined,flags.has('combined-material'));
         data=await api.json(`/api/workflows/${workflow}/feishu-draft-sync`,'POST',{...(target?{target}:{}),...(flags.has('revision-attempt')?{revision_attempt_id:uuid('revision-attempt')}:{}),...(replaceRecordId?{replace_record_id:replaceRecordId}:{}),...(attachmentFormat?{attachment_format:attachmentFormat}:{}),...(flags.has('combined-material')?{combined_material:true}:{})},signal,{},FEISHU_REQUEST_TIMEOUT_MS);
-        return{outcome:data.status==='succeeded'&&data.verification?.status==='passed'?'complete':'partial',data,note:'草稿仅表示出题结果已上传飞书，字段“题目是否完成”为未完成；不代表评分、达标、归档或平台验收。'};
+        return{outcome:data.status==='succeeded'&&data.verification?.status==='passed'?'complete':'partial',data,note:'草稿仅表示出题结果已上传飞书，字段“题目是否完成”为未完成；不代表归档或平台验收。'};
       }
       case 'feishu draft-sync-batch': {
         const batchConcurrency=flags.has('concurrency')?positiveInteger(required('concurrency'),'并发数'):4;
@@ -824,8 +887,16 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
           ...(flags.has('auto-author')?{auto_author:true}:{}),
         });break;
       }
+      case 'library batch preview': {
+        data=await post('/api/material-library/batches/preview',await readJsonFile(required('file'),'材料批次预览请求'));
+        if(flags.has('manifest-out')){
+          if(!data.manifest)throw new CliError('没有可执行材料，未写出派发清单');
+          await writeExclusiveJson(required('manifest-out'),data.manifest,'无法独占创建批次清单');
+        }
+        break;
+      }
       case 'library batch plan': data=await planLibraryBatch(api,flags,required('out'),signal);break;
-      case 'library batch run': {data=await runLibraryBatch(api,required('file'),signal);return {outcome:data.items.some((item:any)=>item.state==='unknown'||item.state==='planned')?'partial':'complete',data};}
+      case 'library batch run': {data=await runLibraryBatch(api,required('file'),signal,executionTimeout());return {outcome:data.items.some((item:any)=>item.state==='unknown'||item.state==='planned')?'partial':'complete',data};}
       case 'library package list': {
         const query=queryString([['q',flags.has('q')?required('q'):undefined],['page',flags.has('page')?String(positiveInteger(required('page'),'页码')):undefined],['page_size',flags.has('page-size')?String(positiveInteger(required('page-size'),'每页数量')):undefined],['ready_only',flags.has('ready-only')?'true':undefined],['redaction_state',flags.has('redaction-state')?required('redaction-state'):undefined],['preparation_state',flags.has('preparation-state')?required('preparation-state'):undefined],['archived_only',flags.has('archived-only')?'true':undefined],['project_id',flags.has('project')?uuid('project'):undefined]]);
         data=await get(`/api/material-library/packages${query}`);break;
@@ -851,6 +922,10 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'library revision create': data=await createLibraryRevision(uuid('package'));break;
       case 'library template list': data=await get('/api/material-library/redaction-templates');break;
       case 'library template show': {const catalog=await get('/api/material-library/redaction-templates');data=catalog.items.find((t:any)=>t.id===required('template'));if(!data)throw new CliError('脱敏模板不存在');break;}
+      case 'library name-revision source': data=await get(`/api/material-library/redactions/${uuid('redaction')}/name-revision-source?project_id=${uuid('project')}`);break;
+      case 'library name-revision review': data=await api.json('/api/material-library/name-revisions/review-mappings','POST',await readJsonFile(required('file'),'主体映射复核'),signal,{},600000);break;
+      case 'library name-revision preview': data=await post(`/api/material-library/redactions/${uuid('redaction')}/name-revisions/preview`,{project_id:uuid('project'),review_call_id:required('review-call-id')});break;
+      case 'library name-revision apply': data=await post(`/api/material-library/redactions/${uuid('redaction')}/name-revisions/apply`,await readJsonFile(required('file'),'名称修订应用'));break;
       case 'library job start': {
         const kind=required('kind'),target=required('target');
         if(!['intake','extract','redact'].includes(kind)||!['local','server'].includes(target))throw new CliError('任务 kind 或 execution target 无效');
@@ -863,7 +938,8 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         if(flags.has('pdf-provider')&&kind!=='extract')throw new CliError('--pdf-provider 仅用于extract任务');
         const provider=flags.has('pdf-provider')?required('pdf-provider'):undefined;
         if(provider&&!['glm-ocr','mineru-api','mineru-cli'].includes(provider))throw new CliError('--pdf-provider 无效');
-        const body={kind,request_key:uuid('request-key'),execution_target:target,...(provider?{pdf_provider:provider}:{}),...(flags.has('project')?{project_id:uuid('project')}:{}),...(flags.has('template')?{template_id:required('template')}:{}),...(flags.has('extraction-job')?{extraction_job_id:uuid('extraction-job')}:{}) ,...(flags.has('previous-job')?{previous_job_id:uuid('previous-job')}:{}) ,...(hasAgentModel?{agent_settings:{model:required('agent-model'),reasoning_effort:required('reasoning-effort')}}:{}),...(apiSettings?{api_settings:apiSettings}:{})};
+        const execTimeout=executionTimeout();
+        const body={kind,request_key:uuid('request-key'),execution_target:target,...(provider?{pdf_provider:provider}:{}),...(flags.has('project')?{project_id:uuid('project')}:{}),...(flags.has('template')?{template_id:required('template')}:{}),...(flags.has('extraction-job')?{extraction_job_id:uuid('extraction-job')}:{}) ,...(flags.has('previous-job')?{previous_job_id:uuid('previous-job')}:{}) ,...(hasAgentModel?{agent_settings:{model:required('agent-model'),reasoning_effort:required('reasoning-effort')}}:{}),...(apiSettings?{api_settings:apiSettings}:{}),...(execTimeout===0?{no_timeout:true,execution_timeout_ms:0}:execTimeout!==undefined?{execution_timeout_ms:execTimeout}:{})};
         data=await post(`/api/material-library/revisions/${uuid('revision')}/jobs`,body);break;
       }
       case 'library prepare start': {
@@ -872,9 +948,13 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         const web=webSettings();
         const apiSettings=await readApiSettings();
         if([flags.has('agent-model'),Boolean(web),Boolean(apiSettings)].filter(Boolean).length>1)throw new CliError('Agent、API 与网页Agent设置不能同时提供');
-        data=await post(`/api/material-library/revisions/${uuid('revision')}/prepare`,{request_key:uuid('request-key'),...(flags.has('force')?{force:true}:{}),...(flags.has('execution-timeout')?{execution_timeout_ms:duration(required('execution-timeout'),86400000)}:{}),...(flags.has('redaction')?{redaction_id:uuid('redaction')}:{extraction_job_id:uuid('extraction-job')}),...(flags.has('project')?{project_id:uuid('project')}:{}),...(flags.has('agent-model')?{agent_settings:{model:required('agent-model'),reasoning_effort:required('reasoning-effort')}}:{}),...(apiSettings?{api_settings:apiSettings}:{}),...(web?{web_settings:web}:{})});break;
+        const execTimeout=executionTimeout();
+        data=await post(`/api/material-library/revisions/${uuid('revision')}/prepare`,{request_key:uuid('request-key'),...(flags.has('force')?{force:true}:{}),...(execTimeout===0?{no_timeout:true,execution_timeout_ms:0}:execTimeout!==undefined?{execution_timeout_ms:execTimeout}:{}),...(flags.has('redaction')?{redaction_id:uuid('redaction')}:{extraction_job_id:uuid('extraction-job')}),...(flags.has('project')?{project_id:uuid('project')}:{}),...(flags.has('agent-model')?{agent_settings:{model:required('agent-model'),reasoning_effort:required('reasoning-effort')}}:{}),...(apiSettings?{api_settings:apiSettings}:{}),...(web?{web_settings:web}:{})});break;
       }
-      case 'library prepare resume': data=await post(`/api/material-library/jobs/${uuid('job')}/prepare-resume`,{request_key:uuid('request-key'),...(flags.has('execution-timeout')?{execution_timeout_ms:duration(required('execution-timeout'),86400000)}:{})});break;
+      case 'library prepare resume': {
+        const execTimeout=executionTimeout();
+        data=await post(`/api/material-library/jobs/${uuid('job')}/prepare-resume`,{request_key:uuid('request-key'),...(execTimeout===0?{no_timeout:true,execution_timeout_ms:0}:execTimeout!==undefined?{execution_timeout_ms:execTimeout}:{})});break;
+      }
       case 'library prepare diagnose': {
         const job=await get(`/api/material-library/jobs/${uuid('job')}`);
         if(job.kind!=='prepare')throw new CliError('指定任务不是材料整理任务');
@@ -936,7 +1016,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       case 'project prompt update': {
         const ordinal=positiveInteger(required('ordinal'),'步骤ordinal');
-        if(![4,5,6].includes(ordinal))throw new CliError('--ordinal 仅支持共享步骤提示词 4、5 或 6');
+        if(ordinal!==4)throw new CliError('--ordinal 仅支持共享步骤提示词 4');
         let prompt:string;
         try{prompt=await readFile(required('file'),'utf8');}catch{throw new CliError('提示词文件无法读取',{kind:'file_error'});}
         if(!prompt.trim()||prompt.length>12000)throw new CliError('步骤提示词须为1至12000字符的非空文本');
@@ -982,11 +1062,9 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         }
         if(command==='question show'&&flags.has('status')&&flags.get('status')!==true)throw new CliError('--status 不接受参数值');
         data=await get(`/api/workflows/${uuid('workflow')}${command==='question show'&&flags.has('status')?'?view=status':''}`);
-        const decision=data.steps?.find((step:any)=>step.ordinal===7);
-        const rawDecision=decision?.result;
-        const acceptedDecision=readAcceptanceResult(rawDecision);
-        const decisionResult=acceptedDecision??(rawDecision&&typeof rawDecision==='object'&&!Array.isArray(rawDecision)?rawDecision:{});
-        return {outcome:'complete',data,business:{execution_status:decision?.status??null,...decisionResult}};
+        const author=data.steps?.find((step:any)=>step.ordinal===4);
+        const archive=data.steps?.find((step:any)=>step.ordinal===8);
+        return {outcome:'complete',data,business:{execution_status:archive?.status??author?.status??null,authoring_status:author?.status??null,publication_status:archive?.status??null}};
       }
       case 'project create': {
         const backend=flags.has('material-backend')?required('material-backend'):'library_v1';
@@ -1072,25 +1150,9 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'project skill generate': data=await post(`/api/projects/${uuid('project')}/skill/generate`,await readJsonFile(required('file'),'Skill生成设置'));break;
       case 'project skill adopt': data=await post(`/api/projects/${uuid('project')}/skill/attempts/${uuid('attempt')}/adopt`);break;
       case 'project skills': data=await get(`/api/projects/${uuid('project')}/skills`);break;
-      case 'models catalog': data=await get('/api/answer-models');break;
       case 'models api-catalog': data=await get('/api/llm-api/models');break;
-      case 'models show': data=await get(`/api/projects/${uuid('project')}/answer-models`);break;
-      case 'models register': data=await post('/api/answer-models',await readJsonFile(required('file'),'模型注册'));break;
-      case 'models toggle': {
-        const rawEnabled=required('enabled');
-        if(!['true','false'].includes(rawEnabled))throw new CliError('--enabled 只接受 true 或 false');
-        data=await put(`/api/answer-models/${uuid('model-id')}`,{enabled:rawEnabled==='true'});break;
-      }
       case 'attempt show': data=await get(`/api/attempts/${uuid('attempt')}`);break;
       case 'attempt wait': return await waitAttempts(api,ids(),duration(flags.has('timeout')?required('timeout'):'1h'),signal,flags.has('full'));
-      case 'attempt cancel-waiting-score': data=await post(`/api/attempts/${uuid('attempt')}/cancel-waiting-score`,{workflow_id:uuid('workflow'),executor_id:uuid('executor')});break;
-      case 'attempt cancel-stopped-executor': {
-        if(!flags.has('executor-stopped')||!flags.has('acknowledge-unknown-result'))throw new CliError('取消停机尝试须同时确认 --executor-stopped 与 --acknowledge-unknown-result');
-        const rawHeartbeat=required('expected-heartbeat');
-        const expectedHeartbeat=rawHeartbeat==='null'?null:rawHeartbeat;
-        if(expectedHeartbeat!==null&&!Number.isFinite(Date.parse(expectedHeartbeat)))throw new CliError('--expected-heartbeat 须为 ISO 时间或 null');
-        data=await post(`/api/attempts/${uuid('attempt')}/cancel-stopped-executor`,{workflow_id:uuid('workflow'),executor_id:uuid('executor'),expected_heartbeat_at:expectedHeartbeat,executor_stopped:true,acknowledge_unknown_result:true});break;
-      }
       case 'result list': {
         const page=flags.get('page')??'1',size=flags.get('page-size')??'100';
         if(typeof page!=='string'||typeof size!=='string'||!/^\d+$/.test(page)||!/^\d+$/.test(size)||Number(page)<1||Number(size)<1||Number(size)>500)throw new CliError('成果分页参数无效');
@@ -1117,20 +1179,8 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'agent config show': data=await get('/api/agent/config');break;
       case 'agent config update': data=await put('/api/agent/config',await readJsonFile(required('file'),'Agent配置'));break;
       case 'agent test': data=await post('/api/agent/test');break;
-      case 'advice show': data=await get(`/api/workflows/${uuid('workflow')}/revision-advice`);break;
-      case 'advice generate': {
-        const generate=async(workflow:string)=>{try{return await post(`/api/workflows/${workflow}/revision-advice`);}catch(error){if(error instanceof CliError&&error.detail.kind==='http_error'&&typeof error.detail.http_status==='number'&&error.detail.http_status>=400&&error.detail.http_status<500)throw new CliError(error.message,{...error.detail,outcome_unknown:false,dispatched:false});throw error;}};
-        if(flags.has('workflow')){if(['project','ids','all'].some(key=>flags.has(key)))throw new CliError('--workflow不可与项目批量范围并用');data=await generate(uuid('workflow'));break;}
-        const {project,selected}=await scope(4);const results:any[]=[];let full=false,unknown=false;
-        for(const workflow of selected){
-          if(full||unknown){results.push({workflow_id:workflow,status:'not_dispatched',reason:full?'本机待领取容量已满':'上项回执未知，停止继续派发'});continue;}
-          try{const result=await generate(workflow);results.push({workflow_id:workflow,status:'queued',...object(result,'返修建议')});}
-          catch(error){const detail=error instanceof CliError?error.detail:{};full=detail.code==='local_queue_full';unknown=detail.outcome_unknown===true;results.push({workflow_id:workflow,status:full?'capacity_exceeded':'not_dispatched',error:error instanceof Error?error.message:'派发失败',...detail});}
-        }
-        return{outcome:results.every(row=>row.status==='queued')?'complete':'partial',project_id:project,results,advice_attempt_ids:results.filter(row=>row.status==='queued').map(row=>row.id)};
-      }
       case 'dispatch pipeline': {
-        return await runDispatchPipeline(api,flags,raw=>duration(raw??'6h',86400000),signal);
+        return await runDispatchPipeline(api,flags,raw=>duration(raw??'6h',86400000),signal,executionTimeout());
       }
       case 'dispatch preview':
       case 'dispatch start': {
@@ -1187,6 +1237,8 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         if(!step?.visible)throw new CliError('步骤 key 无效或属于隐藏步骤，请查看 step list');
         const web=webSettings();
         if(web&&step.ordinal!==4)throw new CliError('--web 仅用于 author_question');
+        const execTimeout=executionTimeout();
+        if(execTimeout!==undefined&&![4,9].includes(step.ordinal))throw new CliError('--execution-timeout / --no-timeout 仅用于 author_question 或 redact_materials');
         const providerFlag=flags.get('provider');
         const modelFlag=flags.get('model');
         const effortFlag=flags.get('reasoning-effort')??flags.get('effort');
@@ -1198,29 +1250,25 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
           ...(effortFlag?{reasoning_effort:effortFlag}:{}),
           ...(skillPathFlag?{skill_path:skillPathFlag}:{}),
         }:undefined;
+        const timeoutBody=execTimeout===0?{no_timeout:true,timeout_ms:0}:execTimeout!==undefined?{timeout_ms:execTimeout}:{};
         const {project,selected}=await scope(step.ordinal);
         const batches: any[]=[];const results:any[]=[];let failed=false;
         // 不重试 POST。后续分组发生网络错误时保留已经取得的任务 ID，并停止继续派发。
         for(let i=0;i<selected.length;i+=100) {
           const workflowIds=selected.slice(i,i+100);
           try {
-            const response=object(await post(`/api/projects/${project}/steps/${step.ordinal}/run-batch`,{workflow_ids:workflowIds,...(web?{web_settings:web}:{}),...(authoringSettings?{authoring_settings:authoringSettings}:{})}),'派发');
+            const response=object(await post(`/api/projects/${project}/steps/${step.ordinal}/run-batch`,{workflow_ids:workflowIds,...(web?{web_settings:web}:{}),...(authoringSettings?{authoring_settings:authoringSettings}:{}),...timeoutBody}),'派发');
             const rows=dispatchResults(response.results,workflowIds);
             batches.push({workflow_ids:workflowIds,data:response});results.push(...rows);
           } catch(error) {
             failed=true;batches.push({workflow_ids:workflowIds,error:error instanceof CliError?{message:error.message,...error.detail}:{kind:'unknown_error'},unsubmitted_workflow_ids:selected.slice(i+100)});break;
           }
         }
-        return {outcome:failed||results.some(r=>!['queued','succeeded','already_accepted','already_archived'].includes(r.status))?'partial':'complete',
+        return {outcome:failed||results.some(r=>!['queued','succeeded','already_archived'].includes(r.status))?'partial':'complete',
           step_key:step.key,project_id:project,selected_workflow_ids:selected,batches,dispatch:results,
           attempt_ids:[...new Set<string>(results.flatMap(r=>[r.attempt_id,...(r.attempt_ids??[])].filter(Boolean)))]};
       }
       case 'export list': {const page=flags.get('page')??'1',size=flags.get('page-size')??'100';if(typeof page!=='string'||typeof size!=='string'||!/^\d+$/.test(page)||!/^\d+$/.test(size)||Number(page)<1||Number(size)<1||Number(size)>500)throw new CliError('导出分页参数无效');data=await get(`/api/projects/${uuid('project')}/exports?page=${page}&page_size=${size}`);break;}
-      case 'export failed': {
-        if(flags.has('all')===flags.has('ids'))throw new CliError('须且只能提供 --ids 或 --all');
-        return await exportFailedQuestions(api,uuid('project'),flags.has('ids')?ids():undefined,signal);
-      }
-      case 'export review': return await exportFailedQuestions(api,uuid('project'),ids(),signal,'review');
       case 'export create': data=await post(`/api/projects/${uuid('project')}/export`,{batch:flags.get('batch')??null});break;
       case 'artifact download': case 'export download': {
         const out=required('out');
@@ -1275,5 +1323,5 @@ async function waitAttempts(api: ApiClient, ids: string[], timeout: number, sign
   const attempts=ids.map(attempt=>({id:attempt,...(snapshots.get(attempt)??{}),...(errors.has(attempt)?{read_error:errors.get(attempt)}:{})}));
   const stillRunning=attempts.some(a=>!a.status||['waiting','running'].includes(a.status));
   return {outcome:errors.size||attempts.some(a=>a.status==='failed')?'partial':stillRunning?'waiting':'complete',attempts,
-    completion_scope:'attempt',note:'终态仅代表attempt执行结束；达标结论须重新读取 result show。归档成功不代表飞书交付完成，须另查 workflow delivery show 的回执。等待到期不会取消或重新派发任务。'};
+    completion_scope:'attempt',note:'终态仅代表attempt执行结束；归档成功不代表飞书交付完成，须另查 workflow delivery show 的回执。等待到期不会取消或重新派发任务。'};
 }

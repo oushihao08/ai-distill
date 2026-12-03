@@ -11,14 +11,14 @@ import {localQueue,withLocalQueueRoot,withLocalExecution,localClaimSql,localWait
 async function fixture(run:(q:LocalQueue)=>Promise<void>){const before=process.env.EXECUTION_QUEUE_MODE;process.env.EXECUTION_QUEUE_MODE='local';const root=mkdtempSync(join(tmpdir(),'queue-runtime-')),q=new LocalQueue(root,'test-device');try{await run(q);}finally{q.close();rmSync(root,{recursive:true,force:true});if(before===undefined)delete process.env.EXECUTION_QUEUE_MODE;else process.env.EXECUTION_QUEUE_MODE=before;}}
 test('multi-model admission rejects the complete group before creating cloud dispatch ownership',()=>fixture(async q=>{
  const id=randomUUID();q.intent(id,'step','agent','authoring');q.confirm(id);const context=q.claim('agent')!;
- const limit=localQueueLimits(q).agent,entries=Array.from({length:limit+1},()=>({id:randomUUID(),kind:'step' as const,lane:'agent' as const,route:'score'}));
+ const limit=localQueueLimits(q).agent,entries=Array.from({length:limit+1},()=>({id:randomUUID(),kind:'step' as const,lane:'agent' as const,route:'authoring'}));
  let writes=0;const db={query:async()=>{writes++;return{rows:[{executor_id:q.executorId}]};}} as never;
  await expect(withLocalExecution(q,context,()=>registerLocalJobs(db,entries))).rejects.toBeInstanceOf(QueueCapacityError);
  expect(writes).toBe(0);expect(entries.every(item=>q.get(item.id)===null)).toBe(true);
 }));
 test('registration reserves only new jobs and confirms them within local waiting capacity',()=>fixture(async q=>{
  const id=randomUUID();q.intent(id,'step','agent','authoring');q.confirm(id);const context=q.claim('agent')!;
- const limit=localQueueLimits(q).agent,entries=Array.from({length:limit},()=>({id:randomUUID(),kind:'step' as const,lane:'agent' as const,route:'score'}));
+ const limit=localQueueLimits(q).agent,entries=Array.from({length:limit},()=>({id:randomUUID(),kind:'step' as const,lane:'agent' as const,route:'authoring'}));
  const db={query:async()=>({rows:[{executor_id:q.executorId}]})} as never;
  await withLocalExecution(q,context,()=>registerLocalJobs(db,entries));
  expect(q.capacity('agent',limit).reserved).toBe(limit);
@@ -27,15 +27,15 @@ test('registration reserves only new jobs and confirms them within local waiting
  await withLocalExecution(q,context,()=>registerLocalJobs(db,entries));expect(q.capacity('agent',limit).waiting).toBe(limit);
 }));
 test('local mode cannot claim any cloud task without a local lease context',()=>fixture(async()=>{expect(localClaimSql('a')).toContain('FALSE');expect(localClaimSql('a',true)).toContain('FALSE');}));
-test('local context restricts claim to exact validated ID and disables stale recovery',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','answer');q.confirm(id);const j=q.claim('api')!;await withLocalExecution(q,j,async()=>{expect(localClaimSql('a')).toContain(id);expect(localClaimSql('a',true)).toContain('FALSE');expect(localWaitingSql('a')).toContain("'running'");expect(()=>localClaimSql('a;DROP')).toThrow();});}));
-test('only acknowledged own registrations become executable',()=>fixture(async q=>{const own=randomUUID(),foreign=randomUUID(),unknown=randomUUID();for(const id of [own,foreign,unknown])q.intent(id,'step','api','answer');const pool={query:async()=>({rows:[{job_id:own,executor_id:q.executorId},{job_id:foreign,executor_id:randomUUID()}]})} as unknown as Pool;await reconcileRegistrations(pool,q);expect(q.get(own)?.state).toBe('queued');expect(q.get(foreign)?.state).toBe('cancelled');expect(q.get(foreign)?.cancel_synced).toBe(1);expect(q.get(unknown)?.state).toBe('pending_registration');}));
-test('saved result turns transient publication error into pending commit, not new model attempt',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','answer');q.confirm(id);const j=q.claim('api')!;await withLocalExecution(q,j,async()=>{await q.call(id,'answer',async()=>({text:'result'}));expect(()=>deferLocalPublication(Object.assign(new Error('connection lost'),{code:'ECONNRESET'}))).toThrow(PendingLocalCommit);expect(()=>deferLocalPublication(Object.assign(new Error('invalid constraint'),{code:'23514'}))).not.toThrow();});}));
-test('cancel remains durable when cloud is disconnected',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','answer');q.confirm(id);q.cancel(id);const pool={connect:async()=>{throw Object.assign(new Error('offline'),{code:'ECONNRESET'});}} as unknown as Pool;await expect(synchronizeCancellation(pool,q,id)).rejects.toThrow('offline');expect(q.get(id)?.cancel_requested).toBe(1);expect(q.get(id)?.cancel_synced).toBe(0);expect(q.claim('api')).toBeNull();}));
-test('unconfirmed or foreign registration does not block other local cancellation work',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','answer');q.cancel(id);const queries:string[]=[];const pool={connect:async()=>({query:async(input:string|{text:string})=>{const sql=typeof input==='string'?input:input.text;queries.push(sql);return{rows:[]};},release(){}})} as unknown as Pool;await synchronizeCancellation(pool,q,id);expect(queries).toContain('ROLLBACK');expect(q.get(id)?.cancel_synced).toBe(0);}));
-test('late cancellation preserves an already published success',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','answer');q.confirm(id);q.cancel(id);const queries:string[]=[];const pool={connect:async()=>({query:async(input:string|{text:string})=>{const sql=typeof input==='string'?input:input.text;queries.push(sql);return{rows:sql.includes('SELECT executor_id')?[{executor_id:q.executorId}]:sql.includes('SELECT status')?[{status:'succeeded'}]:[]};},release(){}})} as unknown as Pool;await synchronizeCancellation(pool,q,id);expect(q.get(id)?.state).toBe('committed');expect(q.get(id)?.cancel_synced).toBe(1);expect(queries.some(sql=>sql.startsWith('UPDATE'))).toBe(false);}));
+test('local context restricts claim to exact validated ID and disables stale recovery',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','redaction');q.confirm(id);const j=q.claim('api')!;await withLocalExecution(q,j,async()=>{expect(localClaimSql('a')).toContain(id);expect(localClaimSql('a',true)).toContain('FALSE');expect(localWaitingSql('a')).toContain("'running'");expect(()=>localClaimSql('a;DROP')).toThrow();});}));
+test('only acknowledged own registrations become executable',()=>fixture(async q=>{const own=randomUUID(),foreign=randomUUID(),unknown=randomUUID();for(const id of [own,foreign,unknown])q.intent(id,'step','api','redaction');const pool={query:async()=>({rows:[{job_id:own,executor_id:q.executorId},{job_id:foreign,executor_id:randomUUID()}]})} as unknown as Pool;await reconcileRegistrations(pool,q);expect(q.get(own)?.state).toBe('queued');expect(q.get(foreign)?.state).toBe('cancelled');expect(q.get(foreign)?.cancel_synced).toBe(1);expect(q.get(unknown)?.state).toBe('pending_registration');}));
+test('saved result turns transient publication error into pending commit, not new model attempt',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','redaction');q.confirm(id);const j=q.claim('api')!;await withLocalExecution(q,j,async()=>{await q.call(id,'redaction',async()=>({text:'result'}));expect(()=>deferLocalPublication(Object.assign(new Error('connection lost'),{code:'ECONNRESET'}))).toThrow(PendingLocalCommit);expect(()=>deferLocalPublication(Object.assign(new Error('invalid constraint'),{code:'23514'}))).not.toThrow();});}));
+test('cancel remains durable when cloud is disconnected',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','redaction');q.confirm(id);q.cancel(id);const pool={connect:async()=>{throw Object.assign(new Error('offline'),{code:'ECONNRESET'});}} as unknown as Pool;await expect(synchronizeCancellation(pool,q,id)).rejects.toThrow('offline');expect(q.get(id)?.cancel_requested).toBe(1);expect(q.get(id)?.cancel_synced).toBe(0);expect(q.claim('api')).toBeNull();}));
+test('unconfirmed or foreign registration does not block other local cancellation work',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','redaction');q.cancel(id);const queries:string[]=[];const pool={connect:async()=>({query:async(input:string|{text:string})=>{const sql=typeof input==='string'?input:input.text;queries.push(sql);return{rows:[]};},release(){}})} as unknown as Pool;await synchronizeCancellation(pool,q,id);expect(queries).toContain('ROLLBACK');expect(q.get(id)?.cancel_synced).toBe(0);}));
+test('late cancellation preserves an already published success',()=>fixture(async q=>{const id=randomUUID();q.intent(id,'step','api','redaction');q.confirm(id);q.cancel(id);const queries:string[]=[];const pool={connect:async()=>({query:async(input:string|{text:string})=>{const sql=typeof input==='string'?input:input.text;queries.push(sql);return{rows:sql.includes('SELECT executor_id')?[{executor_id:q.executorId}]:sql.includes('SELECT status')?[{status:'succeeded'}]:[]};},release(){}})} as unknown as Pool;await synchronizeCancellation(pool,q,id);expect(q.get(id)?.state).toBe('committed');expect(q.get(id)?.cancel_synced).toBe(1);expect(queries.some(sql=>sql.startsWith('UPDATE'))).toBe(false);}));
 
 test('unregistered cancellation backlog uses one owner read per bounded round without opening transactions',()=>fixture(async q=>{
- const ids=Array.from({length:39},()=>randomUUID());for(const id of ids){q.intent(id,'step','api','answer');q.cancel(id);}
+ const ids=Array.from({length:39},()=>randomUUID());for(const id of ids){q.intent(id,'step','api','redaction');q.cancel(id);}
  const originalList=q.list.bind(q);q.list=()=>{throw new Error('reconciliation must not materialize history');};
  let reads=0,connections=0;const seen=new Set<string>();
  const pool={query:async(query:{text:string;query_timeout:number},args:string[][])=>{
@@ -49,7 +49,7 @@ test('unregistered cancellation backlog uses one owner read per bounded round wi
 
 test('batch cancellation preflight preserves missing owners and transactional checks, and isolates failures',()=>fixture(async q=>{
  const missing=randomUUID(),failed=randomUUID(),own=randomUUID(),foreign=randomUUID();
- for(const id of [missing,failed,own,foreign]){q.intent(id,'step','api','answer');q.cancel(id);}
+ for(const id of [missing,failed,own,foreign]){q.intent(id,'step','api','redaction');q.cancel(id);}
  let fail=true;const checked:string[]=[],released:unknown[]=[],foreignOwner=randomUUID();
  const pool={query:async()=>({rows:[{job_id:failed},{job_id:own},{job_id:foreign}]}),connect:async()=>({query:async(input:string|{text:string},args?:string[])=>{
   const sql=typeof input==='string'?input:input.text;
@@ -65,7 +65,7 @@ test('batch cancellation preflight preserves missing owners and transactional ch
 }));
 
 test('late registration is picked up in a later cancellation round and an owner disappearing after preflight stays unconfirmed',()=>fixture(async q=>{
- const id=randomUUID();q.intent(id,'step','api','answer');q.cancel(id);
+ const id=randomUUID();q.intent(id,'step','api','redaction');q.cancel(id);
  let registered=false,ownerPresent=false,connections=0;
  const pool={query:async()=>({rows:registered?[{job_id:id}]:[]}),connect:async()=>{
   connections++;
@@ -80,7 +80,7 @@ test('late registration is picked up in a later cancellation round and an owner 
 
 test('finished reconciliation settles failures and continues past an unavailable item with bounded batches',()=>fixture(async q=>{
  const {reconcileFinishedJobs}=await import('./runtime');
- const ids=Array.from({length:25},()=>randomUUID());for(const id of ids){q.intent(id,'step','api','answer');q.resolve(id,'needs_review');}
+ const ids=Array.from({length:25},()=>randomUUID());for(const id of ids){q.intent(id,'step','api','redaction');q.resolve(id,'needs_review');}
  let reads=0;const seen=new Set<string>();
  const pool={query:async(_sql:string,args:string[])=>{reads++;seen.add(args[0]!);if(args[0]===ids[0])throw new Error('synthetic failure');return{rows:[{status:'failed'}]};}} as unknown as Pool;
  await reconcileFinishedJobs(pool,q);expect(reads).toBe(20);
@@ -101,7 +101,7 @@ test('known rollback releases only its uncommitted admission; committed ownershi
  const contextId=randomUUID();q.intent(contextId,'step','agent','authoring');q.confirm(contextId);const context=q.claim('agent')!;
  const a=randomUUID(),b=randomUUID();let proofFails=false,registered=true;
  const db={query:async(sql:string)=>{if(sql.startsWith('INSERT'))return{rows:[{executor_id:q.executorId}]};if(proofFails)throw new Error('synthetic proof unavailable');return{rows:registered?[{job_id:b}]:[]};}} as any;
- await withLocalExecution(q,context,()=>registerLocalJobs(db,[{id:a,kind:'step',lane:'api',route:'answer'},{id:b,kind:'step',lane:'api',route:'answer'}]));
+ await withLocalExecution(q,context,()=>registerLocalJobs(db,[{id:a,kind:'step',lane:'api',route:'redaction'},{id:b,kind:'step',lane:'api',route:'redaction'}]));
  expect(q.capacity('api',8).reserved).toBe(2);proofFails=true;await releaseRolledBackRegistrations(db);expect(q.capacity('api',8).reserved).toBe(2);
  proofFails=false;await releaseRolledBackRegistrations(db);expect(q.capacity('api',8).reserved).toBe(1);expect(q.get(a)?.state).toBe('pending_registration');
  registered=false;await releaseRolledBackRegistrations(db);expect(q.capacity('api',8).reserved).toBe(1);forgetLocalRegistrations(db);
@@ -114,11 +114,11 @@ test('waiting limit uses the live consumer setting until restart, not a newly sa
  finally{closeAgentConcurrencyGate(q.root);if(beforeAgent===undefined)delete process.env.AGENT_CONCURRENCY;else process.env.AGENT_CONCURRENCY=beforeAgent;if(beforeApi===undefined)delete process.env.LLM_API_CONCURRENCY;else process.env.LLM_API_CONCURRENCY=beforeApi;}
 }));
 
-test('cancelling a local advice task records a skipped outcome without updating original workflow steps',()=>fixture(async q=>{
- const id=randomUUID();q.intent(id,'advice','agent','advice');q.confirm(id);q.cancel(id);const queries:string[]=[];
- const pool={connect:async()=>({query:async(input:string|{text:string})=>{const sql=typeof input==='string'?input:input.text;queries.push(sql);return{rows:sql.startsWith('SELECT executor_id')?[{executor_id:q.executorId}]:sql.startsWith('SELECT status')?[{status:'waiting'}]:[]};},release(){}})} as unknown as Pool;
+test('cancelling a local skill task records a skipped outcome without updating workflow steps',()=>fixture(async q=>{
+ const id=randomUUID();q.intent(id,'skill','agent','skill');q.confirm(id);q.cancel(id);const queries:string[]=[];
+ const pool={connect:async()=>({query:async(input:string|{text:string})=>{const sql=typeof input==='string'?input:input.text;queries.push(sql);return{rows:sql.includes('SELECT executor_id')?[{executor_id:q.executorId}]:sql.startsWith('SELECT status')?[{status:'waiting'}]:[]};},release(){}})} as unknown as Pool;
  await synchronizeCancellation(pool,q,id);expect(q.get(id)?.cancel_synced).toBe(1);
- expect(queries.some(sql=>sql.startsWith('UPDATE ai_distill.revision_advice_attempts')&&sql.includes("status='skipped'")&&sql.includes('用户取消返修建议'))).toBe(true);
+ expect(queries.some(sql=>sql.startsWith('UPDATE ai_distill.project_skill_attempts')&&sql.includes("status='skipped'")&&sql.includes('用户取消项目 skill 生成'))).toBe(true);
  expect(queries.some(sql=>sql.startsWith('UPDATE ai_distill.steps'))).toBe(false);
 }));
 
@@ -135,8 +135,7 @@ function admissionSqlFixture(){
  CREATE TABLE ai_distill.artifacts(attempt_id TEXT);
  CREATE TABLE ai_distill.step_attempts(id TEXT PRIMARY KEY,workflow_id TEXT,ordinal INTEGER,status TEXT,result TEXT,error TEXT,heartbeat_at TEXT,session_id TEXT,finished_at TEXT,execution_target TEXT DEFAULT 'local');
  CREATE TABLE ai_distill.library_jobs(id TEXT PRIMARY KEY,revision_id TEXT,kind TEXT,status TEXT,started_at TEXT,heartbeat_at TEXT,lease_token TEXT,result_summary TEXT DEFAULT '{}',progress TEXT DEFAULT '{}',execution_target TEXT DEFAULT 'local',finished_at TEXT,error_code TEXT,error_message TEXT);
- CREATE TABLE ai_distill.project_skill_attempts(id TEXT PRIMARY KEY,project_id TEXT,status TEXT,result TEXT,error TEXT,heartbeat_at TEXT,session_id TEXT,finished_at TEXT);
- CREATE TABLE ai_distill.revision_advice_attempts(id TEXT PRIMARY KEY,workflow_id TEXT,status TEXT,result TEXT,error TEXT,finished_at TEXT);`);
+ CREATE TABLE ai_distill.project_skill_attempts(id TEXT PRIMARY KEY,project_id TEXT,status TEXT,result TEXT,error TEXT,heartbeat_at TEXT,session_id TEXT,finished_at TEXT);`);
  const sql=(text:string)=>text.replace(/::(?:uuid|jsonb)/g,'').replace(/now\(\)/g,'CURRENT_TIMESTAMP').replace(/\$(\d+)/g,'?$1');
  const client={query:async(text:string,values:unknown[]=[])=>{const rows=db.query(sql(text)).all(...values as any[]);return{rows,rowCount:rows.length};}} as any;
  return{db,client,sql};
@@ -149,7 +148,7 @@ test('foreign unstarted intents can be superseded without changing own, running,
   const ids=new Map<string,string>();
   for(const variant of variants){
    const id=randomUUID();ids.set(variant,id);
-   db.query('INSERT INTO ai_distill.step_attempts(id,workflow_id,ordinal,status,result,heartbeat_at,session_id,finished_at,execution_target) VALUES(?,?,?,?,?,?,?,?,?)').run(id,variant==='other-workflow'?randomUUID():workflow,variant==='other-step'?5:4,variant==='running'?'running':variant==='succeeded'?'succeeded':'waiting',variant==='result'?'{}':null,variant==='heartbeat'?'recent':null,variant==='session'?'session':null,variant==='finished'?'date':null,variant==='server'?'server':'local');
+   db.query('INSERT INTO ai_distill.step_attempts(id,workflow_id,ordinal,status,result,heartbeat_at,session_id,finished_at,execution_target) VALUES(?,?,?,?,?,?,?,?,?)').run(id,variant==='other-workflow'?randomUUID():workflow,variant==='other-step'?9:4,variant==='running'?'running':variant==='succeeded'?'succeeded':'waiting',variant==='result'?'{}':null,variant==='heartbeat'?'recent':null,variant==='session'?'session':null,variant==='finished'?'date':null,variant==='server'?'server':'local');
    if(variant!=='unowned')db.query('INSERT INTO ai_distill.execution_dispatches VALUES(?,?,?,?)').run(id,'step',variant==='own'?q.executorId:foreign,variant==='resumed'?1:0);
    if(variant==='artifact')db.query('INSERT INTO ai_distill.artifacts VALUES(?)').run(id);
   }
@@ -179,18 +178,17 @@ test('failed new dispatch rolls back supersession and successful retry replaces 
  });}finally{db.close();}
 }));
 
-test('skill and advice pending histories are superseded within their explicit scope, never their results',()=>admissionFixture(async q=>{
+test('skill pending histories are superseded within their explicit scope, never their results',()=>admissionFixture(async q=>{
  const {db,client}=admissionSqlFixture(),scope=randomUUID(),foreign=randomUUID();
  try{await withLocalQueueRoot(q.root,async()=>{
-  for(const kind of ['skill','advice'] as const){
-   const table=kind==='skill'?'project_skill_attempts':'revision_advice_attempts',column=kind==='skill'?'project_id':'workflow_id';
-   for(const suffix of ['pending','result']){const id=`${kind}-${suffix}`;
-    db.query(`INSERT INTO ai_distill.${table}(id,${column},status,result) VALUES(?,?,'waiting',?)`).run(id,scope,suffix==='result'?'{}':null);
-    db.query('INSERT INTO ai_distill.execution_dispatches VALUES(?,?,?,0)').run(id,kind,foreign);
-   }
-   await supersedeForeignPending(client,{kind,id:scope});
-   expect(db.query(`SELECT id FROM ai_distill.${table} WHERE status='skipped'`).all()).toEqual([{id:`${kind}-pending`}]);
+  const kind='skill' as const;
+  const table='project_skill_attempts',column='project_id';
+  for(const suffix of ['pending','result']){const id=`${kind}-${suffix}`;
+   db.query(`INSERT INTO ai_distill.${table}(id,${column},status,result) VALUES(?,?,'waiting',?)`).run(id,scope,suffix==='result'?'{}':null);
+   db.query('INSERT INTO ai_distill.execution_dispatches VALUES(?,?,?,0)').run(id,kind,foreign);
   }
+  await supersedeForeignPending(client,{kind,id:scope});
+  expect(db.query(`SELECT id FROM ai_distill.${table} WHERE status='skipped'`).all()).toEqual([{id:`${kind}-pending`}]);
  });}finally{db.close();}
 }));
 

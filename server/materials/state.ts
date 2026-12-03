@@ -17,8 +17,8 @@ export async function invalidateMaterialResults(db:PoolClient,workflowId:string,
 export async function invalidateRedactionResults(db:PoolClient,projectId:string){
  try{
   await db.query('SELECT id FROM ai_distill.workflows WHERE project_id=$1 AND deleted_at IS NULL AND source_workflow_id IS NULL ORDER BY id FOR UPDATE',[projectId]);
-  await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='脱敏设置已更新，原任务失效',finished_at=now() WHERE ordinal IN (4,5,6,7,8,9,10) AND status IN ('waiting','running') AND workflow_id IN (SELECT id FROM ai_distill.workflows WHERE project_id=$1 AND deleted_at IS NULL AND source_workflow_id IS NULL)",[projectId]);
-  await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE ordinal IN (4,5,6,7,8,9,10) AND workflow_id IN (SELECT id FROM ai_distill.workflows WHERE project_id=$1 AND deleted_at IS NULL AND source_workflow_id IS NULL)",[projectId]);
+  await db.query("UPDATE ai_distill.step_attempts SET status='skipped',error='脱敏设置已更新，原任务失效',finished_at=now() WHERE ordinal IN (4,8,9,10) AND status IN ('waiting','running') AND workflow_id IN (SELECT id FROM ai_distill.workflows WHERE project_id=$1 AND deleted_at IS NULL AND source_workflow_id IS NULL)",[projectId]);
+  await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE ordinal IN (4,8,9,10) AND workflow_id IN (SELECT id FROM ai_distill.workflows WHERE project_id=$1 AND deleted_at IS NULL AND source_workflow_id IS NULL)",[projectId]);
   await db.query("UPDATE ai_distill.workflows SET status='waiting' WHERE project_id=$1 AND deleted_at IS NULL AND source_workflow_id IS NULL",[projectId]);
   await db.query("UPDATE ai_distill.project_exports SET status='stale',error='脱敏设置已更新',finished_at=now() WHERE project_id=$1 AND status IN ('running','succeeded') AND EXISTS(SELECT 1 FROM ai_distill.projects p WHERE p.id=$1 AND p.material_mode='question_folders')",[projectId]);
  }catch(error){throw error;}

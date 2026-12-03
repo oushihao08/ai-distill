@@ -74,3 +74,56 @@ test('each project declares its own policy dependencies and changed policy stops
   await expect(runProjectDelivery(delivery,{} as DeliveryInput,root)).rejects.toThrow('规则依赖已变化');
  }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('AbortSignal and PROJECT_DELIVERY_TIMEOUT_MS kill entire detached process group with zero orphan grandchildren and preserve split UTF-8 chunks',async()=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'delivery-pgroup-')));
+ const prevTimeout=process.env.PROJECT_DELIVERY_TIMEOUT_MS;
+ try{
+  const scripts=join(root,'scripts');await mkdir(scripts);
+  const path=join(scripts,'delivery.ts');
+  const pidFile=join(root,'grandchild.pid');
+  const code=`import {spawn} from 'node:child_process';
+import {writeFileSync} from 'node:fs';
+const grand=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
+writeFileSync(${JSON.stringify(pidFile)},String(grand.pid));
+const utf8=Buffer.from('中文诊断输出验证','utf8');
+process.stderr.write(utf8.subarray(0,4));
+setTimeout(()=>process.stderr.write(utf8.subarray(4)),15);
+setInterval(()=>{},1000);`;
+  await writeFile(path,code);
+  const sha256=createHash('sha256').update(code).digest('hex');
+  const delivery={mode:'script' as const,path,projectRoot:root,digest:createHash('sha256').update(JSON.stringify([{path:'scripts/delivery.ts',sha256}])).digest('hex')};
+
+  const abortCtrl=new AbortController();
+  const waitPid=async()=>{
+   for(let i=0;i<60;i++){
+    const txt=await readFile(pidFile,'utf8').catch(()=>'');
+    if(txt.trim())return Number(txt.trim());
+    await Bun.sleep(20);
+   }
+   throw new Error('grandchild pid not written');
+  };
+  const runPromise=runProjectDelivery(delivery,{} as DeliveryInput,root,abortCtrl.signal);
+  const grandPid=await waitPid();
+  await Bun.sleep(30);
+  abortCtrl.abort(new Error('manual_cancel_delivery'));
+  let caught:any;
+  try{await runPromise;}catch(e){caught=e;}
+  expect(caught?.message).toBe('manual_cancel_delivery');
+
+  let alive=true;
+  for(let i=0;i<30;i++){
+   try{process.kill(grandPid,0);}catch(e){if((e as NodeJS.ErrnoException).code==='ESRCH'){alive=false;break;}}
+   await Bun.sleep(20);
+  }
+  expect(alive).toBe(false);
+
+  const diagFiles=await readdir(join(root,'.delivery-diagnostics'));
+  const diag=JSON.parse(await readFile(join(root,'.delivery-diagnostics',diagFiles[0]!),'utf8'));
+  expect(diag.stderr).toBe('中文诊断输出验证');
+ }finally{
+  if(prevTimeout===undefined)delete process.env.PROJECT_DELIVERY_TIMEOUT_MS;
+  else process.env.PROJECT_DELIVERY_TIMEOUT_MS=prevTimeout;
+  await rm(root,{recursive:true,force:true});
+ }
+});

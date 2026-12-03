@@ -111,8 +111,9 @@ export async function executeRedaction(pool:Pool,root:string,job:RedactionJob,si
   const model=isAgent?agentConfig.model:agentConfig.provider==='api'?agentConfig.api.model:web?`web:${web.provider}`:'';
   const reasoning=isAgent?agentConfig.reasoning_effort:'none';
   const executeModel=api?apiMaterialExecutor(api):web?(await import('../web-executors/redaction')).offlineMaterialExecutor(web):execute;
+  const noTimeout=settings.execution?.task_timeout_ms===0||job.deadline_at==='9999-12-31T23:59:59.000Z';
   const output=await cachedExternalCall('library_preparation_complete',()=>prepareAgentLibraryMaterials({directory:join(jobDirectory(root,job.id),'private'),files:documents.map(d=>({file_id:d.file_id,text_sha256:hash(d.pages.map(p=>p.text).join('\n')),pages:d.pages.map(redactionPageInput)})),revision_id:job.revision_id,extraction_job_id:job.input_snapshot.extraction_job_id,
-   template,model,reasoning_effort:reasoning,...(api?{api}:{}),signal,timeout_ms:new Date(job.deadline_at).getTime()-Date.now(),
+   template,model,reasoning_effort:reasoning,...(api?{api}:{}),signal,timeout_ms:noTimeout?0:Math.min(2147483647,Math.max(1,new Date(job.deadline_at).getTime()-Date.now())),
    ...(job.previous_job_id?{previous_directory:join(jobDirectory(root,job.previous_job_id),'private')}:{}),
    execute:options=>runExternalCall({library_job_id:job.id,library_package_id:job.package_id,library_revision_id:job.revision_id,operation:api?'library_preparation_api':web?'library_preparation_offline':'library_preparation_agent'},call_id=>executeModel({...options,call_id})),
   }));

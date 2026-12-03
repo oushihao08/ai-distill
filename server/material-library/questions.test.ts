@@ -31,8 +31,8 @@ test('idempotent replay returns the same source identity as initial creation',()
  expect(()=>libraryQuestionReplay(row,'c'.repeat(64))).toThrow('不同请求内容');
 });
 
-test('library questions create only visible workflow ordinals 4 through 8',()=>{
- expect(libraryQuestionStepOrdinals()).toEqual([4,5,6,7,8]);
+test('library questions create only visible workflow ordinals 4 and 8',()=>{
+ expect(libraryQuestionStepOrdinals()).toEqual([4,8]);
 });
 
 test('private redaction index remaps every file reference without changing source text',()=>{
@@ -84,7 +84,7 @@ test('creates a private question from a usable redaction while retaining OCR war
   expect(JSON.parse(frozen!.values[6]).pages[0].issues).toEqual(['image_without_text']);
   // 脱敏题目按当前契约省略原件副本（original_copy=omitted），只冻结脱敏正文与提取结构。
   expect(inserts.some(item=>item.sql.includes("'source_document'"))).toBe(false);
-  expect(inserts.filter(item=>item.sql.includes('INSERT INTO ai_distill.steps')).map(item=>item.values[1])).toEqual([4,5,6,7,8]);
+  expect(inserts.filter(item=>item.sql.includes('INSERT INTO ai_distill.steps')).map(item=>item.values[1])).toEqual([4,8]);
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
@@ -124,7 +124,7 @@ test('creates a private question from extracted original without requiring redac
   expect(inserts.some(item=>item.values[2]==='source_index')).toBe(true);
   expect(inserts.some(item=>item.values[2]==='redacted_markdown')).toBe(false);
   expect(inserts.some(item=>item.sql.includes('INSERT INTO ai_distill.question_library_sources')&&item.values[13]==='original')).toBe(true);
-  expect(inserts.filter(item=>item.sql.includes('INSERT INTO ai_distill.steps')).map(item=>item.values[1])).toEqual([4,5,6,7,8]);
+  expect(inserts.filter(item=>item.sql.includes('INSERT INTO ai_distill.steps')).map(item=>item.values[1])).toEqual([4,8]);
  }finally{await rm(root,{recursive:true,force:true});}
 });
 

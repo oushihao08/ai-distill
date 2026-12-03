@@ -651,8 +651,7 @@ test('businessBackend：bindJobs 先于 q.confirm 绑定、单次批量校验归
         rowCount: 1
       };
     }
-    if (sql.includes('FROM ai_distill.steps s') && sql.includes('LEFT JOIN LATERAL')) {
-      listCustomStepsQueries++;
+    if (sql.includes('FROM ai_distill.steps s') && sql.includes('JOIN ai_distill.step_attempts a')) {
       return { rows: [makeAuthorRow(currentAuthorId, currentAuthorId === authorV1Id ? 'v1' : 'v2')], rowCount: 1 };
     }
     if (sql.includes('FROM ai_distill.step_attempts') && sql.includes('ordinal=4')) {
@@ -694,6 +693,7 @@ test('businessBackend：bindJobs 先于 q.confirm 绑定、单次批量校验归
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('FROM ai_distill.custom_step_runs')) {
+      listCustomStepsQueries++;
       const digest = computeAuthoringSourceDigest(makeAuthorRow(currentAuthorId, currentAuthorId === authorV1Id ? 'v1' : 'v2'));
       let rows = customRuns.filter((r) => r.workflow_id === wfId && r.source_digest === digest);
       if (params.length === 3 && typeof params[1] === 'string') {
@@ -738,8 +738,8 @@ test('businessBackend：bindJobs 先于 q.confirm 绑定、单次批量校验归
       id: batchId,
       limits: { agent: 2, waiting: 6, delivery: 2 },
       tasks: [
-        task('a1', 'author', { workflow_id: wfId }),
-        task('cal', 'custom_step', { author_from: 'a1', step_key: 'ale_calibrate_8plus1', preset: 'formal_5plus1', max_parallel_subruns: 6 })
+        task('a1', 'author', { workflow_id: wfId, no_timeout: true, timeout_ms: 0 }),
+        task('cal', 'custom_step', { author_from: 'a1', step_key: 'ale_calibrate_8plus1', preset: 'formal_5', max_parallel_subruns: 5, timeout_ms: 7200000 })
       ]
     })
   );
@@ -757,7 +757,7 @@ test('businessBackend：bindJobs 先于 q.confirm 绑定、单次批量校验归
     { ...calEntry, state: 'dispatching', job: calEntry.token },
     { workflow_id: wfId, author_attempt_id: authorV1Id, question_version: 'v1' }
   );
-  expect(started.jobs).toHaveLength(6);
+  expect(started.jobs).toHaveLength(5);
   // 1. 验证 bindJobs 严格先于 q.confirm 执行，且 6 个子任务合并为 1 条批量 PG 查询
   expect(boundBeforeConfirm).toBe(true);
   expect(dispatchBatchSelects).toBe(1);
@@ -808,4 +808,120 @@ test('businessBackend：bindJobs 先于 q.confirm 绑定、单次批量校验归
   q.db.close();
   if (prevMode === undefined) delete process.env.EXECUTION_QUEUE_MODE;
   else process.env.EXECUTION_QUEUE_MODE = prevMode;
+});
+
+test('多批次并发全局容量聚合：globalActiveAgentSlots / globalWaitingAgentSlots / globalActiveInternal 跨批次严格守恒，不超发全局槽位', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-multibatch-global-'));
+  roots.push(dir);
+  const q = new LocalQueue(dir, crypto.randomUUID()),
+    s = new BatchStore(q.db),
+    batch1 = crypto.randomUUID(),
+    batch2 = crypto.randomUUID();
+
+  s.start(
+    validateManifest({
+      version: 1,
+      id: batch1,
+      limits: { delivery: 2 },
+      tasks: [
+        task('b1_g1', 'custom_step', { workflow_id: crypto.randomUUID(), step_key: 'ale_verify_gate' }),
+        task('b1_g2', 'custom_step', { workflow_id: crypto.randomUUID(), step_key: 'ale_verify_gate' }),
+        task('b1_a1', 'author', { workflow_id: crypto.randomUUID() }),
+        task('b1_a2', 'author', { workflow_id: crypto.randomUUID() }),
+        task('b1_a3', 'author', { workflow_id: crypto.randomUUID() })
+      ]
+    })
+  );
+  s.start(
+    validateManifest({
+      version: 1,
+      id: batch2,
+      limits: { delivery: 2 },
+      tasks: [
+        task('b2_g1', 'custom_step', { workflow_id: crypto.randomUUID(), step_key: 'ale_verify_gate' }),
+        task('b2_g2', 'custom_step', { workflow_id: crypto.randomUUID(), step_key: 'ale_verify_gate' }),
+        task('b2_a1', 'author', { workflow_id: crypto.randomUUID() }),
+        task('b2_a2', 'author', { workflow_id: crypto.randomUUID() }),
+        task('b2_a3', 'author', { workflow_id: crypto.randomUUID() })
+      ]
+    })
+  );
+
+  // 全局上限：agent=2（因此默认 globalWaitingCap=2，全机最多同时 2 waiting 或 4 active），internal=2
+  const backend: BatchBackend = {
+    capacity: () => ({ agent: 2, waiting: 48, delivery: 2, internal: 2 }),
+    taskLane: (t) =>
+      t.type === 'deliver' ? 'delivery' : t.input.step_key === 'ale_verify_gate' ? 'internal' : 'agent',
+    queued: (e) => Boolean(e.job && q.get(e.job)?.state === 'queued'),
+    async start(e) {
+      const lane = e.task.input.step_key === 'ale_verify_gate' ? 'internal' : 'agent';
+      q.intent(e.token, lane === 'internal' ? 'custom_step' : 'step', lane, 'fixture');
+      q.confirm(e.token, 48);
+      return { id: e.token, jobs: [e.token] };
+    },
+    async check(e) {
+      return q.get(e.job!)?.state === 'committed'
+        ? { state: 'succeeded', result: { workflow_id: wf, author_attempt_id: attempt, question_version: 'v1' } }
+        : { state: 'working' };
+    },
+    async deliver() {
+      return { receipt: { ok: true } };
+    }
+  };
+
+  const scheduler = new BatchScheduler(s, backend);
+  await scheduler.wake();
+
+  const allItems = [...s.show(batch1).items, ...s.show(batch2).items];
+  const submittedInternal = allItems.filter(
+    (it) => it.task.input.step_key === 'ale_verify_gate' && it.state === 'submitted'
+  );
+  const submittedAgent = allItems.filter((it) => it.task.type === 'author' && it.state === 'submitted');
+
+  // 两个批次合计：internal 严格不超过 internalCap=2；agent waiting 严格不超过 globalWaitingCap=2！
+  expect(submittedInternal).toHaveLength(2);
+  expect(submittedAgent).toHaveLength(2);
+
+  // 领取 2 个 running agent 后，waiting 释放为 0，再次 wake 可再补 2 个 waiting（全局 active=4, waiting=2），绝不超发第 5、第 6 个！
+  const r1 = q.claim('agent')!;
+  const r2 = q.claim('agent')!;
+  expect(r1 && r2).toBeTruthy();
+  await scheduler.wake();
+  const submittedAgentAfterClaim = [...s.show(batch1).items, ...s.show(batch2).items].filter(
+    (it) => it.task.type === 'author' && it.state === 'submitted'
+  );
+  expect(submittedAgentAfterClaim).toHaveLength(4);
+
+  await scheduler.close();
+  q.db.close();
+});
+
+test('提取持久批次在Agent满载时仍使用API空槽且可重启恢复', async () => {
+  const f=fixture(Array.from({length:5},(_,n)=>task('extract'+n,'extract',{package_id:crypto.randomUUID(),revision_id:crypto.randomUUID()})));
+  f.backend.capacity=()=>({agent:0,waiting:0,api:2,apiWaiting:Math.max(0,2-f.requests.size),delivery:1});
+  f.backend.start=async e=>{f.requests.set(e.id,undefined);return{id:e.token};};
+  f.backend.check=async()=>({state:'working'});
+  const scheduler=new BatchScheduler(f.s,f.backend);
+  await scheduler.wake();
+  expect(f.requests.size).toBe(2);
+  expect(f.s.show(f.id).items.filter(e=>e.state==='pending')).toHaveLength(3);
+  await scheduler.close();
+  const reopened=new BatchStore(f.q.db);
+  expect(reopened.show(f.id).items.filter(e=>e.state==='submitted')).toHaveLength(2);
+});
+
+test('冻结材料版本变化先拒绝新请求，但已提交原键优先恢复', async () => {
+  const { businessBackend }=await import('./backend');
+  const f=fixture([task('material','prepare',{package_id:pkg,revision_id:revision,extraction_job_id:ext,require_current_revision:true})]);
+  const entry=f.s.show(f.id).items[0]!;
+  let replay=false;
+  const pool={query:async(sql:string)=>{
+    if(sql.includes('FROM ai_distill.library_jobs WHERE package_id='))return{rows:replay?[{id:entry.token}]:[]};
+    if(sql.includes('SELECT current_revision_id'))return{rows:[{current_revision_id:crypto.randomUUID()}]};
+    throw new Error('恢复时不应再派业务 '+sql);
+  }} as any;
+  const backend=businessBackend(pool,f.q,4,1);
+  await expect(backend.start(entry)).rejects.toThrow('版本已变化');
+  replay=true;
+  expect(await backend.start(entry)).toEqual({id:entry.token});
 });

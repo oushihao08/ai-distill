@@ -1,5 +1,5 @@
 /**
- * 职责：为本机CLI提供带令牌的旧材料工作流组合操作、题目作答及旧管理副本下载接口；全局库job另走material-library路由。
+ * 职责：为本机CLI提供带令牌的旧材料工作流组合操作及旧管理副本下载接口；全局库job另走material-library路由。
  * 关键入口：registerRemoteMaterialRoutes；仅服务器设置令牌时注册，不改变本机通用 API。
  */
 import {createHash,timingSafeEqual} from 'node:crypto';
@@ -10,14 +10,12 @@ import {HTTPException} from 'hono/http-exception';
 import type {Pool} from 'pg';
 import {scanQuestionFolder,validateFolder} from './project-folders';
 import {createRemoteMaterialOperation,currentMaterialDigest,digestSourceManifest,readRemoteMaterialOperation,type RemoteMaterialMode} from './remote-material-operations';
-import {enqueueAnswer} from './answer-models/jobs';
 import {uuid} from './validation';
 
 export function registerRemoteMaterialRoutes(app:Hono,pool:Pool,storageRoot:string,token=process.env.REMOTE_MATERIAL_TOKEN,enabled=process.env.MATERIAL_EXECUTION_TARGET==='server'){
  if(!enabled||!token)return;
  if(token.length<32)throw new Error('REMOTE_MATERIAL_TOKEN 至少需要 32 个字符');
  const prefix='/api/remote-material-operations';
- const answerPrefix='/api/remote-answer-operations';
  const authenticate=async(c:Context,next:Next)=>{
   const supplied=c.req.header('Authorization')?.match(/^Bearer (\S+)$/)?.[1]??'';
   const a=createHash('sha256').update(supplied).digest(),b=createHash('sha256').update(token).digest();
@@ -25,7 +23,6 @@ export function registerRemoteMaterialRoutes(app:Hono,pool:Pool,storageRoot:stri
   await next();
  };
  app.use(`${prefix}/*`,authenticate);
- app.use(`${answerPrefix}/*`,authenticate);
  app.post(prefix,async c=>{
   let body:any;try{body=await c.req.json();}catch{throw new HTTPException(400,{message:'请求必须是 JSON'});}
   if(!body||typeof body!=='object'||Array.isArray(body)||typeof body.mode!=='string'||typeof body.request_key!=='string')throw new HTTPException(400,{message:'材料操作参数无效'});
@@ -82,24 +79,4 @@ export function registerRemoteMaterialRoutes(app:Hono,pool:Pool,storageRoot:stri
  }
  app.get(`${prefix}/:id/materials/:fileId/download`,async c=>fileForOperation(uuid(c.req.param('id')),uuid(c.req.param('fileId')),'material'));
  app.get(`${prefix}/:id/artifacts/:fileId/download`,async c=>fileForOperation(uuid(c.req.param('id')),uuid(c.req.param('fileId')),'artifact'));
-
- async function readRemoteAnswerOperation(workflowId:string,requestKey:string){
-  const attempts=(await pool.query("SELECT id,status,started_at,finished_at FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=5 AND execution_target='server' AND input->>'remote_request_key'=$2 ORDER BY attempt",[workflowId,requestKey])).rows as {id:string;status:string;started_at:unknown;finished_at:unknown}[];
-  if(!attempts.length)throw new HTTPException(404,{message:'远程作答任务不存在'});
-  const terminal=attempts.every(attempt=>['succeeded','failed','skipped','cancelled'].includes(attempt.status));
-  const status=terminal?(attempts.every(attempt=>attempt.status==='succeeded')?'succeeded':attempts.every(attempt=>attempt.status==='skipped')?'skipped':'failed'):attempts.some(attempt=>attempt.status==='running')?'running':'waiting';
-  return{workflow_id:workflowId,request_key:requestKey,status,attempts};
- }
- app.post(answerPrefix,async c=>{
-  let body:any;try{body=await c.req.json();}catch{throw new HTTPException(400,{message:'请求必须是 JSON'});}
-  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==2||!Object.hasOwn(body,'workflow_id')||!Object.hasOwn(body,'request_key')||typeof body.workflow_id!=='string'||typeof body.request_key!=='string')throw new HTTPException(400,{message:'远程作答参数只允许 workflow_id 和 request_key'});
-  const workflowId=uuid(body.workflow_id),requestKey=uuid(body.request_key);
-  const task=await enqueueAnswer(pool,workflowId,storageRoot,'server',requestKey);
-  const state=await readRemoteAnswerOperation(workflowId,requestKey);
-  return c.json({...state,attempt_ids:task.ids??[task.id],reused:task.reused??false},202);
- });
- app.get(`${answerPrefix}/by-request`,async c=>{
-  const workflowId=uuid(c.req.query('workflow_id')??''),requestKey=uuid(c.req.query('request_key')??'');
-  return c.json(await readRemoteAnswerOperation(workflowId,requestKey));
- });
 }

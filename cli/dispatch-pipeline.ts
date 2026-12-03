@@ -68,9 +68,7 @@ const ALE_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     lane: 'agent',
     allow_explicit_pilot_skip: true,
     ui_presets: [
-      { value: 'formal_5plus1', default_parallel_slots: 6 },
       { value: 'formal_5', default_parallel_slots: 5 },
-      { value: 'sample_3plus1', default_parallel_slots: 4 },
       { value: 'sample_3', default_parallel_slots: 3 },
     ],
   },
@@ -115,14 +113,26 @@ function normalizePostAuthorSteps(rawSteps: unknown[]): DiscoveredCustomStep[] {
     const obj = entry as Record<string, any>;
     const mode = obj.mode;
     if (mode !== 'queued_single' && mode !== 'queued_subruns') return;
-    if (obj.anchor && (obj.anchor.ordinal !== 4 || obj.anchor.placement !== 'after')) return;
+    const anchor = obj.anchor;
+    const includeStep =
+      !anchor ||
+      (anchor.ordinal === 4 && anchor.placement === 'after') ||
+      (anchor.ordinal === 8 && anchor.placement === 'before') ||
+      obj.blocks_downstream_ordinal === 8;
+    if (!includeStep) return;
+    const anchorRank =
+      anchor?.ordinal === 8 && anchor?.placement === 'before'
+        ? 1000
+        : anchor?.ordinal === 4 && anchor?.placement === 'after'
+          ? 0
+          : 500;
     const presets: DiscoveredPresetOption[] = Array.isArray(obj.ui_presets)
       ? obj.ui_presets
           .filter((p: any) => p && typeof p.value === 'string' && typeof p.default_parallel_slots === 'number')
           .map((p: any) => ({ value: p.value, default_parallel_slots: p.default_parallel_slots }))
       : [];
     parsed.push({
-      order: typeof obj.anchor?.order === 'number' ? obj.anchor.order : index + 1,
+      order: anchorRank + (typeof anchor?.order === 'number' ? anchor.order : index + 1),
       step: {
         step_key: String(obj.step_key ?? ''),
         mode,
@@ -132,7 +142,7 @@ function normalizePostAuthorSteps(rawSteps: unknown[]): DiscoveredCustomStep[] {
         ...(typeof obj.blocks_downstream_ordinal === 'number'
           ? { blocks_downstream_ordinal: obj.blocks_downstream_ordinal }
           : {}),
-        ...(obj.anchor ? { anchor: obj.anchor } : {}),
+        ...(anchor ? { anchor } : {}),
         ui_presets: presets,
       },
     });
@@ -180,11 +190,20 @@ export async function discoverProjectCustomSteps(
 function resolveFullWavePreset(
   step: DiscoveredCustomStep,
   explicitPreset?: string,
+  preservedPreset?: string,
 ): { preset?: string; maxParallelSubruns: number } {
   const presets = step.ui_presets ?? [];
   if (explicitPreset !== undefined) {
+    const normalizedExplicit =
+      step.step_key === 'ale_calibrate_8plus1'
+        ? explicitPreset === 'formal_5plus1'
+          ? 'formal_5'
+          : explicitPreset === 'sample_3plus1'
+            ? 'sample_3'
+            : explicitPreset
+        : explicitPreset;
     if (presets.length > 0) {
-      const hit = presets.find((p) => p.value === explicitPreset);
+      const hit = presets.find((p) => p.value === normalizedExplicit);
       if (!hit) {
         throw new CliError(
           `定制步骤 ${step.step_key} 不支持预设 ${explicitPreset}（可选：${presets.map((p) => p.value).join(', ')}）`,
@@ -192,7 +211,26 @@ function resolveFullWavePreset(
       }
       return { preset: hit.value, maxParallelSubruns: hit.default_parallel_slots };
     }
-    return { preset: explicitPreset, maxParallelSubruns: step.max_parallel_subruns ?? 1 };
+    return { preset: normalizedExplicit, maxParallelSubruns: step.max_parallel_subruns ?? 1 };
+  }
+  if (preservedPreset !== undefined && preservedPreset.trim()) {
+    const trimmed = preservedPreset.trim();
+    const normalizedPreserved =
+      step.step_key === 'ale_calibrate_8plus1'
+        ? trimmed === 'formal_5plus1'
+          ? 'formal_5'
+          : trimmed === 'sample_3plus1'
+            ? 'sample_3'
+            : trimmed
+        : trimmed;
+    const matched = presets.find((p) => p.value === normalizedPreserved);
+    if (matched) {
+      return { preset: matched.value, maxParallelSubruns: matched.default_parallel_slots };
+    }
+    return {
+      preset: normalizedPreserved,
+      maxParallelSubruns: presets[0]?.default_parallel_slots ?? step.max_parallel_subruns ?? 1,
+    };
   }
   if (presets.length > 0) {
     return { preset: presets[0]!.value, maxParallelSubruns: presets[0]!.default_parallel_slots };
@@ -329,6 +367,7 @@ export async function runDispatchPipeline(
   flags: ReadonlyMap<string, string | true>,
   parseTimeoutMs: (raw?: string) => number,
   signal?: AbortSignal,
+  executionTimeoutMs?: number,
 ): Promise<{ outcome: 'complete' | 'partial' | 'waiting'; data: Record<string, any>; note?: string }> {
   const strFlag = (key: string): string | undefined => {
     if (!flags.has(key)) return undefined;
@@ -423,11 +462,18 @@ export async function runDispatchPipeline(
 
   const skipped: PipelineSkippedItem[] = [];
   const tasks: PipelineTask[] = [];
+  const timeoutFields: Record<string, unknown> =
+    executionTimeoutMs === 0
+      ? { no_timeout: true, timeout_ms: 0 }
+      : executionTimeoutMs !== undefined
+        ? { timeout_ms: executionTimeoutMs }
+        : {};
 
   const buildAuthorSettings = () => ({
     ...(skillPath ? { skill_path: skillPath } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model, reasoning_effort: reasoningEffort } : {}),
+    ...timeoutFields,
   });
 
   const appendFullCustomAndDeliverChain = (
@@ -473,6 +519,7 @@ export async function runDispatchPipeline(
             step_key: stepDef.step_key,
             ...(preset ? { preset } : {}),
             max_parallel_subruns: maxParallelSubruns,
+            ...timeoutFields,
           },
         });
         upstreamStepId = taskId;
@@ -520,7 +567,14 @@ export async function runDispatchPipeline(
     targetRows.forEach((row, index) => {
       const prefix = `q${String(index + 1).padStart(padWidth, '0')}`;
       if (row.publication_status === 'succeeded') {
-        skipped.push({ workflow_id: row.id, title: row.title, reason: 'already_archived' });
+        skipped.push({
+          workflow_id: row.id,
+          title: row.title,
+          reason:
+            regradeOnly && selector === 'ids'
+              ? 'already_archived_run_workflow_archive_withdraw_first'
+              : 'already_archived',
+        });
         return;
       }
       if (row.authoring_status === 'waiting' || row.authoring_status === 'running') {
@@ -575,6 +629,15 @@ export async function runDispatchPipeline(
       }
 
       if (regradeOnly) {
+        const singleGates = effectiveSteps.filter((s) => s.mode === 'queued_single');
+        const unpassedGate = singleGates.find((gate) => {
+          const gateView = wfSteps.find((s) => s.step_key === gate.step_key);
+          return gateView?.status !== 'succeeded';
+        });
+        if (unpassedGate) {
+          skipped.push({ workflow_id: row.id, title: row.title, reason: 'verify_gate_not_passed' });
+          return;
+        }
         const targetSubrunDefs = effectiveSteps.filter((s) => s.mode === 'queued_subruns');
         if (!targetSubrunDefs.length) {
           skipped.push({ workflow_id: row.id, title: row.title, reason: 'no_subruns_to_regrade' });
@@ -585,15 +648,15 @@ export async function runDispatchPipeline(
         let blockReason: string | null = null;
         targetSubrunDefs.forEach((stepDef, sIdx) => {
           if (blockReason) return;
-          const live = wfSteps.find((s) => s.step_key === stepDef.step_key);
-          const activeSubRuns = typeof live?.active_sub_runs === 'number' ? live.active_sub_runs : 0;
+          const subStepView = wfSteps.find((s) => s.step_key === stepDef.step_key);
+          const activeSubRuns = typeof subStepView?.active_sub_runs === 'number' ? subStepView.active_sub_runs : 0;
           const totalSubRuns =
-            typeof live?.total_sub_runs === 'number'
-              ? live.total_sub_runs
-              : Array.isArray(live?.sub_runs)
-                ? live.sub_runs.length
+            typeof subStepView?.total_sub_runs === 'number'
+              ? subStepView.total_sub_runs
+              : Array.isArray(subStepView?.sub_runs)
+                ? subStepView.sub_runs.length
                 : 0;
-          if (activeSubRuns > 0 || live?.status === 'waiting' || live?.status === 'running') {
+          if (activeSubRuns > 0 || subStepView?.status === 'waiting' || subStepView?.status === 'running') {
             blockReason = 'subruns_in_progress';
             return;
           }
@@ -601,7 +664,19 @@ export async function runDispatchPipeline(
             blockReason = 'no_subruns_to_regrade';
             return;
           }
-          const { preset, maxParallelSubruns } = resolveFullWavePreset(stepDef, explicitPreset);
+          const subRunPreset = Array.isArray(subStepView?.sub_runs)
+            ? subStepView.sub_runs.find((r: any) => typeof r?.config?.preset === 'string' && r.config.preset.trim())?.config
+                ?.preset
+            : undefined;
+          const prevPreset =
+            typeof subStepView?.summary?.preset === 'string'
+              ? subStepView.summary.preset
+              : typeof subStepView?.summary?.policy?.preset === 'string' && subStepView.summary.policy.preset !== 'custom'
+                ? subStepView.summary.policy.preset
+                : typeof subRunPreset === 'string'
+                  ? subRunPreset
+                  : undefined;
+          const { preset, maxParallelSubruns } = resolveFullWavePreset(stepDef, explicitPreset, prevPreset);
           const taskId = `${prefix}-${stepSuffix(stepDef, sIdx, targetSubrunDefs.length)}`;
           wfTasks.push({
             id: taskId,
@@ -657,6 +732,27 @@ export async function runDispatchPipeline(
         if (stepDef.mode === 'queued_single') {
           const idx = singleIdx++;
           if (status === 'succeeded') continue;
+          if (status === 'failed' || status === 'cancelled' || status === 'skipped') {
+            if (!resetFailed) {
+              blockReason = 'verify_gate_failed_pass_reset_failed';
+              break;
+            }
+            const taskId = `${prefix}-${stepSuffix(stepDef, idx, singleCount)}`;
+            wfTasks.push({
+              id: taskId,
+              type: 'custom_step',
+              weight: 1,
+              expected_minutes: 2,
+              input: {
+                project_id: projectId,
+                ...(lastTaskId ? { step_from: lastTaskId } : { workflow_id: row.id }),
+                step_key: stepDef.step_key,
+                options: { reset_failed: true },
+              },
+            });
+            lastTaskId = taskId;
+            continue;
+          }
           const taskId = `${prefix}-${stepSuffix(stepDef, idx, singleCount)}`;
           wfTasks.push({
             id: taskId,
@@ -694,6 +790,7 @@ export async function runDispatchPipeline(
                   step_key: stepDef.step_key,
                   ...(preset ? { preset } : {}),
                   max_parallel_subruns: maxParallelSubruns,
+                  ...timeoutFields,
                   options: { reset_failed: true },
                 },
               });
@@ -720,6 +817,7 @@ export async function runDispatchPipeline(
                 step_key: stepDef.step_key,
                 ...(preset ? { preset } : {}),
                 max_parallel_subruns: maxParallelSubruns,
+                ...timeoutFields,
                 options: { reset_failed: true },
               },
             });
@@ -741,6 +839,7 @@ export async function runDispatchPipeline(
               step_key: stepDef.step_key,
               ...(preset ? { preset } : {}),
               max_parallel_subruns: maxParallelSubruns,
+              ...timeoutFields,
             },
           });
           lastTaskId = taskId;

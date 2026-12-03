@@ -6,39 +6,26 @@ import { mkdtemp, mkdir, writeFile, rm, symlink, realpath } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scanProjectFolder, validateFolder, validateStepConfig, validateStepConfigForExecution, registerQuestionFolders,projectStepSummary,readProjectWorkflowStepRows,isWorkflowStepReady,workflowStepReadiness,splitIntoBatches,readBatchChunkSize } from './project-folders';
+import {STEP_REGISTRY} from '../shared/step-registry';
+const roots: string[] = [];
 
-test('ordinal 7 accepts a project-configured aggregation policy',()=>{
- expect(validateStepConfig(7,{aggregation:{mode:'mean_at_most',model_count:2,threshold:55}})).toEqual({aggregation:{mode:'mean_at_most',model_count:2,threshold:55}});
- expect(()=>validateStepConfig(7,{aggregation:{mode:'mean_at_most',model_count:2,threshold:55},required_models:['qwen']})).toThrow();
-});
-
-test('出题超时按步骤配置并限制范围，旧配置仍保持默认',()=>{
+test('出题超时支持自定义毫秒数及显式不超时（0/null），旧配置仍保持默认',()=>{
  const base={provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low',prompt:'出题'};
  expect(validateStepConfigForExecution(4,base)).not.toHaveProperty('timeout_ms');
  expect(validateStepConfigForExecution(4,{...base,timeout_ms:3600000})).toMatchObject({timeout_ms:3600000});
- for(const timeout_ms of [0,59999,7200001,1.5,'3600000'])expect(()=>validateStepConfigForExecution(4,{...base,timeout_ms})).toThrow();
+ expect(validateStepConfigForExecution(4,{...base,timeout_ms:0})).toMatchObject({timeout_ms:0});
+ expect(validateStepConfigForExecution(4,{...base,timeout_ms:null})).toMatchObject({timeout_ms:0});
+ for(const timeout_ms of [-1,999,2147483648,1.5,'3600000'])expect(()=>validateStepConfigForExecution(4,{...base,timeout_ms})).toThrow();
 });
-import {STEP_REGISTRY} from '../shared/step-registry';
-const roots: string[] = [];
-test('项目评分 workflow 配置往返保留且默认钩子同步',()=>{
+test('项目出题 workflow 配置往返保留且默认钩子同步',()=>{
  const workflow={contract:'model_report_v1',rules_text:'按条目加扣分；否决单列。',reference_answer:'calibration',hooks:{before:[{id:'check',script:'hooks/check.ts',files:['hooks/check.ts'],params:{strict:true}}],after:[]}};
- const result=validateStepConfigForExecution(6,{provider:'api',api:{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'test/model'},prompt:'按项目规则评分',workflow});
+ const result=validateStepConfigForExecution(4,{provider:'codex',model:'test-model',reasoning_effort:'low',prompt:'按项目规则出题',workflow});
  expect(result).toMatchObject({workflow:{...workflow,hooks:{before:[{...workflow.hooks.before[0],mode:'sync',timeout_ms:60000,idempotent:false}],after:[]}}});
- expect(result).not.toHaveProperty('api.workflow');
 });
 test('项目 workflow 不接受未知契约或越界钩子路径',()=>{
  for(const workflow of [{contract:'unknown'},{contract:'model_report_v1',hooks:{before:[{id:'bad',script:'../bad.ts',files:['../bad.ts']}],after:[]}}]){
   expect(()=>validateStepConfigForExecution(4,{model:'test',reasoning_effort:'low',workflow})).toThrow();
  }
-});
-test('作答 workflow 与供应商配置分开校验并保留',()=>{
- const result=validateStepConfig(5,{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'test/fixture',workflow:{hooks:{before:[],after:[]}}});
- expect(result).toMatchObject({provider:'openrouter',workflow:{contract:'legacy',hooks:{before:[],after:[]}}});
-});
-test('作答 workflow 配置错误返回客户端错误而非服务器错误',()=>{
- let error:unknown;
- try{validateStepConfig(5,{provider:'openrouter',model:'test/fixture',workflow:{contract:'unknown'}});}catch(caught){error=caught;}
- expect(error).toHaveProperty('status',400);
 });
 afterEach(async () => { try { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); } catch (error) { throw error; } });
 test('folder is required, absolute and readable', async () => {
@@ -78,13 +65,6 @@ test('authoring persists three processing modes with one consistent material sou
  expect(()=>validateStepConfig(4,{...base,material_processing_mode:'mask'})).toThrow('已退役');
 });
 
-test('评分步骤可选择 API 且仅冻结经验证的 API 连接参数',()=>{
- const config=validateStepConfig(6,{provider:'api',api:{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen3.8-27b'},prompt:'逐项评分'});
- expect(config).toEqual({provider:'api',api:{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen3.8-27b'},prompt:'逐项评分'});
- expect(()=>validateStepConfig(6,{provider:'api',api:{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen3.8-27b',api_key:'secret'},prompt:'逐项评分'})).toThrow();
- expect(validateStepConfigForExecution(6,{provider:'api',api:{provider:'openrouter',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen3.8-27b'},prompt:'逐项评分'})).toMatchObject({provider:'api'});
-});
-
 test('saved Codex step settings are not blocked by a stale advertised model catalog at dispatch',()=>{
  expect(validateStepConfigForExecution(4,{provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low'})).toMatchObject({provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low'});
 });
@@ -120,12 +100,6 @@ test('legacy project shared-package questions skip legacy ingest and redaction s
  expect(isWorkflowStepReady(9,steps)).toBe(false);
  expect(isWorkflowStepReady(4,steps)).toBe(true);
 });
-test('Qwen step config validates endpoint-specific model and rejects secrets',()=>{
- expect(validateStepConfig(5,{provider:'qwen',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-plus',max_tokens:100})).toMatchObject({provider:'qwen',base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-plus',max_tokens:100});
- expect(()=>validateStepConfig(5,{base_url:'https://openrouter.ai/api/v1',model:'other/model'})).toThrow();
- expect(()=>validateStepConfig(5,{base_url:'https://openrouter.ai/api/v1',model:'qwen/qwen-plus',api_key:'secret'})).toThrow();
-});
-
 test('Codex settings preserve database choices independently of the local catalog',()=>{
  const catalog=[{slug:'gpt-6-luna',supported_reasoning_levels:[{effort:'low'},{effort:'max'}]}];
  expect(()=>validateCodexModel('gpt-6-luna','max',catalog)).not.toThrow();
@@ -145,7 +119,6 @@ test('unsaved Codex project steps inherit the system model and reasoning default
  }} as unknown as Pool;
  const steps=await projectStepSummary(pool,'project');
  expect(steps.find(step=>step.ordinal===4)).toMatchObject({config:{provider:'codex',model:'gpt-system',reasoning_effort:'high'},config_source:'system'});
- expect(steps.find(step=>step.ordinal===6)).toBeUndefined();
  expect(steps.find(step=>step.ordinal===9)?.config).toMatchObject({provider:'api',api:{model:expect.any(String)},prompt:expect.any(String)});
 });
 test('project Codex defaults feed authoring step while an explicit step config remains highest priority',async()=>{
@@ -160,32 +133,23 @@ test('project Codex defaults feed authoring step while an explicit step config r
  expect(steps.find(step=>step.ordinal===4)).toMatchObject({config:{model:'gpt-6-astra',reasoning_effort:'ultra'},config_source:'step'});
  expect(steps.find(step=>step.ordinal===9)).toMatchObject({config:{provider:'api',api:{model:expect.any(String)}},config_source:'system'});
 });
-test('sealed evaluation steps (5,6,7) are omitted from active project summary',async()=>{
- const stored={provider:'qwen',model:'qwen/qwen-plus',base_url:'https://old.invalid',max_tokens:1000,prompt:'本期作答提示',preserve_answer_model_snapshots:true,previous_answer_models:[{model_id:'old'}],workflow:{version:1}};
+test('legacy step configs in database do not appear in active project summary',async()=>{
+ const stored={provider:'qwen',model:'qwen/qwen-plus'};
  const steps=await projectStepSummary({query:async()=>{throw new Error('只使用预读数据');}} as unknown as Pool,'project','library_v1',Promise.resolve({rows:[]} as any),Promise.resolve({model:'gpt-6-luna',reasoning_effort:'high',source:'system'} as any),{rows:[{ordinal:5,config:stored}]});
  expect(steps.map(step=>step.ordinal)).toEqual([4,8]);
 });
 test('PDF model settings reject unverified model protocols',()=>{
  expect(()=>validateStepConfig(2,{model:'unknown-vision-model',reasoning_effort:'low'})).toThrow('模型');
 });
-test('step 5 accepts native providers without accepting arbitrary keys',()=>{
- expect(validateStepConfig(5,{provider:'deepseek',model:'explicit-model'})).toMatchObject({provider:'deepseek',base_url:'https://api.deepseek.com',model:'explicit-model'});
- expect(()=>validateStepConfig(5,{provider:'deepseek',model:'explicit-model',enable_thinking:true})).toThrow();
- expect(()=>validateStepConfig(5,{provider:'kimi',model:'explicit-model',api_key:'secret'})).toThrow();
-});
 
-test('batch eligibility skips sealed steps (5,6,7) and routes step 4 directly to publishing (8)',()=>{
+test('batch eligibility routes step 4 directly to publishing (8) and rejects removed ordinals',()=>{
  const steps=new Map<number,any>([
   [1,{ordinal:1,status:'succeeded',enabled:true,active:false,has_pdf:false}],
   [9,{ordinal:9,status:'succeeded',enabled:true,active:false}],
   [4,{ordinal:4,status:'waiting',enabled:true,active:false}],
-  [10,{ordinal:10,status:'waiting',enabled:true,active:false}],
-  [5,{ordinal:5,status:'waiting',enabled:true,active:false}],
-  [6,{ordinal:6,status:'waiting',enabled:true,active:false}],
-  [7,{ordinal:7,status:'waiting',enabled:true,active:false}],
   [8,{ordinal:8,status:'waiting',enabled:true,active:false}],
  ]);
- for(const sealed of [5,6,7])expect(workflowStepReadiness(sealed,steps)).toMatchObject({ready:false,reason:'该步骤已暂时封存'});
+ for(const removed of [5,6,7])expect(workflowStepReadiness(removed,steps)).toMatchObject({ready:false,reason:'此步骤不支持批量执行'});
  expect(isWorkflowStepReady(8,steps)).toBe(false);
  steps.get(4)!.status='succeeded';
  expect(isWorkflowStepReady(8,steps)).toBe(true);
@@ -211,11 +175,11 @@ test('project summary counts database running state from another executor withou
 
 
 test('步骤状态聚合传输后还原原rows结构并保留筛选参数',async()=>{
- const rows=[['fixture','project','question',null,false,5,'succeeded',null,null,null,{models:[{status:'succeeded',attempt_id:'answer'}]},true,true,false,null,null,null,null,false,null]];
+ const rows=[['fixture','project','question',null,false,4,'succeeded',null,null,null,{content_contract:'work_legal_v1'},true,true,false,null,null,null,null,false,null]];
  let received:any[]=[];
  const pool={query:async(sql:string,args:unknown[])=>{expect(sql).toContain('jsonb_agg(jsonb_build_array(');received=args;return{rows:[{items:[[...rows[0]!.slice(0,5),[rows[0]!.slice(5),[8,'waiting',null,null,null,null,true,true,false,null,null,null,null,false,null]]]]}],rowCount:1};}} as unknown as Pool;
  const result=await readProjectWorkflowStepRows(pool,'phase',['fixture']);
- expect(result.rows[0]).toMatchObject({workflow_id:'fixture',project_key:'project',ordinal:5,status:'succeeded',result:rows[0]![10],enabled:true,active:false,revision_advice_ready:false});expect(result.rows[1]).toMatchObject({workflow_id:'fixture',ordinal:8,status:'waiting'});expect(result.rowCount).toBe(2);expect(received).toEqual(['phase',['fixture']]);
+ expect(result.rows[0]).toMatchObject({workflow_id:'fixture',project_key:'project',ordinal:4,status:'succeeded',result:rows[0]![10],enabled:true,active:false});expect(result.rows[1]).toMatchObject({workflow_id:'fixture',ordinal:8,status:'waiting'});expect(result.rowCount).toBe(2);expect(received).toEqual(['phase',['fixture']]);
  const empty=await readProjectWorkflowStepRows({query:async()=>({rows:[{items:[]}],rowCount:1})} as unknown as Pool,'empty');
  expect(empty.rows).toEqual([]);expect(empty.rowCount).toBe(0);
 });
@@ -234,13 +198,4 @@ test('项目根目录的材料不被忽略，损坏PDF不能作为可解析材�
  const root=await mkdtemp(join(tmpdir(),'project-folder-'));roots.push(root);await mkdir(join(root,'题目 1'));
  await writeFile(join(root,'说明.md'),'原件');await expect(scanProjectFolder(root)).rejects.toThrow('根目录');await rm(join(root,'说明.md'));
  await writeFile(join(root,'题目 1','bad.pdf'),'broken');await expect(scanProjectFolder(root)).rejects.toThrow();
-});
-
-test('封存期间步骤5/6/7始终不可派发，步骤4完成即可归档',()=>{
- const row=(ordinal:number,status:string,result?:any)=>({ordinal,status,result,enabled:true,active:false,library_source:true});
- const steps=new Map([row(4,'succeeded'),row(5,'succeeded'),row(6,'waiting'),row(7,'waiting'),row(8,'waiting')].map(step=>[step.ordinal,step]));
- expect(isWorkflowStepReady(5,steps)).toBe(false);
- expect(isWorkflowStepReady(6,steps)).toBe(false);
- expect(isWorkflowStepReady(7,steps)).toBe(false);
- expect(isWorkflowStepReady(8,steps)).toBe(true);
 });

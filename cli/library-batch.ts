@@ -24,7 +24,7 @@ export async function planLibraryBatch(api:ApiClient,flags:Map<string,string|boo
  const plan:Plan={version:1,kind,...(project?{project_id:project.id,project_name:project.name}:{}),filters,created_at:new Date().toISOString(),items:[...found.values()].map(p=>({package_id:p.id,name:p.name,revision_id:p.current_revision_id,request_key:crypto.randomUUID(),state:'planned'}))};
  await writeExclusiveJson(out,plan,'无法创建材料批次清单；文件须不存在且父目录已创建');return {...plan,file:out,count:plan.items.length,note:'仅固定搜索命中范围，未派发；不同筛选条件同时满足。'};
 }
-export async function runLibraryBatch(api:ApiClient,file:string,signal?:AbortSignal){
+export async function runLibraryBatch(api:ApiClient,file:string,signal?:AbortSignal,executionTimeoutMs?:number){
  return withExclusiveFileLock(file+'.lock',async()=>{
   let plan:Plan;
   try{plan=JSON.parse(await readFile(file,'utf8')) as Plan;}catch{throw new CliError('无效材料批次清单',{kind:'file_error'});}
@@ -49,7 +49,7 @@ export async function runLibraryBatch(api:ApiClient,file:string,signal?:AbortSig
    if(plan.kind==='extract'&&ext){await skip('已提取成功');continue;}
    if(['redact','prepare'].includes(plan.kind)&&!ext){await skip('尚未提取成功');continue;}
    if(plan.kind==='redact'&&(red||mode==='original')){await skip(red?'已有可用脱敏结果':'期次使用原文');continue;}
-   row.body={request_key:row.request_key,...(plan.project_id?{project_id:plan.project_id}:{})};
+   row.body={request_key:row.request_key,...(plan.project_id?{project_id:plan.project_id}:{}),...(executionTimeoutMs!==undefined?{execution_timeout_ms:executionTimeoutMs}:{})};
    if(plan.kind==='prepare'){
     if(mode!=='original'&&!red){await skip('尚无可用脱敏结果');continue;}
     const q=new URLSearchParams({revision_id:rev.id,redaction_id:mode==='original'?'':red.id,summary_only:'true',page_size:'1',...(plan.project_id?{project_id:plan.project_id}:{})});const prepared=await get(`/api/material-library/packages/${row.package_id}/preparations?${q}`);

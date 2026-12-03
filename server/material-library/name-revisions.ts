@@ -59,7 +59,7 @@ async function readContext(db:PoolClient,projectId:string,redactionId:string):Pr
   s.request_digest AS source_request_digest,s.material_mode,s.created_at AS source_created_at,
   m.content AS markdown,m.sha256 AS markdown_sha256,i.content AS index_content,i.sha256 AS index_sha256,
   q.result AS question,a.id AS source_attempt_id,a.input AS source_input,a.config AS source_config,
-  EXISTS(SELECT 1 FROM ai_distill.step_attempts running WHERE running.workflow_id=w.id AND running.ordinal BETWEEN 4 AND 8 AND running.status IN ('waiting','running')) AS active,
+  EXISTS(SELECT 1 FROM ai_distill.step_attempts running WHERE running.workflow_id=w.id AND running.ordinal IN (4,8) AND running.status IN ('waiting','running')) AS active,
   EXISTS(SELECT 1 FROM ai_distill.steps published WHERE published.workflow_id=w.id AND published.ordinal=8 AND published.status='succeeded') AS archived
   FROM ai_distill.question_library_sources s JOIN ai_distill.workflows w ON w.id=s.workflow_id AND w.deleted_at IS NULL
   JOIN ai_distill.artifacts m ON m.id=s.markdown_artifact_id AND m.workflow_id=w.id
@@ -225,10 +225,10 @@ export async function applyNameRevision(pool:Pool,storageRoot:string,projectId:s
    const content=renderPublicQuestionPackage({question:old.title,project_name:'豆包高经济价值',source_files:input.source_files??[]},result);
    await db.query(`INSERT INTO ai_distill.artifacts(id,workflow_id,attempt_id,kind,storage_path,sha256,size_bytes,content) VALUES($1,$2,$3,'authored_question',$4,$5,$6,$7)`,[randomUUID(),old.id,attemptId,`${old.id}/${attemptId}/authored_question.md`,hash(content),Buffer.byteLength(content),content]);
    requireRow(await db.query("UPDATE ai_distill.steps SET result=$2::jsonb,error=NULL,finished_at=now() WHERE workflow_id=$1 AND ordinal=4",[old.id,JSON.stringify(result)]),'题目步骤4不存在');
-   await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal BETWEEN 5 AND 8",[old.id]);
+   await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal=8",[old.id]);
    requireRow(await db.query("UPDATE ai_distill.workflows SET status='waiting',source_manifest=$2::jsonb WHERE id=$1",[old.id,JSON.stringify(manifest.files.map((f:any)=>({name:f.original_name,path:`${old.id}/name-revisions/${raw.request_key}/${markdownId}.md`,size:Buffer.byteLength(plan.material.markdown),sha256:hash(plan.material.markdown)})))]),'题目工作流已变化');
    await db.query("UPDATE ai_distill.project_exports SET status='stale',error='主体名称已显式修订',finished_at=now() WHERE project_id=$1 AND status IN ('running','succeeded') AND $2::uuid=ANY(workflow_ids)",[projectId,old.id]);
-   receipts.push({workflow_id:old.id,attempt_id:attemptId,question_version:result.question_version,rubric_version:result.rubric_version,snapshot_digest:snapshotDigest,invalidated_ordinals:[5,6,7,8]});
+   receipts.push({workflow_id:old.id,attempt_id:attemptId,question_version:result.question_version,rubric_version:result.rubric_version,snapshot_digest:snapshotDigest,invalidated_ordinals:[8]});
   }
   const receipt={job_id:jobId,package_id:pkg.id,redaction_id:newRedactionId,source_redaction_id:redactionId,review_call_id:review.review_call_id,review_request_digest:review.request_digest,output_digest:outputDigest,workflows:receipts};
   requireRow(await db.query("UPDATE ai_distill.library_jobs SET result_summary=result_summary||jsonb_build_object('name_revision_receipt',$2::jsonb) WHERE id=$1",[jobId,JSON.stringify(receipt)]),'名称修订任务回执写入失败');
