@@ -74,6 +74,26 @@ const ALE_FALLBACK_STEPS: DiscoveredCustomStep[] = [
   },
 ];
 
+const ALE_EXPERT_FALLBACK_STEPS: DiscoveredCustomStep[] = [
+  {
+    step_key: 'ale_expert_package_gate',
+    mode: 'queued_single',
+    lane: 'internal',
+    allow_explicit_pilot_skip: false,
+    ui_presets: [],
+  },
+  {
+    step_key: 'ale_expert_platform_eval',
+    mode: 'queued_subruns',
+    lane: 'agent',
+    allow_explicit_pilot_skip: true,
+    ui_presets: [
+      { value: 'formal_platform_3slots', default_parallel_slots: 3 },
+      { value: 'pilot_platform_2slots', default_parallel_slots: 2 },
+    ],
+  },
+];
+
 const CHUNIU_FALLBACK_STEPS: DiscoveredCustomStep[] = [
   {
     step_key: 'chuniu_harbor_verify_gate',
@@ -158,6 +178,9 @@ function inferFallbackStepsFromProject(projPayload: any): DiscoveredCustomStep[]
   const parentName = typeof proj.parent_name === 'string' ? proj.parent_name.trim() : '';
   const name = typeof proj.name === 'string' ? proj.name.trim() : '';
   const candidates = [parentName, name].filter(Boolean);
+  if (candidates.some((c) => c === 'ALE专家出题' || c.startsWith('ALE专家出题'))) {
+    return ALE_EXPERT_FALLBACK_STEPS;
+  }
   if (candidates.some((c) => c === 'ALE' || c.startsWith('ALE ') || c.startsWith('ALE-') || c.startsWith('ALE_'))) {
     return ALE_FALLBACK_STEPS;
   }

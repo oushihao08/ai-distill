@@ -2380,3 +2380,71 @@ test('材料预览清单独占导出且已有文件不覆盖', async () => {
     expect(calls.every(call=>call.url.pathname==='/api/material-library/batches/preview')).toBe(true);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设且绝不误路由至 ALE', async () => {
+  const wfFresh = '00000000-0000-4000-8000-000000000501';
+  const batchId = '00000000-0000-4000-8000-000000000599';
+  let submitted: any = null;
+  const client = new ApiClient(undefined, async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === `/api/projects/${project}/custom-steps`) {
+      return Response.json({ error: 'Not Found' }, { status: 404 });
+    }
+    if (url.pathname === `/api/projects/${project}`) {
+      return Response.json({
+        project: { id: project, name: 'ALE专家出题 - 第一期', parent_name: 'ALE专家出题' },
+      });
+    }
+    if (url.pathname === `/api/projects/${project}/questions`) {
+      return Response.json({
+        project_id: project,
+        page: 1,
+        has_more: false,
+        workflows: [
+          { id: wfFresh, title: '专家众包首题', authoring_status: 'succeeded', publication_status: 'not_started' },
+        ],
+      });
+    }
+    if (url.pathname === `/api/workflows/${wfFresh}/custom-steps`) {
+      return Response.json({ steps: [] });
+    }
+    if (url.pathname === '/api/dispatch-batches' && init?.method === 'POST') {
+      submitted = JSON.parse(String(init.body));
+      return Response.json({ id: batchId, state: 'active' });
+    }
+    return Response.json({});
+  });
+
+  const res = await runCommand(['dispatch', 'pipeline', '--project', project, '--all'], client);
+  expect(res.outcome).toBe('complete');
+  validateManifest(submitted);
+  expect(submitted.tasks).toEqual([
+    {
+      id: 'q01-gate',
+      type: 'custom_step',
+      weight: 1,
+      expected_minutes: 2,
+      input: { project_id: project, workflow_id: wfFresh, step_key: 'ale_expert_package_gate' },
+    },
+    {
+      id: 'q01-cal',
+      type: 'custom_step',
+      weight: 1,
+      expected_minutes: 25,
+      input: {
+        project_id: project,
+        step_from: 'q01-gate',
+        step_key: 'ale_expert_platform_eval',
+        preset: 'formal_platform_3slots',
+        max_parallel_subruns: 3,
+      },
+    },
+    {
+      id: 'q01-archive',
+      type: 'deliver',
+      weight: 1,
+      expected_minutes: 1,
+      input: { project_id: project, step_from: 'q01-cal', mode: 'archive' },
+    },
+  ]);
+});

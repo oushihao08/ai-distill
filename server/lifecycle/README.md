@@ -33,8 +33,8 @@
 
 | 执行点 | 公共调用位置 | 已注册行为 |
 | --- | --- | --- |
-| `materialQuestion` | 材料库建题事务取得原锁后 | Work 一包一题；其他项目默认无此限制 |
-| `authoringPlan` | 作者调用前 | Work 新旧 schema、提示段、交卷字段与原配置要求 |
+| `materialQuestion` | 材料库建题事务取得原锁后 | Work 与 ALE专家出题一包一题；其他项目默认无此限制 |
+| `authoringPlan` | 作者调用前 | Work 新旧 schema/提示段/交卷字段；ALE专家出题软件交付与桥接载荷说明 |
 | `normalize` | 题包接收 | Work 同源派生题面/标答；不增加内容准入 |
 | `packageProjection` | 公开/私有题包渲染 | Work 判据及私有业务字段；豆包考点普通数字编号；公开包不泄露标答或思路 |
 | `authoringVersion` | 题目版本摘要输入组装 | 保持 Work 原字段和序列，不补写历史任务 |

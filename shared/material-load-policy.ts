@@ -52,7 +52,7 @@ export function defaultMaterialLoadPolicy(projectKey: string | null | undefined)
   if (key === '初牛' || key === 'ALE') {
     return { require_prepared: false, allow_bundle: true, min_estimated_pages: null };
   }
-  if (key === 'Work法律全场景') {
+  if (key === 'Work法律全场景' || key === 'ALE专家出题') {
     return { require_prepared: false, allow_bundle: false, min_estimated_pages: null };
   }
   return { require_prepared: false, allow_bundle: false, min_estimated_pages: null };

@@ -17,7 +17,7 @@
 | [共享契约](shared/README.md) | 稳定步骤身份、公开类型和输入输出契约 |
 | [材料库](server/material-library/README.md) | 全局材料、处理任务、期次加载、本地目录直通建题、题目来源快照和使用记录 |
 | [项目笼与统一交付](server/project-cage/README.md) | 20+ 项目入笼三大插座（`skill/` vs `skills/*`、DB 包 vs 本地目录、`custom-steps` 多槽位组、`delivery-package.json`） |
-| [定制步骤](server/custom-steps/README.md)、[事务运行组](server/run-group/README.md) | `1 Agent = 1 槽位` 多路并发标定（ALE 默认 `formal_5` 5 槽、`sample_3` 3 槽，初牛 `formal_3models` 3 槽）、整组屏障、早停撤单与秒级离线重评 |
+| [定制步骤](server/custom-steps/README.md)、[事务运行组](server/run-group/README.md) | `1 Agent = 1 槽位` 多路并发标定（ALE 默认 `formal_5` 5 槽、`sample_3` 3 槽，ALE专家出题 `formal_platform_3slots` 3 槽，初牛 `formal_3models` 3 槽）、整组屏障、早停撤单与秒级离线重评 |
 | [项目工程目录](projects/README.md) | 项目资料、期次、工程工具、受保护哈希子树与业务输入的边界 |
 | [运行脚本](scripts/runtime/README.md)、[验证工具](scripts/verification/README.md) | 启动、部署及各项验证的具体影响与前置条件 |
 | [架构](docs/architecture.md) | 只读架构背景；不是当前运行行为或操作步骤的权威来源，具体行为以源码、API 与配置核实 |

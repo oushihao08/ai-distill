@@ -131,9 +131,10 @@ bun run ai-distill dispatch pipeline --project <UUID> (--packages <UUID,...> | -
 bun run ai-distill dispatch show --batch <BATCH_UUID> --summary --json
 bun run ai-distill dispatch wait --batch <BATCH_UUID> --timeout 6h --json
 
-# 3) 买方整批封包与哈希核验
+# 3) 买方/平台整批封包与哈希核验
 bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR> --require-l4-runs
 bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR>
+bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR>
 ```
 
 - **三路故障恢复分流表**：

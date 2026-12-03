@@ -8,6 +8,7 @@ import {defaultPackageProjection} from './default-projection';
 import {defaultAuthoringPlan} from './default-authoring-plan';
 import type {ProjectIdentity,StepRegistries} from './step-types';
 import {registerWorkSteps} from './projects/work';
+import {registerAleExpertSteps} from './projects/ale-expert';
 import {registerDoubaoProjections} from './projects/doubao-projection';
 import {registerSkillDependencySteps} from './projects/skill-dependency';
 export type {ProjectIdentity} from './step-types';
@@ -29,5 +30,6 @@ export const projectStepPolicies:StepRegistries={
  archiveDownload:new SyncProjectImplementations(()=>false),
 };
 registerWorkSteps(projectStepPolicies,projectKeys);
+registerAleExpertSteps(projectStepPolicies,projectKeys);
 registerDoubaoProjections(projectStepPolicies);
 registerSkillDependencySteps(projectStepPolicies);

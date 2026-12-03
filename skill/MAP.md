@@ -32,7 +32,7 @@ ai-distill/
 | `receive_materials` | `1` (内含`2`) | `server/intake-jobs.ts`、`server/materials/jobs.ts` | 旧目录/旧材料包入库与 PDF 提取（`library_v1` 改走材料库导入） |
 | `redact_materials` | `9` | `server/materials/redaction-jobs.ts` | 旧流程脱敏（`library_v1` 改走材料库 `redact` 任务） |
 | `author_question` | `4` | `server/authoring/jobs.ts`、`executor.ts` | 隔离出题（支持 `skill_path` 选垂类、`codex`/`agy`/`web`/`offline`、自动同步 `cage-tools`、前置 0 槽 `inline_before_gate` 与多模态锁定输入挂载） |
-| `custom-steps` | 锚定 `1/4/8/9` | `server/custom-steps/`、`server/run-group/`、`server/project-cage/staged-lifecycle.ts`、`projects/*/custom-steps/` | 隔离定制步骤插座（ALE `ale_verify_gate` + 持久化键 `ale_calibrate_8plus1` 默认 `formal_5`=5槽齐发、`sample_3`=3槽；初牛 `chuniu_harbor_verify_gate` + `chuniu_l4_rollout_3models` 默认 `formal_3models`=3槽齐发），可设 `blocks_downstream_ordinal=8` |
+| `custom-steps` | 锚定 `1/4/8/9` | `server/custom-steps/`、`server/run-group/`、`server/project-cage/staged-lifecycle.ts`、`projects/*/custom-steps/` | 隔离定制步骤插座（ALE `ale_verify_gate` + 持久化键 `ale_calibrate_8plus1` 默认 `formal_5`=5槽齐发、`sample_3`=3槽；ALE专家出题 `ale_expert_package_gate` + `ale_expert_platform_eval` 默认 `formal_platform_3slots`=3槽齐发；初牛 `chuniu_harbor_verify_gate` + `chuniu_l4_rollout_3models` 默认 `formal_3models`=3槽齐发），可设 `blocks_downstream_ordinal=8` |
 | `publish_export` | `8` | `server/publishing/tasks.ts`、`jobs.ts`、`project-delivery.ts`、`server/project-cage/{archive-helper,delivery-receipt}.ts` | 本地归档、调用项目 `scripts/{archive,delivery}.ts` 生成 `delivery-package.json` 供统一校验下载；Excel 另走 `server/reporting/export.ts` |
 
 ## 3. 服务端 HTTP API 导航

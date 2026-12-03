@@ -18,7 +18,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 
 1. **实时槽位必吃满（严禁闲置空槽或人为串行）**：
    - 派发前必查 `GET /api/system/execution-queue`（或 `bun run ai-distill queue show --json`）实时 `capacity`。**只要待执行合法任务数 `≥` 可用空槽数，单波派发必须 100% 填满当前全部可用槽位**；仅当剩余合法任务少于空槽时一次派完剩余项。
-   - **单波满槽锁死（禁拆波）**：ALE（键名保留 `ale_calibrate_8plus1`）默认 `formal_5`=`5`槽（抽测 `sample_3`=`3`槽；历史 `formal_5plus1`/`sample_3plus1` 自动归一为 `formal_5`/`sample_3`）；初牛（`chuniu_l4_rollout_3models`）默认 `formal_3models`=`3`槽（`sample_2models`=`2`槽、`pilot_1model`=`1`槽）。严禁压低 `max_parallel_subruns` 分波跑；止损由内置 `early_stop_failed` 自动杀在途并撤排队保障。
+   - **单波满槽锁死（禁拆波）**：ALE（键名保留 `ale_calibrate_8plus1`）默认 `formal_5`=`5`槽（抽测 `sample_3`=`3`槽；历史 `formal_5plus1`/`sample_3plus1` 自动归一为 `formal_5`/`sample_3`）；ALE专家出题（`ale_expert_platform_eval`）默认 `formal_platform_3slots`=`3`槽（`pilot_platform_2slots`=`2`槽）；初牛（`chuniu_l4_rollout_3models`）默认 `formal_3models`=`3`槽（`sample_2models`=`2`槽、`pilot_1model`=`1`槽）。严禁压低 `max_parallel_subruns` 分波跑；止损由内置 `early_stop_failed` 自动杀在途并撤排队保障。
    - **零延迟跨阶衔接与并行只读**：0 槽 `verify_gate`（`internal`）出题后立过并自动接续多槽标定；独立只读查询必须同轮并行。
 2. **三步标准流水线 SOP（禁手拼大清单、禁派 1 题等 1 题）**：
    ```sh
@@ -60,6 +60,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 | 豆包法律/改题/医疗 | 法律/改题常配 `combined_material:true`；医疗逐份真实文书名 | `feishu [draft-]sync[-batch]`（必验 `status=succeeded` 且 `verification.status=passed`）；`workflow delivery show --project <UUID> --all` |
 | Work / Skill Dep. | Work 一包一题五件套；Skill Dep. 步骤4组包 | `workflow delivery-package download` / `skill-dependency download` |
 | ALE | `--skill-path legal\|life_science` → `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
+| ALE专家出题 | 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`) → `ale_expert_platform_eval`(`formal_platform_3slots`=3槽：Stage1深审+100分核验 + 双异构模型盲测`x<75, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | 初牛 | `chuniu_pre_authoring_lock`（支持分册 DOCX/混合 PDF/图像 PDF/原件直通） → `chuniu_harbor_verify_gate`(0槽) → `chuniu_l4_rollout_3models`(`formal_3models`=3槽，>60分早停) | 第8步生成 `delivery_<id>.zip`；整批 `bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR> --require-l4-runs` |
 
 - **显式恢复**（[详情](../cli/README.md#显式恢复与交付确认)）：`workflow authoring restore|select|recover-draft`、`library redaction revalidate`、`library name-revision source|review|preview|apply`、`hook retry`、`attempt resume-hooks`、`workflow archive withdraw`、`workflow deleted-sources|restore-deleted`、`queue adopt|abandon-job|abandon-import|reconcile-failed`。

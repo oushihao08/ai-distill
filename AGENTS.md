@@ -7,7 +7,7 @@
 
 1. **极致效率与实时槽位必吃满（零容忍空槽与人为串行）**：
    - **每次派发必吃满可用槽位**：派发前读取实时队列容量（`GET /api/system/execution-queue` 或 `bun run ai-distill queue show --json`）。**只要待执行合法任务数 `≥` 当前可用空槽数，单波派发必须 100% 用完可用 `agent` / `api` / `web` 槽位**；仅当剩余合法任务少于空槽时一次派完剩余项。严禁留空槽观望、派 1 题等 1 题或等整批跑完再衔接下一阶段。
-   - **多槽运行组单波齐发**：`1 Agent = 1 槽位`，多槽运行组必须单波原子齐发全部槽位（ALE 默认 `formal_5`=`5`槽、抽测 `sample_3`=`3`槽；初牛 `formal_3models`=`3`槽），严禁压小 `max_parallel_subruns` 分波试探；止损由内置 `early_stop_failed` 自动杀在途并撤排队保障。
+   - **多槽运行组单波齐发**：`1 Agent = 1 槽位`，多槽运行组必须单波原子齐发全部槽位（ALE 默认 `formal_5`=`5`槽、抽测 `sample_3`=`3`槽；ALE专家出题 `formal_platform_3slots`=`3`槽；初牛 `formal_3models`=`3`槽），严禁压小 `max_parallel_subruns` 分波试探；止损由内置 `early_stop_failed` 自动杀在途并撤排队保障。
    - **最短恢复与并行只读**：题面/输入未变仅修判分器（`grade.py`/`checks.py`）**必须**走 `--regrade-only`（0 模型秒级重评）；偶发失败或抽测升正式走 `--reset-failed`；仅题面/参考解缺陷才回退步骤 4。无依赖的文件读取、状态/日志查询与子 Agent 必须同轮并行。
 2. **代码 + CLI + Skill + Markdown 四同步闭环（改完代码必跟上 CLI 与文档）**：
    - 每次新增或修改后端能力、HTTP 路由、定制步骤、交付契约或运行脚本，**必须在同一轮同步完成四项，缺一视为未完成**：
@@ -55,7 +55,7 @@
 ## 4. 核心数据与工作流不变量
 
 1. **步骤身份与本机队列**：[`shared/step-registry.ts`](shared/step-registry.ts) `ordinal` 为持久化 ID（可见步骤为 `1`/`9`/`4`/`8`，`2`/`3` 保留内部/历史身份，禁按界面顺序重编号）；`steps` 为当前投影，`waiting` 须结合活动尝试与前置判断。默认 `EXECUTION_QUEUE_MODE=local`，实时排队与容量仅以本机 SQLite 为准，本机新派发仅可同事务替代他机未开始且无结果的初代意图。
-2. **材料入库、快照冻结与永久占用**：新上传走原子提取入库；期次 `material_processing_mode` 支持 `aliases`（默认 Agent 整包化名，显式 `api_settings` 可走 API）与 `original`（`mask` 仅历史只读）。新题冻结来源快照，改期次设置不影响旧题。`project_material_uses` 永久记录主项目占用（删题/删期不释放；Work法律全场景固定一包一题，出题必读其 `AGENTS.md` 与 `skill/SKILL.md`）。
+2. **材料入库、快照冻结与永久占用**：新上传走原子提取入库；期次 `material_processing_mode` 支持 `aliases`（默认 Agent 整包化名，显式 `api_settings` 可走 API）与 `original`（`mask` 仅历史只读）。新题冻结来源快照，改期次设置不影响旧题。`project_material_uses` 永久记录主项目占用（删题/删期不释放；Work法律全场景与 ALE专家出题固定一包一题，出题必读其 `AGENTS.md` 与 `skill/SKILL.md`）。
 3. **出题与项目定制步骤隔离**：步骤 4 出题对齐桌面端完整工具集，新建隔离会话，仅喂冻结附件与指定项目 Skill（结果直接保存，不设内容准入拦截）；项目级实跑标定（如 ALE `ale_calibrate_8plus1`、初牛 `chuniu_l4_rollout_3models`）统一收拢在隔离定制步骤（`custom_steps`），严禁向被测 Agent 泄露项目出题 Skill 或参考答案。
 4. **入笼扩展与通用材料导出**：项目专属逻辑收拢在 `projects/<主项目>/`（支持多垂类 `skills/*`、本地 `source_dir` 原件免 OCR 直通、共用前置多模态材料锁/`staged` 门禁/归档与统一 `delivery-package` SHA-256 下载）。具备可用材料即可在交付前调 `exportCurrentMaterialDocx`/`Pdf` 导出零大片留白文档，不改步骤状态。
 5. **版本绑定与存储边界**：改题面/Rubric/附件必重跑下游，禁继承旧结果或篡改标准凑达标；绝不改原始来源文件（副本在 `.storage/`，导出在 `assets/out/`）。

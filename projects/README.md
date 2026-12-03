@@ -33,6 +33,11 @@ projects/
 │   ├── custom-steps/                   # 项目隔离定制步骤（出题前置锁、反例硬筛与默认 formal_5=5槽 / 显式 formal_5plus1=6槽 / sample_3plus1=4槽 / sample_3=3槽 单波并发标定）
 │   ├── scripts/                        # 单题归档（输出 delivery-package.json）、Order v2 容器标定与批次组包工具
 │   └── raw-materials/                  # 本地原件直通多文件材料存放区（供 source_dir 免云端提取直接建题）
+├── ALE专家出题/                            # ALE 官方专家众包入库赛道主项目（13 项表单、>=20 项二元 100 分、双模型盲测）
+│   ├── materials/                      # 专家出题指南完整提取稿（受保护哈希子树，禁放 README）
+│   ├── skill/                          # 专家众包出题总控 Skill（受保护哈希子树，禁放 README）
+│   ├── custom-steps/                   # 项目隔离定制步骤（输入材料锁、13 字段/100 分/Office 门禁、3 槽三阶段仿真）
+│   └── scripts/                        # 单题归档（delivery-package.json）与 <=5 题整批打包校验工具
 ├── 初牛/                               # 初牛 L0–L4 跨行业工作场景与 Harbor 任务包主项目
 │   ├── materials/                      # 初牛业务需求规范原文转换稿
 │   ├── skill/                          # 12 大行业出题、部分分 Rubric 与 Harbor 打包 Skill

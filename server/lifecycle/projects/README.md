@@ -9,6 +9,7 @@
 | `doubao.ts` | `豆包高经济价值` 与 `豆包高经济价值-医疗`：保留归档前脚本路径；归档后同步对应期次飞书，检查最终回执。目标仍由飞书模块按主项目分别冻结 | `../project-delivery.ts`、`../publication.ts` |
 | `doubao-projection.ts` | 豆包题包与飞书共用的普通数字考点展示；法律主项目及法律返修主项目共用出题提示词与能力 schema | `../steps.ts`、`../../publishing/feishu-verification.ts` |
 | `skill-dependency.ts` | Skill Dependency 的逐题 Skill、平台 Metadata/Rubric、依赖检查及核验声明；扩展字段参与版本摘要，沿用通用保存且不增加保存准入 | `../steps.ts` |
+| `ale-expert.ts` | `ALE专家出题` 身份识别、一包一题建题限制、步骤 4 软件实操与桥接契约说明及统一归档下载声明 | `../steps.ts` |
 
 ## 代码边界
 
