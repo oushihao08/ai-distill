@@ -587,6 +587,34 @@ export async function runDispatchPipeline(
     const authoredCandidates: Array<{ row: QuestionSummaryRow; prefix: string }> = [];
     const autoAuthorCandidates: Array<{ row: QuestionSummaryRow; prefix: string }> = [];
 
+    const waitingAuthorRows =
+      fromMode === 'auto'
+        ? targetRows.filter((row) => row.publication_status !== 'succeeded' && row.authoring_status === 'waiting')
+        : [];
+    const activeAuthorWfIds = new Set<string>();
+    if (waitingAuthorRows.length > 0) {
+      await mapWithConcurrency(
+        waitingAuthorRows,
+        8,
+        async (row) => {
+          const detail = ensurePlainObject(
+            await api.json(`/api/workflows/${row.id}`, 'GET', undefined, signal),
+            '工作流详情',
+          );
+          const attempts = Array.isArray(detail.attempts) ? detail.attempts : [];
+          const hasActiveAuthorAttempt = attempts.some(
+            (a: any) =>
+              (a?.ordinal === 4 || a?.step_key === 'author_question') &&
+              ['waiting', 'queued', 'running', 'claimed'].includes(String(a?.status ?? '')),
+          );
+          if (hasActiveAuthorAttempt) {
+            activeAuthorWfIds.add(row.id);
+          }
+        },
+        signal,
+      );
+    }
+
     targetRows.forEach((row, index) => {
       const prefix = `q${String(index + 1).padStart(padWidth, '0')}`;
       if (row.publication_status === 'succeeded') {
@@ -600,12 +628,18 @@ export async function runDispatchPipeline(
         });
         return;
       }
-      if (row.authoring_status === 'waiting' || row.authoring_status === 'running') {
+      if (
+        row.authoring_status === 'running' ||
+        (row.authoring_status === 'waiting' && (fromMode !== 'auto' || activeAuthorWfIds.has(row.id)))
+      ) {
         skipped.push({ workflow_id: row.id, title: row.title, reason: 'author_in_progress' });
         return;
       }
       if (row.authoring_status !== 'succeeded') {
-        if (fromMode === 'auto' && ['not_started', 'failed', 'cancelled', 'skipped'].includes(row.authoring_status)) {
+        if (
+          fromMode === 'auto' &&
+          ['waiting', 'not_started', 'failed', 'cancelled', 'skipped'].includes(row.authoring_status)
+        ) {
           autoAuthorCandidates.push({ row, prefix });
         } else {
           skipped.push({ workflow_id: row.id, title: row.title, reason: 'author_not_completed' });

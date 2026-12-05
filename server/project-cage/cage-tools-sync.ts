@@ -237,12 +237,29 @@ export async function syncProjectCageTools(
     if (outcome === 'drifted') driftedFiles.push(relPath);
   };
 
-  // 1. 同步公共零业务规则 office_lint.py（仅在未 pinned 时从母版更新）
-  if (rawManifest.shared_office_lint && !pinned) {
+  // 1. 同步公共零业务规则 office_lint.py（未 pinned 时从母版更新，并自动分发校验至引用该资产的 skill/assets 与 skills/*/assets）
+  if (rawManifest.shared_office_lint) {
     const destAbs = await assertPathInsideCageNoSymlink(projectRootReal, rawManifest.shared_office_lint);
-    const masterLintBytes = new Uint8Array(await readFile(join(coreDir, 'office_lint.py')));
-    const outcome = await atomicWriteIfChanged(destAbs, masterLintBytes, true, checkOnly);
-    recordOutcome(rawManifest.shared_office_lint, outcome);
+    let masterLintBytes: Uint8Array;
+    if (pinned) {
+      masterLintBytes = new Uint8Array(await readFile(destAbs));
+      checkedFiles.push(rawManifest.shared_office_lint);
+    } else {
+      masterLintBytes = new Uint8Array(await readFile(join(coreDir, 'office_lint.py')));
+      const outcome = await atomicWriteIfChanged(destAbs, masterLintBytes, true, checkOnly);
+      recordOutcome(rawManifest.shared_office_lint, outcome);
+    }
+
+    const lintAssetName = basename(rawManifest.shared_office_lint).trim();
+    if (!lintAssetName || lintAssetName.includes('/') || lintAssetName.includes('\\') || lintAssetName.startsWith('.')) {
+      throw new Error(`shared_office_lint 文件名无效: ${lintAssetName}`);
+    }
+    const lintSkillTargets = await collectSkillAssetRelTargets(projectRootReal, lintAssetName);
+    for (const relTarget of lintSkillTargets) {
+      const targetAbs = await assertPathInsideCageNoSymlink(projectRootReal, relTarget);
+      const copyOutcome = await atomicWriteIfChanged(targetAbs, masterLintBytes, true, checkOnly);
+      recordOutcome(relTarget, copyOutcome);
+    }
   }
 
   // 2. 拼装或核验项目判分底座单文件并自动分发至 skill/assets 与 skills/*/assets

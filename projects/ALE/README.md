@@ -26,14 +26,15 @@ ALE/
 ├── ALE交付包格式说明书.md                         # Harbor 1.0 + ALE 2.0 逐文件格式说明书（单题 <taskId>.zip 与整批 batch/ 完整契约）
 ├── materials/                                     # 跨期共用项目方权威规范（参与规则指纹，不放临时文件）
 │   └── ALE数据交付标准.md                          # 正式订单版《ALE 数据交付标准》13 页 PDF 完整转换稿（2026-11-27 同步）
-├── skill/                                         # 历史 v1 冻结兼容目录（参与规则指纹，严禁改动或加目录README；ALE 2.0 新题统一指定 skills/legal 或 skills/life_science）
+├── skill/                                         # 历史 v1 冻结兼容目录（参与规则指纹，严禁改动或加目录README；ALE 2.0 新题统一指定 skills/legal、skills/life_science 或 skills/manufacturing）
 │   ├── SKILL.md                                   # 历史 v1 作者入口（冻结留存）
 │   ├── references/                                # 历史 v1 参考分册（冻结留存）
 │   ├── domains/life_science/                      # 历史生物科学内嵌子模块（已被独立 skills/life_science/ 替代）
 │   └── assets/                                    # 含自动同步的 ale_grader_lib.py 及历史 v1 模版
-├── skills/                                        # Harbor 1.0 + ALE 2.0 按领域隔离的主力出题 Skill（通过 skill_path 选择 legal 或 life_science；自包含、无软链、禁放目录README）
-│   ├── legal/                                     # ALE 法务垂类专属 Skill（中国法务实务穿透＋专业求解/办公软件耦合＋双容器精确满分评分）
-│   └── life_science/                              # ALE 生命科学垂类专属 Skill（纯科研机理逆问题＋raw_passthrough 原件直通＋双模态多估计器零误杀评分）
+├── skills/                                        # Harbor 1.0 + ALE 2.0 按领域隔离的三大主力出题 Skill（通过 skill_path 选择 legal、life_science 或 manufacturing；自包含、无软链、禁放目录README）
+│   ├── legal/                                     # ALE 法务与商事金融专属 Skill（卷宗多模态守恒纠偏＋SQLite/GLPK 强咬合＋双容器精确满分评分）
+│   ├── life_science/                              # ALE 生命科学与医疗健康双域 Skill（覆盖 life_science 与 health_medicine 12 子方向＋多估计器包络与临床/组学原生产物评分）
+│   └── manufacturing/                             # ALE 制造与工业工程专属 Skill（覆盖 EDA/SPICE/CAD/CAM/CAE/热工/SPC/排产 MILP 11 子方向＋原生产物重放验真）
 ├── custom-steps/                                  # 仅对 ALE 生效的工作台隔离定制步骤（不影响其他项目）
 │   ├── README.md                                  # 定制步骤职责、锚点与 formal_5 单波并发标定状态机说明
 │   ├── index.ts                                   # ALE 定制步骤导出与注册入口
@@ -62,6 +63,6 @@ ALE/
 ## 维护边界
 
 - `materials/` 保存买方规范原文 `ALE数据交付标准.md`；根目录 [`ALE交付包格式说明书.md`](ALE交付包格式说明书.md) 维护 Harbor 1.0 + ALE 2.0 逐文件包结构与 Schema 细则。
-- `skill/`（冻结 v1 历史兼容）与 `skills/*`（Harbor 1.0 + ALE 2.0 主力垂类 `legal`、`life_science`）下的全部文件作为作者上下文参与任务指纹计算，严禁在其内放置目录 `README.md`、测试日志或历史草稿。
-- `skills/legal/assets/offline_pkgs/` 保存官方固定摘要基镜所缺的 SQLite/GLPK CLI 离线包，`manifest.json` 记录 Ubuntu 签名索引、版本及 SHA-256；安装与验证边界见法律 Skill 的环境说明。按本题实际需要随包携带，替换底座或包版本后须重新验证依赖闭包，不直接改二进制字节。
+- `skill/`（冻结 v1 历史兼容）与 `skills/*`（Harbor 1.0 + ALE 2.0 三大主力垂类 `legal`、`life_science`［含医疗健康］、`manufacturing`）下的全部文件作为作者上下文参与任务指纹计算，严禁在其内放置目录 `README.md`、测试日志或历史草稿。
+- `skills/{legal,life_science,manufacturing}/assets/offline_pkgs/` 保存官方固定摘要基镜所缺的 SQLite/GLPK CLI 离线包，`manifest.json` 记录 Ubuntu 签名索引、版本及 SHA-256；安装与验证边界见各垂类 Skill 的环境说明。按本题实际需要随包携带，替换底座或包版本后须重新验证依赖闭包，不直接改二进制字节。
 - 本地脚本生成预备包或 ZIP 成功，仅证明当前已执行的静态/动态检查通过，不替代未运行的双容器/VM 实测、真实模型 5 次难度校准（纯 `formal_5`）或买方书面哈希冻结接收。

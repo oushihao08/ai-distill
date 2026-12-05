@@ -41,7 +41,7 @@ bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID>
 ## 二、ALE 七步全链路交付 SOP
 
 ### 步骤 1：领域配额核查与异构立意
-1. 使用主力垂类 Skill（`skills/legal/` 或 `skills/life_science/`；根 `skill/` 为冻结 v1 兼容目录）确定 `taxonomy`（`domain_code` / `subdomain_code`），确保域内子方向均衡且不超单域上限。
+1. 使用三大主力垂类 Skill（`skills/legal/`、`skills/life_science/`［生命科学与医疗健康双域］或 `skills/manufacturing/`［制造与工业工程］；根 `skill/` 为冻结 v1 兼容目录）确定 `taxonomy`（`domain_code` / `subdomain_code`），确保域内子方向均衡且不超单域上限。
 2. 生成本题私有 `canary`（写入 `tests/rubric.json`）与 `# harbor-canary GUID <uuid>`（写入 `task.toml`、双 `Dockerfile`、`solve.sh`、`test.sh`、`grade.py`），确认 `instruction.md` 5-gram Jaccard `< 0.60`。
 
 ### 步骤 2：Harbor 1.0 + ALE 2.0 双容器任务包与参考原生产物构建

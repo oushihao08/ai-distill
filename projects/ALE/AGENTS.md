@@ -8,7 +8,7 @@
 - **项目权威需求与格式说明书**：
   - 买方正式订单验收标准基线：[`materials/ALE数据交付标准.md`](materials/ALE数据交付标准.md)（2026-11-27 同步自正式订单版《ALE 数据交付标准》，取代原 2026-10-19 需求沟通 v1 稿）。
   - Harbor 1.0 + ALE 2.0 逐文件交付包格式手册：[`ALE交付包格式说明书.md`](ALE交付包格式说明书.md)（规定双容器架构、`/workspace/data` → `/workspace/submission` 买方原生产物契约、无参 `bash /tests/test.sh`、9 键 camelCase `task_card.json`、9 份 `evidence/*.json`、离线 `reports/recompute_metrics.py` + `tokenizer_cache`、`128K` 可观测轨迹 Token 精确对账、100% 宿主机工具封锁及单题 `<taskId>/` + `<taskId>.zip` / 整批 `batch/` 契约）。
-- **Agent 出题与任务包构建方法**：沙盒出题一律优先读取本次任务挂载的 `input/project-context/skill/SKILL.md`（ALE 2.0 统一传 `skill_path` 使用多垂类 [`skills/legal/SKILL.md`](skills/legal/SKILL.md) 或 [`skills/life_science/SKILL.md`](skills/life_science/SKILL.md)；根目录 `skill/SKILL.md` 为历史 v1 冻结兼容目录，受规则指纹保护不得改动），严禁跨目录混读其他 Skill。`materials/`、`skill/` 与 `skills/` 参与指纹计算，**禁止**在其内部或题目附件目录放置目录 `README.md`、临时文件、运行日志或无关说明。
+- **Agent 出题与任务包构建方法**：沙盒出题一律优先读取本次任务挂载的 `input/project-context/skill/SKILL.md`（ALE 2.0 统一传 `skill_path` 使用三大主力垂类 [`skills/legal/SKILL.md`](skills/legal/SKILL.md)［法律与商事金融］、[`skills/life_science/SKILL.md`](skills/life_science/SKILL.md)［生命科学与医疗健康双域：`life_science` + `health_medicine`］或 [`skills/manufacturing/SKILL.md`](skills/manufacturing/SKILL.md)［制造与工业工程：`engineering` 等］；根目录 `skill/SKILL.md` 为历史 v1 冻结兼容目录，受规则指纹保护不得改动），严禁跨目录混读其他 Skill。`materials/`、`skill/` 与 `skills/` 参与指纹计算，**禁止**在其内部或题目附件目录放置目录 `README.md`、临时文件、运行日志或无关说明。
 - **交付与质检工具链**：见 [`scripts/README.md`](scripts/README.md) 与 [`custom-steps/README.md`](custom-steps/README.md)。
   - 工作台第 8 步归档钩子：`scripts/delivery.ts`（导出自包含单题包 `<taskId>/` + `<taskId>.zip` 与统一回执 `delivery-package.json`）。
   - 单题全量质检与单因子反例核验：`scripts/verify-task.ts`。
@@ -27,7 +27,7 @@
    ```sh
    # 1) 启动流式持久化流水线（默认跳过已归档与已过门禁项，锁死默认纯 formal_5 = 5 槽单波齐发，串联 ale_verify_gate -> ale_calibrate_8plus1 -> 第 8 步归档 <taskId>/ + <taskId>.zip）
    bun run ai-distill dispatch pipeline --project <UUID> --all --json
-   # （本地原件直通新建题全链路：--source-dirs projects/ALE/raw-materials/包01,... --skill-path life_science|legal）
+   # （本地原件直通新建题全链路：--source-dirs projects/ALE/raw-materials/包01,... --skill-path legal|life_science|manufacturing）
 
    # 2) 巡检进度或有界等待（最长 24h，默认 6h；超时返回退出码 3 不中断后台运行）
    bun run ai-distill dispatch show --batch <BATCH_UUID> --summary --json
@@ -44,7 +44,7 @@
 3. **三路故障恢复决策表**：
    - **仅修补 `tests/grade.py` / `scoring.py` 或评分容差（题面与 `/workspace/data` 输入未改）**：运行 `bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --regrade-only --json`（自动跳过 `ale_verify_gate` 保护已落盘轨迹，0 模型调用秒级重评并衔接第 8 步重新封包 `<taskId>.zip`）。
    - **容器/基建偶发报错、超时熔断或 `sample_3` 抽测升正式 `formal_5`（题包未变）**：运行 `bun run ai-distill dispatch pipeline --project <UUID> --ids <UUID,...> --reset-failed --json`（仅对失败或抽测项传 `reset_failed: true` 单波满槽重跑）。
-   - **题面、参考解或难度立意不达标（`0/5` 无解、`4–5/5` 过易、可观测轨迹 Token `< 128K` 或 `ale_verify_gate` 结构阻断）**：修订方向或生成返修建议后重跑步骤 4（`step dispatch author_question --skill-path legal|life_science` 或 `dispatch pipeline --from auto`），自动使旧定制步骤失效并重走全链路。
+   - **题面、参考解或难度立意不达标（`0/5` 无解、`4–5/5` 过易、可观测轨迹 Token `< 128K` 或 `ale_verify_gate` 结构阻断）**：修订方向或生成返修建议后重跑步骤 4（`step dispatch author_question --skill-path legal|life_science|manufacturing` 或 `dispatch pipeline --from auto`），自动使旧定制步骤失效并重走全链路。
 
 ## 六道硬性状态边界（防止误报完成度）
 

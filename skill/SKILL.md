@@ -22,7 +22,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
    - **零延迟跨阶衔接与并行只读**：0 槽 `verify_gate`（`internal`）出题后立过并自动接续多槽标定；独立只读查询必须同轮并行。
 2. **三步标准流水线 SOP（禁手拼大清单、禁派 1 题等 1 题）**：
    ```sh
-   # 1) 启动持久 DAG（自动跳过已归档与已过门禁项，锁死单波满槽：0槽硬筛 -> 多槽标定 -> 第8步归档；新建题支持 --source-dirs|--packages|--count|--bundles，ALE Order v2 必传 --skill-path <legal|life_science>）
+   # 1) 启动持久 DAG（自动跳过已归档与已过门禁项，锁死单波满槽：0槽硬筛 -> 多槽标定 -> 第8步归档；新建题支持 --source-dirs|--packages|--count|--bundles，ALE Order v2 必传 --skill-path <legal|life_science|manufacturing>）
    bun run ai-distill dispatch pipeline --project <UUID> --all --json
 
    # 2) 轻量巡检或有界等待（上限 24h，默认 6h；超时退出码 3 不取消后台批次）
@@ -45,7 +45,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 ## 3. 通道、双源建题、交付前材料导出与轻量分页
 
 - **通道隔离**：`agent`（`redact`/`prepare`/步骤4/`queued_subruns`）；`api`（提取、显式 `api_settings` 脱敏/整理，槽不互转）；`web`（6槽 `--web`）；`offline`（CLI zip 作业台）；`remote`（旧工作流材料处理）。
-- **双源建题与多垂类 Skill**：`DOC/WPS/OFD` 或超限 PDF 先跑 `library files prepare`，再走 `library import`。查期次处理模式（`aliases`/`original`）：① 数据库单包/组合包用 `project materials onboard`、`library bundle create` + `load-bundle` + `bundle-question` 或 `dispatch pipeline --packages|--count|--bundles`（**Work 固定一包一题**）；② 原件免 OCR 直通用 `project materials direct-question --source-dir` 或 `dispatch pipeline --source-dirs`；③ 多垂类显式传 `--skill-path <legal|life_science>`（`projects/ALE/skill/` 为冻结 v1 兼容目录，Order v2 必传垂类短名）。
+- **双源建题与多垂类 Skill**：`DOC/WPS/OFD` 或超限 PDF 先跑 `library files prepare`，再走 `library import`。查期次处理模式（`aliases`/`original`）：① 数据库单包/组合包用 `project materials onboard`、`library bundle create` + `load-bundle` + `bundle-question` 或 `dispatch pipeline --packages|--count|--bundles`（**Work 固定一包一题**）；② 原件免 OCR 直通用 `project materials direct-question --source-dir` 或 `dispatch pipeline --source-dirs`；③ 多垂类显式传 `--skill-path <legal|life_science|manufacturing>`（`projects/ALE/skill/` 为冻结 v1 兼容目录，Order v2 必传垂类短名）。
 - **交付前与交付期通用零空白材料导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可随时导出紧凑无大片留白的文书分件/合册 DOCX 或 PDF（`image` 图像 PDF / `hybrid` 流式矢量+裁剪扫描页混合卷）：
   ```sh
   bun run ai-distill workflow material-docx generate --workflow <UUID> [--combined] [--out-dir <新目录>] --json
@@ -59,8 +59,8 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 | --- | --- | --- |
 | 豆包法律/改题/医疗 | 法律/改题常配 `combined_material:true`；医疗逐份真实文书名 | `feishu [draft-]sync[-batch]`（必验 `status=succeeded` 且 `verification.status=passed`）；`workflow delivery show --project <UUID> --all` |
 | Work / Skill Dep. | Work 一包一题五件套；Skill Dep. 步骤4组包 | `workflow delivery-package download` / `skill-dependency download` |
-| ALE | `--skill-path legal\|life_science` → `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
-| ALE专家出题 | 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`) → `ale_expert_platform_eval`(`formal_platform_3slots`=3槽：Stage1深审+100分核验 + 双异构模型盲测`x<75, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
+| ALE | `--skill-path legal\|life_science\|manufacturing`（法律 / 生命科学与医疗 / 制造）→ `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
+| ALE专家出题 | `--skill-path legal\|life_health\|manufacturing`（分行业 `skills/*`）+ 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`) → `ale_expert_platform_eval`(`formal_platform_3slots`=3槽：Stage1深审+100分核验 + 双异构模型离线盲测与无标答盲评，官方`<80`，本地硬过关线`x<50, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | 初牛 | `chuniu_pre_authoring_lock`（支持分册 DOCX/混合 PDF/图像 PDF/原件直通） → `chuniu_harbor_verify_gate`(0槽) → `chuniu_l4_rollout_3models`(`formal_3models`=3槽，>60分早停) | 第8步生成 `delivery_<id>.zip`；整批 `bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR> --require-l4-runs` |
 
 - **显式恢复**（[详情](../cli/README.md#显式恢复与交付确认)）：`workflow authoring restore|select|recover-draft`、`library redaction revalidate`、`library name-revision source|review|preview|apply`、`hook retry`、`attempt resume-hooks`、`workflow archive withdraw`、`workflow deleted-sources|restore-deleted`、`queue adopt|abandon-job|abandon-import|reconcile-failed`。

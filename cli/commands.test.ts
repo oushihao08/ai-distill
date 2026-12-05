@@ -2447,4 +2447,55 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
       input: { project_id: project, step_from: 'q01-cal', mode: 'archive' },
     },
   ]);
+
+  // 验证 --from auto 结合活动尝试识别新建未启动的 waiting 题目并入队四段式流水线，同时跳过真正在途 waiting 题目
+  const wfUnstartedWaiting = '00000000-0000-4000-8000-000000000502';
+  const wfActiveWaiting = '00000000-0000-4000-8000-000000000503';
+  let autoSubmitted: any = null;
+  const autoClient = new ApiClient(undefined, async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === `/api/projects/${project}/custom-steps`) {
+      return Response.json({ error: 'Not Found' }, { status: 404 });
+    }
+    if (url.pathname === `/api/projects/${project}`) {
+      return Response.json({
+        project: { id: project, name: 'ALE专家出题 - 第一期', parent_name: 'ALE专家出题' },
+      });
+    }
+    if (url.pathname === `/api/projects/${project}/questions`) {
+      return Response.json({
+        project_id: project,
+        page: 1,
+        has_more: false,
+        workflows: [
+          { id: wfUnstartedWaiting, title: '新建未启动题', authoring_status: 'waiting', publication_status: 'waiting' },
+          { id: wfActiveWaiting, title: '排队出题中', authoring_status: 'waiting', publication_status: 'waiting' },
+        ],
+      });
+    }
+    if (url.pathname === `/api/workflows/${wfUnstartedWaiting}`) {
+      return Response.json({ attempts: [] });
+    }
+    if (url.pathname === `/api/workflows/${wfActiveWaiting}`) {
+      return Response.json({ attempts: [{ ordinal: 4, status: 'queued' }] });
+    }
+    if (url.pathname === '/api/dispatch-batches' && init?.method === 'POST') {
+      autoSubmitted = JSON.parse(String(init.body));
+      return Response.json({ id: batchId, state: 'active' });
+    }
+    return Response.json({});
+  });
+
+  const autoRes = await runCommand(['dispatch', 'pipeline', '--project', project, '--all', '--from', 'auto'], autoClient);
+  expect(autoRes.outcome).toBe('complete');
+  expect(autoRes.data.skipped).toEqual([
+    { workflow_id: wfActiveWaiting, title: '排队出题中', reason: 'author_in_progress' },
+  ]);
+  validateManifest(autoSubmitted);
+  expect(autoSubmitted.tasks.map((t: any) => t.id)).toEqual([
+    'q01-author',
+    'q01-gate',
+    'q01-cal',
+    'q01-archive',
+  ]);
 });

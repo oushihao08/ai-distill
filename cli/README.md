@@ -119,7 +119,7 @@ bun run ai-distill library files prepare --manifest /绝对路径/原件清单.j
 严禁手拼千行 JSON 清单或逐题串行循环等待。推进整期既有题目或新建题全链路统一使用 `dispatch pipeline`（纯 HTTP 调服务端 SQLite 持久化有向无环图，Worker 自动跨阶段补位）：
 
 ```sh
-# 1) 启动流式持久化流水线（默认 --from post-author 绝不重出已成稿题目；自动跳过已归档与已过 verify_gate 项，锁死 ALE 默认 formal_5=5槽［快速抽测 --preset sample_3=3槽］ / 初牛默认 formal_3models=3槽）
+# 1) 启动流式持久化流水线（默认 --from post-author 绝不重出已成稿题目；自动跳过已归档与已过 verify_gate 项，锁死 ALE 默认 formal_5=5槽［快速抽测 --preset sample_3=3槽］ / ALE专家出题默认 formal_platform_3slots=3槽 / 初牛默认 formal_3models=3槽）
 bun run ai-distill dispatch pipeline --project <UUID> --all --json
 # 也可一步等待收束（最长支持 24h，默认 6h）：
 bun run ai-distill dispatch pipeline --project <UUID> --all --wait --timeout 6h --json
@@ -149,7 +149,7 @@ bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-i
   - `step dispatch author_question` 支持单次指定垂类 Skill `--skill-path <路径/Skill名/目录短名>`、覆盖 `--provider codex|agy --model 模型 --reasoning-effort 等级`，或改走网页通道 `--web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]`。
 - **项目隔离定制步骤单题控制（`custom-step`）**：
   - `custom-step list --workflow UUID` 查看该项目注册的定制步骤、就绪状态与活跃子任务数；
-  - `custom-step run --workflow UUID --step KEY [--file JSON]` 入队运行（**必须按所选 `preset` 单波全量并发入队，严禁压低 `max_parallel_subruns` 分波跑**：如 ALE 持久化键 `ale_calibrate_8plus1` 默认传 `{"preset":"formal_5","max_parallel_subruns":5}`［对齐买方恰 5 次校准规范；快速抽测传 `{"preset":"sample_3","max_parallel_subruns":3}`］、初牛传 `{"preset":"formal_3models","max_parallel_subruns":3}`；仅修判分脚本未改题面时传 `{"regrade_only":true}` 秒级重评）；
+  - `custom-step run --workflow UUID --step KEY [--file JSON]` 入队运行（**必须按所选 `preset` 单波全量并发入队，严禁压低 `max_parallel_subruns` 分波跑**：如 ALE 持久化键 `ale_calibrate_8plus1` 默认传 `{"preset":"formal_5","max_parallel_subruns":5}`［对齐买方恰 5 次校准规范；快速抽测传 `{"preset":"sample_3","max_parallel_subruns":3}`］、ALE专家出题 `ale_expert_platform_eval` 传 `{"preset":"formal_platform_3slots","max_parallel_subruns":3}`、初牛传 `{"preset":"formal_3models","max_parallel_subruns":3}`；仅修判分脚本未改题面时传 `{"regrade_only":true}` 秒级重评）；
   - `custom-step wait --workflow UUID --step KEY [--timeout 1h]` 有界等待至终态（最长支持 `24h`；全部子运行收束且 `status=succeeded` 返回 `complete`）；
   - `custom-step cancel --workflow UUID --step KEY` 取消在途子任务；`custom-step repair-evaluation --workflow UUID --step KEY --file JSON` 保存结构化返修评价 JSON。
 - **网页 Agent 通道（`web`）**：独立 6 槽位（需 064 迁移），仅支持 `library prepare start --web` 与 `step dispatch author_question --web`；管理命令：`web status`、`web doctor`、`web login --provider deepseek|gemini`、`web close`。

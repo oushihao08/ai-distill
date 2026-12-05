@@ -18,7 +18,7 @@ description: 当单份材料包体量或复杂度不足以支撑目标项目门�
 <fixed_boundaries>
   <rule id="project_load_policy">
     先核对目标期次的 `material_load_policy`（`GET /api/projects/:id/material-load-policy` 或 CLI `project materials policy --project UUID`）：
-    - `Work法律全场景` 默认 `allow_bundle: false`（固定 1 包 1 题，禁止组合）；
+    - `Work法律全场景` 与 `ALE专家出题` 默认 `allow_bundle: false`（固定 1 包 1 题，禁止组合）；
     - `豆包高经济价值` 默认 `effective_required_stage: 'prepared'`（要求提取+脱敏+整理全完成）且默认 `allow_bundle: false`；
     - `初牛`、`ALE` 默认 `allow_bundle: true`（`aliases` 下要求 `redacted`，`original` 下要求 `extracted`）。
   </rule>
