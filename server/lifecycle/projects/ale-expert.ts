@@ -5,6 +5,7 @@
  */
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { refineAleExpertDraftBeforeSeal } from '../../../projects/ALE专家出题/scripts/pre-seal-refiner';
 import { defaultAuthoringPlan } from '../default-authoring-plan';
 import type { ProjectKeyRegistry } from '../project-registry';
 import type { ProjectIdentity, StepRegistries } from '../step-types';
@@ -45,6 +46,7 @@ export function registerAleExpertSteps(
     return {
       ...plan,
       project_check_entrypoint: fileURLToPath(new URL('../../../projects/ALE专家出题/scripts/check-author-draft.ts', import.meta.url)),
+      post_draft_refine: (ctx) => refineAleExpertDraftBeforeSeal(ctx),
       contract_prefix:
         '【ALE专家出题专属契约】完整阅读当前挂载的行业专属 Skill（如 skills/legal/、skills/life_health/ 或 skills/manufacturing/ 下的 SKILL.md、references/00..04 与 assets/任务包输出契约与模版.md）。按真实业务/临床/工程接收主体与子方向异构拓扑制作多份独立原生成品（全量活公式 .xlsx 核算工作簿 + 正式 .docx 文书/报告 + 必要领域原生数据/工程文件如 .csv/.tsv/.vcf/.bed/.pdb/.step/.lp/.py，统一输出至 output/ 且纯扁平数据矩阵不存为 0 公式 .xlsx），在 answer_approach 末尾必须完整嵌入 <<<ALE_EXPERT_PACKAGE_JSON ... ALE_EXPERT_PACKAGE_JSON>>>，覆盖精确命中官方 15×88 目录与本机真实复现环境的 13 项平台表单字段（05 任务名称凝练 8–15 字）、与输入文件 1:1 对齐的中立五要素 input_material_manifest、经 python3 -B <skill_dir>/assets/office_lint.py --write-cache --scrub-docprops --json 写实公式 <v> 缓存并擦除生成器标签且零公式报错的二进制 reference_files（严禁无关 README 工作表、严禁静态常数差额格），以及 24–28 条（底线 >=20 条）单事实原子、二元、互斥、8 字段齐全（第 6/7 字段不涉数值或确无替代时精确填中文“不涉及”/“无”，严禁填 N/A）且总分精确等于 100 分的 rubric_items（result.json 顶层 rubric 与 rubric_items 必须逐条 1:1 同步 id 与 max_score）。\n',
       runner_instruction:

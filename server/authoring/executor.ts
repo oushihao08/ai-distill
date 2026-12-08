@@ -222,7 +222,21 @@ export async function runAuthoring(options:AuthoringOptions):Promise<AuthoringRe
   call_id:options.call_id,
   validate:value=>validateDraft(value,options.materials,options.scoring_policy?.contract??'legacy',plan.validation_options),
  });
- if(options.signal?.aborted)throw new Error('出题执行已取消');const draft=author.result;
+ if(options.signal?.aborted)throw new Error('出题执行已取消');
+ let draft=author.result;
+ if(plan.post_draft_refine&&!(options as {skip_post_draft_refine?:boolean}).skip_post_draft_refine){
+  draft=await plan.post_draft_refine({
+   draft,
+   options,
+   authorDirectory,
+   useCleanroom,
+   workspace,
+   schema:plan.schema,
+   execute,
+   validate:value=>validateDraft(value,options.materials,options.scoring_policy?.contract??'legacy',plan.validation_options),
+  }) as typeof draft;
+  if(options.signal?.aborted)throw new Error('出题执行已取消');
+ }
  await writeFile(join(resolve(options.root),'draft.json'),JSON.stringify(draft),{mode:0o600,flag:'wx'});
  const {reference_answer:_privateReference,...publicDraft}=draft;void _privateReference;
  await writeFile(join(resolve(options.root),'draft-package.txt'),renderPackage(options,draft,true),{mode:0o600,flag:'wx'});

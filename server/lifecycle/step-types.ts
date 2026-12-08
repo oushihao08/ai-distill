@@ -2,12 +2,24 @@
 import type {AuthoringOptions} from '../authoring/executor';
 import type {SyncProjectImplementations} from './project-registry';
 export interface ProjectIdentity {project_key?:string|null;parent_name?:string|null;project_name?:string|null;name?:string|null;workspace_path?:string|null;content_contract?:string|null}
+export interface AuthoringPostDraftRefineContext {
+ draft:Record<string,any>;
+ options:AuthoringOptions;
+ authorDirectory:string;
+ useCleanroom:boolean;
+ workspace:string;
+ schema:Record<string,any>;
+ execute:NonNullable<AuthoringOptions['execute']>;
+ validate:(value:unknown)=>any;
+}
 export interface AuthoringPlan {
  schema:Record<string,any>;
  validation_options:{requireHarborMetadata:boolean;contentContract?:'work_legal_v1';project_key?:string|null};
  delivery_fields:Record<string,unknown>;
  /** 项目注册的诊断源文件；执行器把可执行脚本放入本次作者输入目录。 */
  project_check_entrypoint?: string;
+ /** 可选项目级封包前零记忆预审与原位收敛钩子；仅当项目显式注册且未跳过时执行。 */
+ post_draft_refine?: (ctx:AuthoringPostDraftRefineContext)=>Promise<Record<string,any>>;
  scoring_instruction:string;
  contract_prefix:string;
  runner_instruction:string;
