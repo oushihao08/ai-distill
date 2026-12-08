@@ -75,3 +75,5 @@
 3. **接定制步骤（如需 `5+1` / `3+1` / 反例门禁）**：在 `projects/<新项目名>/custom-steps/index.ts` 用 `defineProjectCustomSteps()` + `defineRunGroupCustomStep()` 声明步骤与 `ui_presets`，并在 [`server/custom-steps/index.ts`](../custom-steps/index.ts) 注册一行。
 4. **接交付脚本**：在 `projects/<新项目名>/scripts/delivery.ts` 实现 `deliverFromWorkbench(input, outputParentDir)`，生成交付压缩包并写出 `delivery-package.json`（如需暂存轨迹传入，配套 `scripts/archive.ts`）。
 5. **跑单测验证**：运行 `bun test ./server/project-cage/project-cage.test.ts` 与项目自身脚本单测，确认零越界、零软链、回执哈希闭环。
+
+Office 校验器支持按发布文件名并存。自愿接入的项目在 `scripts/cage-tools.json` 的 `office_lint_v2` 声明固定 SHA-256 与 `skill_directories`。同步检查只涉及该项目的 `scripts/office_lint_v2.py` 和显式列出的 Skill 资产。旧版本仍使用同名 v1 文件。受管 v2 是不可变发布文件，后续不兼容修订应单独发布，确保历史冻结输入能重放。

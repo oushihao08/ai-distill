@@ -73,3 +73,5 @@ ai-distill/
 ### 材料持久批次入口
 
 `library batch preview --file 请求.json [--manifest-out 新清单.json]` → `/api/material-library/batches/preview` → `dispatch start --file 新清单.json` → `dispatch show/wait --batch UUID`。材料请求的项目为可选，范围是显式包 ID，来源是 original/redacted。前端与 CLI 共用此接口和同一 SQLite 批次状态。
+
+ALE 专家作者包外壳诊断使用 `workflow authoring check-ale-draft --workspace <作者沙盒根目录> [--json]`。这是本地读取命令，不派发、不占模型槽。

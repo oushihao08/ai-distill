@@ -21,6 +21,8 @@ export interface CageToolsManifest {
   pinned?: boolean;
   /** 可选：将公共 `office_lint.py` 同步到项目笼内的相对路径（如 `scripts/office_lint.py`）。 */
   shared_office_lint?: string;
+  /** Immutable side-by-side release; only listed candidate directories receive it. */
+  office_lint_v2?: { sha256: string; skill_directories: string[] };
   /** 可选：将公共 `ooxml_verifier_core.py` 与项目笼内尾文件拼装为单文件判分库并自动同步至各 Skill `assets/`。 */
   verifier_bundle?: {
     tail_path: string;
@@ -259,6 +261,31 @@ export async function syncProjectCageTools(
       const targetAbs = await assertPathInsideCageNoSymlink(projectRootReal, relTarget);
       const copyOutcome = await atomicWriteIfChanged(targetAbs, masterLintBytes, true, checkOnly);
       recordOutcome(relTarget, copyOutcome);
+    }
+  }
+
+  if (rawManifest.office_lint_v2) {
+    const release = rawManifest.office_lint_v2;
+    const filename = 'office_lint_v2.py';
+    const officeSource = pinned
+      ? await assertPathInsideCageNoSymlink(projectRootReal, 'scripts/' + filename)
+      : join(coreDir, filename);
+    const bytes = await readFile(officeSource);
+    if (sha256Hex(bytes) !== release.sha256 || !Array.isArray(release.skill_directories)) {
+      throw new Error('office_lint_v2 发布清单或母版 SHA-256 不符');
+    }
+    const targets = ['scripts/' + filename];
+    for (const directory of release.skill_directories) {
+      if (!/^skills\/[^/]+$/.test(directory) || !isSafeRelativeCagePath(directory)) {
+        throw new Error('office_lint_v2 只接受显式单层 Skill 目录');
+      }
+      const skill = await assertPathInsideCageNoSymlink(projectRootReal, directory + '/SKILL.md');
+      if (!(await lstat(skill)).isFile()) throw new Error('缺少版本 Skill 文件');
+      targets.push(directory + '/assets/' + filename);
+    }
+    for (const target of new Set(targets)) {
+      const absolute = await assertPathInsideCageNoSymlink(projectRootReal, target);
+      recordOutcome(target, await atomicWriteIfChanged(absolute, bytes, true, checkOnly));
     }
   }
 

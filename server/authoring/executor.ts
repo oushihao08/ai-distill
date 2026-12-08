@@ -120,6 +120,16 @@ main().catch(error=>{
  process.exitCode=1;
 });
 `,{mode:0o600,flag:'wx'});
+ // 注册项提供唯一维护源；生成自包含脚本随本次输入挂载，隔离工作区无需回读宿主仓库。
+ let projectCheckCommand: string[] | undefined;
+ if (plan.project_check_entrypoint) {
+  const build=await Bun.build({entrypoints:[plan.project_check_entrypoint],target:'bun',format:'esm',write:false});
+  if (!build.success || build.outputs.length!==1) throw new Error('无法封装项目出题诊断脚本：'+build.logs.join('\n'));
+  const scriptName='check-project-draft.mjs';
+  const checker=join(input,scriptName);
+  await writeFile(checker,new Uint8Array(await build.outputs[0]!.arrayBuffer()),{mode:0o400,flag:'wx'});
+  projectCheckCommand=[process.execPath,cleanroom?'input/'+scriptName:checker,'--workspace',cleanroom?'.':directory];
+ }
  const contract=join(input,'delivery.json');
  const contractPromptRef=cleanroom?'input/delivery.json':contract;
  const bundlePromptRef=cleanroom?'input/material-bundle.json':join(input,'material-bundle.json');
@@ -129,7 +139,7 @@ main().catch(error=>{
      ?options.skill_dirs.map(s=>{const p=typeof s==='string'?s:s.path;const slug=(typeof s==='object'&&s.name?.trim()?s.name.trim():p.split('/').filter(Boolean).pop()||'skill').replace(/[^A-Za-z0-9._-]/g,'_');return `skills/${slug}/SKILL.md`;}).join('、')
      :paths.skillPath.slice(directory.length+1))
   :paths.skillPath;
- await writeFile(contract,JSON.stringify({schema:plan.schema,...plan.delivery_fields,result_path:resultPath,document_path:documentPath,check_command:checkCommand,render_command:renderCommand,note:'同一会话完成完整题包、自检及核算，再保存result.json。check_command仅检查结果文件可读且为有效JSON对象。result.json直接入库；题目.md为可选阅读稿，缺失或与JSON不同不阻止保存。渲染不改写内容。'}),{mode:0o600,flag:'wx'});
+ await writeFile(contract,JSON.stringify({schema:plan.schema,...plan.delivery_fields,...(projectCheckCommand?{project_check_command:projectCheckCommand}:{}),result_path:resultPath,document_path:documentPath,check_command:checkCommand,render_command:renderCommand,note:'同一会话完成完整题包、自检及核算，再保存result.json。check_command仅检查结果文件可读且为有效JSON对象。result.json直接入库；题目.md为可选阅读稿，缺失或与JSON不同不阻止保存。渲染不改写内容。'}),{mode:0o600,flag:'wx'});
  const bundlePromptBlock=options.material_bundle?[
   `<材料包组合出题契约>`,
   `本题当前使用的是【材料包组合】（由 ${options.material_bundle.member_count} 份原本独立的业务材料包组成，已分别挂载为 附件1..附件${options.material_bundle.member_count}）。`,
@@ -212,7 +222,21 @@ export async function runAuthoring(options:AuthoringOptions):Promise<AuthoringRe
   call_id:options.call_id,
   validate:value=>validateDraft(value,options.materials,options.scoring_policy?.contract??'legacy',plan.validation_options),
  });
- if(options.signal?.aborted)throw new Error('出题执行已取消');const draft=author.result;
+ if(options.signal?.aborted)throw new Error('出题执行已取消');
+ let draft=author.result;
+ if(plan.post_draft_refine&&!(options as {skip_post_draft_refine?:boolean}).skip_post_draft_refine){
+  draft=await plan.post_draft_refine({
+   draft,
+   options,
+   authorDirectory,
+   useCleanroom,
+   workspace,
+   schema:plan.schema,
+   execute,
+   validate:value=>validateDraft(value,options.materials,options.scoring_policy?.contract??'legacy',plan.validation_options),
+  }) as typeof draft;
+  if(options.signal?.aborted)throw new Error('出题执行已取消');
+ }
  await writeFile(join(resolve(options.root),'draft.json'),JSON.stringify(draft),{mode:0o600,flag:'wx'});
  const {reference_answer:_privateReference,...publicDraft}=draft;void _privateReference;
  await writeFile(join(resolve(options.root),'draft-package.txt'),renderPackage(options,draft,true),{mode:0o600,flag:'wx'});

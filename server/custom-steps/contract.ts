@@ -4,6 +4,8 @@
  * 维护边界：本文件属核心通用插座层，严禁引入任何具体项目（如 ALE、豆包、Work）的业务常量或分支。
  */
 
+import type { CagedMaterialAttachmentInput } from '../project-cage/deterministic-materials';
+
 export type CustomStepLane = 'internal' | 'agent' | 'api';
 export type CustomStepPlacement = 'before' | 'after';
 export type CustomStepStatus = 'waiting' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'cancelled';
@@ -194,6 +196,7 @@ export interface IsolatedRunContext {
   sandbox_dir: string;
   project_workflow_dir: string;
   question_draft: Record<string, unknown>;
+  authoring_skill_files?: ReadonlyArray<{path: string; sha256: string}>;
   attachments: ReadonlyArray<{
     id: string;
     name: string;
@@ -220,6 +223,15 @@ export interface CustomStepPresetOption {
   total_units?: number;
 }
 
+/** 已注册项目在锁定和重放结构化材料时共用的确定性投影（legacyVersions 保留旧冻结快照按原版本字节级重放）。原件直通不经过此函数。 */
+export interface LockedMaterialProjection {
+  version: string;
+  apply: <T extends CagedMaterialAttachmentInput>(attachments: ReadonlyArray<T>) => ReadonlyArray<T>;
+  legacyVersions?: Readonly<
+    Record<string, <T extends CagedMaterialAttachmentInput>(attachments: ReadonlyArray<T>) => ReadonlyArray<T>>
+  >;
+}
+
 export interface CustomStepDefinition {
   project_key: string;
   step_key: string;
@@ -236,6 +248,7 @@ export interface CustomStepDefinition {
   max_parallel_subruns?: number;
   blocks_downstream_ordinal?: 4 | 8;
   allow_explicit_pilot_skip?: boolean;
+  lockedMaterialProjection?: LockedMaterialProjection;
   runBeforeGate?: (ctx: InlineBeforeGateContext) => Promise<InlineBeforeGateOutput> | InlineBeforeGateOutput;
   planSubRuns?: (ctx: SubRunPlanContext) => SubRunDecision;
   executeRun?: (ctx: IsolatedRunContext) => Promise<Record<string, unknown>>;

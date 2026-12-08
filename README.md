@@ -102,3 +102,5 @@ bun run build
 ## 前端批量操作与持久任务
 
 工作台以查看状态和产物为主，材料库提供表格勾选、全筛选预览与批量提取/脱敏/整理，项目题目表提供勾选及全期批量出题。确认后统一提交 `/api/dispatch-batches`，关闭网页后 Worker 继续调度。入口、来源冻结和恢复说明见 [材料库](server/material-library/README.md) 与 [批次调度](server/batch-dispatch/README.md)。本轮工程验收见 [修改地图](执行观察/frontend-batch-unification-20261203/修改地图与验收清单.md)。
+
+ALE 专家出题的本地草稿外壳诊断可通过 `bun run ai-distill workflow authoring check-ale-draft --workspace <作者沙盒根目录> --json` 执行，供作者在同次出题中修复缺字段或评分分值错位。

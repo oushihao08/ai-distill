@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Purpose: Generic, zero-domain-knowledge Office document inspector and formula recalculation linter.
+Purpose: Version 2 of the standalone Office cache verifier, with Excel TEXT formatting. Generic, zero-domain-knowledge Office document inspector and formula recalculation linter.
 Usage: python3 office_lint.py <file1.xlsx|file2.docx|dir> [--max-rows 25] [--json]
 Behavior:
   - For .xlsx files: inspects OOXML structure, sheet dimensions, formula counts, recalculates formulas
@@ -25,7 +25,7 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
+from decimal import localcontext, Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from pathlib import Path
 from typing import Any
 
@@ -221,6 +221,102 @@ def xl_round(val: float, digits: int = 0, mode: str = "half_up") -> float:
         return 0.0 if res == 0.0 else res
     except (InvalidOperation, OverflowError) as exc:
         raise FormulaEvalError("#NUM!") from exc
+
+
+class UnsupportedTextFormat(Exception):
+    """The offline linter cannot verify this format; never use a guessed cache."""
+
+
+# A section separator inside a quoted or escaped literal has no special meaning.
+_TEXT_SECTION_TOKEN = re.compile(r'"[^"]*"|\\.|[^;"\\]+|;')
+_TEXT_LITERAL = r'(?:"[^"]*"|\\.|_.|[-+() $¥￥])'
+_TEXT_NUMBER = re.compile(
+    rf'(?P<prefix>{_TEXT_LITERAL}*)(?P<integer>(?:#+,##)?#*0+|#+)'
+    rf'(?:\.(?P<decimals>0*#+|0+))?(?P<percent>%?)(?P<suffix>{_TEXT_LITERAL}*)'
+)
+_TEXT_DATE_TOKEN = re.compile(r'"[^"]*"|\\.|yyyy|yy|aaaa|dddd|dd|d|mmmm|mmm|mm|m|[-/.年月日 ]', re.I)
+
+
+def _text_literal(part: str) -> str:
+    return re.sub(r'"([^"]*)"|\\(.)|_.', lambda m: m[1] if m[1] is not None else (m[2] or ' '), part)
+
+
+def excel_text(value: Any, fmt: str, *, date1904: bool = False) -> str:
+    """Evaluate supported Excel number formats in the workstation's zh-CN convention."""
+    tokens = _TEXT_SECTION_TOKEN.findall(fmt)
+    if (not fmt or ''.join(tokens) != fmt or tokens.count(';') > 3 or
+            any(re.search(r'\[[<>=]', t) for t in tokens if not t.startswith(('"', '\\')))):
+        raise UnsupportedTextFormat(fmt)
+    sections = ['']
+    for token in tokens:
+        if token == ';':
+            sections.append('')
+        else:
+            sections[-1] += token
+    # Arbitrary text and localized numeric text can have separate formatting
+    # rules; the linter only promises a result for numeric Excel inputs.
+    if isinstance(value, str) and value != "":
+        try:
+            # Workbooks also store ISO date strings as cell text.
+            iso = _dt.datetime.fromisoformat(value)
+        except ValueError:
+            raise UnsupportedTextFormat(fmt) from None
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?", value):
+            raise UnsupportedTextFormat(fmt)
+        value = date_to_serial(iso.date()) + (iso.hour*3600 + iso.minute*60 + iso.second)/86400
+    num = to_num(value)
+    section = sections[2] if num == 0 and len(sections) >= 3 else (
+        sections[1] if num < 0 and len(sections) >= 2 else sections[0])
+    language = 'zh'
+    locale = re.match(r'^\[\$-(804|0804|zh-CN|409|0409|en-US)\]', section, re.I)
+    if locale:
+        language = 'en' if locale[1].lower() in ('409', '0409', 'en-us') else 'zh'
+        section = section[locale.end():]
+    pattern = _TEXT_NUMBER.fullmatch(section)
+    if pattern:
+        decimals = len(pattern['decimals'] or '')
+        integer = pattern['integer']
+        with localcontext() as ctx:
+            ctx.prec = max(28, len(str(int(abs(num)))) + decimals + 8)
+            magnitude = Decimal(str(abs(num)))
+            if pattern['percent']:
+                magnitude *= 100
+            rounded = magnitude.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+        whole, _, fraction = format(rounded, 'f').partition('.')
+        minimum = integer.count('0')
+        whole = '' if whole == '0' and not minimum else whole.zfill(minimum)
+        mandatory_decimals = (pattern['decimals'] or '').count('0')
+        fraction = fraction.rstrip('0').ljust(mandatory_decimals, '0')
+        if ',' in integer:
+            whole = re.sub(r'(?<=\d)(?=(?:\d{3})+$)', ',', whole)
+        sign = '-' if num < 0 and len(sections) == 1 and rounded else ''
+        return (sign + _text_literal(pattern['prefix']) + whole +
+                ('.' + fraction if fraction else '') + pattern['percent'] + _text_literal(pattern['suffix']))
+    if re.fullmatch(rf'{_TEXT_LITERAL}*', section):
+        return _text_literal(section)
+    date_tokens = _TEXT_DATE_TOKEN.findall(section)
+    if ''.join(date_tokens) != section or not date_tokens:
+        raise UnsupportedTextFormat(fmt)
+    # The surrounding formula engine uses the 1900 date system. Do not silently
+    # reinterpret a 1904 workbook or the fictitious pre-March-1900 Excel dates.
+    if date1904 or num < 61 or num >= 2958466:
+        raise UnsupportedTextFormat(fmt)
+    dt = serial_to_date(num)
+    weekdays = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+    weekday = weekdays[dt.weekday()] if language == 'en' else '星期' + '一二三四五六日'[dt.weekday()]
+    field = {'yyyy': f'{dt.year:04d}', 'yy': f'{dt.year % 100:02d}', 'm': str(dt.month),
+             'mm': f'{dt.month:02d}', 'd': str(dt.day), 'dd': f'{dt.day:02d}',
+             'aaaa': weekday, 'dddd': weekday}
+    month_en = ('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
+                'September', 'October', 'November', 'December')[dt.month - 1]
+    month_zh = ('一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二')[dt.month - 1]
+    field.update(mmm=month_en[:3] if language == 'en' else f'{dt.month}月',
+                 mmmm=month_en if language == 'en' else month_zh + '月')
+    # Reject unimplemented adjacent format tokens (e.g. ddd).
+    for m in re.finditer(r'"[^"]*"|\\.|[a-z]+', section, re.I):
+        if m[0][0].isalpha() and m[0].lower() not in field:
+            raise UnsupportedTextFormat(fmt)
+    return ''.join(field.get(token.lower(), _text_literal(token)) for token in date_tokens)
 
 
 @dataclass
@@ -600,6 +696,8 @@ class WorkbookLinter:
                     tgt = rel.attrib.get("Target", "").lstrip("/")
                     rels[rel.attrib.get("Id", "")] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
             wbr = ET.fromstring(zf.read("xl/workbook.xml"))
+            props = wbr.find(f"{_NS_X}workbookPr")
+            self.date1904 = props is not None and props.get("date1904") in ("1", "true")
             entries: list[tuple[str, str]] = []
             sel = wbr.find(f"{_NS_X}sheets")
             if sel is not None:
@@ -721,6 +819,8 @@ class WorkbookLinter:
                 res = fl[0] if fl else None
         except FormulaEvalError as err:
             res = err.code
+        except UnsupportedTextFormat:
+            raise
         except ZeroDivisionError:
             res = "#DIV/0!"
         except Exception:
@@ -1177,7 +1277,15 @@ class WorkbookLinter:
                 if len(args) >= 4 and args[3] != ("lit", None):
                     return ev(3)
                 raise FormulaEvalError("#N/A")
-        if fn in ("N", "VALUE", "TRIM", "LEN", "LEFT", "RIGHT", "MID", "UPPER", "LOWER", "CONCAT", "CONCATENATE", "SUBSTITUTE", "TEXT"):
+        if fn == "TEXT":
+            if len(args) != 2:
+                raise FormulaEvalError("#VALUE!")
+            value, fmt = evs(0), evs(1)
+            try:
+                return excel_text(value, str(fmt), date1904=self.date1904)
+            except UnsupportedTextFormat as exc:
+                raise UnsupportedTextFormat(f"{sh}!{coord}: {fmt!r}") from exc
+        if fn in ("N", "VALUE", "TRIM", "LEN", "LEFT", "RIGHT", "MID", "UPPER", "LOWER", "CONCAT", "CONCATENATE", "SUBSTITUTE"):
             if fn == "N":
                 v = evs(0)
                 return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else (1.0 if v is True else 0.0)
@@ -1578,6 +1686,7 @@ def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
     wb = WorkbookLinter(path)
     sheets_report: list[dict[str, Any]] = []
     total_errors = len(xml_hygiene_errors)
+    unverified_count = 0
 
     for sh_idx, sh_name in enumerate(wb.order):
         sh = wb.sheets[sh_name]
@@ -1587,11 +1696,22 @@ def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
         errors: list[dict[str, str]] = list(xml_hygiene_errors) if sh_idx == 0 else []
         stale_cache_warnings: list[dict[str, Any]] = []
         missing_cache_cells: list[str] = []
+        unverified_cells: list[dict[str, Any]] = []
         rows_map: dict[int, list[tuple[int, str, Any, str | None]]] = {}
 
         for coord, rec in sh.cells.items():
             c_i, r_i = split_coord(coord)
-            ev_val = wb.eval_cell(sh_name, coord)
+            try:
+                ev_val = wb.eval_cell(sh_name, coord)
+            except UnsupportedTextFormat as exc:
+                unverified_count += 1
+                formula_count += 1
+                if rec.value is None:
+                    missing_cache_cells.append(coord)
+                if len(unverified_cells) < 25:
+                    unverified_cells.append({"cell": coord, "cache_present": rec.value is not None,
+                                             "stored_value": rec.value, "source": str(exc)})
+                continue
             if rec.formula is not None:
                 formula_count += 1
                 f_disp = rec.formula if rec.formula.startswith("=") else f"={rec.formula}"
@@ -1655,6 +1775,7 @@ def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
                 "formula_errors": errors,
                 "missing_cache_cells": missing_cache_cells[:25],
                 "missing_cache_count": len(missing_cache_cells),
+                "unverified_formula_cells": unverified_cells,
                 "stale_cache_cells": stale_cache_warnings[:15],
                 "preview_rows": preview_rows,
             }
@@ -1666,7 +1787,8 @@ def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
         "size_bytes": path.stat().st_size,
         "sheet_count": len(wb.order),
         "total_formula_errors": total_errors,
-        "status": "OK" if total_errors == 0 else "HAS_FORMULA_ERRORS",
+        "status": "HAS_FORMULA_ERRORS" if total_errors else ("UNVERIFIED_FORMAT" if unverified_count else "OK"),
+        "unverified_formula_count": unverified_count,
         "sheets": sheets_report,
     }
 
@@ -1787,7 +1909,9 @@ def main(argv: list[str] | None = None) -> int:
                     scrub_docx_docprops(f)
                 rep = inspect_xlsx(f, max_rows=args.max_rows)
                 if rep["total_formula_errors"] > 0:
-                    exit_code = 1
+                    exit_code = max(exit_code, 1)
+                if rep["unverified_formula_count"]:
+                    exit_code = 2
             elif suf == ".docx":
                 if args.scrub_docprops:
                     scrub_docx_docprops(f)
@@ -1795,6 +1919,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 rep = {"file": str(f), "type": suf.lstrip("."), "size_bytes": f.stat().st_size, "status": "UNSUPPORTED_EXTENSION"}
             reports.append(rep)
+        except UnsupportedTextFormat as exc:
+            exit_code = 2
+            reports.append({"file": str(f), "type": suf.lstrip("."), "status": "UNSUPPORTED_TEXT_FORMAT", "detail": str(exc)})
         except Exception as exc:
             exit_code = 2
             reports.append({"file": str(f), "type": suf.lstrip("."), "size_bytes": f.stat().st_size if f.exists() else 0, "status": f"CORRUPT_OR_INVALID: {exc}"})
@@ -1807,6 +1934,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(format_human_report(rep))
             else:
                 print(f"=== {rep['file']} -> {rep['status']} ===")
+                if "detail" in rep:
+                    print(rep["detail"])
     return exit_code
 
 

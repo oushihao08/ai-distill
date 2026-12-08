@@ -266,7 +266,7 @@ describe('ProjectCage 契约与统一交付包回执', () => {
   });
 
   test('在库项目笼合规巡检：受保护哈希子树无 README 污染且 scripts 目录零符号链接', async () => {
-    for (const proj of ['ALE', 'ALE专家出题', '初牛', 'Work法律全场景']) {
+    for (const proj of ['阿里ALE', 'ALE专家出题', '初牛', 'Work法律全场景']) {
       const projRoot = join(repositoryRoot, 'projects', proj);
       for (const protectedSub of ['materials', 'skill']) {
         const subDir = join(projRoot, protectedSub);

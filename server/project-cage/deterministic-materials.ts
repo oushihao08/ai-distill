@@ -374,24 +374,35 @@ export interface PreparedHybridPdfVolumeItem {
 
 const HYBRID_MAX_SCAN_DOCS = 4;
 const HYBRID_MAX_SCAN_DOC_BYTES = 16500;
+const HYBRID_FALLBACK_SCAN_DOCS = 2;
 const HYBRID_SKIP_SCAN_RE =
   /(空表|封面|卷内目录|证据目录|廉政监督卡|送达回证|权利义务告知书|举证通知书|应诉通知书|传票|公告)/i;
 const HYBRID_TIER1_VOUCHER_RE =
   /(决算单|结算单|对账单|付款回单|暂存款管理明细表|网络资金冻结反馈表|面积确认单|诉讼收费票据|往来结算票据)/i;
 const HYBRID_TIER2_VOUCHER_RE = /(授权委托书|事实确认表)/i;
+const HYBRID_TIER3_FALLBACK_RE =
+  /(回执|验资|批准证书|营业执照|核准通知书|年检报告|迁移证明|权属证明|资质证书|资产负债表|损益表|利润表|检验报告|处方|校准)/i;
 
-function selectHybridScanDocIndices(
+export type HybridScanSelectionVersion = 'v2' | 'v3';
+
+export function selectHybridScanDocIndices(
   docs: ReadonlyArray<{ index: number; title: string; name: string; sizeBytes: number }>,
+  selectionVersion: HybridScanSelectionVersion = 'v2',
 ): Set<number> {
   const tier1: Array<{ stem: string; sizeBytes: number; index: number }> = [];
   const tier2: Array<{ stem: string; sizeBytes: number; index: number }> = [];
+  const tier3: Array<{ stem: string; sizeBytes: number; index: number }> = [];
+  const eligibleShort: Array<{ stem: string; sizeBytes: number; index: number }> = [];
   for (const item of docs) {
     if (item.sizeBytes > HYBRID_MAX_SCAN_DOC_BYTES || HYBRID_SKIP_SCAN_RE.test(item.title)) continue;
     const stem = item.title.replace(/^\d+-|\([一二三四五六七八九十\d]+\)|\.docx$/g, '');
+    eligibleShort.push({ stem, sizeBytes: item.sizeBytes, index: item.index });
     if (HYBRID_TIER1_VOUCHER_RE.test(item.title)) {
       tier1.push({ stem, sizeBytes: item.sizeBytes, index: item.index });
     } else if (HYBRID_TIER2_VOUCHER_RE.test(item.title)) {
       tier2.push({ stem, sizeBytes: item.sizeBytes, index: item.index });
+    } else if (selectionVersion === 'v3' && HYBRID_TIER3_FALLBACK_RE.test(item.title)) {
+      tier3.push({ stem, sizeBytes: item.sizeBytes, index: item.index });
     }
   }
   const chosen: number[] = [];
@@ -408,6 +419,18 @@ function selectHybridScanDocIndices(
   for (const entry of tier1) {
     if (chosen.length >= HYBRID_MAX_SCAN_DOCS) break;
     if (!chosen.includes(entry.index)) chosen.push(entry.index);
+  }
+  if (selectionVersion === 'v3' && chosen.length === 0) {
+    for (const pool of [tier3, eligibleShort]) {
+      for (const entry of pool) {
+        if (chosen.length >= HYBRID_FALLBACK_SCAN_DOCS) break;
+        if (!seenStems.has(entry.stem)) {
+          seenStems.add(entry.stem);
+          chosen.push(entry.index);
+        }
+      }
+      if (chosen.length > 0) break;
+    }
   }
   return new Set(chosen);
 }
@@ -463,6 +486,7 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
   options?: {
     emptyErrorLabel?: string;
     cacheDir?: string;
+    selectionVersion?: HybridScanSelectionVersion;
   },
 ): Promise<PreparedHybridPdfVolumeItem[]> {
   const errLabel = options?.emptyErrorLabel ?? '构建合册混合 PDF 失败：文书正文为空';
@@ -507,6 +531,7 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
       name: d.name,
       sizeBytes: d.bytes.byteLength,
     })),
+    options?.selectionVersion ?? 'v2',
   );
   const volCount = chooseHybridVolumeCount(preparedDocs.length);
   const totalN = preparedDocs.length;
@@ -770,6 +795,7 @@ export async function resolveCagedInputMaterials(
   const cachedDocxBytes = new Map<number, Uint8Array>();
   let cachedPreparedItems: PreparedDeterministicDocxItem[] | null = null;
   let cachedHybridPdfVolumes: PreparedHybridPdfVolumeItem[] | null = null;
+  let cachedHybridPdfVolumesV3: PreparedHybridPdfVolumeItem[] | null = null;
   let cachedImagePdfItems: PreparedDeterministicImagePdfItem[] | null = null;
 
   const getPreparedItems = async (): Promise<PreparedDeterministicDocxItem[]> => {
@@ -784,19 +810,25 @@ export async function resolveCagedInputMaterials(
     return cachedPreparedItems;
   };
 
-  const getHybridPdfVolumes = async (): Promise<PreparedHybridPdfVolumeItem[]> => {
+  const getHybridPdfVolumes = async (
+    version: HybridScanSelectionVersion = 'v2',
+  ): Promise<PreparedHybridPdfVolumeItem[]> => {
     if (!options.splitPreparedDocumentsByTitle) return [];
-    if (cachedHybridPdfVolumes) return cachedHybridPdfVolumes;
+    if (version === 'v3' && cachedHybridPdfVolumesV3) return cachedHybridPdfVolumesV3;
+    if (version !== 'v3' && cachedHybridPdfVolumes) return cachedHybridPdfVolumes;
     const eligible = attachments.map((att) =>
       Array.isArray(att.original_files) && att.original_files.length
         ? { id: att.id, prepared_documents: undefined }
         : { id: att.id, prepared_documents: att.prepared_documents },
     );
-    cachedHybridPdfVolumes = await buildDeterministicPreparedHybridPdfVolumes(eligible, {
+    const built = await buildDeterministicPreparedHybridPdfVolumes(eligible, {
       emptyErrorLabel: options.emptyErrorLabel,
+      selectionVersion: version,
       ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}),
     });
-    return cachedHybridPdfVolumes;
+    if (version === 'v3') cachedHybridPdfVolumesV3 = built;
+    else cachedHybridPdfVolumes = built;
+    return built;
   };
 
   const getImagePdfItems = async (): Promise<PreparedDeterministicImagePdfItem[]> => {
@@ -890,13 +922,21 @@ export async function resolveCagedInputMaterials(
     if (targetName.toLowerCase().endsWith('.pdf')) {
       const looksLikeHybridVolume = /^案卷材料_第\d+册\.pdf$/i.test(targetName);
       if (options.splitPreparedDocumentsByTitle && looksLikeHybridVolume) {
-        const hybridVolumes = await getHybridPdfVolumes();
-        const volHit = hybridVolumes.find(
+        const hybridVolumes = await getHybridPdfVolumes('v2');
+        let volHit = hybridVolumes.find(
           (v) =>
             !matchedHybridPdfVolumes.has(v.volume_index) &&
             ((v.name === targetName && (!decl.sha256 || v.sha256 === decl.sha256)) ||
               (Boolean(decl.sha256) && v.sha256 === decl.sha256)),
         );
+        if (!volHit && decl.sha256) {
+          const hybridVolumesV3 = await getHybridPdfVolumes('v3');
+          volHit = hybridVolumesV3.find(
+            (v) =>
+              !matchedHybridPdfVolumes.has(v.volume_index) &&
+              ((v.name === targetName && v.sha256 === decl.sha256) || v.sha256 === decl.sha256),
+          );
+        }
         if (volHit) {
           materials.push({ name: volHit.name, bytes: volHit.bytes, sha256: volHit.sha256 });
           matchedHybridPdfVolumes.add(volHit.volume_index);
@@ -927,10 +967,16 @@ export async function resolveCagedInputMaterials(
       }
 
       if (options.splitPreparedDocumentsByTitle && !looksLikeHybridVolume && decl.sha256) {
-        const hybridVolumes = await getHybridPdfVolumes();
-        const shaVolHit = hybridVolumes.find(
+        const hybridVolumes = await getHybridPdfVolumes('v2');
+        let shaVolHit = hybridVolumes.find(
           (v) => !matchedHybridPdfVolumes.has(v.volume_index) && v.sha256 === decl.sha256,
         );
+        if (!shaVolHit) {
+          const hybridVolumesV3 = await getHybridPdfVolumes('v3');
+          shaVolHit = hybridVolumesV3.find(
+            (v) => !matchedHybridPdfVolumes.has(v.volume_index) && v.sha256 === decl.sha256,
+          );
+        }
         if (shaVolHit) {
           materials.push({ name: shaVolHit.name, bytes: shaVolHit.bytes, sha256: shaVolHit.sha256 });
           matchedHybridPdfVolumes.add(shaVolHit.volume_index);

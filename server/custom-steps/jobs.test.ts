@@ -1434,7 +1434,7 @@ describe('Custom Steps 沙盒、单槽位滑窗队列与零干扰回归 (T3)', (
 
 test('取消子运行的状态投影保持 cancelled，不能由空队列投影为 waiting', async () => {
   const {deriveStepSummary} = await import('./jobs');
-  const {planAleCalibrationSubRuns} = await import('../../projects/ALE/custom-steps/calibrate-8plus1');
+  const {planAleCalibrationSubRuns} = await import('../../projects/阿里ALE/custom-steps/calibrate-8plus1');
   const def = {mode:'queued_subruns', project_key:'ALE', planSubRuns:planAleCalibrationSubRuns} as CustomStepDefinition;
   const runs: any[] = [1,2,3,4,5].map(index => ({id:String(index),sub_run_key:`cal_run_0${index}`,status:'cancelled',config:{preset:'formal_5',complete_all_subruns:true},result:null,error:'用户手动取消定制步骤'}));
   expect(deriveStepSummary(def,'wf','digest',runs).status).toBe('cancelled');

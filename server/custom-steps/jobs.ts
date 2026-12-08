@@ -1038,6 +1038,7 @@ export async function runNextCustomStep(
           sandbox_dir: sandboxDir,
           project_workflow_dir: projectWorkflowDir,
           question_draft: authorRow.result as Record<string, unknown>,
+          authoring_skill_files: authorRow.input?.project_prompt?.files,
           attachments,
           run_config: (claimed.config ?? {}) as Record<string, unknown>,
           run_input: (claimed.input ?? {}) as Record<string, unknown>,
