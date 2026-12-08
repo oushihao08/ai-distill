@@ -153,14 +153,14 @@ describe('CustomStepRegistry 与笼式物理隔离校验 (T1)', () => {
     for (const name of readdirSync(coreDir)) {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts') || name === 'index.ts') continue;
       const content = readFileSync(join(coreDir, name), 'utf8');
-      expect(content).not.toMatch(/projects\/ALE|projects\/初牛|豆包高经济价值|Work法律全场景/);
+      expect(content).not.toMatch(/projects\/(?:阿里)?ALE|projects\/初牛|豆包高经济价值|Work法律全场景/);
     }
 
-    const aleCustomDir = join(repoRoot, 'projects/ALE/custom-steps');
+    const aleCustomDir = join(repoRoot, 'projects/阿里ALE/custom-steps');
     for (const name of readdirSync(aleCustomDir)) {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
       const content = readFileSync(join(aleCustomDir, name), 'utf8');
-      expect(content).not.toMatch(/projects\/(?!ALE\/)/);
+      expect(content).not.toMatch(/projects\/(?!(?:阿里ALE|ALE)\/)/);
       expect(content).not.toMatch(/豆包高经济价值|Work法律全场景|初牛/);
     }
 

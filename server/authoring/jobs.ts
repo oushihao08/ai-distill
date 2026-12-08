@@ -8,7 +8,7 @@ import {emitProjectLifecycle as emitLifecycle} from '../lifecycle';
 import {resolveStepProjectKey} from '../lifecycle/steps';
 import {customStepRegistry,invalidateDownstreamCustomSteps,readLatestCustomRepairEvaluation,runBeforeAnchorGates} from '../custom-steps';
 import {ensureCageToolsSyncedForAuthoring} from '../project-cage/cage-tools-sync';
-import {materializeLockedBeforeGateInputs} from '../project-cage/pre-authoring-lock';
+import {materializeRegisteredBeforeGateInputs} from '../project-cage/pre-authoring-lock';
 import {startAttemptHeartbeat} from '../attempt-heartbeat';
 import { readCurrentAuthoringResult } from './current-result';
 import {assertWorkflowNotArchived} from '../workflow-archive-guard';
@@ -542,8 +542,9 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
                 ? fbDocx.prepared_documents
                 : undefined;
             const sourceAtts = job.input.model_materials && lm.model_attachments?.length ? lm.model_attachments : lm.attachments;
-            rawFiles = await materializeLockedBeforeGateInputs({
-                beforeGates: beforeGateObjs,
+            rawFiles = await materializeRegisteredBeforeGateInputs({
+                frozenGates: job.input.custom_before_gates,
+                registry: customStepRegistry,
                 attachments: sourceAtts.map(att => ({
                     id: att.id,
                     text: att.content,
@@ -617,7 +618,7 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
                         + (job.input.custom_before_gates && Object.entries(job.input.custom_before_gates).some(([k]) => k !== 'repair_evaluation')
                             ? `\n\n<前置关卡冻结输入锁定>\n${JSON.stringify(Object.fromEntries(Object.entries(job.input.custom_before_gates).filter(([k]) => k !== 'repair_evaluation')), null, 2)}\n以上为本次冻结来源原件的权威锁定路径与 SHA-256（必须在 task_card.json.inputFiles/inputs 与 tests/grade.py 的输入哈希中逐字节原样保留，严禁删改或重命名）；若所属项目垂类 Skill 要求通过 environment_files 配套生成补充卷宗/实验档案或明细表，须将上述冻结原件与补充 data/* 文件一并完整登记入输入清单与哈希校验。\n</前置关卡冻结输入锁定>`
                             : '')
-                        + (job.input.custom_before_gates?.repair_evaluation ? `\n\n<上轮标定与质检返修诊断>\n${JSON.stringify(job.input.custom_before_gates.repair_evaluation, null, 2)}\n以上诊断为上一版真实标定与质检数据；请据此修正口径歧义、门控失衡或难度结构，案件事实以本次附件为准，严禁以降低实质评分标准或放水制造达标。\n</上轮标定与质检返修诊断>` : '')
+                        + (job.input.custom_before_gates?.repair_evaluation ? `\n\n<上轮标定与质检返修诊断>\n${JSON.stringify(job.input.custom_before_gates.repair_evaluation, null, 2)}\n以上诊断为上一版真实标定与质检数据，案件事实以本次附件为准，修订时必须严守【返修归层隔离铁律】：① 属于标准参考成果（公式、提取、引条、跨件一致性）或评分细则（原子拆分、消除重复扣分、开放有据保留意见）的缺陷，仅在参考成果与评分细则层内闭环修正，绝对禁止为通过阶段一质检而把内部工作表名蓝图、分步核查清单、卷内异常坐标/批次数/年度、具体救济专条或动态改参测试输入值抄进公开题面；② 当盲测均分偏高时，剥离公开题面中的过度喂题指令（保留必交文件路径、自洽保密边界及非唯一商业/计费假设），严禁靠隐瞒必要假设、降低实质标准或捆绑复合项制造伪难。\n</上轮标定与质检返修诊断>` : '')
                         + hookAdditionText(additions),
                     model: job.config.provider === 'web' ? `web:${job.config.web.provider}` : job.config.model,
                     reasoning_effort: job.config.provider === 'web' ? 'none' : job.config.reasoning_effort,

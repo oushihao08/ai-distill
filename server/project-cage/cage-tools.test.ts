@@ -24,9 +24,10 @@ import {
   buildDeterministicPreparedDocxFiles,
   buildDeterministicPreparedHybridPdfVolumes,
   resolveCagedInputMaterials,
+  selectHybridScanDocIndices,
 } from './deterministic-materials';
 import { assertProjectSkillAssetCopiesSynced, runCagedPreAuthoringLock } from './pre-authoring-lock';
-import { classifyProfessionalSoftware, countProfessionalSoftwareCalls } from '../../projects/ALE/scripts/order-v2';
+import { classifyProfessionalSoftware, countProfessionalSoftwareCalls } from '../../projects/阿里ALE/scripts/order-v2';
 
 const sha256Hex = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
 
@@ -103,7 +104,7 @@ describe('U1: 零业务规则 Python 核心纯度与双向能力互通', () => {
   test('ALE 合成底座获得 MarkdownExtractor 与带横杠工作表区间词法，且保留 GradeReporter 契约', async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), 'cage-u1-ale-'));
     try {
-      const aleScriptDir = join(repositoryRoot, 'projects', 'ALE', 'scripts');
+      const aleScriptDir = join(repositoryRoot, 'projects', '阿里ALE', 'scripts');
       const pyCode = `
 import json, sys, zipfile
 sys.path.insert(0, ${JSON.stringify(aleScriptDir)})
@@ -334,7 +335,7 @@ describe('U2: 单文件组装、多垂类自动同步、出题前指纹对齐与
       expect(promptFiles.some((f) => f.path === 'skill/assets/demo_lib.py')).toBe(true);
 
       // 核对真实仓库 ALE 调用 ensureCageToolsSyncedForAuthoring + scanProjectPrompt 零异常
-      const aleRoot = join(repositoryRoot, 'projects', 'ALE');
+      const aleRoot = join(repositoryRoot, 'projects', '阿里ALE');
       await ensureCageToolsSyncedForAuthoring(aleRoot);
       const aleSnap = await scanProjectPrompt(aleRoot, join(aleRoot, 'skills', 'life_science'));
       await verifyFrozenProjectPrompt(aleSnap);
@@ -560,7 +561,7 @@ describe('U3: 确定性 DOCX 二进制复现与冻结材料解析', () => {
           authoring_direction: '[input_mode=prepared_pdf_hybrid] 全卷穿透审计',
         },
         {
-          projectRoot: join(repositoryRoot, 'projects', 'ALE'),
+          projectRoot: join(repositoryRoot, 'projects', '阿里ALE'),
           projectLabel: 'ALE',
           mountDir: 'environment/data',
           mountPathField: 'environment_input_path',
@@ -591,6 +592,21 @@ describe('U3: 确定性 DOCX 二进制复现与冻结材料解析', () => {
         ['poppler-utils=22.02.0-2ubuntu0.14', 'tesseract-ocr=4.1.1-2.1build1'],
       );
       expect(counted.totalCalls).toBe(2);
+
+      // 验证 selectHybridScanDocIndices 默认 v2 保持已锁题目 0 漂移，显式 v3 在无一级/二级关键词时确定性保底抽取工商/财务短页转扫描页
+      const corporateDocs = [
+        { index: 1, name: '001.docx', title: '有限责任公司章程', sizeBytes: 18000 },
+        { index: 2, name: '002.docx', title: '外商投资企业联合年检报告书', sizeBytes: 12000 },
+        { index: 3, name: '003.docx', title: '年度资产负债表及利润表', sizeBytes: 9500 },
+        { index: 4, name: '004.docx', title: '董事会决议（一）', sizeBytes: 4200 },
+        { index: 5, name: '005.docx', title: '董事会决议（二）', sizeBytes: 4300 },
+        { index: 6, name: '006.docx', title: '股权转让协议', sizeBytes: 16500 },
+        { index: 7, name: '007.docx', title: '法律意见书草稿', sizeBytes: 21000 },
+        { index: 8, name: '008.docx', title: '股东会纪要', sizeBytes: 5100 },
+      ];
+      expect([...selectHybridScanDocIndices(corporateDocs, 'v2')]).toEqual([]);
+      const v3Selected = [...selectHybridScanDocIndices(corporateDocs, 'v3')].sort((a, b) => a - b);
+      expect(v3Selected).toEqual([2, 3]);
     } finally {
       await rm(tmpCache, { recursive: true, force: true });
     }

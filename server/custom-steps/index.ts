@@ -3,7 +3,7 @@
  * 主要公开入口：`customStepRegistry`。
  * 新增项目步骤规范：在 `projects/<新项目>/custom-steps/index.ts` 定义专属步骤后，在此文件显式调用一行注册函数。
  */
-import { registerAleCustomSteps } from '../../projects/ALE/custom-steps';
+import { registerAleCustomSteps } from '../../projects/阿里ALE/custom-steps';
 import { registerAleExpertCustomSteps } from '../../projects/ALE专家出题/custom-steps';
 import { registerChuniuCustomSteps } from '../../projects/初牛/custom-steps';
 import { CustomStepRegistry } from './registry';

@@ -47,6 +47,11 @@ TIER2_VOUCHER_RE = re.compile(
     r"(授权委托书|事实确认表)",
     re.I,
 )
+TIER3_FALLBACK_RE = re.compile(
+    r"(回执|验资|批准证书|营业执照|核准通知书|年检报告|迁移证明|权属证明|资质证书|资产负债表|损益表|利润表|检验报告|处方|校准)",
+    re.I,
+)
+FALLBACK_SCAN_DOCS = 2
 CJK_FONT_RE = re.compile(
     r"(?:PingFang|Songti|Hira|Heiti|Noto(?:Sans|Serif)CJK|SourceHan|ArialUnicode|WenQuanYi|MicrosoftYaHei|SimSun)",
     re.I,
@@ -124,10 +129,12 @@ def verify_vector_pdf_fonts(docx_path: Path, pdf_path: Path) -> None:
         raise RuntimeError(f"No embedded CJK font in converted PDF for {docx_path.name}")
 
 
-def select_scan_doc_indices(docs: list[dict]) -> set[int]:
+def select_scan_doc_indices(docs: list[dict], selection_version: str = "v2") -> set[int]:
     """Deterministically pick up to MAX_SCAN_DOCS short key financial/authority vouchers for 200-DPI scan rendering."""
     tier1: list[tuple[str, int, int]] = []
     tier2: list[tuple[str, int, int]] = []
+    tier3: list[tuple[str, int, int]] = []
+    eligible_short: list[tuple[str, int, int]] = []
     for item in docs:
         idx = int(item["index"])
         title = str(item.get("title") or item["name"])
@@ -135,10 +142,13 @@ def select_scan_doc_indices(docs: list[dict]) -> set[int]:
         if size_b > MAX_SCAN_DOC_BYTES or SKIP_SCAN_RE.search(title):
             continue
         norm_stem = re.sub(r"^\d+-|\([一二三四五六七八九十\d]+\)|\.docx$", "", title)
+        eligible_short.append((norm_stem, size_b, idx))
         if TIER1_VOUCHER_RE.search(title):
             tier1.append((norm_stem, size_b, idx))
         elif TIER2_VOUCHER_RE.search(title):
             tier2.append((norm_stem, size_b, idx))
+        elif selection_version == "v3" and TIER3_FALLBACK_RE.search(title):
+            tier3.append((norm_stem, size_b, idx))
 
     chosen: list[int] = []
     seen_stems: set[str] = set()
@@ -154,6 +164,16 @@ def select_scan_doc_indices(docs: list[dict]) -> set[int]:
             break
         if idx not in chosen:
             chosen.append(idx)
+    if selection_version == "v3" and not chosen:
+        for pool in (tier3, eligible_short):
+            for stem, _, idx in pool:
+                if len(chosen) >= FALLBACK_SCAN_DOCS:
+                    break
+                if stem not in seen_stems:
+                    seen_stems.add(stem)
+                    chosen.append(idx)
+            if chosen:
+                break
     return set(chosen)
 
 
@@ -275,7 +295,8 @@ def _normalize_volume_specs(spec: dict) -> list[dict]:
     docs: list[dict] = spec.get("documents") or []
     if not docs:
         raise RuntimeError("No volumes or documents provided to build-hybrid-pdf-volumes.py")
-    scan_indices = select_scan_doc_indices(docs)
+    selection_version = str(spec.get("selection_version") or "v2")
+    scan_indices = select_scan_doc_indices(docs, selection_version=selection_version)
     vol_count = choose_volume_count(len(docs))
     n = len(docs)
     norm_vols = []

@@ -6,6 +6,8 @@ export interface AuthoringPlan {
  schema:Record<string,any>;
  validation_options:{requireHarborMetadata:boolean;contentContract?:'work_legal_v1';project_key?:string|null};
  delivery_fields:Record<string,unknown>;
+ /** 项目注册的诊断源文件；执行器把可执行脚本放入本次作者输入目录。 */
+ project_check_entrypoint?: string;
  scoring_instruction:string;
  contract_prefix:string;
  runner_instruction:string;

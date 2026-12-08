@@ -75,6 +75,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   question list --project UUID [--page N] [--limit N] | question show --workflow UUID [--status] | question create --material-package UUID --redaction-attempt UUID --title 名称 [...] | question delete --project UUID --workflow UUID --confirm-title 精确名
   workflow ids --project UUID [--kind all|question|material_package] [--page N] [--page-size N] | workflow status --project UUID (--ids UUID,... | --all) | workflow attempts --workflow UUID --ordinal N [--offset N] | workflow delivery show (--workflow UUID | --project UUID (--ids UUID,... | --all) [--base-token BASE --table TABLE])
   workflow design update --workflow UUID [--direction 文本] [--scenario 文本] [--role 文本] | workflow opening revise --workflow UUID --file JSON | workflow material-scope sync --workflow UUID
+  workflow authoring check-ale-draft --workspace 作者沙盒根目录（只读本地项目外壳诊断）
   workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID | workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)
   workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
   workflow delivery-package meta --workflow UUID | workflow delivery-package download --workflow UUID --out 新路径
@@ -87,7 +88,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 1h|0 | --no-timeout]
   attempt show --attempt UUID | attempt wait --ids UUID,... [--timeout 1h] [--full]
   batch create --project UUID (--ids UUID,... | --all) --size N --to STEP_KEY --out 新路径 | batch show --file 路径 | batch skip --file 路径 --ids UUID,... --reason 原因
-  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--preset 预设] [--execution-timeout 2h|0 | --no-timeout] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
+  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--preset 预设] [--feedback-max-question-mean N] [--skip-repair-evaluation] [--execution-timeout 2h|0 | --no-timeout] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
   dispatch preview (--file 清单.json | --url https://清单地址) | dispatch start (--file 清单.json | --url https://清单地址) [--wait [--timeout 6h]] | dispatch wait --batch UUID [--timeout 6h]
   dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
   system health | monitor sources | monitor show [--source ID] | queue show [--history] | queue diagnose | queue cancel --job UUID | queue adopt --file JSON | queue abandon-job --job UUID --acknowledge-unknown-result | queue abandon-import --job UUID --acknowledge-unknown-result | queue reconcile-failed --job UUID --event UUID --instance UUID
@@ -114,7 +115,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','no-deliver','dry-run','no-timeout'].includes(key)) flags.set(key,true);
+    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -230,7 +231,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'workflow attempts':['workflow','ordinal','offset'],
       'workflow design update':['workflow','direction','scenario','role'],
       'workflow opening revise':['workflow','file'],'workflow material-scope sync':['workflow'],
-      'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],'workflow authoring recover-draft':['workflow','attempt','inspect','file'],
+      'workflow authoring check-ale-draft':['workspace'],'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],'workflow authoring recover-draft':['workflow','attempt','inspect','file'],
       'workflow publish':['workflow','task-id','org','pilot-skip-optional'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
       'workflow delivery-package meta':['workflow'],'workflow delivery-package download':['workflow','out'],
       'workflow deleted-sources':['project','ids'],'workflow restore-deleted':['project','deleted-after','expected-count'],
@@ -256,7 +257,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'feishu table create':['project','name','base-token'],'feishu sync':['workflow','base-token','table','attachment-format','combined-material'],
       'feishu sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
       'feishu draft-sync':['workflow','base-token','table','revision-attempt','replace-record-id','attachment-format','combined-material'],'feishu draft-sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
-      'dispatch pipeline':['project','all','ids','from','packages','count','q','require-prepared','allow-short','bundles','source-dirs','skill-path','level','direction','provider','model','reasoning-effort','preset','execution-timeout','no-timeout','reset-failed','regrade-only','pilot-skip-optional','no-deliver','agent-limit','delivery-limit','dry-run','out','wait','timeout'],
+      'dispatch pipeline':['project','all','ids','from','packages','count','q','require-prepared','allow-short','bundles','source-dirs','skill-path','level','direction','provider','model','reasoning-effort','preset','feedback-max-question-mean','skip-repair-evaluation','execution-timeout','no-timeout','reset-failed','regrade-only','pilot-skip-optional','no-deliver','agent-limit','delivery-limit','dry-run','out','wait','timeout'],
       'dispatch preview':['file','url'],'dispatch start':['file','url','wait','timeout'],'dispatch wait':['batch','timeout'],'dispatch list':[],'dispatch show':['batch','summary','state'],'dispatch limits':['batch','file'],'dispatch stop':['batch'],'dispatch events':['batch','after'],
       'artifact download':['artifact','out'],'monitor sources':[],'monitor show':['source'],
       'batch create':['project','ids','all','size','to','out'],'batch show':['file'],'batch skip':['file','ids','reason'],
@@ -428,6 +429,17 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       case 'workflow opening revise': data=await post(`/api/workflows/${uuid('workflow')}/opening-revisions`,await readJsonFile(required('file'),'开头修订'));break;
       case 'workflow material-scope sync': data=await post(`/api/workflows/${uuid('workflow')}/material-scope`);break;
+      case 'workflow authoring check-ale-draft': {
+        const workspace = required('workspace');
+        const {checkAuthorDraft} = await import('../projects/ALE专家出题/scripts/check-author-draft');
+        try {
+          await checkAuthorDraft(workspace);
+        } catch (error) {
+          throw new CliError(error instanceof Error ? error.message : '题包外壳诊断失败');
+        }
+        data = { checked: true, scope: 'ale_expert_package_shell' };
+        break;
+      }
       case 'workflow authoring restore': data=await post(`/api/workflows/${uuid('workflow')}/authoring-results/${uuid('attempt')}/restore`);break;
       case 'workflow authoring select': data=await post(`/api/workflows/${uuid('workflow')}/authoring-results/${uuid('attempt')}/select`,{expected_latest_attempt_id:uuid('expected-latest-attempt')});break;
       case 'workflow authoring recover-draft': {

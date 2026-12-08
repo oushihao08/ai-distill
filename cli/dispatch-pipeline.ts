@@ -409,6 +409,12 @@ export async function runDispatchPipeline(
   const selector = modeSelectors[0]!;
   const isExistingMode = selector === 'all' || selector === 'ids';
 
+  const skipRepairEvaluation = flags.has('skip-repair-evaluation');
+  const feedbackRaw = strFlag('feedback-max-question-mean');
+  const feedbackMax = feedbackRaw === undefined ? undefined : Number(feedbackRaw);
+  if (feedbackMax !== undefined && (!Number.isFinite(feedbackMax) || feedbackMax < 0 || feedbackMax > 100)) {
+    throw new CliError('--feedback-max-question-mean 须为 0..100 的有限分数');
+  }
   const resetFailed = flags.has('reset-failed');
   const regradeOnly = flags.has('regrade-only');
   const pilotSkipOptional = flags.has('pilot-skip-optional');
@@ -457,6 +463,9 @@ export async function runDispatchPipeline(
   if (provider !== undefined && !['codex', 'agy'].includes(provider)) {
     throw new CliError('--provider 仅支持 codex 或 agy');
   }
+  if (skipRepairEvaluation && isExistingMode && fromMode !== 'auto') {
+    throw new CliError('--skip-repair-evaluation 仅用于包含出题的流水线，已有题目请指定 --from auto');
+  }
   if (isExistingMode && fromMode === 'post-author' && (skillPath || provider || model || reasoningEffort)) {
     throw new CliError('现有题目默认从出题后开始（--from post-author），如需补跑未出题项请显式加 --from auto');
   }
@@ -474,6 +483,9 @@ export async function runDispatchPipeline(
   const outPath = strFlag('out');
 
   const discoveredSteps = await discoverProjectCustomSteps(api, projectId, signal);
+  if (feedbackMax !== undefined && !discoveredSteps.some(s => s.step_key === 'ale_expert_platform_eval')) {
+    throw new CliError('--feedback-max-question-mean 仅用于 ALE专家出题 的平台评测');
+  }
   const subrunSteps = discoveredSteps.filter((s) => s.mode === 'queued_subruns');
   if (explicitPreset !== undefined && subrunSteps.length === 0) {
     throw new CliError('--preset 仅适用于注册了多槽定制步骤的项目');
@@ -493,6 +505,7 @@ export async function runDispatchPipeline(
         : {};
 
   const buildAuthorSettings = () => ({
+    ...(skipRepairEvaluation ? { skip_repair_evaluation: true } : {}),
     ...(skillPath ? { skill_path: skillPath } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model, reasoning_effort: reasoningEffort } : {}),
@@ -1147,6 +1160,14 @@ export async function runDispatchPipeline(
     });
   }
 
+  // 包括从作者开始、已有题包、显式恢复和重评。只写入平台评测槽位的诊断选项。
+  if (feedbackMax !== undefined) {
+    for (const task of tasks) {
+      if (task.type === 'custom_step' && task.input.step_key === 'ale_expert_platform_eval') {
+        task.input.options = { ...(task.input.options as Record<string, unknown> | undefined), feedback_max_question_mean: feedbackMax };
+      }
+    }
+  }
   const manifest: PipelineManifest = {
     version: 1,
     id: randomUUID(),

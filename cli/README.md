@@ -207,3 +207,7 @@ bun test ./cli/client.test.ts ./cli/commands.test.ts ./cli/project-onboard.test.
 `library batch preview --file 请求.json --manifest-out 新清单.json` 调用共用只读预览接口。请求含 `id`（UUID）、`kind`、`package_ids`、`source`（original/redacted）及可选 `project_id`。新清单独占创建且不覆盖。核对跳过原因后，`dispatch start --file 新清单.json` 启动，`dispatch show/wait --batch UUID` 查进度。没有就绪项时不输出派发清单。旧 `library batch plan/run` 保留文件清单恢复兼容；希望关闭客户端后自动推进时采用新持久入口。
 
 `library list` 的材料列表响应包含 `preparation_status`（当前版本最近一次整理任务），跨期次与来源。需要确认指定来源是否可用时调用 `library batch preview`。
+
+在原作者沙盒修复 ALE 专家题包封装时，执行 `bun run ai-distill workflow authoring check-ale-draft --workspace <沙盒根目录> --json`。命令只读本地 `output/result.json`，复用项目门禁检查字段、目录枚举、评分项编号和精确总分。成功仅表示外壳有效。
+
+`dispatch pipeline --feedback-max-question-mean 40` 仅将含等号的单题观察目标写入 ALE 专家平台评测的 `options.feedback_max_question_mean`，包括 `--from post-author` 的恢复批次。固定四题的整轮目标另行汇总。在由人工或审查模型核验的新版方向取代自动返修提示时，加 `--skip-repair-evaluation` 将其写进作者分项；历史诊断保留。已有题须 `--from auto` 才能传该作者选项。

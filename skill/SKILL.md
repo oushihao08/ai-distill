@@ -30,7 +30,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
    bun run ai-distill dispatch wait --batch <BATCH_UUID> --timeout 6h --json
 
    # 3) 买方整批封包与双向 SHA-256 自检
-   bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR>
+   bun projects/阿里ALE/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR>
    bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <BATCH_ID> --out <OUT_DIR> --require-l4-runs
    ```
    - **区分命令**：`dispatch`（`pipeline/start/wait/show`）驱动服务端 Worker SQLite 持久 DAG；`batch create/show/skip`（`cli/batches.ts`）仅维护本地静态切片文件，**不派发后台任务**。
@@ -45,7 +45,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 ## 3. 通道、双源建题、交付前材料导出与轻量分页
 
 - **通道隔离**：`agent`（`redact`/`prepare`/步骤4/`queued_subruns`）；`api`（提取、显式 `api_settings` 脱敏/整理，槽不互转）；`web`（6槽 `--web`）；`offline`（CLI zip 作业台）；`remote`（旧工作流材料处理）。
-- **双源建题与多垂类 Skill**：`DOC/WPS/OFD` 或超限 PDF 先跑 `library files prepare`，再走 `library import`。查期次处理模式（`aliases`/`original`）：① 数据库单包/组合包用 `project materials onboard`、`library bundle create` + `load-bundle` + `bundle-question` 或 `dispatch pipeline --packages|--count|--bundles`（**Work 固定一包一题**）；② 原件免 OCR 直通用 `project materials direct-question --source-dir` 或 `dispatch pipeline --source-dirs`；③ 多垂类显式传 `--skill-path <legal|life_science|manufacturing>`（`projects/ALE/skill/` 为冻结 v1 兼容目录，Order v2 必传垂类短名）。
+- **双源建题与多垂类 Skill**：`DOC/WPS/OFD` 或超限 PDF 先跑 `library files prepare`，再走 `library import`。查期次处理模式（`aliases`/`original`）：① 数据库单包/组合包用 `project materials onboard`、`library bundle create` + `load-bundle` + `bundle-question` 或 `dispatch pipeline --packages|--count|--bundles`（**Work 固定一包一题**）；② 原件免 OCR 直通用 `project materials direct-question --source-dir` 或 `dispatch pipeline --source-dirs`；③ 多垂类显式传 `--skill-path <legal|life_science|manufacturing>`（`projects/阿里ALE/skill/` 为冻结 v1 兼容目录，Order v2 必传垂类短名）。
 - **交付前与交付期通用零空白材料导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可随时导出紧凑无大片留白的文书分件/合册 DOCX 或 PDF（`image` 图像 PDF / `hybrid` 流式矢量+裁剪扫描页混合卷）：
   ```sh
   bun run ai-distill workflow material-docx generate --workflow <UUID> [--combined] [--out-dir <新目录>] --json
@@ -59,7 +59,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 | --- | --- | --- |
 | 豆包法律/改题/医疗 | 法律/改题常配 `combined_material:true`；医疗逐份真实文书名 | `feishu [draft-]sync[-batch]`（必验 `status=succeeded` 且 `verification.status=passed`）；`workflow delivery show --project <UUID> --all` |
 | Work / Skill Dep. | Work 一包一题五件套；Skill Dep. 步骤4组包 | `workflow delivery-package download` / `skill-dependency download` |
-| ALE | `--skill-path legal\|life_science\|manufacturing`（法律 / 生命科学与医疗 / 制造）→ `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
+| ALE | `--skill-path legal\|life_science\|manufacturing`（法律 / 生命科学与医疗 / 制造）→ `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/阿里ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | ALE专家出题 | `--skill-path legal\|life_health\|manufacturing`（分行业 `skills/*`）+ 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`) → `ale_expert_platform_eval`(`formal_platform_3slots`=3槽：Stage1深审+100分核验 + 双异构模型离线盲测与无标答盲评，官方`<80`，本地硬过关线`x<50, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | 初牛 | `chuniu_pre_authoring_lock`（支持分册 DOCX/混合 PDF/图像 PDF/原件直通） → `chuniu_harbor_verify_gate`(0槽) → `chuniu_l4_rollout_3models`(`formal_3models`=3槽，>60分早停) | 第8步生成 `delivery_<id>.zip`；整批 `bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR> --require-l4-runs` |
 
@@ -68,3 +68,5 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 ### 工作台材料批次协同
 
 用户从前端发起材料批处理后，按返回 batch ID 使用 `dispatch show/wait` 接续，勿另建重复任务。Agent 发起同类操作可用 `library batch preview --file 请求.json --manifest-out 新清单.json`，核对固定包范围、来源及跳过原因后 `dispatch start --file 新清单.json`。全局整理明确 original/redacted；有期次时来源服从其当前材料模式。预览无 ready 项则不启动。断连沿用原清单和 ID 对账，当前版本变化时重新核查范围。普通批量出题使用 `skip_existing_success:true` 跳过已成功题，明确重出才创建新出题尝试。
+
+ALE 专家题包提交前，可在作者沙盒根目录执行 `input/delivery.json` 的 `project_check_command`，或通过 `workflow authoring check-ale-draft --workspace <沙盒根目录>` 检查外壳与评分分值；正式 `package_gate` 继续检查原件、附件和办公文件。

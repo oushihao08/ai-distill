@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { CustomStepRegistry } from '../custom-steps/registry';
 import type { InlineBeforeGateContext, InlineBeforeGateOutput } from '../custom-steps/contract';
 import {
   buildDeterministicMaterialDocx,
@@ -182,11 +183,13 @@ export async function runCagedPreAuthoringLock(
   ) {
     const wantsPdfHybrid =
       Boolean(config.enablePreparedPdfHybridByDirection) &&
-      /\[input_mode=prepared_pdf_hybrid\]|合册混合\s*PDF/i.test(directionText);
+      /\[input_mode=prepared_pdf_hybrid(?:[:_]v3)?\]|合册混合\s*PDF/i.test(directionText);
 
     if (wantsPdfHybrid) {
+      const hybridSelectionVersion = /\[input_mode=prepared_pdf_hybrid[:_]v3\]/i.test(directionText) ? 'v3' : 'v2';
       const hybridVolumes = await buildDeterministicPreparedHybridPdfVolumes(effectiveMaterials, {
         emptyErrorLabel: config.emptyDocxErrorLabel ?? `构建 ${config.projectLabel} 合册混合 PDF 失败：文书正文为空`,
+        selectionVersion: hybridSelectionVersion,
         ...(config.cacheDir ? { cacheDir: config.cacheDir } : {}),
       });
       if (hybridVolumes.length > 0) {
@@ -203,6 +206,7 @@ export async function runCagedPreAuthoringLock(
         return {
           frozen_metadata: {
             input_mode: 'prepared_pdf_hybrid',
+            ...(hybridSelectionVersion === 'v3' ? { selection_version: 'v3' } : {}),
             volume_count: lockedHybridInputs.length,
             [config.lockedArrayKey]: lockedHybridInputs,
             locked_at: new Date().toISOString(),
@@ -278,12 +282,24 @@ export async function runCagedPreAuthoringLock(
   };
 }
 
-function extractLockedItemsArray(gateObj: Record<string, unknown> | undefined): Array<{ sha256?: string }> | undefined {
-  if (!gateObj || typeof gateObj !== 'object') return undefined;
+interface LockedMaterialItem { sha256?: string; authoring_attachment_name?: string; }
+
+function extractLockedItemsArray(gateObj: Record<string, unknown>): LockedMaterialItem[] | undefined {
   for (const [key, val] of Object.entries(gateObj)) {
-    if (key.startsWith('locked_') && Array.isArray(val)) {
-      return val as Array<{ sha256?: string }>;
-    }
+    if (key.startsWith('locked_') && Array.isArray(val)) return val as LockedMaterialItem[];
+  }
+  return undefined;
+}
+
+function matchesLockedFile(file: { name: string; sha256: string }, item: LockedMaterialItem | undefined): boolean {
+  return !!item && file.sha256 === item.sha256 &&
+    (item.authoring_attachment_name === undefined || file.name === item.authoring_attachment_name);
+}
+
+function selectMaterializedGate<T>(gates: readonly T[], mode: (gate: T) => unknown) {
+  for (const supported of ['prepared_pdf_hybrid', 'image_pdf', 'prepared_docx']) {
+    const match = gates.find(gate => mode(gate) === supported);
+    if (match !== undefined) return match;
   }
   return undefined;
 }
@@ -309,14 +325,18 @@ export async function materializeLockedBeforeGateInputs(params: {
   const gates = params.beforeGates.filter((g): g is Record<string, unknown> => Boolean(g && typeof g === 'object'));
   const cacheDir = params.cacheDir ?? defaultDeterministicPdfCacheDir(params.storageRoot);
 
-  const hybridGate = gates.find((g) => g.input_mode === 'prepared_pdf_hybrid');
-  if (hybridGate) {
-    const builtHybrid = await buildDeterministicPreparedHybridPdfVolumes(params.attachments, { cacheDir });
-    const lockedItems = extractLockedItemsArray(hybridGate);
+  const gate = selectMaterializedGate(gates, g => g.input_mode);
+  if (!gate) return undefined;
+  if (gate.input_mode === 'prepared_pdf_hybrid') {
+    const builtHybrid = await buildDeterministicPreparedHybridPdfVolumes(params.attachments, {
+      cacheDir,
+      selectionVersion: gate.selection_version === 'v3' ? 'v3' : 'v2',
+    });
+    const lockedItems = extractLockedItemsArray(gate);
     if (lockedItems?.length) {
       if (
         builtHybrid.length !== lockedItems.length ||
-        builtHybrid.some((vol, idx) => vol.sha256 !== lockedItems[idx]?.sha256)
+        builtHybrid.some((vol, idx) => !matchesLockedFile(vol, lockedItems[idx]))
       ) {
         throw Object.assign(new Error('prepared hybrid pdf digest mismatch'), {
           reason_code: 'authoring_input_binding_changed',
@@ -328,18 +348,17 @@ export async function materializeLockedBeforeGateInputs(params: {
       : undefined;
   }
 
-  const imagePdfGate = gates.find((g) => g.input_mode === 'image_pdf');
-  if (imagePdfGate) {
+  if (gate.input_mode === 'image_pdf') {
     const builtImagePdfs = await buildDeterministicPreparedImagePdfs(params.attachments, {
       cacheDir,
-      combined: imagePdfGate.combined === true,
+      combined: gate.combined === true,
       ...(params.imagePdfConverter ? { converter: params.imagePdfConverter } : {}),
     });
-    const lockedItems = extractLockedItemsArray(imagePdfGate);
+    const lockedItems = extractLockedItemsArray(gate);
     if (lockedItems?.length) {
       if (
         builtImagePdfs.length !== lockedItems.length ||
-        builtImagePdfs.some((img, idx) => img.sha256 !== lockedItems[idx]?.sha256)
+        builtImagePdfs.some((img, idx) => !matchesLockedFile(img, lockedItems[idx]))
       ) {
         throw Object.assign(new Error('prepared image pdf digest mismatch'), {
           reason_code: 'authoring_input_binding_changed',
@@ -351,14 +370,13 @@ export async function materializeLockedBeforeGateInputs(params: {
       : undefined;
   }
 
-  const preparedDocxGate = gates.find((g) => g.input_mode === 'prepared_docx');
-  if (preparedDocxGate) {
+  if (gate.input_mode === 'prepared_docx') {
     const builtPrepared = await buildDeterministicPreparedDocxFiles(params.attachments);
-    const lockedItems = extractLockedItemsArray(preparedDocxGate);
+    const lockedItems = extractLockedItemsArray(gate);
     if (lockedItems?.length) {
       if (
         builtPrepared.length !== lockedItems.length ||
-        builtPrepared.some((pf, idx) => pf.sha256 !== lockedItems[idx]?.sha256)
+        builtPrepared.some((pf, idx) => !matchesLockedFile(pf, lockedItems[idx]))
       ) {
         throw Object.assign(new Error('prepared docx digest mismatch'), {
           reason_code: 'authoring_input_binding_changed',
@@ -371,4 +389,56 @@ export async function materializeLockedBeforeGateInputs(params: {
   }
 
   return undefined;
+}
+
+/** Worker 用冻结的步骤键查本项目注册的材料投影，再逐册复现并验证原锁；不重算或改写锁。 */
+export async function materializeRegisteredBeforeGateInputs(
+  params: Omit<Parameters<typeof materializeLockedBeforeGateInputs>[0], 'beforeGates'> & {
+    frozenGates: Record<string, unknown>;
+    registry: Pick<CustomStepRegistry, 'getByStepKey'>;
+  },
+) {
+  const { frozenGates, registry, ...inputs } = params;
+  const entries = Object.entries(frozenGates).filter(
+    (entry): entry is [string, Record<string, unknown>] =>
+      entry[0] !== 'repair_evaluation' && !!entry[1] && typeof entry[1] === 'object',
+  );
+  const selected = selectMaterializedGate(entries, ([, gate]) => gate.input_mode);
+  if (!selected) return undefined;
+  const [stepKey, gate] = selected;
+  const projection = registry.getByStepKey(stepKey)?.lockedMaterialProjection;
+  const frozenVersion = gate.material_projection;
+  const resolvedApply =
+    frozenVersion === undefined
+      ? projection?.apply
+      : typeof frozenVersion === 'string' && frozenVersion === projection?.version
+        ? projection.apply
+        : typeof frozenVersion === 'string'
+          ? projection?.legacyVersions?.[frozenVersion]
+          : undefined;
+  if (frozenVersion !== undefined && !resolvedApply) {
+    throw Object.assign(new Error('unknown frozen material projection'), { reason_code: 'authoring_input_binding_changed' });
+  }
+  const replay = (attachments: typeof inputs.attachments) =>
+    materializeLockedBeforeGateInputs({ ...inputs, attachments, beforeGates: [gate] });
+  if (!resolvedApply) return replay(inputs.attachments);
+  if (!extractLockedItemsArray(gate)?.length) {
+    throw Object.assign(new Error('missing frozen material manifest'), { reason_code: 'authoring_input_binding_changed' });
+  }
+  const projected = resolvedApply(inputs.attachments);
+  if (frozenVersion !== undefined || projected === inputs.attachments) return replay(projected);
+  // 旧锁未记投影版本。仅当原锁 SHA 拒绝当前投影结果时，依次核验历史兼容投影与旧版原字节。
+  try {
+    return await replay(projected);
+  } catch (error) {
+    if ((error as { reason_code?: string })?.reason_code !== 'authoring_input_binding_changed') throw error;
+    for (const legacyFn of Object.values(projection?.legacyVersions ?? {})) {
+      try {
+        return await replay(legacyFn(inputs.attachments));
+      } catch (legacyErr) {
+        if ((legacyErr as { reason_code?: string })?.reason_code !== 'authoring_input_binding_changed') throw legacyErr;
+      }
+    }
+    return replay(inputs.attachments);
+  }
 }

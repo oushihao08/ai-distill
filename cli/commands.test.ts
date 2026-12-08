@@ -2384,6 +2384,7 @@ test('材料预览清单独占导出且已有文件不覆盖', async () => {
 test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设且绝不误路由至 ALE', async () => {
   const wfFresh = '00000000-0000-4000-8000-000000000501';
   const batchId = '00000000-0000-4000-8000-000000000599';
+  let authoringStatus = 'succeeded';
   let submitted: any = null;
   const client = new ApiClient(undefined, async (input, init) => {
     const url = new URL(String(input));
@@ -2401,7 +2402,7 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
         page: 1,
         has_more: false,
         workflows: [
-          { id: wfFresh, title: '专家众包首题', authoring_status: 'succeeded', publication_status: 'not_started' },
+          { id: wfFresh, title: '专家众包首题', authoring_status: authoringStatus, publication_status: 'not_started' },
         ],
       });
     }
@@ -2416,6 +2417,17 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
   });
 
   const res = await runCommand(['dispatch', 'pipeline', '--project', project, '--all'], client);
+  const observe = async (flags: string[]) => (await runCommand(['dispatch','pipeline','--project',project,'--ids',wfFresh,
+    '--feedback-max-question-mean','40','--dry-run',...flags], client)).data.manifest as any;
+  const resume = await observe(['--from','post-author']);
+  validateManifest(resume);
+  expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.options).toEqual({feedback_max_question_mean:40});
+  expect(resume.tasks.find((t: any) => t.id.endsWith('-gate')).input.options).toBeUndefined();
+  authoringStatus = 'failed';
+  const main = await observe(['--from','auto','--skip-repair-evaluation']);
+  validateManifest(main);
+  expect(main.tasks.find((t: any) => t.type==='author').input.skip_repair_evaluation).toBe(true);
+  expect(main.tasks.find((t: any) => t.id.endsWith('-cal')).input.options).toEqual({feedback_max_question_mean:40});
   expect(res.outcome).toBe('complete');
   validateManifest(submitted);
   expect(submitted.tasks).toEqual([
@@ -2498,4 +2510,12 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
     'q01-cal',
     'q01-archive',
   ]);
+});
+
+test('ALE 草稿诊断显示本地入口并在缺工作区时拒绝执行', async () => {
+  const {client,calls} = fixture(() => { throw new Error('不应访问 HTTP'); });
+  const help = await runCommand(['workflow','authoring','check-ale-draft','--help'], client);
+  expect(help.help).toContain('--workspace');
+  await expect(runCommand(['workflow','authoring','check-ale-draft'], client)).rejects.toThrow('缺少 --workspace');
+  expect(calls).toHaveLength(0);
 });

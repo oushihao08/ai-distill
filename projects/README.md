@@ -26,7 +26,7 @@ projects/
 │   ├── materials/                      # 项目规则输入；当前归档另存执行观察
 │   ├── skill/                          # 作者出题 Skill
 │   └── scripts/                        # 直交说明及项目转换边界
-├── ALE/                                # ALE 跨领域专业工作任务包与环境/评分/轨迹主项目
+├── 阿里ALE/                            # 阿里 ALE 跨领域专业工作任务包与 Harbor 双容器环境/评分/轨迹主项目
 │   ├── materials/                      # 项目方技术规范原文转换稿（受保护哈希子树，禁放 README）
 │   ├── skill/                          # 历史 v1 冻结兼容目录（受保护哈希子树，禁放 README；Order v2 出题请传 skills/legal 或 skills/life_science）
 │   ├── skills/                         # Order v2 多垂类主力出题 Skill（legal/、life_science/；受保护哈希子树，禁放 README）
@@ -43,6 +43,16 @@ projects/
 │   ├── skill/                          # 12 大行业出题、部分分 Rubric 与 Harbor 打包 Skill
 │   ├── custom-steps/                   # 项目隔离定制步骤（材料哈希锁、四类样本硬筛与 L4 三模型早停实跑）
 │   └── scripts/                        # 单题 Harbor 归档、四类样本校准与 delivery_<batch_id> 组包工具
+├── 百度ALE多行业/                      # 百度一言 ID 10566（ALE-多行业工作流，tpl_id: 23307）主项目
+│   ├── 来源/                           # 官方 10 页 PDF、11 张 BOS 规范图与线上组件 Schema 原件
+│   ├── materials/                      # 官方规范无损转录稿（受保护哈希子树，禁放 README）
+│   ├── skills/                         # 多垂类出题 Skill（如 legal/；受保护哈希子树，禁放 README）
+│   └── scripts/                        # 确定性门禁、无容器隔离盲测（blind-eval.ts）、归档（delivery.ts）与自动上传（upload-baidu.ts）
+├── 百度法律KW/                         # 百度一言 ID 10553（交付｜法律-Knowledge work，tpl_id: 23181）主项目
+│   ├── 来源/                           # 官方 7 页 PDF、7 张 BOS 规范/批退红线图与线上组件枚举原件
+│   ├── materials/                      # 官方规范与批退红线全文转录稿（受保护哈希子树，禁放 README）
+│   ├── skill/                          # 非诉业务 6 组件出题 Skill（受保护哈希子树，禁放 README）
+│   └── scripts/                        # 确定性门禁、第 8 步归档（delivery.ts）与自动上传（upload-baidu.ts）
 ├── 法律垂类评测（材料-场景-交付物）参考.md # 跨项目可读的 37 项律师业务方向参考表副本
 └── Work法律全场景/                     # Work 主项目
     ├── materials/                      # 共享项目规范
@@ -59,6 +69,8 @@ projects/
 `豆包高经济价值-医疗/`是与法律项目隔离的主项目工作区，维护医疗出题 Skill、项目边界及与法律项目同构的归档交付入口。患者原始材料只放在本地忽略的候选来源目录，不进入版本控制；经授权、去标识化并通过全局材料库入库的版本，由对应期次显式加载。工作台期次（含第九期）不另建本地题目来源目录；第九期对应飞书「第九期-医疗」表，两个主项目的交付目标分别冻结，见 [server/publishing/README.md](../server/publishing/README.md)。
 
 [ALE 专家出题](ALE专家出题/README.md) 单独保存专家平台作业指南、完整转录与立项比较。现有 `ALE/` 继续作为买方技术订单项目，两者分别使用各自的交付与验收口径。
+
+[百度ALE多行业](百度ALE多行业/README.md)（百度一言平台 `project_id: 10566`，`tpl_id: 23307`）与 [百度法律KW](百度法律KW/README.md)（百度一言平台 `project_id: 10553`，`tpl_id: 23181`）按项目笼架构接入：`百度法律KW` 采用无额外中间步骤（步骤 4 出题直通步骤 8 归档）产出 6 组件交付包；`百度ALE多行业` 通过 `scripts/blind-eval.ts` 执行本地无容器隔离盲测与三路独立裁判（参考解=100%、负样例 `20%–90%`、盲测 `<60%`）补齐组件 9 轨迹包后由步骤 8 归档，两项目均配备基于 `ego-browser` 的 `scripts/upload-baidu.ts` 自动填报与校验 CLI。
 
 ## 豆包高经济价值当前状态
 
