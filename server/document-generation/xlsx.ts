@@ -1,6 +1,6 @@
 /**
  * 职责：轻量 XLSX 写入：构建 OOXML 与 ZIP，处理表名、XML 字符及超长单元格拆分。
- * 关键方法与用途：`buildXlsx()` 从工作表数据构造 OOXML ZIP；`writeXlsx()` 将生成字节写入指定输出。
+ * 关键方法与用途：`buildXlsx()` 从工作表数据构造 OOXML ZIP；`writeXlsx()` 将生成字节写入指定输出；`buildZip()` 供归档复用。
  * 使用场景：报表结构模块调用；不负责读取业务数据库或决定可发布内容。
  */
 import {deflateRawSync} from 'node:zlib';
@@ -9,7 +9,14 @@ import {dirname} from 'node:path';
 export interface WorkbookFormula {formula:string;cached_value:number|null}
 const formula=(value:unknown):value is WorkbookFormula=>Boolean(value&&typeof value==='object'&&'formula'in value);
 export interface WorkbookHyperlink {text:string;target:string}
-export interface WorkbookSheet {name:string;columns:string[];rows:Record<string,unknown>[];columnWidths?:Record<string,number>;rowHeight?:number}
+export interface WorkbookSheet {
+ name:string;
+ columns:string[];
+ rows:Record<string,unknown>[];
+ columnWidths?:Record<string,number>;
+ rowHeight?:number;
+ fitOnePageWide?:boolean;
+}
 const hyperlink=(value:unknown):value is WorkbookHyperlink=>Boolean(value&&typeof value==='object'&&'text'in value&&typeof value.text==='string'&&'target'in value&&typeof value.target==='string');
 const MAX_CELL=30_000;
 const xml=(value:string)=>value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
@@ -34,7 +41,12 @@ function sheetXml(sheet:WorkbookSheet){
  const widths=sheet.columns.flatMap(column=>Array.from({length:partCount.get(column)!},()=>sheet.columnWidths?.[column]??24));
  const cols=widths.map((width,index)=>`<col min="${index+1}" max="${index+1}" width="${width}" customWidth="1"/>`).join('');
  const links:{ref:string;id:string;target:string}[]=[];
- const data=rows.map((row,r)=>`<row r="${r+1}" ht="${r===0?30:sheet.rowHeight??90}" customHeight="1">${row.map((value,c)=>{
+ // Let the Office renderer measure wrapped text for printable sheets unless a row height is supplied.
+ const rowSize=(index:number)=>{
+  if(sheet.fitOnePageWide&&sheet.rowHeight===undefined)return '';
+  return ` ht="${index===0?30:sheet.rowHeight??90}" customHeight="1"`;
+ };
+ const data=rows.map((row,r)=>`<row r="${r+1}"${rowSize(r)}>${row.map((value,c)=>{
   const ref=`${columnName(c)}${r+1}`;
   const linked=hyperlink(value);
   if(linked){if(!/^(file|https?):\/\//i.test(value.target))throw new Error('Excel附件链接无效');links.push({ref,id:`link${links.length+1}`,target:value.target});}
@@ -49,12 +61,22 @@ function sheetXml(sheet:WorkbookSheet){
   return `<c r="${ref}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${xml(linked?value.text:String(value??''))}</t></is></c>`;
  }).join('')}</row>`).join('');
  const linkXml=links.length?`<hyperlinks>${links.map(link=>`<hyperlink ref="${link.ref}" r:id="${link.id}"/>`).join('')}</hyperlinks>`:'';
- return {xml:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><cols>${cols}</cols><sheetData>${data}</sheetData>${linkXml}</worksheet>`,relationships:links.length?`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${links.map(link=>`<Relationship Id="${link.id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${xml(link.target)}" TargetMode="External"/>`).join('')}</Relationships>`:null};
+ const sheetProperties=sheet.fitOnePageWide?'<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>':'';
+ const pageSetup=sheet.fitOnePageWide?'<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>':'';
+ return {xml:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${sheetProperties}<cols>${cols}</cols><sheetData>${data}</sheetData>${linkXml}${pageSetup}</worksheet>`,relationships:links.length?`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${links.map(link=>`<Relationship Id="${link.id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${xml(link.target)}" TargetMode="External"/>`).join('')}</Relationships>`:null};
 }
 function crc32(bytes:Buffer){let crc=0xffffffff;for(const byte of bytes){crc^=byte;for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);}return (crc^0xffffffff)>>>0;}
-function zip(files:{name:string;data:string}[]){
+/** ZIP32 in memory, relative file entries only. */
+export function buildZip(files:{name:string;data:string|Uint8Array}[]):Buffer{
+ if(files.length>=0xffff)throw new Error('ZIP 文件数量超限');
+ const names=new Set<string>();
  const local:Buffer[]=[],central:Buffer[]=[];let offset=0;
- for(const file of files){const name=Buffer.from(file.name),raw=Buffer.from(file.data,'utf8'),compressed=deflateRawSync(raw),crc=crc32(raw);
+ for(const file of files){
+  const name=Buffer.from(file.name);
+  const key=file.name.normalize('NFC').toLowerCase();
+  if(name.length>0xffff||/[\\:\x00-\x1f]/.test(file.name)||file.name.split('/').some(part=>!part||part==='.'||part==='..')||names.has(key))throw new Error('ZIP 文件名无效或重复');
+  names.add(key);
+  const raw=Buffer.from(file.data),compressed=deflateRawSync(raw),crc=crc32(raw);
   const header=Buffer.alloc(30);header.writeUInt32LE(0x04034b50,0);header.writeUInt16LE(20,4);header.writeUInt16LE(0x800,6);header.writeUInt16LE(8,8);header.writeUInt32LE(crc,14);header.writeUInt32LE(compressed.length,18);header.writeUInt32LE(raw.length,22);header.writeUInt16LE(name.length,26);
   const entry=Buffer.concat([header,name,compressed]);local.push(entry);
   const directory=Buffer.alloc(46);directory.writeUInt32LE(0x02014b50,0);directory.writeUInt16LE(20,4);directory.writeUInt16LE(20,6);directory.writeUInt16LE(0x800,8);directory.writeUInt16LE(8,10);directory.writeUInt32LE(crc,16);directory.writeUInt32LE(compressed.length,20);directory.writeUInt32LE(raw.length,24);directory.writeUInt16LE(name.length,28);directory.writeUInt32LE(offset,42);central.push(Buffer.concat([directory,name]));offset+=entry.length;
@@ -71,6 +93,6 @@ export function buildXlsx(sheets:WorkbookSheet[]):Uint8Array{
  const workbook=`<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${names.map((name,i)=>`<sheet name="${xml(name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')}</sheets><calcPr calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/></workbook>`;
  const relationships=`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}<Relationship Id="styles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
  const styles=`<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><u/><color rgb="FF0563C1"/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
- return zip([{name:'[Content_Types].xml',data:contentTypes},{name:'_rels/.rels',data:'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'},{name:'xl/workbook.xml',data:workbook},{name:'xl/_rels/workbook.xml.rels',data:relationships},{name:'xl/styles.xml',data:styles},...sheets.flatMap((sheet,i)=>{const rendered=sheetXml(sheet);return [{name:`xl/worksheets/sheet${i+1}.xml`,data:rendered.xml},...(rendered.relationships?[{name:`xl/worksheets/_rels/sheet${i+1}.xml.rels`,data:rendered.relationships}]:[])];})]);
+ return buildZip([{name:'[Content_Types].xml',data:contentTypes},{name:'_rels/.rels',data:'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'},{name:'xl/workbook.xml',data:workbook},{name:'xl/_rels/workbook.xml.rels',data:relationships},{name:'xl/styles.xml',data:styles},...sheets.flatMap((sheet,i)=>{const rendered=sheetXml(sheet);return [{name:`xl/worksheets/sheet${i+1}.xml`,data:rendered.xml},...(rendered.relationships?[{name:`xl/worksheets/_rels/sheet${i+1}.xml.rels`,data:rendered.relationships}]:[])];})]);
 }
 export async function writeXlsx(path:string,sheets:WorkbookSheet[]){const bytes=buildXlsx(sheets);await mkdir(dirname(path),{recursive:true,mode:0o700});await writeFile(path,bytes,{mode:0o600});return bytes;}

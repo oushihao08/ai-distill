@@ -69,7 +69,7 @@ function createMockArchivePool(params: {
     if (sql.includes('FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4')) {
       return { rows: [{ status: 'succeeded' }] };
     }
-    if (sql.includes('FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4')) {
+    if (sql.includes('JOIN ai_distill.step_attempts a') || sql.includes('FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4')) {
       return { rows: [params.authorAttempt] };
     }
     return { rows: [] };

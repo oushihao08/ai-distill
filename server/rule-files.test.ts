@@ -123,4 +123,8 @@ test('纯多垂类 skills/* 项目（无根 skill/ 目录）自动解析首个�
  expect(listed.items.map(i=>i.name)).toEqual(['ale-legal','ale-bio']);
  expect((await resolveAuthoringProjectSkill(project,'life_science')).path).toBe(join(root,'skills','life_science'));
  expect((await resolveAuthoringProjectSkill(project,'ale-bio')).path).toBe(join(root,'skills','life_science'));
+ const bioPhase={workspace_path:root,local_skill_path:join(root,'skill'),parent_name:'ALE专家出题',phase_name:'生命科学第一期',name:'ALE专家出题 - 生命科学第一期'};
+ expect((await resolveEffectiveProjectSkill(bioPhase)).path).toBe(join(root,'skills','life_science'));
+ const defaultPhase={workspace_path:root,local_skill_path:join(root,'skill'),parent_name:'ALE专家出题',phase_name:'第一期',name:'ALE专家出题 - 第一期'};
+ expect((await resolveEffectiveProjectSkill(defaultPhase)).path).toBe(join(root,'skills','legal'));
 });

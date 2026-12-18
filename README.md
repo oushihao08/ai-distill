@@ -1,10 +1,28 @@
 # ai-distill
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+用户要求按历史单卷独立验证 ALE Skill 时，先走[独立网页复现](projects/ALE专家出题/Agent精简操作与实验指南.md#ale-replay)，沿用原交办、原附件与实件盲测。下方步骤 4 派发会追加系统契约，适用于工作流建题。
+
+ALE 法律题入库后如需网页文字盲测，按 [分角色导出](cli/README.md#gemini-blind) 运行 `gemini blind answer`，冻结答卷后在同一窗口另起 Task 用 `gemini blind grade`。只上传各自回执的 `upload` 文件。
+
+步骤 4 可用 `--provider gemini-web` 指定 jac 的 Gemini 原生 Skill 出题。已接入 ALE 专家法律、豆包高经济价值。沿用已有题目、冻结输入、版本与下游流程。见 [CLI 操作](cli/README.md#gemini-native) 和 [项目交接](projects/README.md#gemini-native)。
+
+系统 Agent 和新期出题初始值为 `gpt-6.3-astra medium`。两项分别保存，期次设置及单次派发可覆盖。阿里 ALE、初牛和百度 ALE 本地评测的模型组合见各项目说明，正式验收按订单核对真实运行模型。
+
+本机 Codex / AGY 作者默认从绑定 Skill 整棵目录注入文本，范围及请求摘要见 [Agent 运行时](server/agent/README.md)。
+
 本地出题与项目定制标定工作台。主项目（`project_groups`）拥有多个隔离期次（`projects`）；全局材料库保存原件、文件集合版本、提取与脱敏结果，期次显式加载所需版本后建题。主项目永久材料使用记录独立于题目，跨期防重，提交后可退回原期返修。
+
+ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](projects/ALE专家出题/Agent精简操作与实验指南.md#法律新题先选材再占用)，再向单作者交接工作范围。该流程通过操作 Skill 执行，直接调用加载 API 不会自动审查内容。
 
 步骤 4 出题完成并通过项目注册的隔离定制步骤门控后即可执行第 8 步归档。项目独有的材料要求、定制标定（如 ALE、初牛）、交付规则和交付物由各自主项目目录的 `custom-steps/`、`scripts/archive.ts`（可选准备）和 `scripts/delivery.ts` 负责；未配置项目定制要求时出题完成即可直接归档。零大片留白的材料 DOCX 与 PDF（`image` 图像版 / `hybrid` 合册混合卷）在题目具备可用材料后即可于交付前任意阶段按需导出，亦供交付期复用，不阻断归档。详见 [材料导出](server/materials/README.md) 与 [归档模块](server/publishing/README.md)。
 
 ## 阅读入口
+
+豆包法律题步骤 4 默认只写完整文本标答，入选后按交付要求补入私有 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，归档 ZIP 供下载及飞书取件。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -17,7 +35,7 @@
 | [共享契约](shared/README.md) | 稳定步骤身份、公开类型和输入输出契约 |
 | [材料库](server/material-library/README.md) | 全局材料、处理任务、期次加载、本地目录直通建题、题目来源快照和使用记录 |
 | [项目笼与统一交付](server/project-cage/README.md) | 20+ 项目入笼三大插座（`skill/` vs `skills/*`、DB 包 vs 本地目录、`custom-steps` 多槽位组、`delivery-package.json`） |
-| [定制步骤](server/custom-steps/README.md)、[事务运行组](server/run-group/README.md) | `1 Agent = 1 槽位` 多路并发标定（ALE 默认 `formal_5` 5 槽、`sample_3` 3 槽，ALE专家出题 `formal_platform_3slots` 3 槽，初牛 `formal_3models` 3 槽）、整组屏障、早停撤单与秒级离线重评 |
+| [定制步骤](server/custom-steps/README.md)、[事务运行组](server/run-group/README.md) | `1 Agent = 1 槽位` 多路并发标定（ALE 默认 `formal_5` 5 槽、`sample_3` 3 槽，[ALE专家出题](projects/ALE专家出题/Agent精简操作与实验指南.md) 日常 `pilot_platform_2slots`（`gpt-6.1-sol / medium`）、正式双模 `formal_platform_3slots` 3 槽，初牛 `formal_3models` 3 槽）、整组屏障、早停撤单与秒级离线重评 |
 | [项目工程目录](projects/README.md) | 项目资料、期次、工程工具、受保护哈希子树与业务输入的边界 |
 | [运行脚本](scripts/runtime/README.md)、[验证工具](scripts/verification/README.md) | 启动、部署及各项验证的具体影响与前置条件 |
 | [架构](docs/architecture.md) | 只读架构背景；不是当前运行行为或操作步骤的权威来源，具体行为以源码、API 与配置核实 |
@@ -97,10 +115,12 @@ bun run build
 
 项目工作区与Skill配置使用仓库相对路径，例如`projects/豆包高经济价值/skill`，每台机器按自己的仓库根解析；历史绝对路径兼容和文件同步边界见[项目目录契约](server/README.md#项目目录与多机路径)。
 
-新材料先完成[原子提取入库](server/material-library/README.md#新材料处理顺序与可跳过步骤)。脱敏和Agent材料整理均可跳过：aliases来源需成功脱敏，原文来源直接使用提取结果；整理可基于任一来源生成摘要和支持范围，建题时有匹配结果才冻结给出题Agent参考。新加载、选版及恢复须通过[完整材料合并DOCX的快速估算门槛](server/material-library/README.md#拼接docx页数加载门槛)；估算10页及以下不得加载到任何项目期次。既有题目保持冻结来源。
+新材料先完成[原子提取入库](server/material-library/README.md#新材料处理顺序与可跳过步骤)。脱敏和Agent材料整理均可跳过：aliases来源需成功脱敏，原文来源直接使用提取结果；整理可基于任一来源生成摘要和支持范围，匹配的整理结果随建题冻结。ALE专家出题（含 B 组）步骤 4 默认隔离整理建议，作者按可见原卷和明确交办立意，详见[作者输入边界](server/authoring/README.md#来源与设计输入)。新加载、选版及恢复须通过[完整材料合并DOCX的快速估算门槛](server/material-library/README.md#拼接docx页数加载门槛)；估算10页及以下不得加载到任何项目期次。既有题目保持冻结来源。
 
 ## 前端批量操作与持久任务
 
 工作台以查看状态和产物为主，材料库提供表格勾选、全筛选预览与批量提取/脱敏/整理，项目题目表提供勾选及全期批量出题。确认后统一提交 `/api/dispatch-batches`，关闭网页后 Worker 继续调度。入口、来源冻结和恢复说明见 [材料库](server/material-library/README.md) 与 [批次调度](server/batch-dispatch/README.md)。本轮工程验收见 [修改地图](执行观察/frontend-batch-unification-20261203/修改地图与验收清单.md)。
 
-ALE 专家出题的本地草稿外壳诊断可通过 `bun run ai-distill workflow authoring check-ale-draft --workspace <作者沙盒根目录> --json` 执行，供作者在同次出题中修复缺字段或评分分值错位。
+本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`ALE专家出题` 两个主项目默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。题面写定后由同一作者把可核实的解题结果分组存入本次私有记事本，冻结后据同一版提炼考点、制作标答和判据。`focus ID ...` 回读指定整卡和去向，空选时按 `next` 选组。ALE 专家法律作者先从成品取证试判，再从原始材料反查未入卡事项。交办或依据变动时另开版本，清空去向后重核。[设置与回读](server/authoring/README.md#步骤-4--单作者解题锚点)
+
+ALE 专家出题的本地草稿外壳诊断可通过 `bun run ai-distill workflow authoring check-ale-draft --workspace <作者沙盒根目录> --json` 执行，供作者在同次出题中修复缺字段或评分分值错位。法律题按[出题 Skill](projects/ALE专家出题/skills/legal/SKILL.md)形成内部候选，正式提交前另做[独立审查](toolSkills/ale-legal-pre-submit-audit/SKILL.md)并核对专家实作依据。

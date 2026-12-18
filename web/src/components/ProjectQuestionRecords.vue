@@ -7,6 +7,7 @@
 import { api } from '../api/client';
 import {previewWorkflowBatch,submitWorkflowBatch,type WorkflowBatchPreview} from '../api/batch-dispatch';
 import { dateLabel } from '../utils/format';
+import { QUESTION_SEARCH_FIELD_OPTIONS, type QuestionSearchField } from '@shared/question-search';
 import { statusLabels, type ProjectSkillOption, type ProjectWorkflowStatus, type Workflow, type WorkflowDetail } from '../types/api';
 import {workflowStepDisplay,batchStepIssue,type WorkflowStatusView} from '../utils/workflow-status';
 import WorkflowAttemptHistory from './WorkflowAttemptHistory.vue';
@@ -30,6 +31,11 @@ async function openMaterials(flow:Workflow){
 watch(materialsOpen,open=>{if(!open){materialsRequest++;materialsController?.abort();materialsDetail.value=undefined;materialsBusy.value=false;}});
 onUnmounted(()=>{materialsRequest++;materialsController?.abort();});
 const search=shallowRef<string|null>('');
+const searchField=shallowRef<QuestionSearchField>('all');
+const searchResults=shallowRef<Workflow[]|null>(null);
+const searchHasMore=shallowRef(false);
+const searchLoading=shallowRef(false);
+const searchError=shallowRef('');
 const selectedTag=shallowRef<string|null>(null);
 const authorStatus=shallowRef<string|null>(null),deliveryStatus=shallowRef<string|null>(null);
 const statusOptions=['成功','等待','就绪','失败','排队','执行中'];
@@ -80,22 +86,26 @@ function authoringModelLabel(flow:Workflow){
  return effort ? config.model+' · '+(effortLabels[effort]??effort) : config.model;
 }
 function sourceName(flow:Workflow){return flow.library_package_name||(flow.source_workflow_id?packageNames.value[flow.source_workflow_id]:null)||'旧题目目录';}
-const tagOptions=computed(()=>[...new Set(props.workflows.flatMap(displayTags))].sort((a,b)=>a.localeCompare(b,'zh-CN')));
-function searchableQuestionText(flow:Workflow){return [flow.title,flow.current_task_name,sourceName(flow)].filter(Boolean).join('\n').toLowerCase();}
-const filteredWorkflows=computed(()=>{
- const keyword=(search.value??'').trim().toLowerCase();
- return props.workflows.filter(flow=>(!selectedTag.value||displayTags(flow).includes(selectedTag.value))&&searchableQuestionText(flow).includes(keyword))
-  .filter(flow=>statusFilters.value.every(filter=>!filter.value||matchesStatus(flow,filter.ordinal,filter.value)));
-});
-const hasActiveFilter=computed(()=>Boolean(search.value?.trim()||selectedTag.value||authorStatus.value||deliveryStatus.value));
+const tagOptions=computed(()=>[...new Set([...props.workflows,...(searchResults.value??[])].flatMap(displayTags))].sort((a,b)=>a.localeCompare(b,'zh-CN')));
+const searchKeyword=computed(()=>(search.value??'').trim());
+const activeSourceWorkflows=computed(()=>searchKeyword.value?(searchResults.value??[]):props.workflows);
+const filteredWorkflows=computed(()=>activeSourceWorkflows.value
+ .filter(flow=>!selectedTag.value||displayTags(flow).includes(selectedTag.value))
+ .filter(flow=>statusFilters.value.every(filter=>!filter.value||matchesStatus(flow,filter.ordinal,filter.value))));
+const hasActiveFilter=computed(()=>Boolean(searchKeyword.value||selectedTag.value||authorStatus.value||deliveryStatus.value));
 const totalQuestions=computed(()=>props.hasMore ? props.totalQuestions : props.workflows.length);
 const pageCount=computed(()=>Math.max(1,Math.ceil(filteredWorkflows.value.length/pageSize)));
 const visibleWorkflows=computed(()=>filteredWorkflows.value.slice((page.value-1)*pageSize,page.value*pageSize));
-const selectedWorkflows=computed(()=>props.workflows.filter(flow=>selectedIds.value.has(flow.id)));
+const selectedWorkflows=computed(()=>{
+ const byId=new Map<string,Workflow>();
+ for(const flow of props.workflows)byId.set(flow.id,flow);
+ for(const flow of searchResults.value??[])byId.set(flow.id,flow);
+ return [...byId.values()].filter(flow=>selectedIds.value.has(flow.id));
+});
 const batchWorkflows=computed(()=>batchScope.value==='selected'?selectedWorkflows.value:filteredWorkflows.value);
 const allPageSelected=computed(()=>visibleWorkflows.value.length>0&&visibleWorkflows.value.every(flow=>selectedIds.value.has(flow.id)));
 const somePageSelected=computed(()=>visibleWorkflows.value.some(flow=>selectedIds.value.has(flow.id))&&!allPageSelected.value);
-const batchDisabled=computed(()=>statusLoading.value||props.loadingMore||batchPreparing.value||!batchWorkflows.value.length||runningAction.value!==null||batchOrdinal.value!==null||(batchScope.value==='filtered'&&props.hasMore));
+const batchDisabled=computed(()=>statusLoading.value||searchLoading.value||props.loadingMore||batchPreparing.value||!batchWorkflows.value.length||runningAction.value!==null||batchOrdinal.value!==null||(batchScope.value==='filtered'&&(searchKeyword.value?searchHasMore.value:props.hasMore)));
 function selectWorkflow(id:string,selected:unknown){
  const ids=new Set(selectedIds.value);if(selected)ids.add(id);else ids.delete(id);
  selectedIds.value=ids;batchScope.value='selected';
@@ -218,13 +228,56 @@ async function runBatch(){
  }catch(cause){batchMessage.value=cause instanceof Error?cause.message:`批量${name}失败`;await refreshDetails();}
  finally{batchOrdinal.value=null;}
 }
+let searchGeneration=0;
+let searchTimer:ReturnType<typeof setTimeout>|undefined;
+let searchController:AbortController|undefined;
+async function runServerSearch(keyword:string,field:QuestionSearchField){
+ searchController?.abort();
+ const token=++searchGeneration;
+ if(!keyword){
+  searchResults.value=null;searchHasMore.value=false;searchError.value='';searchLoading.value=false;
+  return;
+ }
+ const controller=new AbortController();searchController=controller;
+ const projectId=props.projectId;
+ searchLoading.value=true;searchError.value='';
+ try{
+  const params=new URLSearchParams({page:'1',limit:'1000',q:keyword,...(field!=='all'?{field}:{})});
+  const result=await api<{workflows:Workflow[];has_more:boolean}>(`/projects/${projectId}/questions?${params}`,{signal:controller.signal});
+  if(token!==searchGeneration||controller.signal.aborted||projectId!==props.projectId)return;
+  const missingIds=result.workflows.map(flow=>flow.id).filter(id=>!details.value[id]);
+  if(missingIds.length){
+   const loaded:Record<string,ProjectQuestionStatus>={};
+   for(let offset=0;offset<missingIds.length;offset+=100){
+    Object.assign(loaded,await api<Record<string,ProjectQuestionStatus>>(`/projects/${projectId}/workflow-status?ids=${missingIds.slice(offset,offset+100).join(',')}`,{signal:controller.signal}));
+   }
+   if(token!==searchGeneration||controller.signal.aborted||projectId!==props.projectId)return;
+   details.value={...details.value,...loaded};
+  }
+  searchResults.value=result.workflows;
+  searchHasMore.value=Boolean(result.has_more);
+ }catch(cause){
+  if(token===searchGeneration&&!controller.signal.aborted){
+   searchResults.value=[];searchHasMore.value=false;
+   searchError.value=cause instanceof Error?cause.message:'搜索题目失败';
+  }
+ }finally{if(token===searchGeneration)searchLoading.value=false;}
+}
 onMounted(()=>{syncDetailsFromProject();void loadProjectSkills();});
-onBeforeUnmount(()=>{detailsDisposed=true;refreshRequestedAgain=false;detailsController?.abort();});
-watch([()=>props.workflows,()=>props.workflowStatus,()=>props.projectId],syncDetailsFromProject);
-watch(()=>props.projectId,()=>{selectedIds.value=new Set();pendingBatch.value=null;batchId.value='';void loadProjectSkills();});
-watch([search,selectedTag,authorStatus,deliveryStatus],()=>{
+onBeforeUnmount(()=>{detailsDisposed=true;refreshRequestedAgain=false;detailsController?.abort();searchGeneration++;if(searchTimer)clearTimeout(searchTimer);searchController?.abort();});
+watch([()=>props.workflows,()=>props.workflowStatus,()=>props.projectId],()=>{syncDetailsFromProject();if(searchKeyword.value)void runServerSearch(searchKeyword.value,searchField.value);});
+watch(()=>props.projectId,()=>{selectedIds.value=new Set();pendingBatch.value=null;batchId.value='';searchResults.value=null;searchHasMore.value=false;searchError.value='';void loadProjectSkills();});
+watch([search,searchField],([nextSearch,nextField],[prevSearch])=>{
  page.value=1;
- if(hasActiveFilter.value&&props.hasMore&&!props.loadingMore)emit('load-all');
+ const keyword=(nextSearch??'').trim();
+ if(!keyword&&!(prevSearch??'').trim())return;
+ if(searchTimer)clearTimeout(searchTimer);
+ if(!keyword){void runServerSearch('',nextField);return;}
+ searchTimer=setTimeout(()=>void runServerSearch(keyword,nextField),250);
+});
+watch([selectedTag,authorStatus,deliveryStatus],()=>{
+ page.value=1;
+ if(!searchKeyword.value&&(selectedTag.value||authorStatus.value||deliveryStatus.value)&&props.hasMore&&!props.loadingMore)emit('load-all');
 });
 watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
 </script>
@@ -232,33 +285,36 @@ watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
 <template>
  <Column class="surface-card p-16" :gap="12">
   <Row x="between" wrap :gap="12">
-   <Column :gap="4"><h2 class="section-title">题目记录</h2><span class="text-xs text-muted"><template v-if="totalQuestions!=null">全期 {{ totalQuestions }} 道题 · </template><template v-if="props.hasMore">已加载 {{ props.workflows.length }} 道 · </template><template v-if="hasActiveFilter">{{ props.hasMore ? '已加载中匹配' : '匹配' }} {{ filteredWorkflows.length }} 道 · </template>每页 {{ pageSize }} 道<template v-if="props.loadingMore"> · 加载中…</template></span></Column>
+   <Column :gap="4"><h2 class="section-title">题目记录</h2><span class="text-xs text-muted"><template v-if="totalQuestions!=null">全期 {{ totalQuestions }} 道题 · </template><template v-if="props.hasMore&&!searchKeyword">已加载 {{ props.workflows.length }} 道 · </template><template v-if="hasActiveFilter">{{ searchKeyword ? '全期检索匹配' : (props.hasMore ? '已加载中匹配' : '匹配') }} {{ filteredWorkflows.length }} 道<template v-if="searchKeyword&&searchHasMore">（仅展示前 1000 条）</template> · </template>每页 {{ pageSize }} 道<template v-if="props.loadingMore||searchLoading"> · 加载中…</template></span></Column>
    <Row wrap y="center" :gap="8">
     <v-select v-model="authorStatus" :items="statusOptions" label="出题状态" placeholder="全部" aria-label="按出题状态筛选" hide-details clearable class="filter-field-compact" />
     <v-select v-model="deliveryStatus" :items="statusOptions" label="交付状态" placeholder="全部" aria-label="按交付状态筛选" hide-details clearable class="filter-field-compact" />
     <v-select v-model="selectedTag" :items="tagOptions" placeholder="全部出题标签" aria-label="按出题标签筛选" hide-details clearable class="filter-field-compact" />
-    <v-text-field v-model="search" placeholder="搜索题目" aria-label="搜索题目" hide-details clearable class="filter-field-compact" />
+    <v-select v-model="searchField" :items="QUESTION_SEARCH_FIELD_OPTIONS" item-title="label" item-value="value" label="搜索字段" aria-label="选择题目搜索字段" hide-details class="filter-field-compact w-160px" />
+    <v-text-field v-model="search" placeholder="搜索任务名称、prompt、附件、rubric、标答或题目" aria-label="搜索题目" hide-details clearable class="filter-field-compact min-w-260px" />
    </Row>
   </Row>
+  <p v-if="searchLoading" class="text-xs text-muted" role="status">正在全期检索题目…</p>
+  <v-alert v-if="searchError" type="error" density="compact">{{ searchError }}</v-alert>
   <p v-if="statusLoading" class="text-xs text-muted" role="status">正在读取全部题目状态…</p>
   <v-alert v-if="Object.keys(detailErrors).length" type="error" density="compact">部分题目状态读取失败，请刷新后重试。</v-alert>
   <Row wrap y="center" :gap="8">
-   <v-select v-model="batchScope" :items="[{title:`勾选题目（${selectedWorkflows.length}）`,value:'selected'},{title:`全部筛选结果（${filteredWorkflows.length}${props.hasMore?'，未加载完整':''}）`,value:'filtered'}]" label="批量范围" aria-label="批量操作范围" hide-details class="min-w-220px max-w-320px" />
+   <v-select v-model="batchScope" :items="[{title:`勾选题目（${selectedWorkflows.length}）`,value:'selected'},{title:`全部筛选结果（${filteredWorkflows.length}${!searchKeyword&&props.hasMore?'，未加载完整':''}）`,value:'filtered'}]" label="批量范围" aria-label="批量操作范围" hide-details class="min-w-220px max-w-320px" />
    <v-btn v-if="selectedIds.size" variant="text" @click="selectedIds=new Set()">清空勾选</v-btn>
-   <v-btn v-if="props.hasMore" :loading="props.loadingMore" :disabled="props.loadingMore" @click="emit('load-all')">加载全期题目</v-btn>
+   <v-btn v-if="props.hasMore&&!searchKeyword" :loading="props.loadingMore" :disabled="props.loadingMore" @click="emit('load-all')">加载全期题目</v-btn>
    <v-select v-if="projectSkills.length>1" v-model="selectedSkillPath" :items="skillSelectItems" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择出题 Skill" hide-details class="min-w-220px max-w-320px" />
    <v-btn v-for="stage in stageColumns" :key="stage.ordinal" variant="outlined" :loading="batchOrdinal===stage.ordinal||batchPreparing" :disabled="batchDisabled" @click="previewBatch(stage.ordinal)">批量{{ stage.name }}</v-btn>
   </Row>
-  <p v-if="batchScope==='filtered'&&props.hasMore" class="text-xs text-muted">加载全部题目后可操作完整筛选结果，也可直接勾选当前已加载题目。</p>
+  <p v-if="batchScope==='filtered'&&props.hasMore&&!searchKeyword" class="text-xs text-muted">加载全部题目后可操作完整筛选结果，也可直接勾选当前已加载题目。</p>
   <v-alert v-if="batchMessage" type="info" density="compact" role="status"><Column :gap="4"><span>{{ batchMessage }}</span><RouterLink v-if="batchId" :to="{path:'/monitor',query:{batch:batchId}}" class="link-text">查看批次进度 · {{ batchId }}</RouterLink><details v-if="batchIssues.length"><summary class="cursor-pointer">查看未完成原因</summary><ul class="my-0 pl-20"><li v-for="item in batchIssues" :key="item.id">{{ item.title }}：{{ item.reason }}</li></ul></details></Column></v-alert>
-  <p v-if="!visibleWorkflows.length&&!statusLoading&&!props.loadingMore" class="text-sm text-muted">{{ !props.workflows.length?(props.materialPackagesEnabled?'暂无已创建题目。请在“本期材料”中选择材料包并设置题目名称、场景、角色、等级、方向和标签。':'暂无题目。将材料放入题目子文件夹后同步目录。'):'没有符合条件的题目' }}</p>
+  <p v-if="!visibleWorkflows.length&&!statusLoading&&!searchLoading&&!props.loadingMore" class="text-sm text-muted">{{ !activeSourceWorkflows.length&&!searchKeyword?(props.materialPackagesEnabled?'暂无已创建题目。请在“本期材料”中选择材料包并设置题目名称、场景、角色、等级、方向和标签。':'暂无题目。将材料放入题目子文件夹后同步目录。'):'没有符合条件的题目' }}</p>
   <Column v-else class="w-full overflow-x-auto">
    <v-table density="compact" class="project-records-table min-w-1080px">
     <thead><tr><th scope="col"><v-checkbox-btn :model-value="allPageSelected" :indeterminate="somePageSelected" aria-label="勾选当前页题目" @update:model-value="selectPage" /></th><th scope="col">题目</th><th scope="col" title="最近一次出题派发时指定的模型和推理强度">出题模型</th><th scope="col">所属材料包</th><th scope="col">当前附件</th><th v-for="stage in stageColumns" :key="stage.ordinal" scope="col">{{ stage.name }}</th><th scope="col">步骤操作</th></tr></thead>
     <tbody>
      <tr v-for="flow in visibleWorkflows" :key="flow.id">
       <td><v-checkbox-btn :model-value="selectedIds.has(flow.id)" :aria-label="`勾选题目 ${flow.title}`" @update:model-value="selectWorkflow(flow.id,$event)" /></td>
-      <td class="max-w-260px"><Column :gap="4"><Row wrap y="center" :gap="4"><button type="button" class="link-text cursor-pointer border-none bg-transparent p-0 text-left font-medium line-clamp-2" :title="`查看题目详情：${flow.title}`" @click="selectedQuestion=flow">{{ flow.title }}</button><v-chip v-if="flow.load_eligible===false" size="x-small" color="warning" variant="tonal">材料≤10页（约 {{ flow.load_estimated_docx_pages }} 页）</v-chip><Row v-if="displayTags(flow).length" wrap :gap="4"><v-chip v-for="tag in displayTags(flow)" :key="tag" size="small">{{ tag }}</v-chip></Row></Row></Column></td>
+      <td class="max-w-260px"><Column :gap="4"><Row wrap y="center" :gap="4"><button type="button" class="link-text cursor-pointer border-none bg-transparent p-0 text-left font-medium line-clamp-2" :title="`查看题目详情：${flow.title}`" @click="selectedQuestion=flow">{{ flow.title }}</button><v-chip v-if="flow.load_eligible===false" size="x-small" color="warning" variant="tonal">材料≤10页（约 {{ flow.load_estimated_docx_pages }} 页）</v-chip><Row v-if="displayTags(flow).length" wrap :gap="4"><v-chip v-for="tag in displayTags(flow)" :key="tag" size="small">{{ tag }}</v-chip></Row></Row><span v-if="flow.current_task_name && flow.current_task_name !== flow.title" class="text-xs text-muted line-clamp-1" :title="flow.current_task_name">{{ flow.current_task_name }}</span><span v-if="flow.current_task_type" class="text-xs text-muted line-clamp-1">{{ flow.current_task_type }}</span></Column></td>
       <td class="whitespace-nowrap">{{ authoringModelLabel(flow) }}</td>
       <td class="max-w-220px"><RouterLink v-if="flow.library_package_id" :to="`/materials/${flow.library_package_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else-if="flow.library_bundle_id" class="font-medium line-clamp-2" :title="sourceName(flow)">组合 · {{ sourceName(flow) }}</span><RouterLink v-else-if="flow.source_workflow_id" :to="`/workflows/${flow.source_workflow_id}`" class="link-text line-clamp-2" :title="sourceName(flow)">{{ sourceName(flow) }}</RouterLink><span v-else class="text-muted">旧题目目录</span></td>
       <td class="whitespace-nowrap"><v-btn variant="text" :disabled="!flow.material_count" @click="openMaterials(flow)">查看附件 · {{ flow.material_count??0 }} 份</v-btn></td>
@@ -271,7 +327,7 @@ watch(pageCount,()=>{page.value=Math.min(page.value,pageCount.value);});
   <WorkflowAttemptHistory v-if="history" :key="`${history.workflowId}-${history.ordinal}`" v-bind="history" @close="history=null" />
   <AcceptedQuestionDetail v-if="selectedQuestion" :workflow-id="selectedQuestion.id" :title="selectedQuestion.title" @close="selectedQuestion=null" />
   <Row x="between" wrap y="center" :gap="8">
-   <span class="text-xs text-muted">{{ props.hasMore ? '已加载记录' : '' }}第 {{ page }} / {{ pageCount }} 页</span>
+   <span class="text-xs text-muted">{{ searchKeyword ? '全期检索' : (props.hasMore ? '已加载记录' : '') }}第 {{ page }} / {{ pageCount }} 页</span>
    <v-pagination v-model="page" :length="pageCount" :total-visible="5" :disabled="pageCount<=1" aria-label="题目记录分页" />
   </Row>
  </Column>

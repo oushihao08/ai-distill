@@ -27,7 +27,7 @@ try{
  server = Bun.serve({ hostname: process.env.HOST ?? '127.0.0.1', port: Number(process.env.PORT ?? 3700), fetch: async (request,runtimeServer) => {
   const url=new URL(request.url);
   // 同步业务已有外部调用截止与客户端预算；HTTP空闲超时不能先切断仍在处理的交付。
-  if(/^\/api\/workflows\/[^/]+\/feishu-(?:draft-)?sync$/.test(url.pathname))runtimeServer.timeout(request,0);
+  if(/^\/api\/workflows\/[^/]+\/(?:feishu-(?:draft-)?sync|public-input)$/.test(url.pathname))runtimeServer.timeout(request,0);
   if(/^\/api\/projects\/[^/]+\/feishu-(?:delivery|tables)$/.test(url.pathname))runtimeServer.timeout(request,180);
   if(url.pathname==='/api/material-library/name-revisions/review-mappings')runtimeServer.timeout(request,600);
   if(url.pathname==='/api'||url.pathname.startsWith('/api/'))return app.fetch(request);

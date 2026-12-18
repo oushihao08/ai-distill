@@ -5,6 +5,7 @@
 
 <script setup lang="ts">
 import {api} from '../api/client';
+import {DEFAULT_AGENT_SETTINGS} from '@shared/agent-defaults';
 
 interface CodexModelOption {slug:string;supported_reasoning_levels:{effort:string}[]}
 interface AgentDriverCatalog {id:string;label:string;model_options:CodexModelOption[]}
@@ -12,10 +13,10 @@ interface CodexConfig {credential_home:string|null;model:string;reasoning_effort
 interface CodexProbe {connected:boolean;model:string;reasoning_effort:string;duration_ms:number}
 const path=shallowRef('');
 const savedPath=shallowRef('');
-const model=shallowRef('gpt-6.1-sol');
-const savedModel=shallowRef('gpt-6.1-sol');
-const effort=shallowRef('medium');
-const savedEffort=shallowRef('medium');
+const model=shallowRef<string>(DEFAULT_AGENT_SETTINGS.model);
+const savedModel=shallowRef<string>(DEFAULT_AGENT_SETTINGS.model);
+const effort=shallowRef<string>(DEFAULT_AGENT_SETTINGS.reasoning_effort);
+const savedEffort=shallowRef<string>(DEFAULT_AGENT_SETTINGS.reasoning_effort);
 const availableModels=shallowRef<CodexModelOption[]>([]);
 const drivers=shallowRef<AgentDriverCatalog[]>([]);
 const selectedDriver=shallowRef<string>('all');

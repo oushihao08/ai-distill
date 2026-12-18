@@ -110,7 +110,7 @@ export async function enqueuePreparation(pool:Pool,root:string,revisionId:string
  let api:ModelApiConfig|undefined;
  if(body.api_settings!==undefined){try{api=resolveModelApiConfig(body.api_settings);}catch{throw new HTTPException(400,{message:'材料整理API模型配置无效'});}}
  let web:WebAgentSettings|undefined;
- if(body.web_settings!==undefined){try{web=validateWebAgentSettings(body.web_settings);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'网页Agent设置无效'});}}
+ if(body.web_settings!==undefined){try{web=validateWebAgentSettings(body.web_settings);if(web.mode==='gemini-native')throw new Error('原生 Gemini Skill 仅支持步骤 4');}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'网页Agent设置无效'});}}
  let agent;
  if(!api&&!web){
   if(body.agent_settings)agent=validateAgentModelSettings(body.agent_settings);

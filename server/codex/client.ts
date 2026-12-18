@@ -195,6 +195,8 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
  const ws=await prepareCliWorkspace(CODEX_SPEC,options,call_id);
  let standaloneCodexHome='';
  let isolatedCodexHome='';
+ let modelInstructionsPath:string|undefined;
+ let cleanupModelInstructions=false;
 
  try{
   if(!fresh&&options.codex_options?.session_mode==='isolated_home'){
@@ -287,6 +289,13 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    }
   }
 
+  if(ws.privilegedInstructions&&ws.effectivePrivilegeTier==='highest'){
+   const instDir=ws.scratchDir||ws.sourceOutput;
+   modelInstructionsPath=join(instDir,`model_instructions_${call_id.slice(0,8)}.md`);
+   await writeFile(modelInstructionsPath,`${ws.privilegedInstructions}\n`,{mode:0o600});
+   cleanupModelInstructions=!ws.scratchDir;
+  }
+
   const useEphemeral=!isolatedCodexHome;
   const args=[
    'exec',
@@ -307,6 +316,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    ]),
    '-c','features.memories=false',
    '-c',`model_reasoning_effort=${JSON.stringify(options.reasoning_effort)}`,
+   ...(modelInstructionsPath?['-c',`model_instructions_file=${JSON.stringify(modelInstructionsPath)}`]:[]),
    ...isolationArgs,
    ...capabilityOverrideArgs,
    ...(options.developer_instructions?['-c',`developer_instructions=${JSON.stringify(options.developer_instructions)}`]:[]),
@@ -549,6 +559,9 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    throw Object.assign(new Error('Codex结果缺失、无效或执行未完整结束'),{kind:classifyLogError(error).error_kind,reason_code,retryable:false});
   }
  }finally{
+  if(cleanupModelInstructions&&modelInstructionsPath){
+   await rm(modelInstructionsPath,{force:true}).catch(()=>{});
+  }
   if(standaloneCodexHome){
    await unlockStagingPermissionsRecursive(standaloneCodexHome);
    await rm(standaloneCodexHome,{recursive:true,force:true}).catch(()=>{});

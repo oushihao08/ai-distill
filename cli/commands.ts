@@ -5,12 +5,16 @@ import {prepareLibraryFiles} from '../server/materials/prepare-library-files';
 import {mkdir,readFile,rm} from 'node:fs/promises';
 import {basename,dirname,join,resolve} from 'node:path';
 import {getStepDefinition, STEP_REGISTRY} from '../shared/step-registry';
+import {defaultSolutionAnchors} from '../shared/step-prompts';
+import {QUESTION_SEARCH_FIELDS,QUESTION_SEARCH_MAX_LENGTH,isQuestionSearchField} from '../shared/question-search';
 import {ApiClient, CliError} from './client';
 import {diagnoseQueue} from './queue-diagnostics';
 import {batchSize,batchView,createBatch,readBatch,skipBatch} from './batches';
 import {exportPreparedMaterials} from './material-export';
 import {feishuAttachmentFormat,feishuTarget,readFeishuConfig,syncFeishuBatch,FEISHU_CONFIG_TIMEOUT_MS,FEISHU_REQUEST_TIMEOUT_MS} from './feishu';
 import {syncLocalFeishu} from './feishu-local';
+import {checkLocalQuestion,packLocalQuestion} from './feishu-local-pack';
+import {savePublicInput} from './public-input';
 import {loadPackageIntoProject,onboardProjectMaterials} from './project-onboard';
 import {runDispatchPipeline,waitDispatchBatch} from './dispatch-pipeline';
 import {
@@ -35,6 +39,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   project update --project UUID [--name|--parent-name|--phase-name|--description|--workspace-path|--material-root|--skill-path ...]
   project phase-update --project UUID --phase-no N --phase-name 期名 --expected-name 当前全名 | project delete --project UUID --confirm-name 精确全名
   project settings show --project UUID | project settings apply --project UUID --file JSON | project prompt update --project UUID --ordinal 4 --file 提示词文件 [--expected-prompt-file 旧文本] | project sync --project UUID
+  设置文件 steps.author_question.solution_anchors 为 true / false，省略随主项目。仅本地出题，豆包高经济价值、ALE专家出题默认启用。show 仅回读配置，分组回读与成品取证见作者私有记录。
   project-group list | project-group phases --group UUID | project-group rename|archive|restore --group UUID [--name 名称]
   rules list --project UUID | rules file --project UUID --path 路径 | rules update --project UUID --path materials/文件名 --file 本地文件 [--expected-sha256 SHA|null] | rules delete --project UUID --path materials/文件名 --expected-sha256 SHA
   project skill list --project UUID | project skill generate --project UUID --file JSON | project skill adopt --project UUID --attempt UUID | project skills --project UUID
@@ -72,13 +77,15 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   project legacy-materials list --project UUID | project legacy-materials import --project UUID --workflow UUID --request-key UUID [--apply --digest SHA256] | project legacy-materials activate --project UUID --import UUID
   material-package list --project UUID [--page N] [--page-size N] | material-package versions --workflow UUID | project material-mode --project UUID --clear-existing
 【工作流、定制步骤、队列与通道】
-  question list --project UUID [--page N] [--limit N] | question show --workflow UUID [--status] | question create --material-package UUID --redaction-attempt UUID --title 名称 [...] | question delete --project UUID --workflow UUID --confirm-title 精确名
+  question list --project UUID [--page N] [--limit N] [--q 词] [--field all|title|task_name|task_type|question|attachments|rubric|answer_approach|reference_answer] | question show --workflow UUID [--status] | question create --material-package UUID --redaction-attempt UUID --title 名称 [...] | question delete --project UUID --workflow UUID --confirm-title 精确名
   workflow ids --project UUID [--kind all|question|material_package] [--page N] [--page-size N] | workflow status --project UUID (--ids UUID,... | --all) | workflow attempts --workflow UUID --ordinal N [--offset N] | workflow delivery show (--workflow UUID | --project UUID (--ids UUID,... | --all) [--base-token BASE --table TABLE])
   workflow design update --workflow UUID [--direction 文本] [--scenario 文本] [--role 文本] | workflow opening revise --workflow UUID --file JSON | workflow material-scope sync --workflow UUID
   workflow authoring check-ale-draft --workspace 作者沙盒根目录（只读本地项目外壳诊断）
-  workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID | workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)
+  workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID
+  workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)（豆包按需补标答附件，用含 reference_files 的完整同源题包新增尝试）
   workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
   workflow delivery-package meta --workflow UUID | workflow delivery-package download --workflow UUID --out 新路径
+  workflow public-input export --workflow UUID --out-dir 新目录（豆包送测只取题面与案卷）
   workflow deleted-sources --project UUID --ids UUID,... | workflow restore-deleted --project UUID --deleted-after ISO --expected-count N
   workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录] | workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录] | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
   custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] [--execution-timeout 2h|0 | --no-timeout] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
@@ -88,16 +95,25 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 1h|0 | --no-timeout]
   attempt show --attempt UUID | attempt wait --ids UUID,... [--timeout 1h] [--full]
   batch create --project UUID (--ids UUID,... | --all) --size N --to STEP_KEY --out 新路径 | batch show --file 路径 | batch skip --file 路径 --ids UUID,... --reason 原因
-  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--preset 预设] [--feedback-max-question-mean N] [--skip-repair-evaluation] [--execution-timeout 2h|0 | --no-timeout] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
+  dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级] [--preset 预设] [--feedback-max-question-mean N] [--skip-repair-evaluation] [--execution-timeout 2h|0 | --no-timeout] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
+  step dispatch author_question | dispatch pipeline 在 ALE专家出题（含 B 组）默认隐藏整理建议，保留可见文书和明确交办。
+  --skill-path 选择出题 Skill，Codex / AGY 默认 highest 注入该目录全部 UTF-8 文本，二进制按路径与 SHA-256 引用。
+  ALE专家出题直出默认跳过预演；日常盲测选 --preset pilot_platform_2slots（gpt-6.1-sol / medium），正式双模选 --preset formal_platform_3slots。
   dispatch preview (--file 清单.json | --url https://清单地址) | dispatch start (--file 清单.json | --url https://清单地址) [--wait [--timeout 6h]] | dispatch wait --batch UUID [--timeout 6h]
   dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
   system health | monitor sources | monitor show [--source ID] | queue show [--history] | queue diagnose | queue cancel --job UUID | queue adopt --file JSON | queue abandon-job --job UUID --acknowledge-unknown-result | queue abandon-import --job UUID --acknowledge-unknown-result | queue reconcile-failed --job UUID --event UUID --instance UUID
   system concurrency show | system concurrency update --file JSON | system prompts show | system prompts update --file JSON | agent config show | agent config update --file JSON | agent test
+  系统 Agent 与新期出题初始值均为 gpt-6.3-astra medium，分别由 agent config 和 system prompts 管理。已有期次查 project settings show。
+  gemini skill list | gemini skill sync --project 主项目名 [--skill legal] [--replace]
+  step dispatch author_question --project 期次UUID --ids 题目UUID,... --provider gemini-web [--skill-path legal]（jac / Task 4 Neon）
+  gemini task status|resume --workflow UUID --attempt UUID（同窗口分标签页，按 space、page 和 URL 接回原会话；仅恢复失败尝试）
+  gemini blind answer --workflow UUID --file 冻结材料.zip --out-dir 新目录（ALE 法律题，单独上传作答.txt）
+  gemini blind grade --workflow UUID --input-dir 作答目录 --file 实际答卷.txt --out-dir 新目录（新会话只传阅卷.txt）
   web status | web doctor | web login --provider deepseek|gemini | web close
   offline export --stage redact|prepare|author --out 目录 [--count N] [--web deepseek|gemini] [--project UUID] [--ids UUID,...] | offline import --out 目录 | offline status --out 目录
   remote material run|start --workflow UUID --mode intake|redact|intake-redact --request-key UUID | remote material status|sync (--operation UUID | --workflow UUID --request-key UUID)
 【成果、导出与飞书交付】
-  result list [--page N] [--page-size N] [--q 词] [--publication all|archived|pending] | result show --workflow UUID
+  result list [--page N] [--page-size N] [--q 词] [--field all|title|task_name|task_type|question|attachments|rubric|answer_approach|reference_answer] [--publication all|archived|pending] | result show --workflow UUID
   export list --project UUID [--page N] [--page-size N] | export create --project UUID [--batch 批次]
   artifact download --artifact UUID --out 新路径 | export download --export UUID --out 新路径 | siriser download --workflow UUID --out 新路径 | skill-dependency download --workflow UUID --out 新路径
   feishu config show --project UUID | feishu config set --project UUID [--base-token BASE --table TABLE] [--attachment-format docx|pdf] | feishu table create --project UUID --name 表名 [--base-token BASE]
@@ -105,7 +121,9 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   feishu draft-sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
   feishu sync --workflow UUID [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material]
   feishu sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
-  feishu local-sync --manifest 清单.json --out 新回执.json --base-token BASE --table TABLE
+  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开PDF目录 --answer-dir 标答目录 --out-dir 新快照目录
+  feishu local-check --manifest 快照目录/manifest.json
+  feishu local-sync --manifest 清单.json [--manifest-sha256 已确认的V2摘要] --out 新回执.json --base-token BASE --table TABLE
 `;
 
 function parse(args: string[]) {
@@ -115,7 +133,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout'].includes(key)) flags.set(key,true);
+    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -227,13 +245,14 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'library file download':['file','out'],
       'library processing show':[],'library processing update':['version','file'],
       'material-package list':['project','page','page-size'],'material-package versions':['workflow'],
-      'question list':['project','limit','page'],'question show':['workflow','status'],'question delete':['project','workflow','confirm-title'],'question create':['material-package','redaction-attempt','title','scenario','role','level','direction'],'workflow ids':['project','kind','page','page-size'],'workflow status':['project','ids','all'],
+      'question list':['project','limit','page','q','field'],'question show':['workflow','status'],'question delete':['project','workflow','confirm-title'],'question create':['material-package','redaction-attempt','title','scenario','role','level','direction'],'workflow ids':['project','kind','page','page-size'],'workflow status':['project','ids','all'],
       'workflow attempts':['workflow','ordinal','offset'],
       'workflow design update':['workflow','direction','scenario','role'],
       'workflow opening revise':['workflow','file'],'workflow material-scope sync':['workflow'],
       'workflow authoring check-ale-draft':['workspace'],'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],'workflow authoring recover-draft':['workflow','attempt','inspect','file'],
       'workflow publish':['workflow','task-id','org','pilot-skip-optional'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
       'workflow delivery-package meta':['workflow'],'workflow delivery-package download':['workflow','out'],
+      'workflow public-input export':['workflow','out-dir'],
       'workflow deleted-sources':['project','ids'],'workflow restore-deleted':['project','deleted-after','expected-count'],
       'workflow material-docx generate':['workflow','combined','out-dir'],'workflow material-pdf generate':['workflow','mode','combined','out-dir'],'workflow redacted-docx generate':['workflow'],
       'workflow material-image-docx download':['workflow','out','preparation'],
@@ -249,11 +268,17 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'queue show':['history'],'queue diagnose':[],'queue cancel':['job'],'queue adopt':['file'],'queue abandon-job':['job','acknowledge-unknown-result'],'queue abandon-import':['job','acknowledge-unknown-result'],'queue reconcile-failed':['job','event','instance'],
       'system health':[],'system concurrency show':[],'system concurrency update':['file'],'system prompts show':[],'system prompts update':['file'],
       'agent config show':[],'agent config update':['file'],'agent test':[],
-      'result list':['page','page-size','q','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label','execution-timeout','no-timeout'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
+      'gemini skill list':[],'gemini skill sync':['project','skill','replace'],
+      'gemini task status':['workflow','attempt'],'gemini task resume':['workflow','attempt'],
+      'gemini blind answer':['workflow','file','out-dir'],
+      'gemini blind grade':['workflow','input-dir','file','out-dir'],
+      'result list':['page','page-size','q','field','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label','execution-timeout','no-timeout'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
-      'feishu local-sync':['manifest','out','base-token','table'],
+      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','out-dir'],
+      'feishu local-check':['manifest'],
+      'feishu local-sync':['manifest','manifest-sha256','out','base-token','table'],
       'feishu table create':['project','name','base-token'],'feishu sync':['workflow','base-token','table','attachment-format','combined-material'],
       'feishu sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
       'feishu draft-sync':['workflow','base-token','table','revision-attempt','replace-record-id','attachment-format','combined-material'],'feishu draft-sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
@@ -322,10 +347,19 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         ...(thinking!==undefined?{enable_thinking:thinking==='on'}:{}),
       };
     };
+    if(command==='feishu local-pack'){
+      return {outcome:'complete',data:await packLocalQuestion({
+        workflow:uuid('workflow'),attempt:uuid('attempt'),file:required('file'),
+        inputDir:required('input-dir'),answerDir:required('answer-dir'),outDir:required('out-dir'),
+      })};
+    }
+    if(command==='feishu local-check'){
+      return {outcome:'complete',data:await checkLocalQuestion(required('manifest'))};
+    }
     if(command==='feishu local-sync'){
       const target=feishuTarget(flags.get('base-token'),flags.get('table'));
       if(!target)throw new CliError('本地交付须明确提供 --base-token 和 --table');
-      return await syncLocalFeishu(required('manifest'),required('out'),target,signal);
+      return await syncLocalFeishu(required('manifest'),required('out'),target,signal,flags.has('manifest-sha256')?required('manifest-sha256'):undefined);
     }
     const api=client??new ApiClient(flags.has('api')?required('api'):process.env.AI_DISTILL_API_URL);
     const get=(path:string)=>api.json(path,'GET',undefined,signal);
@@ -400,7 +434,11 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       ]);
       const codexReady=typeof codex.model==='string'&&typeof codex.reasoning_effort==='string';
       const skillReady=detail.project?.skill_exists===true;
-      return{project:detail.project,codex,steps:detail.steps??[],readiness:{codex_ready:codexReady,skill_ready:skillReady,project_configuration_ready:codexReady&&skillReady},readiness_scope:'仅为配置检查；不验证 API、worker、凭证或模型服务是否可用。',notes:[...(skillReady?[]:['项目当前目录没有可用的 SKILL.md；出题前需要准备项目 skill。'])]};
+      const author=detail.steps?.find((step:{ordinal:number})=>step.ordinal===4)?.config;
+      const inherited=defaultSolutionAnchors(detail.project?.parent_name,detail.project?.name);
+      const solution_anchors={project_default:inherited,override:author?.solution_anchors??null,
+        local_author:author?.solution_anchors??inherited};
+      return{project:detail.project,codex,steps:detail.steps??[],solution_anchors,readiness:{codex_ready:codexReady,skill_ready:skillReady,project_configuration_ready:codexReady&&skillReady},readiness_scope:'仅为配置检查；不验证 API、worker、凭证或模型服务是否可用。',notes:[...(skillReady?[]:['项目当前目录没有可用的 SKILL.md；出题前需要准备项目 skill。'])]};
     };
     const scope=async(ordinal?:number)=>{
       const project=uuid('project');
@@ -458,6 +496,13 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         if(pageSize!==undefined&&pageSize>1000)throw new CliError('--page-size 最大为 1000');
         const query=queryString([['kind',kind],['page',page===undefined?undefined:String(page)],['page_size',pageSize===undefined?undefined:String(pageSize)]]);
         data=await get(`/api/projects/${uuid('project')}/workflow-ids${query}`);
+        break;
+      }
+      case 'workflow public-input export': {
+        const workflow_id=uuid('workflow');
+        const out=required('out-dir');
+        const bytes=await api.download(`/api/workflows/${workflow_id}/public-input`,signal,'POST');
+        data={workflow_id,...await savePublicInput(bytes,out)};
         break;
       }
       case 'workflow material-docx generate': {
@@ -1043,7 +1088,12 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         if(limit!==undefined&&(typeof limit!=='string'||!/^\d+$/.test(limit)||Number(limit)<1||Number(limit)>1000))throw new CliError('--limit须为1至1000的整数');
         const page=flags.get('page')??'1';
         if(typeof page!=='string'||!/^\d+$/.test(page)||Number(page)<1||!Number.isSafeInteger(Number(page)))throw new CliError('--page须为正整数');
-        const result=object(await get(`/api/projects/${uuid('project')}/questions?page=${page}&limit=${limit??100}`),'题目分页');
+        const q=flags.has('q')?required('q'):undefined;
+        if(q!==undefined&&q.trim().length>QUESTION_SEARCH_MAX_LENGTH)throw new CliError(`--q 长度不能超过 ${QUESTION_SEARCH_MAX_LENGTH} 字符`);
+        const field=flags.has('field')?required('field'):undefined;
+        if(field!==undefined&&!isQuestionSearchField(field))throw new CliError(`--field 须为 ${QUESTION_SEARCH_FIELDS.join('、')}`);
+        const query=queryString([['page',page],['limit',limit??'100'],['q',q],['field',field]]);
+        const result=object(await get(`/api/projects/${uuid('project')}/questions${query}`),'题目分页');
         if(!Array.isArray(result.workflows))throw new CliError('题目分页响应无效',{kind:'invalid_response'});
         data={items:result.workflows,page:result.page,has_more:result.has_more};break;
       }
@@ -1168,9 +1218,13 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'result list': {
         const page=flags.get('page')??'1',size=flags.get('page-size')??'100';
         if(typeof page!=='string'||typeof size!=='string'||!/^\d+$/.test(page)||!/^\d+$/.test(size)||Number(page)<1||Number(size)<1||Number(size)>500)throw new CliError('成果分页参数无效');
+        const q=flags.has('q')?required('q'):undefined;
+        if(q!==undefined&&q.trim().length>QUESTION_SEARCH_MAX_LENGTH)throw new CliError(`--q 长度不能超过 ${QUESTION_SEARCH_MAX_LENGTH} 字符`);
+        const field=flags.has('field')?required('field'):undefined;
+        if(field!==undefined&&!isQuestionSearchField(field))throw new CliError(`--field 须为 ${QUESTION_SEARCH_FIELDS.join('、')}`);
         const publication=flags.has('publication')?required('publication'):undefined;
         if(publication!==undefined&&!['all','archived','pending'].includes(publication))throw new CliError('--publication 须为 all、archived 或 pending');
-        const query=queryString([['page',page],['page_size',size],['q',flags.has('q')?required('q'):undefined],['publication',publication]]);
+        const query=queryString([['page',page],['page_size',size],['q',q],['field',field],['publication',publication]]);
         data=await get(`/api/results${query}`);break;
       }
       case 'queue show': data=await get(`/api/system/execution-queue${flags.has('history')?'?include_history=true':''}`);break;
@@ -1220,6 +1274,37 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'dispatch stop': data=await post('/api/dispatch-batches/'+uuid('batch')+'/stop');break;
       case 'monitor sources': data=await get('/api/monitor-sources');break;
       case 'monitor show': data=await get(`/api/monitor${queryString([['source',flags.has('source')?required('source'):undefined]])}`);break;
+      case 'gemini skill list': {
+        const {egoList}=await import('../server/web-agent/gemini-native/ego');
+        data={account:'jac',installed:await egoList()};break;
+      }
+      case 'gemini skill sync': {
+        const {syncSkill}=await import('../server/web-agent/gemini-native/skills');
+        data=await syncSkill(required('project'),flags.has('skill')?required('skill'):undefined,flags.has('replace'));break;
+      }
+      case 'gemini blind answer':
+      case 'gemini blind grade': {
+        const workflow=uuid('workflow');
+        const file=required('file'), out=required('out-dir');
+        const inputDir=command==='gemini blind grade'?required('input-dir'):undefined;
+        const {exportBlind}=await import('./gemini-blind');
+        data=await exportBlind(await get(`/api/workflows/${workflow}`),workflow,file,out,inputDir);
+        break;
+      }
+      case 'gemini task status':
+      case 'gemini task resume': {
+        const workflow=uuid('workflow'),attempt=uuid('attempt');
+        const route=`/api/workflows/${workflow}/authoring-results/${attempt}/recover-draft`;
+        const source=object(await get(route),'来源尝试');
+        if(source.id!==attempt||typeof source.input_digest!=='string'||!source.input_digest)throw new CliError('来源尝试或冻结摘要无效');
+        const resume=command==='gemini task resume';
+        if(resume&&source.status!=='failed')throw new CliError('仅允许恢复失败的 Gemini 原生尝试');
+        const {inspectTask}=await import('../server/web-agent/gemini-native/bridge');
+        const {status,draft}=await inspectTask({workflow,attempt,digest:source.input_digest},resume,signal);
+        if(resume&&status.phase==='no_receipt')throw new CliError('本机没有此尝试的 Gemini 会话回执');
+        const recovery=draft?await post(route,{expected_input_digest:source.input_digest,reason:'收回原 Gemini 会话已生成的题包',draft}):undefined;
+        data={source,gemini:status,recovery};break;
+      }
       case 'web status': {
         const queue=object(await get('/api/system/execution-queue'),'本机队列');
         const items=Array.isArray(queue.items)?queue.items.filter((item:any)=>item.lane==='web'):[];
@@ -1247,11 +1332,14 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'step dispatch': {
         const step=getStepDefinition(words[2]);
         if(!step?.visible)throw new CliError('步骤 key 无效或属于隐藏步骤，请查看 step list');
-        const web=webSettings();
+        const native=flags.get('provider')==='gemini-web';
+        if(native&&['web','web-thinking','web-model-label','model','effort','reasoning-effort'].some(key=>flags.has(key)))
+          throw new CliError('gemini-web 不接受其他模型或网页设置');
+        const web:WebAgentSettings|undefined=native?{provider:'gemini',mode:'gemini-native'}:webSettings();
         if(web&&step.ordinal!==4)throw new CliError('--web 仅用于 author_question');
         const execTimeout=executionTimeout();
         if(execTimeout!==undefined&&![4,9].includes(step.ordinal))throw new CliError('--execution-timeout / --no-timeout 仅用于 author_question 或 redact_materials');
-        const providerFlag=flags.get('provider');
+        const providerFlag=native?undefined:flags.get('provider');
         const modelFlag=flags.get('model');
         const effortFlag=flags.get('reasoning-effort')??flags.get('effort');
         const skillPathFlag=flags.has('skill-path')?required('skill-path'):undefined;

@@ -28,7 +28,7 @@ system-config.ts 解析步骤覆盖 → 项目默认 → 系统默认；models.t
 
 Windows 默认从 PATH 启动 `codex.exe`，避免 npm 命令脚本的子进程参数兼容问题；显式 `CODEX_BIN` 仍优先。子进程仅额外继承系统目录、用户目录、临时目录和命令解析所需的 Windows 环境变量，不传数据库或供应商密钥。受限任务在 Windows 显式选择 MXC 沙箱，以支持 `:root=deny` 的读取隔离；为宿主 Bun 与 PATH 中的 PowerShell、Node 运行时目录补充只读权限，材料与输出仍使用原隔离范围，不回退到全盘可读或无沙箱。机器不支持 MXC 时执行失败，须使用支持同等隔离的执行环境。普通出题的完整访问配置不受此选择影响。跨机器共用设置可将凭证目录留空，让各机器使用自己的默认登录目录；不复制凭证。
 
-每次 Codex CLI 调用都通过 `features.memories=false` 关闭记忆；`--ephemeral` 另用于不持久化 CLI 会话。开启 `isolate_context` 的受限任务会关闭宿主资料发现等其他外部上下文入口，并保留既有目录权限与网络限制；实际 CLI 参数、stdin、开发者指令和输出 schema 保存到源私有输出目录的 `request.json`，不复制给模型，不记录环境变量或凭证。
+每次 Codex CLI 调用都通过 `features.memories=false` 关闭记忆；`--ephemeral` 另用于不持久化 CLI 会话。开启 `privilege_tier: 'highest'`（默认）并存在 `developer_instructions`、绑定 `skill_dirs` 或普通出题冻结 Skill（整个目录文本，含工具源码，二进制按路径和摘要引用） 时，客户端将特权规则写入 `scratchDir`（或 `sourceOutput`，并在 `finally` 中清理）的 `model_instructions_<id>.md` 并透传 `-c model_instructions_file=...`（`'high'` 档在 `cleanroom` 改写 `AGENTS.md`；盲测置空 `system_prompt: ''` 且无 `skill_dirs` 时两档均零注入）。开启 `isolate_context` 的受限任务会关闭宿主资料发现等其他外部上下文入口，并保留既有目录权限与网络限制；实际 CLI 参数、stdin、开发者指令和输出 schema 保存到源私有输出目录的 `request.json`，不复制给模型，不记录环境变量或凭证。
 
 ### 普通出题：项目环境与文件交付
 
@@ -39,6 +39,8 @@ Windows 默认从 PATH 启动 `codex.exe`，避免 npm 命令脚本的子进程�
 cwd 与 `directory/output` 分离，清理只处理本次临时资源，不删除项目目录。结果从专用 `result.json` 读取，聊天末条保存为 `completion.txt`；清除旧结果，要求完整轮次、合法 JSON、普通文件、非外部链接和32 MiB大小上限。调用快照记录 argv、stdin、cwd、配置目录、模型、档位及输入索引，不记录凭证。完整权限下快照不是不可访问，只是不列为任务输入。Markdown一致性由出题执行器检查。其余受限任务不继承这个执行选择。
 
 ## 数据库模型设置
+
+缺少系统记录时，读取 [共享初始值](../../shared/agent-defaults.ts) 的 `gpt-6.3-astra medium`。
 
 系统、项目、步骤和 skill 生成配置均保留数据库模型与推理强度，不按本机缓存修正或拒绝；界面允许输入缓存之外的值。缓存只提供建议，实际支持范围由 CLI 执行反馈。步骤覆盖项目默认，项目覆盖系统默认，已入队任务继续使用冻结配置。不改变登录凭证、工具配置、权限或隔离。
 

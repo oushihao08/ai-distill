@@ -1,0 +1,4 @@
+{
+  "schema_version": "ai_distill.cage_tools.v1",
+  "shared_office_lint": "scripts/office_lint.py"
+}

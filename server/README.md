@@ -1,5 +1,19 @@
 # 服务端与 worker
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+新版 Worker 为 ALE 将原件和 authoring-contract.txt 合并为作者专用 `private/gemini-native/case.zip`，`gemini task status` 提供 `gemini.author_input_zip`。ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/README.md#gemini-blind) 运行 `gemini blind answer`，冻结答卷后在同一窗口另起 Task 用 `gemini blind grade`。只上传各自回执的 `upload` 文件。
+
+步骤 4 的 `web_settings={provider:'gemini',mode:'gemini-native'}` 使用本机 web 槽。入口见 [authoring](authoring/README.md#gemini-native)，[Ego 收发与本地回执](web-agent/README.md#gemini-native)。恢复复用原 HTTP 接口。未启用该模式的任务沿用原执行器。
+
+系统 Agent 与新期出题的初始值共用 [模型默认配置](../shared/agent-defaults.ts)，分别经 `/api/agent/config` 和 `/api/system/step-prompts` 保存。既有期次按步骤 4 设置读取。
+
+本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`ALE专家出题` 两个主项目默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。配置随本次派发冻结，网页出题跳过本地记事本。见[作者私有记录](authoring/README.md)。
+
+步骤 4 的 Worker 按 [Agent 规则](agent/README.md)注入冻结 Skill 的全部文本。请求快照中的 `privileged_instructions_sha256` 记录驱动包装前的 UTF-8 载荷摘要。
+
 Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和结果；local模式由每机SQLite持久化排队、独立worker消费。`app.ts` 负责装配接口，业务模块负责输入冻结、执行和结果提交；请求等待时间不决定后台任务生命周期。
 
 材料库版本上传的HTTP限制与200MiB整包业务上限对齐，另留1MiB封装开销；其他接口仍保持100MiB加封装开销，单文件限制由validation.ts校验。
@@ -58,6 +72,7 @@ Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和
 | `workflow-execution-routes.ts` | `registerWorkflowExecutionRoutes()`：单题/批量派发、有限等待、attempt视图；逐题返回资格和失败原因 |
 | `attempts.ts` | `waitForAttempt()` / `waitDuration()`：只读有限等待 |
 | `workflow-view.ts` | 轻量列表、按需详情及安全尝试摘要投影；归档投影含最近与逐目标飞书安全回执，供[CLI交付查询](../cli/README.md#显式恢复与交付确认)使用 |
+| `question-search.ts` | `buildQuestionSearchSql()`：生成参数化多字段题目搜索 SQL 谓词（覆盖标题、材料包、输入附件、`task_name`、`task_type`、`question`/`prompt`、`rubric`、`answer_approach`、`reference_answer` 及工作流元数据），供 `/api/results` 与 `/api/projects/:id/questions` 共用 |
 | `generated-data.ts` | `clearGeneratedData()`：无活动任务时重置旧工作流生成数据和管理文件；先隔离文件，数据库失败恢复，不修改用户来源目录 |
 | `workflow-hooks.ts` | 冻结可信项目脚本和声明依赖，在私有临时目录运行或请求受控API复核，只收集附加结果 |
 | `lifecycle/` | [同步可插拔增强层](lifecycle/README.md)：各步骤事件注册、顺序回调、按项目key分派；项目专属注册位于lifecycle/projects，公共步骤不写项目分支；兼容旧脚本 |
@@ -161,7 +176,11 @@ HTTP监控读取另有同pool/同范围在途合并和每条SQL取得连接后5�
 
 readActiveConcurrencyLimit的只读SQLite连接沿用槽位写连接的5秒busy_timeout，避免短写事务期间默认零等待直接抛SQLITE_BUSY。隔离跨进程150ms独占锁用例验证释放后返回原上限，不改变并发设置或槽位占用。安全日志将SQLite忙锁和worker上限不一致记录为固定reason_code，不输出原始错误。此修复不证明所有历史HTTP500或远端数据库延迟同源。
 
-飞书交付的配置/建表/单题同步HTTP请求在`index.ts`逐请求设置180秒空闲时限，其他接口沿用60秒；CLI对应请求最长等待180秒，远端HTTP仍有90秒总截止。此设置不创建后台重试，也不扩大批次或跨项目同步范围。
+飞书配置与建表在 `index.ts` 设置 180 秒空闲时限。单题同步和公开输入导出由具体请求的处理时限和客户端预算控制，公开输入 CLI 最长等待 600 秒。超时后按原操作记录和文件核对。
+
+[双附件本地草稿](publishing/README.md#豆包飞书交付)由 CLI 显式调用共用交付函数，独立于 HTTP 自动归档。核验以本地清单摘要、飞书草稿回执及远端回读为准。
+
+豆包法律题通过 `POST /api/workflows/:id/public-input` 生成公开送测包。步骤 4 默认写完整文本标答，按需补入的私有 `reference_files` 仅在详情中加载。声明分件时步骤 8 将私有数据交给项目脚本，按[公用文件生成契约](document-generation/README.md#标答文件)生成标答，复用标准交付包下载。正式同步从同一 ZIP 取件，详情见[发布模块](publishing/README.md#豆包飞书交付)。
 
 `workflow-archive-guard.ts` 在派发事务中锁定工作流并检查当前归档状态：已归档题目拒绝再次出题和归档（HTTP 409），不创建新尝试或清空结果。批量入口返回 `already_archived` 并继续其他题目；显式撤回归档后可返修，下载和辅助导出不受影响。
 
@@ -199,7 +218,7 @@ readActiveConcurrencyLimit的只读SQLite连接沿用槽位写连接的5秒busy_
 
 `GET /api/projects/:id/questions?limit=N`在SQL中先按created_at DESC,id DESC限定未删除question集合，再关联ordinal4/7/8简要状态；默认100、范围1–1000。`?ids=UUID,...`精确限定最多1000题，与limit互斥。返回workflows及精简workflow_status，不计算全项目步骤汇总、不读材料/完整题面、不提供派发ready。用于近期列表与CLI交付批次预检；最近创建不等于最近出题成功。
 
-项目工作流批量身份查询使用`GET /api/projects/:id/workflow-ids?page=N&page_size=N`（每页最多1000）；题目列表使用`/api/projects/:id/questions?page=N&limit=N`。成果库`GET /api/results?page=N&page_size=N&q=...&publication=all|archived|pending`先在服务端筛选再分页，避免工作台一次接收全部成果。旧的无分页`/api/results`响应仍保留供既有客户端兼容，不建议批量调用。
+项目工作流批量身份查询使用`GET /api/projects/:id/workflow-ids?page=N&page_size=N`（每页最多1000）；题目列表与全期检索使用`/api/projects/:id/questions?page=N&limit=N&q=...&field=all|title|task_name|task_type|question|attachments|rubric|answer_approach|reference_answer`（`q`最多500字符，与`ids`互斥）。成果库`GET /api/results?page=N&page_size=N&q=...&field=...&publication=all|archived|pending`先在服务端多字段筛选再分页，并返回`task_name`/`task_type`摘要，避免工作台一次接收全部成果。旧的无分页`/api/results`响应仍保留供既有客户端兼容，不建议批量调用。
 项目旧材料包列表`GET /api/projects/:id/material-packages?page=N&page_size=N`返回轻量分页结果，最多500条。
 期次详情`GET /api/projects/:id?workflow_page=N&workflow_page_size=N`先对工作流排序切片再投影该页关联字段，步骤汇总仍按全期计算（含步骤4 `unauthored_ready` 未出题就绪计数）；省略分页参数保持旧客户端响应。工作台首屏读取100条，轮询刷新保留已加载页，可继续加载后续页。材料库`GET /api/material-library/packages`先完成筛选分页再计算当前页任务状态、加载数与准入评估；`imports`、`revisions`、`preparations`（含`summary_only=true`轻量摘要）、`loaded-materials`、`material-uses`及`events`均支持可选`page`/`page_size`分页；`GET /api/system/execution-queue`默认仅返回活动与待核实任务（`?include_history=true`返回全部本地记录）。
 

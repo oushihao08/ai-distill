@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
-import { inflateRawSync } from 'node:zlib';
+import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { HTTPException } from 'hono/http-exception';
 import { MAX_FILE } from '../validation';
 import { extractLocalDocument } from './document';
@@ -28,12 +28,60 @@ export const DIRECT_RAW_EXTENSIONS = new Set([
   'yml',
   'fasta',
   'fa',
+  'fna',
+  'faa',
+  'fastq',
+  'fq',
   'gb',
+  'gtf',
+  'gff',
+  'gff3',
+  'bed',
+  'bedgraph',
+  'vcf',
+  'sam',
+  'maf',
+  'ped',
+  'map',
+  'bim',
+  'fam',
   'pdb',
+  'pdbqt',
+  'mol2',
+  'gro',
+  'top',
+  'frcmod',
   'mmcif',
   'cif',
   'sdf',
   'nwk',
+  'bam',
+  'bai',
+  'csi',
+  'bcf',
+  'cram',
+  'crai',
+  'gz',
+  'tgz',
+  'tar',
+  'zip',
+  'h5ad',
+  'h5',
+  'hdf5',
+  'rds',
+  'rda',
+  'rdata',
+  'mat',
+  'sqlite',
+  'db',
+  'duckdb',
+  'nrrd',
+  'nii',
+  'dcm',
+  'dicom',
+  'tif',
+  'tiff',
+  'fcs',
   'step',
   'stp',
   'iges',
@@ -60,8 +108,29 @@ const TEXT_EXTENSIONS = new Set([
   'yml',
   'fasta',
   'fa',
+  'fna',
+  'faa',
+  'fastq',
+  'fq',
   'gb',
+  'gtf',
+  'gff',
+  'gff3',
+  'bed',
+  'bedgraph',
+  'vcf',
+  'sam',
+  'maf',
+  'ped',
+  'map',
+  'bim',
+  'fam',
   'pdb',
+  'pdbqt',
+  'mol2',
+  'gro',
+  'top',
+  'frcmod',
   'mmcif',
   'cif',
   'sdf',
@@ -74,6 +143,36 @@ const TEXT_EXTENSIONS = new Set([
   'sql',
   'r',
   'sh',
+]);
+
+const BINARY_SCIENTIFIC_EXTENSIONS = new Set([
+  'bam',
+  'bai',
+  'csi',
+  'bcf',
+  'cram',
+  'crai',
+  'gz',
+  'tgz',
+  'tar',
+  'zip',
+  'h5ad',
+  'h5',
+  'hdf5',
+  'rds',
+  'rda',
+  'rdata',
+  'mat',
+  'sqlite',
+  'db',
+  'duckdb',
+  'nrrd',
+  'nii',
+  'dcm',
+  'dicom',
+  'tif',
+  'tiff',
+  'fcs',
 ]);
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -145,7 +244,7 @@ function hasJpegSignature(bytes: Uint8Array): boolean {
   return false;
 }
 
-function listZipEntries(bytes: Buffer): Map<string, () => Buffer> {
+export function listZipEntries(bytes: Buffer, maxEntryBytes?: number): Map<string, () => Buffer> {
   if (bytes.length < 22 || bytes.readUInt32LE(0) !== 0x04034b50) {
     throw new HTTPException(400, { message: 'ZIP/OOXML 压缩包头部标识无效' });
   }
@@ -172,6 +271,7 @@ function listZipEntries(bytes: Buffer): Map<string, () => Buffer> {
     const commentLen = bytes.readUInt16LE(offset + 32);
     const localOffset = bytes.readUInt32LE(offset + 42);
     const name = bytes.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
+    if(maxEntryBytes && map.has(name))throw new HTTPException(400,{message:'归档 ZIP 条目重名'});
     map.set(name, () => {
       if (localOffset + 30 > bytes.length || bytes.readUInt32LE(localOffset) !== 0x04034b50) {
         throw new HTTPException(400, { message: `OOXML 条目损坏: ${name}` });
@@ -180,8 +280,8 @@ function listZipEntries(bytes: Buffer): Map<string, () => Buffer> {
       const lfExtraLen = bytes.readUInt16LE(localOffset + 28);
       const start = localOffset + 30 + lfNameLen + lfExtraLen;
       const slice = bytes.subarray(start, start + compressed);
-      if (method === 0) return slice;
-      if (method === 8) return inflateRawSync(slice);
+      if (method === 0 && (!maxEntryBytes || slice.length<=maxEntryBytes)) return slice;
+      if (method === 8) return inflateRawSync(slice, maxEntryBytes ? {maxOutputLength:maxEntryBytes} : {});
       throw new HTTPException(400, { message: `OOXML 压缩算法不支持: ${name}` });
     });
     offset += 46 + nameLen + extraLen + commentLen;
@@ -257,13 +357,16 @@ function inspectXlsxGuide(originalName: string, bytes: Buffer): { guideText: str
       continue;
     }
     const wsXml = getter().toString('utf8');
-    const parsedRows: string[][] = [];
+    const rowTags = Array.from(wsXml.matchAll(/<(?:\w+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?row>)/g));
     let maxCols = 0;
 
-    for (const rowMatch of wsXml.matchAll(/<(?:\w+:)?row\b[^>]*>([\s\S]*?)<\/(?:\w+:)?row>/g)) {
+    const parseRowBody = (rowAttrs: string, rowInner: string | undefined, fallbackRowNo: number): { rowNo: number; cells: string[] } => {
+      const explicitR = /\br="(\d+)"/.exec(rowAttrs)?.[1];
+      const rowNo = explicitR ? Number.parseInt(explicitR, 10) : fallbackRowNo;
+      if (!rowInner) return { rowNo, cells: [] };
       const cells: string[] = [];
       let nextCol = 0;
-      for (const cellMatch of rowMatch[1]!.matchAll(/<(?:\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?c>)/g)) {
+      for (const cellMatch of rowInner.matchAll(/<(?:\w+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?c>)/g)) {
         const attrs = cellMatch[1]!;
         const inner = cellMatch[2] ?? '';
         const ref = /\br="([^"]+)"/.exec(attrs)?.[1];
@@ -278,6 +381,8 @@ function inspectXlsxGuide(originalName: string, bytes: Buffer): { guideText: str
         if (cellType === 's' && rawVal !== undefined) {
           const sIdx = Number.parseInt(rawVal.trim(), 10);
           display = Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length ? sharedStrings[sIdx]! : rawVal;
+        } else if (cellType === 'b' && rawVal !== undefined) {
+          display = rawVal.trim() === '1' || rawVal.trim().toLowerCase() === 'true' ? 'TRUE' : 'FALSE';
         } else if (cellType === 'inlineStr') {
           display = Array.from(inner.matchAll(/<(?:\w+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:\w+:)?t>/g))
             .map((m) => decodeXmlEntities(m[1]!))
@@ -293,30 +398,41 @@ function inspectXlsxGuide(originalName: string, bytes: Buffer): { guideText: str
         cells[pos] = display.replace(/\r?\n/g, ' ').trim();
       }
       if (cells.length > maxCols) maxCols = cells.length;
-      parsedRows.push(cells);
-    }
+      return { rowNo, cells };
+    };
 
-    totalRows += parsedRows.length;
-    const headerLines: string[] = [`## 工作表：${sheet.name}（共 ${parsedRows.length} 行 × ${maxCols} 列）`];
+    const nonEmptyRowCount = rowTags.length;
+    const lastExplicitRow = rowTags.length > 0 ? /\br="(\d+)"/.exec(rowTags.at(-1)![1]!)?.[1] : undefined;
+    const sheetMaxRow = Math.max(nonEmptyRowCount, lastExplicitRow ? Number.parseInt(lastExplicitRow, 10) : 0);
+    totalRows += sheetMaxRow;
     const formatRow = (row: string[], rowNo: number) => `第${rowNo}行: ${row.join(' | ')}`;
 
-    if (parsedRows.length <= MAX_INLINE_SHEET_ROWS) {
-      for (let i = 0; i < parsedRows.length; i++) {
-        headerLines.push(formatRow(parsedRows[i]!, i + 1));
+    if (nonEmptyRowCount <= MAX_INLINE_SHEET_ROWS) {
+      const parsedRows = rowTags.map((m, idx) => parseRowBody(m[1]!, m[2], idx + 1));
+      const headerLines: string[] = [`## 工作表：${sheet.name}（共 ${sheetMaxRow} 行 × ${maxCols} 列）`];
+      for (const item of parsedRows) {
+        headerLines.push(formatRow(item.cells, item.rowNo));
       }
+      sections.push(headerLines.join('\n'));
     } else {
-      headerLines.push(
-        `【大型数据表导览说明】本表共 ${parsedRows.length} 行 × ${maxCols} 列，下方展示前 ${PREVIEW_HEAD_ROWS} 行（含表头/全部列名）与末尾 ${PREVIEW_TAIL_ROWS} 行结构样例；完整 ${parsedRows.length} 行原始数据已逐字节原样挂载至原生文件 \`${originalName}\`，出题与求解必须使用 Python 脚本直接全量读取原文件计算，严禁仅凭预览行推断。`,
-      );
-      for (let i = 0; i < Math.min(PREVIEW_HEAD_ROWS, parsedRows.length); i++) {
-        headerLines.push(formatRow(parsedRows[i]!, i + 1));
+      const headItems = rowTags.slice(0, PREVIEW_HEAD_ROWS).map((m, idx) => parseRowBody(m[1]!, m[2], idx + 1));
+      const tailStartIdx = Math.max(PREVIEW_HEAD_ROWS, nonEmptyRowCount - PREVIEW_TAIL_ROWS);
+      const tailItems = rowTags.slice(tailStartIdx).map((m, idx) => parseRowBody(m[1]!, m[2], tailStartIdx + idx + 1));
+      const headerLines: string[] = [
+        `## 工作表：${sheet.name}（最大行号 ${sheetMaxRow}，非空数据行 ${nonEmptyRowCount} × ${maxCols} 列）`,
+        `【大型数据表导览说明】本表最大行号 ${sheetMaxRow}（非空行 ${nonEmptyRowCount}）× ${maxCols} 列，下方按真实 Excel 1-based 行号展示前 ${headItems.length} 个非空行（含表头/全部列名）与末尾 ${tailItems.length} 行结构样例；完整原始数据已逐字节原样挂载至原生文件 \`${originalName}\`，出题与求解必须使用脚本直接全量流式读取原文件计算，严禁仅凭预览行推断。`,
+      ];
+      for (const item of headItems) {
+        headerLines.push(formatRow(item.cells, item.rowNo));
       }
-      headerLines.push(`...（中间省略第 ${PREVIEW_HEAD_ROWS + 1} 至 ${parsedRows.length - PREVIEW_TAIL_ROWS} 行，原件含完整数据）...`);
-      for (let i = Math.max(PREVIEW_HEAD_ROWS, parsedRows.length - PREVIEW_TAIL_ROWS); i < parsedRows.length; i++) {
-        headerLines.push(formatRow(parsedRows[i]!, i + 1));
+      const gapStart = (headItems.at(-1)?.rowNo ?? PREVIEW_HEAD_ROWS) + 1;
+      const gapEnd = (tailItems[0]?.rowNo ?? sheetMaxRow) - 1;
+      headerLines.push(`...（中间省略第 ${gapStart} 至 ${gapEnd} 行，原件含完整数据）...`);
+      for (const item of tailItems) {
+        headerLines.push(formatRow(item.cells, item.rowNo));
       }
+      sections.push(headerLines.join('\n'));
     }
-    sections.push(headerLines.join('\n'));
   }
 
   return { guideText: sections.join('\n\n'), totalRows };
@@ -527,6 +643,155 @@ export async function inspectDirectRawFile(originalName: string, rawBytes: Uint8
         pages: [{ page: 1, text, method: 'text', structure: [{ id: 'p1-b1', kind: 'paragraph', text }] }],
       },
       estimated_pages: 1,
+    };
+  }
+
+  if (BINARY_SCIENTIFIC_EXTENSIONS.has(ext)) {
+    const lowerName = originalName.toLowerCase();
+    const isGzipExt = ext === 'bam' || ext === 'bcf' || ext === 'gz' || ext === 'tgz' || ext === 'rds';
+    if ((ext === 'bam' || ext === 'gz' || ext === 'tgz') && (bytes.length < 4 || bytes[0] !== 0x1f || bytes[1] !== 0x8b)) {
+      throw new HTTPException(400, { message: `GZIP/BGZF 文件头部标识无效：${originalName}` });
+    }
+    if (ext === 'zip' && (bytes.length < 4 || bytes.readUInt32LE(0) !== 0x04034b50)) {
+      throw new HTTPException(400, { message: `ZIP 压缩包头部标识无效：${originalName}` });
+    }
+    if (ext === 'sqlite' && (bytes.length < 16 || bytes.subarray(0, 15).toString('ascii') !== 'SQLite format 3')) {
+      throw new HTTPException(400, { message: `SQLite 数据库头部标识无效：${originalName}` });
+    }
+    if ((ext === 'h5ad' || ext === 'h5' || ext === 'hdf5') && (bytes.length < 8 || ![0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a].every((v, i) => bytes[i] === v))) {
+      throw new HTTPException(400, { message: `HDF5/AnnData 头部标识无效：${originalName}` });
+    }
+    if (ext === 'nrrd' && (bytes.length < 4 || bytes.subarray(0, 4).toString('ascii') !== 'NRRD')) {
+      throw new HTTPException(400, { message: `NRRD 头部标识无效：${originalName}` });
+    }
+    if ((ext === 'tif' || ext === 'tiff') && (bytes.length < 4 || !['II*\x00', 'MM\x00*', 'II+\x00', 'MM\x00+'].includes(bytes.subarray(0, 4).toString('latin1')))) {
+      throw new HTTPException(400, { message: `TIFF 图像头部标识无效：${originalName}` });
+    }
+
+    const details: string[] = [
+      `[原生科学/二进制数据原件] 文件名：${originalName}｜格式：.${ext}｜字节大小：${bytes.length}｜SHA-256：${sha256}`,
+      `完整原生二进制文件已逐字节原样挂载至 \`${originalName}\`，出题与求解须在沙盒中使用对应专业工具（如 samtools / bcftools / featureCounts / Rscript / scanpy-python / PythonSlicer / python3）直接读取原文件计算。`,
+    ];
+
+    // 提取 BAM 第一块 BGZF 的 SAM Header 与参考序列概览（有界解压，防压缩炸弹）
+    const isTarArchive = lowerName.endsWith('.tar.gz') || ext === 'tgz' || ext === 'tar';
+    if (ext === 'bam' && bytes[0] === 0x1f && bytes[1] === 0x8b && (bytes[3]! & 0x04) !== 0 && bytes.length >= 18) {
+      try {
+        const xlen = bytes.readUInt16LE(10);
+        let bsize = 0;
+        let epos = 12;
+        const endExtra = Math.min(bytes.length, 12 + xlen);
+        while (epos + 4 <= endExtra) {
+          const si1 = bytes[epos]!;
+          const si2 = bytes[epos + 1]!;
+          const slen = bytes.readUInt16LE(epos + 2);
+          if (si1 === 66 && si2 === 67 && slen === 2 && epos + 6 <= endExtra) {
+            bsize = bytes.readUInt16LE(epos + 4);
+            break;
+          }
+          epos += 4 + slen;
+        }
+        if (bsize > 18 && bsize + 1 <= bytes.length) {
+          const firstBlock = inflateRawSync(bytes.subarray(endExtra, bsize + 1 - 8), { maxOutputLength: 256 * 1024 });
+          if (firstBlock.length >= 12 && firstBlock.subarray(0, 4).toString('ascii') === 'BAM\x01') {
+            const lText = firstBlock.readInt32LE(4);
+            const hdrEnd = Math.min(firstBlock.length, 8 + Math.max(0, lText));
+            const allHdrLines = firstBlock
+              .subarray(8, hdrEnd)
+              .toString('utf8')
+              .replace(/\0+$/, '')
+              .split(/\r?\n/)
+              .filter(Boolean);
+            const head20 = allHdrLines.slice(0, 20);
+            const extraRgPg = allHdrLines.slice(20).filter((l) => l.startsWith('@RG') || l.startsWith('@PG')).slice(0, 10);
+            const mergedHdr = [...head20, ...extraRgPg];
+            if (mergedHdr.length > 0) {
+              details.push(`--- BAM Header 预览（共 ${allHdrLines.length} 行，展示核心 ${mergedHdr.length} 行） ---\n${mergedHdr.join('\n')}`);
+            }
+          }
+        }
+      } catch {
+        // 仅作结构导览增强，不影响合法二进制原件挂载
+      }
+    } else if (isTarArchive && (ext === 'tar' || (isGzipExt && bytes[0] === 0x1f && bytes[1] === 0x8b))) {
+      try {
+        const tarBuf = ext === 'tar' ? bytes : gunzipSync(bytes, { maxOutputLength: 192 * 1024 * 1024 });
+        const entries: string[] = [];
+        let off = 0;
+        let pendingPath: string | null = null;
+        while (off + 512 <= tarBuf.length && entries.length < 80) {
+          const block = tarBuf.subarray(off, off + 512);
+          if (block.every((b) => b === 0)) break;
+          const rawName = block.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+          const prefix = block.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+          const sizeOctal = block.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+          const entrySize = sizeOctal ? Number.parseInt(sizeOctal, 8) || 0 : 0;
+          const typeFlag = block[156];
+          const dataStart = off + 512;
+          const dataEnd = Math.min(tarBuf.length, dataStart + entrySize);
+
+          if (typeFlag === 76) {
+            // GNU LongLink ('L')
+            pendingPath = tarBuf.subarray(dataStart, dataEnd).toString('utf8').replace(/\0.*$/, '').trim() || null;
+          } else if (typeFlag === 120) {
+            // PAX extended header ('x'): format "<len> path=<utf8>\n"
+            const paxText = tarBuf.subarray(dataStart, dataEnd).toString('utf8');
+            for (const line of paxText.split('\n')) {
+              const sp = line.indexOf(' ');
+              if (sp > 0) {
+                const kv = line.slice(sp + 1);
+                if (kv.startsWith('path=')) {
+                  pendingPath = kv.slice(5);
+                }
+              }
+            }
+          } else if (typeFlag !== 103) {
+            const fullEntryName = pendingPath || (prefix ? `${prefix}/${rawName}` : rawName);
+            pendingPath = null;
+            if (fullEntryName) {
+              entries.push(`- ${fullEntryName} (${entrySize} bytes)`);
+            }
+          }
+          off += 512 + Math.ceil(entrySize / 512) * 512;
+        }
+        if (entries.length > 0) {
+          details.push(`--- TAR 归档成员清单（共列出 ${entries.length} 项） ---\n${entries.join('\n')}`);
+        }
+      } catch {
+        // 超出解压导览上限或特殊压缩块时直接退回二进制原件导览
+      }
+    } else if (
+      ext === 'gz' &&
+      /\.(?:vcf|gtf|gff|gff3|bed|bedgraph|fastq|fq|fasta|fa|tsv|csv|txt)\.gz$/i.test(lowerName)
+    ) {
+      try {
+        // 仅尝试有界解压小文本压缩包（大压缩包超 32MiB 自动回退到纯元信息导览）
+        const textBuf = gunzipSync(bytes, { maxOutputLength: 32 * 1024 * 1024 });
+        const previewSlice = textBuf.subarray(0, Math.min(textBuf.length, 64 * 1024)).toString('utf8');
+        const lines = previewSlice.split(/\r?\n/).filter(Boolean);
+        const headLines = lines.slice(0, 18);
+        const chromHdr = lowerName.endsWith('.vcf.gz') ? lines.find((l) => l.startsWith('#CHROM\t')) : undefined;
+        if (chromHdr && !headLines.includes(chromHdr)) headLines.push(chromHdr);
+        if (headLines.length > 0) {
+          details.push(`--- 压缩文本头部预览（前 ${headLines.length} 行） ---\n${headLines.join('\n')}`);
+        }
+      } catch {
+        // 大体积压缩流安全忽略文本预览
+      }
+    }
+
+    const text = details.join('\n\n');
+    return {
+      extension: ext,
+      content_type: contentType,
+      sha256,
+      size_bytes: bytes.length,
+      document: {
+        version: 1,
+        source_sha256: sha256,
+        pages: [{ page: 1, text, method: 'text', structure: [{ id: 'p1-b1', kind: 'paragraph', text }] }],
+      },
+      estimated_pages: Math.max(2, Math.min(80, Math.ceil(bytes.length / 262144))),
     };
   }
 

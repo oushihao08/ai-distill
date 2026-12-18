@@ -7,6 +7,7 @@
  * 安全边界：未知写入绝不自动换 client_token 重试；仅空字段补写题目ID，人工不同值视为冲突拒绝覆盖。
  */
 import {canonicalJson} from '../../shared/workflow-config';
+import {createHash} from 'node:crypto';
 import {clearFeishuAuthTokenCache} from '../../toolSkills/feishu-operations/scripts/client';
 import {feishuClient,SyncError,ensureFeishuSchema,createFeishuTable,removeEmptyFeishuRows,type FeishuSessionClient} from './feishu-api';
 import {findFeishuWorkflowRecords} from './feishu-records';
@@ -45,6 +46,28 @@ export interface FeishuAttachmentPayload {
  name:string;
  bytes:Uint8Array;
  mimeType:string;
+}
+
+/** 本地双附件快照重入时不能凭文件名复用旧稿。新建核对上传 token，复用逐件下载比对。 */
+async function verifySnapshotFiles(
+ api:FeishuSessionClient,field:string,remote:unknown,files:FeishuAttachmentPayload[],
+ uploaded?:ReadonlyArray<{file_token:string}>,signal?:AbortSignal,
+){
+ const mismatch=()=>new VerificationError('feishu_snapshot_attachment_mismatch',[field]);
+ if(!Array.isArray(remote)||remote.length!==files.length)throw mismatch();
+ const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
+ for(let start=0;start<files.length;start+=DEFAULT_UPLOAD_CONCURRENCY){
+  signal?.throwIfAborted();
+  const results=await Promise.allSettled(files.slice(start,start+DEFAULT_UPLOAD_CONCURRENCY).map(async(file,offset)=>{
+   const i=start+offset;
+   const saved=remote[i];
+   if(saved?.name!==file.name||typeof saved.file_token!=='string'||!saved.file_token)throw mismatch();
+   if(uploaded){
+    if(uploaded[i]?.file_token!==saved.file_token)throw mismatch();
+   }else if(hash(await api.download(saved.file_token))!==hash(file.bytes))throw mismatch();
+  }));
+  for(const result of results)if(result.status==='rejected')throw result.reason;
+ }
 }
 
 export interface PreparedFeishuAttachments {
@@ -148,6 +171,9 @@ export interface DeliverQuestionToFeishuOptions {
  target:FeishuTarget|{base_token:string;table_name:string};
  attachmentFormat:FeishuAttachmentFormat;
  attachments:FeishuAttachmentProvider;
+ /** 草稿只新建或核实；归档仅可给同版未完成草稿补空白标答并升级。 */
+ referenceAnswers?:FeishuAttachmentPayload[];
+ beforeCreate?:(clientToken:string)=>Promise<void>;
  sourceDigest?:string;
  storageRoot?:string;
  allowRecreateDeleted?:boolean;
@@ -179,6 +205,11 @@ export interface DeliverQuestionToFeishuOptions {
 export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOptions):Promise<Record<string,any>>{
  const workflowId=options.workflowId.toLowerCase();
  const {question,stage,attachmentFormat,replaceRecordId,revisionAttemptId}=options;
+ const answers=options.referenceAnswers;
+ if(answers&&(!answers.length||revisionAttemptId||replaceRecordId||
+   (stage==='draft'?!('table_id' in options.target):!options.sourceDigest))){
+  throw new VerificationError('feishu_reference_binding_invalid',['标准答案-附件']);
+ }
  const base=options.target.base_token;
  let tableId='table_id' in options.target?options.target.table_id:undefined;
  const ownsSession=!options.session;
@@ -247,7 +278,7 @@ export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOpt
   let preUploaded:{file_token:string}[]|undefined;
   if(!preExistingMatchesKnown){
    const spec=await ensurePrepared();
-   const shouldPreUpload=!preExisting||forceUploadRequested||needsAttachmentUpgrade(preExisting.fields,spec);
+   const shouldPreUpload=!preExisting||forceUploadRequested||(!answers&&needsAttachmentUpgrade(preExisting.fields,spec));
    if(shouldPreUpload){
     await options.onProgressOperation?.('attachment_upload');
     preUploaded=await uploadFeishuAttachments(api,base,spec.payloads,{concurrency:options.uploadConcurrency,signal:options.signal});
@@ -276,14 +307,14 @@ export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOpt
     Object.assign(expected,await ctx.resolveExtraExpectedFields(tableFieldNames));
    }
    const legacyExpected=feishuTextFields(workflowId,question,stage==='draft'?'未完成':'已完成','legacy');
-   if(existing&&!revisionAttemptId&&existing.fields?.['考点rubric']===legacyExpected['考点rubric']){
+   if(existing&&!answers&&!revisionAttemptId&&existing.fields?.['考点rubric']===legacyExpected['考点rubric']){
     expected['考点rubric']=legacyExpected['考点rubric']!;
    }
 
    const currentNames=()=>prepared?.currentNames??knownNames!;
    const isUpgradeable=(filesField:unknown)=>prepared?prepared.isUpgradeableAttachmentFormat(filesField):(options.attachments.knownUpgradeableAttachmentFormat?.(filesField)??false);
 
-   const verify=async(recordId:string,uploadedTokens?:string[])=>{
+   const verify=async(recordId:string,uploadedTokens?:string[],answerTokens?:{file_token:string}[])=>{
     await options.onProgressOperation?.('record_readback');
     let readback=await api.call(path+'/records/'+recordId),actual=readback.record?.fields??{};
     const compare=()=>{
@@ -297,9 +328,21 @@ export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOpt
     };
     let differences=compare();
     const canUpgradeStatus=stage==='archived'&&actual['题目是否完成']==='未完成';
-    const canSwitchFormat=!uploadedTokens&&!hasExactAttachmentNames(actual['输入附件'],currentNames())&&isUpgradeable(actual['输入附件']);
+    const canSwitchFormat=!answers&&!uploadedTokens&&!hasExactAttachmentNames(actual['输入附件'],currentNames())&&isUpgradeable(actual['输入附件']);
     if(differences.length&&(canUpgradeStatus||canSwitchFormat)&&!differences.some((difference:any)=>!(canUpgradeStatus&&difference.field==='题目是否完成')&&!(canSwitchFormat&&difference.field==='输入附件'))){
      const updates:Record<string,unknown>={};
+     if(answers&&canUpgradeStatus){
+      const inputs=(await ensurePrepared()).payloads;
+      await verifySnapshotFiles(api,'输入附件',actual['输入附件'],inputs,undefined,options.signal);
+      const saved=actual['标准答案-附件'];
+      if(saved==null||(Array.isArray(saved)&&!saved.length)){
+       await options.onProgressOperation?.('attachment_upload');
+       answerTokens=await uploadFeishuAttachments(api,base,answers,{concurrency:options.uploadConcurrency,signal:options.signal});
+       updates['标准答案-附件']=answerTokens;
+      }else{
+       await verifySnapshotFiles(api,'标准答案-附件',saved,answers,undefined,options.signal);
+      }
+     }
      if(canUpgradeStatus&&actual['题目是否完成']==='未完成')updates['题目是否完成']='已完成';
      let switchedTokens:string[]|undefined;
      if(canSwitchFormat){
@@ -317,6 +360,16 @@ export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOpt
       if(switchedTokens)uploadedTokens=switchedTokens;
       differences=compare();
      }
+    }
+    if(answers&&!differences.length){
+     const inputs=(await ensurePrepared()).payloads;
+     const checks=await Promise.allSettled([
+      verifySnapshotFiles(api,'输入附件',actual['输入附件'],inputs,uploadedTokens?.map(file_token=>({file_token})),options.signal),
+      verifySnapshotFiles(api,'标准答案-附件',actual['标准答案-附件'],answers,answerTokens,options.signal),
+     ]);
+     for(const check of checks)if(check.status==='rejected')throw check.reason;
+     verification.attachment_identity=answerTokens?(uploadedTokens?'names_and_upload_tokens':'inputs_sha256_answers_upload_tokens'):'download_sha256';
+     verification.reference_answers=answers.map(file=>file.name);
     }
     await assertCurrent();
     verification={...verification,status:differences.length?'failed':'passed',checked_at:new Date().toISOString(),question_version:question.question_version,rubric_version:question.rubric_version,differences};
@@ -395,7 +448,7 @@ export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOpt
     if(!existing.fields?.['题目ID'])patchFields['题目ID']=workflowId;
     if(expected['旧题目ID']&&!existing.fields?.['旧题目ID'])patchFields['旧题目ID']=expected['旧题目ID'];
     if(expected['旧任务名称']&&!existing.fields?.['旧任务名称'])patchFields['旧任务名称']=expected['旧任务名称'];
-    if(Object.keys(patchFields).length){
+    if(!answers&&Object.keys(patchFields).length){
      await options.onProgressOperation?.('record_write');
      await api.call(path+'/records/'+existing.record_id,'PUT',{fields:patchFields});
     }
@@ -412,14 +465,16 @@ export async function deliverQuestionToFeishu(options:DeliverQuestionToFeishuOpt
 
    await ensurePrepared();
    const attachments=await obtainAttachments();
-   const body={fields:{...expected,...(attachments.length?{'输入附件':attachments}:{})}};
+   const answerTokens=answers?await uploadFeishuAttachments(api,base,answers,{concurrency:options.uploadConcurrency,signal:options.signal}):undefined;
+   const body={fields:{...expected,...(attachments.length?{'输入附件':attachments}:{}),...(answerTokens?{'标准答案-附件':answerTokens}:{})}};
    await assertCurrent();
    const createClientToken=crypto.randomUUID();
+   await options.beforeCreate?.(createClientToken);
    await options.onProgressOperation?.('record_write');
    const result=await api.call(path+`/records?client_token=${createClientToken}`,'POST',body);
    const recordId=result.record?.record_id;
    if(typeof recordId!=='string')throw new SyncError('feishu_record_id_missing');
-   await verify(recordId,attachments.map(item=>item.file_token));
+   await verify(recordId,attachments.map(item=>item.file_token),answerTokens);
    const receipt={status:'succeeded',stage,attachment_format:attachmentFormat,table_id:tableId,record_id:recordId,verification,create_client_token:createClientToken,...(options.sourceDigest?{source_digest:options.sourceDigest}:{}),base_token:base,url:`https://ncn9ze979yuh.feishu.cn/base/${base}?table=${tableId}`,synced_at:new Date().toISOString()};
    if(ctx.saveReceipt)await ctx.saveReceipt(receipt);
    return receipt;

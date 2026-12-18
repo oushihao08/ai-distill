@@ -31,7 +31,7 @@ try{
  await testPool.query("INSERT INTO ai_distill.rule_versions(id,project_id,version,status,manifest) VALUES($1,$2,1,'published',$3)",[version,project,JSON.stringify({snapshot_path:snapshot,source_digest:hash(rule),files,issues:[]})]);
  const app=createApp(testPool,root);
  check('current frozen rules loaded through step-three API',(await app.request(`/api/workflows/${workflow}/load-rules`,{method:'POST'})).status===200);
- check('explicit step-four Codex configuration saved',(await app.request(`/api/projects/${project}/steps/4/config`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'gpt-6.1-sol',reasoning_effort:'low'})})).status===200);
+ check('explicit step-four Codex configuration saved',(await app.request(`/api/projects/${project}/steps/4/config`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'gpt-6.3-astra',reasoning_effort:'medium'})})).status===200);
  const [a,b]=await Promise.all([app.request(`/api/workflows/${workflow}/author`,{method:'POST'}),app.request(`/api/workflows/${workflow}/author`,{method:'POST'})]);const first=await a.json() as any,second=await b.json() as any;
  check('concurrent API submissions deduplicate the same frozen input',a.status===202&&b.status===202&&first.id===second.id&&first.reused!==second.reused);
  check('authoring worker creates a private draft without publishing a question',await runNextAuthoring(testPool,root));

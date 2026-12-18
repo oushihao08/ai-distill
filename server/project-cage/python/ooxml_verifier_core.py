@@ -2784,8 +2784,11 @@ class ExcelEvaluator:
         if engine == "soffice":
             soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
             if soffice_bin:
-                perturbed_num = self._probe_via_soffice(soffice_bin, target_sh, target_coord, overrides)
-                return base_num, perturbed_num, perturbed_num - base_num
+                try:
+                    perturbed_num = self._probe_via_soffice(soffice_bin, target_sh, target_coord, overrides)
+                    return base_num, perturbed_num, perturbed_num - base_num
+                except ImportError:
+                    pass
 
         perturbed_wb = self.clone_with_overrides(overrides)
         pert_raw = perturbed_wb.evaluate_cell(target_sh, target_coord)
@@ -2823,8 +2826,18 @@ class ExcelEvaluator:
             wb.save(src_copy)
             out_dir = Path(td) / "recalc"
             out_dir.mkdir(parents=True, exist_ok=True)
+            lo_prof = (Path(td) / "lo_profile").as_posix()
             subprocess.run(
-                [soffice_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(out_dir), str(src_copy)],
+                [
+                    soffice_bin,
+                    f"-env:UserInstallation=file://{lo_prof}",
+                    "--headless",
+                    "--convert-to",
+                    "xlsx",
+                    "--outdir",
+                    str(out_dir),
+                    str(src_copy),
+                ],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

@@ -9,6 +9,13 @@ import { scanProjectFolder, validateFolder, validateStepConfig, validateStepConf
 import {STEP_REGISTRY} from '../shared/step-registry';
 const roots: string[] = [];
 
+test('步骤 4 记事本开关保留显式关闭，拒绝字符串布尔值',()=>{
+ const settings={provider:'agy',model:'fixture',reasoning_effort:'low'};
+ expect(validateStepConfig(4,settings)).not.toHaveProperty('solution_anchors');
+ expect(validateStepConfig(4,{...settings,solution_anchors:false})).toHaveProperty('solution_anchors',false);
+ expect(()=>validateStepConfigForExecution(4,{...settings,solution_anchors:'false'})).toThrow('解题锚点须为布尔值');
+});
+
 test('出题超时支持自定义毫秒数及显式不超时（0/null），旧配置仍保持默认',()=>{
  const base={provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low',prompt:'出题'};
  expect(validateStepConfigForExecution(4,base)).not.toHaveProperty('timeout_ms');

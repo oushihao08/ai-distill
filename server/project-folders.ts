@@ -162,10 +162,10 @@ export async function registerQuestionFolders(db: PoolClient, projectId: string,
  }
  return {discovered:questions.length,added:added.length,changed:changed.length};
 }
-export type AgentAuthoringStepConfig={provider:'codex'|'agy';model:string;reasoning_effort:string;prompt:string;timeout_ms?:number;material_source_mode?:'redacted'|'original';material_processing_mode?:MaterialProcessingMode;workflow?:WorkflowConfig};
+export type AgentAuthoringStepConfig={solution_anchors?:boolean;provider:'codex'|'agy';model:string;reasoning_effort:string;prompt:string;timeout_ms?:number;material_source_mode?:'redacted'|'original';material_processing_mode?:MaterialProcessingMode;workflow?:WorkflowConfig};
 export type CodexAuthoringStepConfig=AgentAuthoringStepConfig;
 /** 网页Agent出题：设置在派发时冻结；没有模型/推理强度，网页不返回可核实的实际模型。 */
-export type WebAuthoringStepConfig={provider:'web';web:WebAgentSettings;prompt:string;timeout_ms?:number;material_source_mode?:'redacted'|'original';material_processing_mode?:MaterialProcessingMode;workflow?:WorkflowConfig};
+export type WebAuthoringStepConfig={solution_anchors?:boolean;provider:'web';web:WebAgentSettings;prompt:string;timeout_ms?:number;material_source_mode?:'redacted'|'original';material_processing_mode?:MaterialProcessingMode;workflow?:WorkflowConfig};
 export type AuthoringStepConfig=AgentAuthoringStepConfig|WebAuthoringStepConfig;
 export function validateStepConfig(ordinal:9,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):RedactionConfig;
 export function validateStepConfig(ordinal:4,raw:unknown,modelCatalog?:Parameters<typeof validateAgentModel>[2]):AuthoringStepConfig;
@@ -189,7 +189,13 @@ function validateStepConfigInternal(ordinal:number,raw:unknown,modelCatalog:Para
  // 保存入口拒绝退役模式；执行校验保留历史冻结题目的 mask 身份。
  if(validateAdvertisedModel&&materialProcessingMode==='mask')throw new HTTPException(400,{message:'API遮挡脱敏已退役，请选择Agent化名或提取原文'});
  if(value.material_processing_mode!==undefined&&value.material_source_mode!==undefined&&value.material_source_mode!==materialProcessingSourceMode(materialProcessingMode))throw new HTTPException(400,{message:'材料处理模式与来源版本不一致'});
- const extension={...(workflow?{workflow}:{}),...(materialProcessingMode?{material_processing_mode:materialProcessingMode,material_source_mode:materialProcessingSourceMode(materialProcessingMode)}:{})};
+ // 缺省继承主项目，显式 false 必须跨设置保存与模型切换保留。
+ if(value.solution_anchors!==undefined&&typeof value.solution_anchors!=='boolean')throw new HTTPException(400,{message:'解题锚点须为布尔值'});
+ const extension={
+  ...(value.solution_anchors!==undefined?{solution_anchors:value.solution_anchors}:{}),
+  ...(workflow?{workflow}:{}),
+  ...(materialProcessingMode?{material_processing_mode:materialProcessingMode,material_source_mode:materialProcessingSourceMode(materialProcessingMode)}:{}),
+ };
  const normalizeStepTimeout=(rawTimeout:unknown,label:string):number|undefined=>{
   if(rawTimeout===undefined)return undefined;
   if(rawTimeout===null||rawTimeout===0)return 0;
@@ -197,7 +203,7 @@ function validateStepConfigInternal(ordinal:number,raw:unknown,modelCatalog:Para
   return rawTimeout;
  };
  if(value.provider==='web'){
-  if(Object.keys(value).some(key=>!['provider','web','prompt','workflow','timeout_ms','material_source_mode','material_processing_mode'].includes(key)))throw new HTTPException(400,{message:'网页出题设置格式无效'});
+  if(Object.keys(value).some(key=>!['provider','web','prompt','workflow','timeout_ms','material_source_mode','material_processing_mode','solution_anchors'].includes(key)))throw new HTTPException(400,{message:'网页出题设置格式无效'});
   let web:WebAgentSettings;try{web=validateWebAgentSettings(value.web);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'网页Agent设置无效'});}
   const webPrompt=value.prompt??SYSTEM_STEP_PROMPTS[4];
   if(typeof webPrompt!=='string'||!webPrompt.trim()||webPrompt.length>12000)throw new HTTPException(400,{message:'请填写有效的步骤提示词'});

@@ -1,0 +1,728 @@
+{
+  "ctxs": {
+    "questionView": [
+      "roject/task/update\",e),pEe=e=>Ae.get(\"user/getgrouplist\",{params:e}),hEe=e=>Ae.post(\"question/release\",e),Pme=e=>Ae.get(\"analysis/task\",{params:e}),xme=e=>Ae.get(\"analysis/user\",{params:e}),mEe=e=>Ae.get(\"question/preview\",{params:e}),vEe=e=>Ae.get(\"question/view\",{params:e}),gEe=e=>Ae.get(\"question/next\",{params:e}),yEe=e=>Ae.post(\"question/batchupdate\",e),bEe=e=>Ae.post(\"question/update\",e),_Ee=e=>Ae.get(\"/project/task/claim_count\",{params:e}),wEe=e=>Ae.post(\"project/task/commitChecked\",e),SEe=e=>Ae.post(\"project/task/commitReview\",e),EEe=e=>Ae.post(\"project/task/deliver\",e),pp={examStroke:\"exam/stroke\",markStroke:\"question/stroke\"},CEe=(e,n)=>Ae.put(pp[n],e),TEe=(e,n)=>Ae.post(pp[n],e),OE"
+    ],
+    "claimCount": [
+      "r\",{params:e}),mEe=e=>Ae.get(\"question/preview\",{params:e}),vEe=e=>Ae.get(\"question/view\",{params:e}),gEe=e=>Ae.get(\"question/next\",{params:e}),yEe=e=>Ae.post(\"question/batchupdate\",e),bEe=e=>Ae.post(\"question/update\",e),_Ee=e=>Ae.get(\"/project/task/claim_count\",{params:e}),wEe=e=>Ae.post(\"project/task/commitChecked\",e),SEe=e=>Ae.post(\"project/task/commitReview\",e),EEe=e=>Ae.post(\"project/task/deliver\",e),pp={examStroke:\"exam/stroke\",markStroke:\"question/stroke\"},CEe=(e,n)=>Ae.put(pp[n],e),TEe=(e,n)=>Ae.post(pp[n],e),OEe=(e,n)=>Ae.delete(pp[n],{params:e}),kEe=(e,n)=>Ae.post(`${pp[n]}/withdraw_delete`,e),REe=(e,n)=>Ae.post(`${pp[n]}/batch_delete`,e),MEe=(e,n,r)=>{var a,s;let o={task_id:r.task"
+    ],
+    "settleRule": [
+      "async function eEe(e,n,r=!1){const{data:o}=r?await Ae.post(e,n):await Ae.get(e,{params:n});return o||[]}const tEe=e=>Ae.post(\"project\",e),nEe=e=>Ae.put(\"project\",e),rEe=e=>Ae.post(\"project/close\",e),Lme=e=>Ae.get(\"project\",{params:e}),oEe=e=>Ae.get(\"project/settle_rule\",{params:e}),aEe=e=>Ae.post(\"project/settle_rule\",e),sEe=e=>Ae.get(\"settle/has_confirm\",{params:e}),iEe=e=>Ae.get(\"project/task\",{params:e}),lEe=e=>Ae.post(\"project/task/recycle\",e),uEe=e=>Ae.post(\"project/task/invalid\",e),cEe=e=>Ae.post(\"project/task/republish\",e),dEe=e=>Ae.post(\"project/task/reallocate\",e),fEe=e=>Ae.post(\"project/task/update\",e),pEe=e=>Ae.get(\"user/getgrouplist\",{params:e}),hEe=e=>Ae.post(\"question/release\",",
+      "t Ae.post(e,n):await Ae.get(e,{params:n});return o||[]}const tEe=e=>Ae.post(\"project\",e),nEe=e=>Ae.put(\"project\",e),rEe=e=>Ae.post(\"project/close\",e),Lme=e=>Ae.get(\"project\",{params:e}),oEe=e=>Ae.get(\"project/settle_rule\",{params:e}),aEe=e=>Ae.post(\"project/settle_rule\",e),sEe=e=>Ae.get(\"settle/has_confirm\",{params:e}),iEe=e=>Ae.get(\"project/task\",{params:e}),lEe=e=>Ae.post(\"project/task/recycle\",e),uEe=e=>Ae.post(\"project/task/invalid\",e),cEe=e=>Ae.post(\"project/task/republish\",e),dEe=e=>Ae.post(\"project/task/reallocate\",e),fEe=e=>Ae.post(\"project/task/update\",e),pEe=e=>Ae.get(\"user/getgrouplist\",{params:e}),hEe=e=>Ae.post(\"question/release\",e),Pme=e=>Ae.get(\"analysis/task\",{params:e}),xme="
+    ],
+    "examQuestionList": [
+      "t(\"exam/question_bank/list\",{params:e}),FCe=e=>Ae.get(\"project/task/get_exam_pass\",{params:e}),VCe=e=>Ae.get(\"exam/project_token\",{params:e}),HCe=e=>Ae.get(\"user/getgroupinfolist\",{params:e}),UCe=e=>Ae.post(\"user/updategroupadmin\",e),zCe=e=>Ae.post(\"exam/project/detail/question/list\",e),jCe=e=>Ae.post(\"exam/project/question_list/distinct\",e),WCe=e=>Ae.get(\"exam/project/detail/question/next\",{params:e}),KCe=e=>Ae.post(\"exam/project/detail/question/update\",e),Bme=e=>Ae.post(\"exam/project/detail/commit\",e),qCe=e=>Ae.post(\"user/group/apply/create\",e),GCe=e=>Ae.get(\"user/group/apply/list\",{params:e}),YCe=e=>Ae.post(\"aux_label/report\",e),XCe=e=>Ae.get(\"aux_label/llm_chat_statistics\",{params:e}),QC"
+    ]
+  },
+  "apiRes": [
+    {
+      "url": "/api/v1/question/view?business_mode=vertical&question_id=7678301&project_id=10566&batch_id=22878&task_id=161669&flow_id=442846&view_type=mark&_v=1.10.17",
+      "status": 200,
+      "body": {
+        "code": 0,
+        "message": "success",
+        "data": {
+          "tpl": {
+            "type": 2,
+            "config_export": [],
+            "config_layout": {
+              "layout": 1
+            },
+            "tpl_question": [
+              {
+                "cate": "mark",
+                "component": "codeEditor",
+                "name": "填写任务基本信息",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "chatUid": "e8c3dac1-7136-480d-ba4c-dbbb8c547455",
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "id": 72,
+                  "layout": "left",
+                  "pre_fill_field": ""
+                },
+                "data": {
+                  "label": "<p>填写题目基本信息</p>",
+                  "defaultCode": "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <style>\n        body {\n            margin: 0;\n            padding: 24px;\n            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n                'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n            font-size: 14px;\n            color: #303133;\n        }\n\n        .task-form {\n            max-width: 640px;\n            display: flex;\n            flex-direction: column;\n            gap: 16px;\n        }\n\n        .row {\n            display: flex;\n            align-items: center;\n            gap: 12px;\n        }\n\n        .row>label {\n            width: 72px;\n            flex-shrink: 0;\n            font-size: 14px;\n        }\n\n        .row select,\n        .row input {\n            flex: 1;\n            height: 34px;\n            padding: 0 10px;\n            font-size: 14px;\n            border: 1px solid #ccc;\n            border-radius: 6px;\n            box-sizing: border-box;\n        }\n\n        .row select:focus,\n        .row input:focus {\n            outline: none;\n            border-color: #3370ff;\n        }\n\n        .row select:disabled {\n            background: #f5f5f5;\n            color: #999;\n        }\n\n        .title-wrap {\n            flex: 1;\n            position: relative;\n            display: flex;\n        }\n\n        .title-wrap input {\n            padding-right: 56px;\n        }\n\n        .counter {\n            position: absolute;\n            right: 10px;\n            top: 50%;\n            transform: translateY(-50%);\n            font-size: 12px;\n            color: #999;\n        }\n    </style>\n</head>\n\n<body>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后调用 submit() 即可自动上报，无需提交按钮。\n        导入字段为非必填项，workData 初始可能为空对象 {}。\n\n        【workData 字段】\n        l1    任务L1（string）\n        l2    任务L2（string，必须属于 l1 下的分类）\n        title 任务标题（string，最多 20 字）\n    -->\n    <div class=\"container task-form\">\n        <div class=\"row\">\n            <label>任务分类</label>\n            <select id=\"l1\"><option value=\"\">请选择 L1</option></select>\n            <select id=\"l2\" disabled><option value=\"\">请选择 L2</option></select>\n        </div>\n        <div class=\"row\">\n            <label for=\"title\">任务标题</label>\n            <div class=\"title-wrap\">\n                <input id=\"title\" type=\"text\" maxlength=\"20\" placeholder=\"请填写20字内任务摘要\">\n                <span class=\"counter\" id=\"counter\">0/20</span>\n            </div>\n        </div>\n    </div>\n\n    <script>\n        // ── 分类数据 ──────────────────────────────────────────────────────\n        var TASK_TREE = {\n            \"工程与建筑\": [\"制造与工业系统\", \"航空航天与机械工程\", \"土木/建筑与地理空间工程\", \"机器人与自主系统\", \"半导体与微电子设计\", \"电子工程\", \"化学与过程工程\", \"采矿/石油与地质工程\", \"城市与空间规划\", \"能源/电力与核工程\"],\n            \"视觉与媒体艺术\": [\"3D、动画与交互\", \"音频、音乐与后期制作\", \"平面、视觉与产品\"],\n            \"商业与金融\": [\"会计与金融\", \"企业分析与规划\", \"销售与营销\", \"精算与风险建模\", \"合规与监管\", \"人力资源与项目管理\", \"量化金融与交易\", \"供应链与物流\"],\n            \"健康与医学\": [\"临床诊断与影像\", \"临床信息学与护理\", \"治疗学与肿瘤学\", \"公共卫生与流行病学\", \"临床研究与试验运营\"],\n            \"物理科学\": [\"化学与材料计算\", \"物理\"],\n            \"交通与安全\": [\"消防科学与公共安全\", \"航空与空域运营\", \"海事与港口运营\"],\n            \"教育与信息\": [\"教育技术\", \"图书馆与信息科学\", \"翻译与本地化\"],\n            \"心理学与神经科学\": [\"实验心理学与神经影像\", \"计算神经科学\"],\n            \"社会科学\": [\"经济学与定量社会研究\"],\n            \"农业与环境\": [\"环境建模与水资源\"],\n            \"法律\": [\"诉讼支持与证据开示\", \"法理学/法律研究\"],\n            \"其他\": [\"体育\"]\n        };\n        var TITLE_MAX = 20;\n\n        var l1El = document.getElementById('l1');\n        var l2El = document.getElementById('l2');\n        var titleEl = document.getElementById('title');\n        var counterEl = document.getElementById('counter');\n\n        // ── 数据定义 ──────────────────────────────────────────────────────\n        var workData = {};   // 可编辑工作数据，UI 渲染和编辑都基于它\n\n        // ── 监听主应用下发数据 ────────────────────────────────────────────\n        window.addEventListener('message', function(event) {\n            var type = event.data.type;\n            var payload = event.data.payload;\n            if (type === 'SET_DATA') {\n                try {\n                    var parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n                    if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n                    workData = parsed != null ? parsed : {};\n                } catch (e) {\n                    console.error('[数据解析失败]', e);\n                    return;\n                }\n                render();\n            }\n        });\n\n        // 通知主应用下发数据\n        window.__postToParent('INIT_DATA', {});\n\n        // ── 渲染视图 ─────────────────────────────────────────────────────\n        Object.keys(TASK_TREE).forEach(function(name) { l1El.add(new Option(name, name)); });\n\n        function fillL2(l1) {\n            l2El.length = 1;\n            var children = TASK_TREE[l1] || [];\n            children.forEach(function(name) { l2El.add(new Option(name, name)); });\n            l2El.disabled = children.length === 0;\n        }\n\n        function updateCounter() {\n            counterEl.textContent = Array.from(titleEl.value).length + '/' + TITLE_MAX;\n        }\n\n        function render() {\n            var l1 = TASK_TREE.hasOwnProperty(workData.l1) ? workData.l1 : '';\n            l1El.value = l1;\n            fillL2(l1);\n            l2El.value = (TASK_TREE[l1] || []).indexOf(workData.l2) > -1 ? workData.l2 : '';\n            titleEl.value = Array.from(String(workData.title || '')).slice(0, TITLE_MAX).join('');\n            updateCounter();\n        }\n\n        // ── 交互 ─────────────────────────────────────────────────────────\n        l1El.addEventListener('change', function() {\n            workData.l1 = l1El.value;\n            workData.l2 = '';\n            fillL2(l1El.value);\n            submit();\n        });\n\n        l2El.addEventListener('change', function() {\n            workData.l2 = l2El.value;\n            submit();\n        });\n\n        // 按字符计数（中文输入法组字期间不截断、不上报）\n        var composing = false;\n        titleEl.addEventListener('compositionstart', function() { composing = true; });\n        titleEl.addEventListener('compositionend', function() { composing = false; onTitleChange(); });\n        titleEl.addEventListener('input', function() { if (!composing) onTitleChange(); });\n\n        function onTitleChange() {\n            var chars = Array.from(titleEl.value);\n            if (chars.length > TITLE_MAX) titleEl.value = chars.slice(0, TITLE_MAX).join('');\n            workData.title = titleEl.value;\n            updateCounter();\n            submit();\n        }\n\n        // ── 提交数据到主应用 ─────────────────────────────────────────────\n        // workData 变化后调用此函数即可自动上报\n        function submit() {\n            window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData)));\n        }\n    </script>\n</body>\n\n</html>",
+                  "language": "html"
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "textarea",
+                "name": "填写您的prompt（题目）",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": true,
+                "config": {
+                  "diff_query": [],
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "dynamic_rule": [],
+                  "id": 65,
+                  "is_count": true,
+                  "is_file_upload": true,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>构建您的prompt（题目）</p>",
+                  "placeholder": "告诉 Agent 它是谁、要完成什么、在哪里找输入、用什么软件、产物交到哪里。\n* 一个工作流，而不是一串操作步骤：描述\"要交付的结果\"和业务约束，不要把您自己的操作 SOP 一步步写给 Agent，比如让 Agent 自己决定打开哪个软件、走哪条路径等，这些可以放到考点中但不要在题目指出。\n* 给agent的指令要像真人提的需求，契约集中放在文件里：\n    * Prompt 用自然语言写清目标和关键业务规则；\n    * 文件名、字段、单位、精度、坐标系等机械约定统一放进输出契约（input/constraint/）\n    * Prompt 里只写一句\"格式要求见 xxx，必须遵守\"，这样指令读起来像真实需求，改评分代码时也不容易和指令对不上。\n\n* 必须写明：\n    * 角色与目标（例：\"你是一名操作风险分析师……\"）；\n    * 可见输入的路径；\n    * 专业软件题要求说明\"产物须由 xxx 软件生成\"；\n    * 输出契约路径；\n    * 不可修改输入文件；\n\n* 可以不写：行业通识、能从输入文件推断出的信息（如文件用途、字段含义）、评分的具体阈值。",
+                  "format": 0,
+                  "file_export_fields": "填写您的prompt（题目）_files"
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "fileUpload",
+                "name": "上传相关附件并填写附件说明（遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "accept_preset": "all",
+                  "allow_delete": true,
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "id": 77,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>上传相关附件并填写附件说明（遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）</p>",
+                  "placeholder": "    * 必须来自真实项目（脱敏后）或可溯源的公开数据（标注来源与快照日期），禁止AI构造数据。\n    * 格式多样、规模真实、信息分散在多个文件里，通常会显著增加难度。（PDF 图纸 / 年报 / 法规、xlsx 多 sheet、CSV/TSV/JSON 混合且有 schema 漂移、DICOM / TIFF / FASTQ、视频音频、上百份文件的语料库）\n    * 需要联网下载的数据，一律固化为快照放进输入文件 ；确需在线的（如下载公开年报），须保证源站稳定，并在评测中校验文件哈希。\n    * 可以放干扰文件，但要能从内容上判断与任务无关。\n>**输入5个以上文件（附件总量 ≥100KB），至少含一种非纯文本格式；信息分散在多份文件里，至少有一处冲突或漏项要自己发现**\n\n>  **单独给一份输入文件清单，给出每个文件的一句话说明**",
+                  "format": 0,
+                  "accept_exts": [
+                    ".zip",
+                    ".tar",
+                    ".gz",
+                    ".tgz",
+                    ".tar.gz",
+                    ".bz2",
+                    ".tbz2",
+                    ".tar.bz2",
+                    ".rar",
+                    ".7z",
+                    ".xz",
+                    ".tar.xz",
+                    ".xlsx",
+                    ".docx",
+                    ".pptx",
+                    ".pdf",
+                    ".txt",
+                    ".ppt",
+                    ".doc",
+                    ".xls",
+                    ".xlsm",
+                    ".xlsb",
+                    ".xltx",
+                    ".xltm",
+                    ".csv",
+                    ".docm",
+                    ".dotx",
+                    ".dotm",
+                    ".rtf",
+                    ".pptm",
+                    ".potx",
+                    ".potm",
+                    ".ppsx",
+                    ".ppsm",
+                    ".text",
+                    ".md",
+                    ".json",
+                    ".xml",
+                    ".log",
+                    ".mobi",
+                    ".azw",
+                    ".azw3",
+                    ".epub",
+                    ".jpg",
+                    ".png",
+                    ".jpeg",
+                    ".gif",
+                    ".bmp",
+                    ".webp",
+                    ".mp3",
+                    ".wav",
+                    ".mp4",
+                    ".mov"
+                  ],
+                  "max_size_mb": 10240,
+                  "max_count": 10
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "textarea",
+                "name": "上传相关附件并填写附件说明（点击本输入框右下角图标上传附件，遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）复制",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": true,
+                "config": {
+                  "diff_query": [],
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "dynamic_rule": [],
+                  "id": 69,
+                  "is_count": true,
+                  "is_file_upload": true,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>给出软件环境</p>",
+                  "placeholder": "    * 写明您的操作系统（Ubuntu / Windows/Mac）、软件名与精确版本、是否需要商业授权、启动入口；\n    * 优先使用免费或开源软件；商业软件题请注明授权方式（必须在我们镜像也下能授权，本人有授权不算）；\n    * 写明算力需求（CPU 核数、内存、是否需要 GPU）和合理时限（默认 x 小时，最长 x小时）；\n    * 整体环境须可在我们的镜像上从干净状态跑通，无法复现的题目一律打回；\n",
+                  "format": 0,
+                  "file_export_fields": "软件环境"
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "textarea",
+                "name": "您的标准答案与文字说明【右下角上传】复制",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "diff_query": [],
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "dynamic_rule": [],
+                  "id": 70,
+                  "is_count": true,
+                  "is_file_upload": true,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>给出题目的输出契约（如有的话请填写/右下角上传）</p>",
+                  "placeholder": ">**具体要求的交付文件名、格式、schema / 模板**\n**如果「该报哪些项」本身是考点，契约里不得列出这些项**",
+                  "format": 0,
+                  "file_export_fields": "输出契约_files"
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "fileUpload",
+                "name": "给出题目的参考产物与文字说明（遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "accept_preset": "all",
+                  "allow_delete": true,
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "id": 80,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>给出题目的参考产物与文字说明（遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）</p>",
+                  "placeholder": "* 参考产物是您（或您的团队）当时真实交付的结果，或依据原项目重新做出的结果，必须能由\"任务描述 + 输入文件 + 指定软件\"独立复现。\n* 参考产物要能通过全部门槛并拿到满分；存在多个合理解时（如优化题、建模题），可设计为相对参考解的质量阈值（例：路线成本在已知最优解的 1% 以内），而不是逐值比对。\n* 结果依赖随机性的，请固定随机种子，或给出结果的可接受区间。\n* 计算类题目附上计算过程或生成脚本，便于复核。",
+                  "format": 0,
+                  "accept_exts": [
+                    ".zip",
+                    ".tar",
+                    ".gz",
+                    ".tgz",
+                    ".tar.gz",
+                    ".bz2",
+                    ".tbz2",
+                    ".tar.bz2",
+                    ".rar",
+                    ".7z",
+                    ".xz",
+                    ".tar.xz",
+                    ".xlsx",
+                    ".docx",
+                    ".pptx",
+                    ".pdf",
+                    ".txt",
+                    ".ppt",
+                    ".doc",
+                    ".xls",
+                    ".xlsm",
+                    ".xlsb",
+                    ".xltx",
+                    ".xltm",
+                    ".csv",
+                    ".docm",
+                    ".dotx",
+                    ".dotm",
+                    ".rtf",
+                    ".pptm",
+                    ".potx",
+                    ".potm",
+                    ".ppsx",
+                    ".ppsm",
+                    ".text",
+                    ".md",
+                    ".json",
+                    ".xml",
+                    ".log",
+                    ".mobi",
+                    ".azw",
+                    ".azw3",
+                    ".epub",
+                    ".jpg",
+                    ".png",
+                    ".jpeg",
+                    ".gif",
+                    ".bmp",
+                    ".webp",
+                    ".mp3",
+                    ".wav",
+                    ".mp4",
+                    ".mov"
+                  ],
+                  "max_size_mb": 10240,
+                  "max_count": 10
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "fileUpload",
+                "name": "给出一份错误产物与文字说明（遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "accept_preset": "all",
+                  "allow_delete": true,
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "id": 79,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>给出一份错误产物与文字说明（遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）</p>",
+                  "placeholder": "> 错误产物定义：一份\"格式完整、看起来合理，但方法或口径错一处\"的产物，用来证明评测能识别真实的易错点。\n\n> 错误产物要求：\n* 只错一处业务 / 方法口径，不做工程破坏：例如分母取错、筛选门槛漏掉一层、坐标系或单位用错、统计区间偏移、剔除规则漏了一条、用了错误的算法版本。错误沿计算链自然传导。\n* 必须对应真实的易错点：最好是前沿 Agent 试跑时实际犯过的错，其次是不懂行的人会自然犯的错。\n* 得分要落在合理区间：负样例得分建议在 20%–90%；90% 以上说明评测对该口径没有区分度，要补检查项或收紧容差；接近 0 则要检查评测是否过于笼统、一错全错。\n\n不建议\n* 不产出交付物、改文件名或路径、写出无法打开的文件---这类硬伤由门槛兜底，不能证明评测有区分度；\n* 对数值做大面积随机扰动、整列乘系数、清空置零。",
+                  "format": 0,
+                  "accept_exts": [
+                    ".zip",
+                    ".tar",
+                    ".gz",
+                    ".tgz",
+                    ".tar.gz",
+                    ".bz2",
+                    ".tbz2",
+                    ".tar.bz2",
+                    ".rar",
+                    ".7z",
+                    ".xz",
+                    ".tar.xz",
+                    ".xlsx",
+                    ".docx",
+                    ".pptx",
+                    ".pdf",
+                    ".txt",
+                    ".ppt",
+                    ".doc",
+                    ".xls",
+                    ".xlsm",
+                    ".xlsb",
+                    ".xltx",
+                    ".xltm",
+                    ".csv",
+                    ".docm",
+                    ".dotx",
+                    ".dotm",
+                    ".rtf",
+                    ".pptm",
+                    ".potx",
+                    ".potm",
+                    ".ppsx",
+                    ".ppsm",
+                    ".text",
+                    ".md",
+                    ".json",
+                    ".xml",
+                    ".log",
+                    ".mobi",
+                    ".azw",
+                    ".azw3",
+                    ".epub",
+                    ".jpg",
+                    ".png",
+                    ".jpeg",
+                    ".gif",
+                    ".bmp",
+                    ".webp",
+                    ".mp3",
+                    ".wav",
+                    ".mp4",
+                    ".mov"
+                  ],
+                  "max_size_mb": 10240,
+                  "max_count": 10
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "codeEditor",
+                "name": "填写考点清单",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "chatUid": "72d145cb-a115-4854-83a7-e4fa7ffd2b89",
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "id": 73,
+                  "layout": "left",
+                  "pre_fill_field": ""
+                },
+                "data": {
+                  "label": "<p>填写考点清单</p>",
+                  "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后调用 submit() 即可自动上报，无需提交按钮。\n        导入字段为非必填项，workData 初始可能为空对象 {}。\n\n        【workData 字段】\n        rubrics: [{ desc: 考点描述, weight: 权重% }]\n    -->\n    <div class=\"container\">\n        <!-- 设计要求 -->\n        <section class=\"guide\">\n            <p>考点清单用于通过自动化（代码 / LLM Judge）方式逐项检查模型给出的结果是否符合要求。代码判定客观指标，LLM Judge 判定主观任务质量。</p>\n            <p>总分由若干检查点维度加权求和，按百分比给每个检查点赋予 <b>{{ W_MIN }}%–{{ W_MAX }}%</b> 的权重，总权重为 <b>{{ TOTAL }}%</b>。</p>\n            <table class=\"guide-table\">\n                <thead>\n                    <tr>\n                        <th class=\"col-req\">rubrics 要求</th>\n                        <th>简述释义</th>\n                    </tr>\n                </thead>\n                <tbody>\n                    <tr v-for=\"req in REQUIREMENTS\" :key=\"req.name\">\n                        <td>{{ req.name }}</td>\n                        <td>\n                            <ul>\n                                <li v-for=\"(line, j) in req.lines\" :key=\"j\">{{ line }}</li>\n                            </ul>\n                        </td>\n                    </tr>\n                </tbody>\n            </table>\n            <button class=\"link-btn\" type=\"button\" @click=\"showExample = true\">查看维度设计参考示例</button>\n        </section>\n\n        <!-- 考点填写 -->\n        <div class=\"summary\">\n            给出 {{ MIN_COUNT }} 条及以上考点，每条填写描述，每条权重 {{ W_MIN }}–{{ W_MAX }}，所有考点权重合计须为 {{ TOTAL }}；\n            当前 <b class=\"num\">{{ items.length }}</b> 条，权重合计\n            <b :class=\"['num', { bad: !totalOk }]\">{{ totalWeight }}</b>/{{ TOTAL }}。\n        </div>\n\n        <table class=\"rubric-table\">\n            <thead>\n                <tr>\n                    <th class=\"col-idx\">#</th>\n                    <th>考点描述</th>\n                    <th class=\"col-weight\">权重%</th>\n                    <th class=\"col-op\">操作</th>\n                </tr>\n            </thead>\n            <tbody>\n                <tr v-for=\"(item, i) in items\" :key=\"i\">\n                    <td class=\"col-idx idx\">{{ i + 1 }}</td>\n                    <td>\n                        <textarea v-model=\"item.desc\" rows=\"3\" placeholder=\"描述一个客观、可判定的检查点，只检查一件事\"></textarea>\n                    </td>\n                    <td class=\"col-weight\">\n                        <input v-model.number=\"item.weight\" type=\"number\" :min=\"W_MIN\" :max=\"W_MAX\" step=\"1\"\n                            :placeholder=\"`${W_MIN}–${W_MAX}`\"\n                            :class=\"{ bad: !weightEmpty(item.weight) && !weightOk(item.weight) }\">\n                    </td>\n                    <td class=\"col-op\">\n                        <button class=\"text-btn\" type=\"button\" @click=\"removeItem(i)\">删除</button>\n                    </td>\n                </tr>\n                <tr v-if=\"!items.length\">\n                    <td colspan=\"4\" class=\"empty-row\">暂无考点，点击右下角「添加要点」开始填写</td>\n                </tr>\n            </tbody>\n        </table>\n\n        <div class=\"footer\">\n            <button class=\"export-btn\" type=\"button\" @click=\"exportJson\">导出 JSON</button>\n            <button class=\"link-btn\" type=\"button\" @click=\"addItem\">添加要点</button>\n        </div>\n        <div v-if=\"issues.length\" class=\"tip warn\">待完善：{{ issues.join('；') }}</div>\n        <div v-else class=\"tip ok\">已满足填写要求</div>\n\n        <!-- 维度设计参考示例弹窗 -->\n        <div v-if=\"showExample\" class=\"modal-mask\" @click.self=\"showExample = false\">\n            <div class=\"modal\">\n                <div class=\"modal-header\">\n                    <span>维度设计参考示例</span>\n                    <button class=\"close-btn\" type=\"button\" @click=\"showExample = false\">×</button>\n                </div>\n                <div class=\"modal-body\">\n                    <table class=\"guide-table\">\n                        <thead>\n                            <tr>\n                                <th>维度</th>\n                                <th>适用产物</th>\n                                <th>设计要点</th>\n                                <th>简述示例</th>\n                            </tr>\n                        </thead>\n                        <tbody>\n                            <tr v-for=\"d in DIMENSIONS\" :key=\"d.name\">\n                                <td><b>{{ d.name }}</b></td>\n                                <td>{{ d.products }}</td>\n                                <td>{{ d.points }}</td>\n                                <td>{{ d.example }}</td>\n                            </tr>\n                        </tbody>\n                    </table>\n                </div>\n            </div>\n        </div>\n    </div>\n</template>\n\n<script setup>\n    import { ref, computed, watch, onMounted } from 'vue';\n\n// ── 规则常量 ─────────────────────────────────────────────────────\nconst MIN_COUNT = 10;\nconst W_MIN = 2;\nconst W_MAX = 10;\nconst TOTAL = 100;\n\nconst newItem = () => ({ desc: '', weight: null });\nconst defaultRubrics = () => Array.from({ length: MIN_COUNT }, newItem);\n\n// ── 数据定义 ──────────────────────────────────────────────────────\n// 默认铺 MIN_COUNT 个空行；直接写进初值，不会触发 watch 上报\nconst workData = ref({ rubrics: defaultRubrics() });   // 可编辑工作数据，UI 渲染和编辑都基于它\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data;\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            workData.value = parsed != null ? parsed : {};\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    window.__postToParent('INIT_DATA', {});\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n\n// ── 参考数据 ─────────────────────────────────────────────────────\nconst REQUIREMENTS = [\n    { name: '完整性', lines: ['所有考点要涵盖 Prompt 中的所有要求，不应有遗漏'] },\n    { name: '权重分布合理', lines: ['核心点、关键点高权重分配', '非重要但有关联点低权重分配', '无关点不设立', '且每一个评测点都要能从题目或约束中找到出处'] },\n    { name: '边界清晰', lines: ['既不能苛刻到正确产物也拿不到满分（例：浮点求和顺序、合理的等价表示），也不能宽松到\"看起来对\"就过', '必须客观、可判定，避免主观描述和模糊抽象表达', '每个考点都应只检查一件事（要么0分，要么1分）'] },\n    { name: '不重复扣分', lines: ['一处上游错误自然传导到多个下游指标是合理的，但不要为同一个错误设置多条同义检查'] },\n    { name: '不检查过程，只检查产物', lines: ['不要求特定的代码写法、工具或操作路径，除非\"必须用指定软件生成\"本身就是业务要求（此时用软件特有的文件格式或文件头来校验）'] }\n];\n\nconst DIMENSIONS = [\n    { name: '精确值 / 哈希', products: '下载文件、离散答案、编码结果', points: 'MD5 / 字符串精确匹配；先做规范化（去空白、统一大小写）', example: '年报下载用 MD5 校验 PDF；数学分类题比对规范化 JSON' },\n    { name: '结构化数值 / 表格字段 + 容差', products: 'JSON、CSV、xlsx、SQLite', points: '逐字段比对，容差写进清单（绝对 / 相对 / 小数位），行键匹配', example: '资产负债表逐字段精确匹配，得分为正确字段占比；样本量误差 3% 以内' },\n    { name: '几何 / 曲面 / 点云距离', products: '3D 网格、CAD、刀具路径', points: 'Chamfer 距离、IoU、尺寸误差，统一坐标系与单位', example: 'BIM 建模题比对几何与必需构件' },\n    { name: '视觉外观（视觉 LLM 评判）', products: '渲染图、动画帧、设计稿', points: '固定渲染视角和参数，拆成若干二元 YES/NO 问题，得分 = YES 数 / 问题数', example: '渲染 12 个标准视角，回答 8 个二元问题' },\n    { name: '行为 / 世界状态', products: '游戏、ERP、仿真、BPMN', points: '固定输入轨迹回放，或查询软件数据库状态', example: 'Odoo 用 psql 查业务单据；RPGMaker 回放后比对地图与事件' },\n    { name: '重跑式评测', products: '模型、脚本、管道', points: '用隐藏测试集重跑 Agent 交付的脚本，再算指标', example: 'IHDP 题重跑 predict.sh，计算 PEHE' },\n    { name: '结构化文本评分细则', products: '备忘录、报告', points: '先过结构门槛（必备标题、明确结论），再按可客观判定的要点打分，要点须绑定可观测证据', example: 'PE 筛选备忘录必须给出 Go / No-Go / Hold' }\n];\n\n// ── 交互状态 ─────────────────────────────────────────────────────\nconst showExample = ref(false);\n\n// 主应用下发的数据没有 rubrics（或为空数组）时，同样铺满默认空行\nwatch(() => workData.value, v => {\n    if (v && (!Array.isArray(v.rubrics) || !v.rubrics.length)) {\n        v.rubrics = defaultRubrics();\n    }\n});\n\nconst items = computed(() => (Array.isArray(workData.value.rubrics) ? workData.value.rubrics : []));\n\nfunction addItem() {\n    if (!Array.isArray(workData.value.rubrics)) workData.value.rubrics = [];\n    workData.value.rubrics.push(newItem());\n}\n\nfunction removeItem(i) {\n    workData.value.rubrics.splice(i, 1);\n}\n\n// v-model.number 清空输入框后得到 ''，与初值 null 一并视为未填\nconst weightEmpty = w => w === null || w === undefined || w === '';\nconst weightOk = w => typeof w === 'number' && w >= W_MIN && w <= W_MAX;\n\nconst totalWeight = computed(() => {\n    const sum = items.value.reduce((s, it) => s + (Number(it.weight) || 0), 0);\n    return Math.round(sum * 100) / 100;\n});\nconst totalOk = computed(() => totalWeight.value === TOTAL);\n\n// 列出满足条件的行号，如「第 1、3 条」\nfunction rowsWhere(pred) {\n    return items.value.map((it, i) => (pred(it) ? i + 1 : 0)).filter(Boolean);\n}\n\nconst issues = computed(() => {\n    const list = [];\n    if (items.value.length < MIN_COUNT) list.push(`填写 ${MIN_COUNT} 条及以上考点（当前 ${items.value.length} 条）`);\n    const noDesc = rowsWhere(it => !String(it.desc || '').trim());\n    if (noDesc.length) list.push(`第 ${noDesc.join('、')} 条未填写描述`);\n    const noW = rowsWhere(it => weightEmpty(it.weight));\n    if (noW.length) list.push(`第 ${noW.join('、')} 条未填写权重`);\n    const badW = rowsWhere(it => !weightEmpty(it.weight) && !weightOk(it.weight));\n    if (badW.length) list.push(`第 ${badW.join('、')} 条权重需在 ${W_MIN}–${W_MAX} 之间`);\n    if (!totalOk.value) list.push(`权重合计须为 ${TOTAL}（当前 ${totalWeight.value}）`);\n    return list;\n});\n\n// 导出已填写描述的考点（跳过空行），序号按导出后的顺序重排\nfunction exportJson() {\n    const rubrics = items.value\n        .filter(it => String(it.desc || '').trim())\n        .map((it, i) => ({ index: i + 1, desc: it.desc.trim(), weight: it.weight }));\n    if (!rubrics.length) {\n        alert('还没有填写任何考点');\n        return;\n    }\n    const blob = new Blob([JSON.stringify(rubrics, null, 2)], { type: 'application/json' });\n    const a = document.createElement('a');\n    a.href = URL.createObjectURL(blob);\n    a.download = 'rubrics.json';\n    document.body.appendChild(a);\n    a.click();\n    a.remove();\n    // 延迟释放，避免部分浏览器在下载开始前就失效\n    setTimeout(() => URL.revokeObjectURL(a.href), 1000);\n}\n</script>\n\n<style>\n    .container {\n        padding: 24px;\n        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n            'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n        font-size: 14px;\n        color: #303133;\n    }\n\n    /* 设计要求 */\n    .guide {\n        margin-bottom: 20px;\n        padding: 16px 20px;\n        background: #f7f9fc;\n        border: 1px solid #e4e9f2;\n        border-radius: 8px;\n        line-height: 1.7;\n    }\n\n    .guide-title {\n        margin: 0 0 8px;\n        font-size: 16px;\n    }\n\n    .guide p {\n        margin: 0 0 6px;\n        color: #606266;\n    }\n\n    .guide-table {\n        width: 100%;\n        border-collapse: collapse;\n        margin: 10px 0;\n        background: #fff;\n    }\n\n    .guide-table th,\n    .guide-table td {\n        border: 1px solid #dcdfe6;\n        padding: 8px 12px;\n        text-align: left;\n        vertical-align: top;\n    }\n\n    .guide-table th {\n        background: #4596f0;\n        color: #fff;\n        font-weight: 500;\n    }\n\n    .guide-table ul {\n        margin: 0;\n        padding-left: 18px;\n    }\n\n    .col-req {\n        width: 160px;\n    }\n\n    /* 考点表 */\n    .summary {\n        margin-bottom: 8px;\n        color: #606266;\n    }\n\n    .num {\n        color: #409eff;\n    }\n\n    .num.bad {\n        color: #e6a23c;\n    }\n\n    .rubric-table {\n        width: 100%;\n        border-collapse: collapse;\n    }\n\n    .rubric-table th {\n        padding: 10px 8px;\n        text-align: left;\n        font-weight: 600;\n        color: #606266;\n        border-bottom: 2px solid #ebeef5;\n    }\n\n    .rubric-table td {\n        padding: 10px 8px;\n        border-bottom: 1px solid #ebeef5;\n        vertical-align: middle;\n    }\n\n    .col-idx {\n        width: 32px;\n    }\n\n    .idx {\n        color: #909399;\n    }\n\n    .col-weight {\n        width: 90px;\n    }\n\n    .col-op {\n        width: 56px;\n        text-align: center;\n    }\n\n    .rubric-table textarea,\n    .rubric-table input {\n        width: 100%;\n        box-sizing: border-box;\n        font: inherit;\n        color: #303133;\n        background: #f5f7fa;\n        border: 1px solid transparent;\n        border-radius: 6px;\n    }\n\n    .rubric-table textarea {\n        padding: 8px 10px;\n        resize: vertical;\n        min-height: 64px;\n    }\n\n    .rubric-table input {\n        height: 40px;\n        text-align: center;\n    }\n\n    .rubric-table textarea:focus,\n    .rubric-table input:focus {\n        outline: none;\n        border-color: #409eff;\n        background: #fff;\n    }\n\n    .rubric-table input.bad {\n        border-color: #e6a23c;\n    }\n\n    .empty-row {\n        text-align: center;\n        color: #909399;\n        padding: 24px 0;\n    }\n\n    /* 按钮与提示 */\n    .link-btn,\n    .text-btn {\n        padding: 0;\n        border: none;\n        background: none;\n        font: inherit;\n        cursor: pointer;\n    }\n\n    .link-btn {\n        color: #409eff;\n    }\n\n    .link-btn:hover {\n        color: #66b1ff;\n    }\n\n    .text-btn {\n        color: #a8abb2;\n    }\n\n    .text-btn:hover {\n        color: #f56c6c;\n    }\n\n    .footer {\n        display: flex;\n        justify-content: space-between;\n        align-items: center;\n        margin-top: 14px;\n        font-size: 15px;\n    }\n\n    .export-btn {\n        height: 26px;\n        padding: 0 10px;\n        font-size: 12px;\n        color: #409eff;\n        background: #ecf5ff;\n        border: 1px solid #b3d8ff;\n        border-radius: 4px;\n        cursor: pointer;\n    }\n\n    .export-btn:hover {\n        color: #fff;\n        background: #409eff;\n        border-color: #409eff;\n    }\n\n    .tip {\n        margin-top: 10px;\n    }\n\n    .tip.warn {\n        color: #e6a23c;\n    }\n\n    .tip.ok {\n        color: #67c23a;\n    }\n\n    /* 弹窗 */\n    .modal-mask {\n        position: fixed;\n        inset: 0;\n        z-index: 1000;\n        display: flex;\n        align-items: center;\n        justify-content: center;\n        background: rgba(0, 0, 0, 0.45);\n    }\n\n    .modal {\n        width: min(960px, 92vw);\n        max-height: 86vh;\n        display: flex;\n        flex-direction: column;\n        background: #fff;\n        border-radius: 8px;\n        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);\n    }\n\n    .modal-header {\n        display: flex;\n        justify-content: space-between;\n        align-items: center;\n        padding: 14px 20px;\n        font-size: 16px;\n        font-weight: 600;\n        border-bottom: 1px solid #ebeef5;\n    }\n\n    .close-btn {\n        border: none;\n        background: none;\n        font-size: 22px;\n        line-height: 1;\n        color: #909399;\n        cursor: pointer;\n    }\n\n    .close-btn:hover {\n        color: #303133;\n    }\n\n    .modal-body {\n        padding: 16px 20px 20px;\n        overflow: auto;\n        line-height: 1.6;\n    }\n\n    .modal-body .guide-table th {\n        background: #f5f7fa;\n        color: #303133;\n        font-weight: 600;\n    }\n</style>",
+                  "language": "vue"
+                }
+              },
+              {
+                "cate": "mark",
+                "component": "fileUpload",
+                "name": "上传您的“模型轨迹”及“跑分结果”，遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）",
+                "enable_stroke": false,
+                "shuffle_group_id": "",
+                "required": false,
+                "config": {
+                  "accept_preset": "all",
+                  "allow_delete": true,
+                  "displayTitles": [
+                    "marked",
+                    "checked",
+                    "review"
+                  ],
+                  "id": 76,
+                  "layout": "left"
+                },
+                "data": {
+                  "label": "<p>上传您的“模型轨迹”及“跑分结果”，遇见不支持的格式联系对接PMO【如流ID：bzuozuo】）</p>",
+                  "placeholder": ">跑分时使用Claude sonnet 5.5或国产模型智谱 GLM 的旗舰版（非flash 版）/DeepSeek最强模型，并且在 Agent 工具里跑。\n\n> 因为ALE任务按轮次计价，自己验证后上交后通过概率更大，得到的报酬越多\n\n> 我们验收时会用Claude sonnet 5.5 验收跑十次分数，建议您至少用强模型在 Agent 工具里跑一次分数合格后再提交（国产模型跑需要在40%以下，Claude sonnet 5.5需要在60%以下）。\n\n>讲模型输出的结果保存，并保存评分记录，及模型轨迹上传到此处\n\n跑分：\n1.将您的prompt 、附件、契约说明、软件环境给agent，让其根据prompt要求输出产物（不要放与答案相关产物及考点清单），并让其保存模型轨迹文件（json格式）\n2.得到产物后放入你的考点清单，让你的agent给它交付的产物用考点清单打分，agent会输出得分\n3.如果得分过高需要加大prompt中的难度与复杂度\n",
+                  "format": 0,
+                  "accept_exts": [
+                    ".zip",
+                    ".tar",
+                    ".gz",
+                    ".tgz",
+                    ".tar.gz",
+                    ".bz2",
+                    ".tbz2",
+                    ".tar.bz2",
+                    ".rar",
+                    ".7z",
+                    ".xz",
+                    ".tar.xz",
+                    ".xlsx",
+                    ".docx",
+                    ".pptx",
+                    ".pdf",
+                    ".txt",
+                    ".ppt",
+                    ".doc",
+                    ".xls",
+                    ".xlsm",
+                    ".xlsb",
+                    ".xltx",
+                    ".xltm",
+                    ".csv",
+                    ".docm",
+                    ".dotx",
+                    ".dotm",
+                    ".rtf",
+                    ".pptm",
+                    ".potx",
+                    ".potm",
+                    ".ppsx",
+                    ".ppsm",
+                    ".text",
+                    ".md",
+                    ".json",
+                    ".xml",
+                    ".log",
+                    ".mobi",
+                    ".azw",
+                    ".azw3",
+                    ".epub",
+                    ".jpg",
+                    ".png",
+                    ".jpeg",
+                    ".gif",
+                    ".bmp",
+                    ".webp",
+                    ".mp3",
+                    ".wav",
+                    ".mp4",
+                    ".mov"
+                  ],
+                  "max_size_mb": 10240,
+                  "max_count": 10
+                }
+              }
+            ],
+            "create_time": 1795415088,
+            "update_time": 1795415088,
+            "dynamic_rule": []
+          },
+          "mark": [],
+          "mark_fit": [],
+          "mark_tmp": [],
+          "check_tmp": [],
+          "review_tmp": [],
+          "stroke": [],
+          "tag": [],
+          "comment": [],
+          "project_info": {
+            "admin_ids": [
+              "U5Ju7zlLD4"
+            ],
+            "status": 200,
+            "flow_params": {
+              "flow_config": [
+                {
+                  "by_type": "percent",
+                  "flow_type": "marked",
+                  "value": 0
+                },
+                {
+                  "by_type": "percent",
+                  "flow_type": "review",
+                  "value": 50
+                }
+              ],
+              "rm_type": 1,
+              "review_auto_revert": {
+                "auto": false,
+                "err_rate": 50,
+                "with_passed": false,
+                "reject_to_group": false
+              },
+              "check_ratio_configured": false,
+              "review_ratio_configured": false,
+              "cur_round_review_sampled": false,
+              "return_disable": true,
+              "content_style": "markdown",
+              "review_status_list": null,
+              "refresh_times": false,
+              "review_historys": null
+            },
+            "left_sidebar_config": [],
+            "project_name": "交付｜【ALE】项目",
+            "project_id": 10566,
+            "dispatch_type": "system",
+            "user_power_type": "groupanduser",
+            "select_word_config": {
+              "tags": null,
+              "remark": {
+                "type": "",
+                "color": "",
+                "color_name": ""
+              },
+              "advanced_config": {
+                "enable": false,
+                "option_config": {
+                  "option_values": null
+                },
+                "comment_config": {
+                  "enable": false
+                },
+                "custom_add_tag_config": {
+                  "enable": false
+                }
+              }
+            },
+            "project_source": 2
+          },
+          "premark": {},
+          "org_info": {
+            "org_id": 0,
+            "org_name": ""
+          },
+          "question": {
+            "question_id": 7678301,
+            "project_id": 10566,
+            "batch_id": 22878,
+            "task_id": 161669,
+            "flow_id": 442846,
+            "user_id": "AeqrKB2sz3",
+            "flow_user_name": "小黄人很坏",
+            "flow_group_id": 0,
+            "flow_group_name": "",
+            "round_mark": 1,
+            "round_check": 0,
+            "round_review": 0,
+            "status": 12,
+            "type": 2,
+            "cnt_return": 0,
+            "flag_return": 0,
+            "is_multi": 0,
+            "data_query": "33",
+            "data_dialog": "",
+            "data_reference": "",
+            "data_other": {
+              "link": "33",
+              "query": "33"
+            },
+            "dispatcher_time": 1796626969,
+            "check_result": 0,
+            "review_result": 0,
+            "create_time": 1796114396,
+            "update_time": 1796626969
+          },
+          "batch_info": {
+            "status": 0,
+            "deadline": 0
+          },
+          "favorite_info": {
+            "collect_id": 0,
+            "question_id": 0,
+            "collect_uid": "00000000",
+            "collect_uname": "",
+            "is_favorite": false,
+            "collect_time": 0
+          },
+          "task_info": {
+            "name": "ALE-多行业工作流项目_小黄人很坏_2",
+            "select_word_params": [],
+            "select_word_config": null,
+            "label_standard": {
+              "file_standard_list": [
+                {
+                  "name": "ALE-多行业专业工作流任务.pdf",
+                  "url": "https://ailabel-online.bj.bcebos.com/dad80812-d983-4e4c-bcd8-c01b83f941b2.pdf?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-27T02%3A37%3A04Z%2F-1%2Fhost%2F48236f1e398be98c3030421950fcd242565cf54209ac01842a60be0e41338ec7"
+                }
+              ],
+              "text_standard": "{\"ops\":[{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/bd945ba6-7433-47c5-908b-84803e634509.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A06%3A29Z%2F-1%2Fhost%2F31984b54de1c8c252eed99c31401d395fb983bdcc974b4438b4021056e1a179b\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/722a3927-ddd1-45d3-8deb-2f4f8b8fe139.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A06%3A46Z%2F-1%2Fhost%2F5de44ea9a373305d27168e699bfd4b3414f421dde8f16f7e876dfbaf62183e61\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/e1794ab9-5135-4b1e-93e5-97c99d4a15ba.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A07%3A07Z%2F-1%2Fhost%2Fa882b426179251ed4ef5b7b6a1c0c748df22663ed44c83a6d358ca0067568466\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/0431a79c-16db-4951-99a8-7719dc2d1ebc.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A07%3A37Z%2F-1%2Fhost%2Ff8b837a675e70b547fd8e94a6ee2c6f984828269342fb9bc02bf322b316d5462\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/6c52df19-f3af-4ea8-87b1-8f2e46b54998.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-11-05T08%3A53%3A35Z%2F-1%2Fhost%2Fdfb3252c5cb4caf343d4dcb2eb91403545f0591f7e7fec4355aa6b695a3194c5\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/5201fc0a-2c92-4bfa-a975-249365635f38.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-11-05T08%3A54%3A26Z%2F-1%2Fhost%2Fdc14ebb49df0421bbcd0c34b80d1ed39e286d2e8c43435694237fa2992b3704b\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/726d41ab-99cd-4379-b0f8-01f906fd64a6.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A08%3A33Z%2F-1%2Fhost%2F08da202e7026adedd637d51f7095ac44be1d36178279a48297f1785dbad6b764\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/42fa6fcb-b0ab-4d0d-812a-89ecf653fe2f.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A08%3A49Z%2F-1%2Fhost%2F6a25a90bee968a7039bcc9d63af72614bbf71a53078651e4ca8862fc91d95172\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/58d14ec9-075c-47de-a5cf-0803f9a250ef.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A09%3A02Z%2F-1%2Fhost%2Fcf2394237c8013ace58af15c8aa831a22916702a7bfca013d86668a8cd57027b\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/548a6063-65f9-4a98-854f-9b7dbfd82504.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A09%3A21Z%2F-1%2Fhost%2Fa8e0eebdeb053ad53b79e77ae518db595194f46b226e51b6a356df45fd0e0ed2\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/3a140ddf-56a6-4d51-94ce-8302a78db003.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-28T07%3A09%3A34Z%2F-1%2Fhost%2Fc5c6be596260cc8c35642352c57a42ad03c1a5f3bd9dc1816c91389a3136fa35\"}},{\"insert\":\"\\n\"}]}",
+              "type": 1
+            },
+            "flow_params": {
+              "flow_config": [
+                {
+                  "by_type": "percent",
+                  "flow_type": "marked",
+                  "value": 0
+                },
+                {
+                  "by_type": "percent",
+                  "flow_type": "review",
+                  "value": 50
+                }
+              ],
+              "rm_type": 1,
+              "review_auto_revert": {
+                "auto": false,
+                "err_rate": 50,
+                "with_passed": false,
+                "reject_to_group": false
+              },
+              "check_ratio_configured": false,
+              "review_ratio_configured": false,
+              "cur_round_review_sampled": false,
+              "return_disable": true,
+              "content_style": "markdown",
+              "review_status_list": null,
+              "refresh_times": false,
+              "review_historys": null
+            },
+            "complete_num": 0,
+            "remark_num": 0,
+            "min_time": 0,
+            "max_time": 0,
+            "follow_up_check": 0,
+            "status": 200,
+            "keymap_active": 1
+          }
+        },
+        "ext": null,
+        "request_id": "307044587",
+        "request_time": "2026-12-07 15:19:45"
+      }
+    },
+    {
+      "url": "/api/v1/project/task/claim_count?business_mode=vertical&task_id=161669&project_id=10566&batch_id=22878&_v=1.10.17",
+      "status": 200,
+      "body": {
+        "code": 0,
+        "message": "success",
+        "data": {
+          "claim_count": 1,
+          "claim_limit": 5,
+          "can_claim": true
+        },
+        "ext": null,
+        "request_id": "307044588",
+        "request_time": "2026-12-07 15:19:45"
+      }
+    },
+    {
+      "url": "/api/v1/project/task/claim_count?business_mode=vertical&task_id=161668&project_id=10566&batch_id=22796&_v=1.10.17",
+      "status": 200,
+      "body": {
+        "code": 0,
+        "message": "success",
+        "data": {
+          "claim_count": 0,
+          "claim_limit": 5,
+          "can_claim": true
+        },
+        "ext": null,
+        "request_id": "307044589",
+        "request_time": "2026-12-07 15:19:45"
+      }
+    },
+    {
+      "url": "/api/v1/project/settle_rule?business_mode=vertical&project_id=10566&_v=1.10.17",
+      "status": 200,
+      "body": {
+        "code": 20114,
+        "message": "user permission denied",
+        "request_id": "307044586",
+        "request_time": "2026-12-07 15:19:45"
+      }
+    },
+    {
+      "url": "/api/v1/exam/project?business_mode=vertical&id=475&_v=1.10.17",
+      "status": 200,
+      "body": {
+        "code": 20114,
+        "message": "user permission denied",
+        "request_id": "307044591",
+        "request_time": "2026-12-07 15:19:45"
+      }
+    },
+    {
+      "url": "/api/v1/exam/project/detail/question/list?business_mode=vertical",
+      "status": 200,
+      "body": {
+        "code": 20116,
+        "message": "exam project token is empty",
+        "ext": null,
+        "request_id": "307044590",
+        "request_time": "2026-12-07 15:19:45"
+      }
+    }
+  ]
+}

@@ -5,20 +5,43 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 
 # ai-distill 工作流操作规则
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+用户要求按历史单卷独立验证 ALE Skill 时，先走[独立网页复现](../projects/ALE专家出题/Agent精简操作与实验指南.md#ale-replay)，沿用原交办、原附件与实件盲测。下方步骤 4 派发会追加系统契约，适用于工作流建题。
+
+ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/README.md#gemini-blind) 运行 `gemini blind answer`，冻结答卷后在同一窗口另起 Task 用 `gemini blind grade`。只上传各自回执的 `upload` 文件。
+
+用户指定 Gemini 网页原生 Skill 出题时，先读 `~/.agents/skills/gemini-web-authoring/projects/<主项目>/交接.md`。核对云端入口、授权、冻结来源和 web 容量，按 [CLI](../cli/README.md#gemini-native) 派发既有题目 `step dispatch author_question --provider gemini-web`，保留 attempt ID。仅需接收失败的原会话时使用 `gemini task resume`。不得把作者 Skill 和标答传给盲测会话。
+
+系统 Agent、新期出题初始模型均为 `gpt-6.3-astra medium`。已有期次按 `project settings show` 回读步骤 4，单次覆盖只对本次新派发有效。
+
+步骤 4 通过 `--skill-path` 选定作者 Skill。Codex / AGY 默认以 highest 注入整个目录的 UTF-8 文本，二进制按相对路径与 SHA-256 引用。出题核对 `output/request.json` 中的模型、推理强度、`privilege_tier` 与 `privileged_instructions_sha256`。盲答不挂载作者 Skill。
+
+本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`ALE专家出题` 两个主项目默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。用 `project settings show --project <UUID> --json` 看 `solution_anchors.local_author` 和本期覆盖。验收须对照作者私有 `delivery.json`、记事本版本和实际事件，检查先解后评与分组回读。`focus` 返回空卡时按 `next` 选组。ALE 专家法律题另查实物取证是否在判分之前、是否从公开输入反查未入卡事项。不得把底稿交给答题或独审 Agent。[作者工具](../server/authoring/README.md)
+
 ## 1. 优先级、协作耦合与硬边界
+
+豆包法律题依[标答制作与交付](../toolSkills/doubao-answer-review/references/标答制作与交付.md)执行。步骤 4 默认只写完整文本标答，送测只用 `workflow public-input export` 导出的题面及案卷，核对同版与外发范围。需要标答附件时先用 `workflow authoring recover-draft` 补入同源完整题包并核对新版本。步骤 8 按声明渲染，`workflow delivery-package download` 下载，正式同步从同一 ZIP 取件。另有明确的离线草稿交付委托才走 `feishu local-pack`、`local-check`、`local-sync`。
 
 - **优先级**：`用户当前要求 > 本次任务约定 > 项目配置与项目出题 Skill > 本文件默认规则`。
 - **与根规则及工具 Skill 的分工**：
   - 修改仓库源码、CLI 或文档须同时遵守根 [`AGENTS.md`](../AGENTS.md)（含**代码 + CLI + Skill + Markdown 文档四同步门禁**）；
   - 本文件管工作流调度、状态判读、恢复与交付；路由与 CLI 全表查 [`MAP.md`](MAP.md)，状态分层查 [`ARCHITECTURE.md`](ARCHITECTURE.md)，SSH 远程通道查 [`REMOTE.md`](REMOTE.md)，CLI 参数查 `bun run ai-distill [<前缀>] --help`（或 [`cli/README.md`](../cli/README.md)）；
-  - 专项任务联动读取 [`toolSkills/`](../toolSkills/README.md)（如材料持续补位 `materials-full-capacity-dispatch`、多包统筹组合 `material-bundle-composer`、飞书表操作 `feishu-operations`、豆包网页复测 `doubao-answer-review`、残留核查 `ai-trace-review`）。
+  - 专项任务联动读取 [`toolSkills/`](../toolSkills/README.md)（如材料持续补位 `materials-full-capacity-dispatch`、多包统筹组合 `material-bundle-composer`、飞书表操作 `feishu-operations`、残留核查 `ai-trace-review`）。
+  - 豆包高经济新题或返修候选进入送测、正式提交前，按 [`doubao-answer-review`](../toolSkills/doubao-answer-review/SKILL.md#新题的送测前独审) 核对同版独审与材料用途，跨轮也适用。向外发送前另核授权，正式件核当期来源与交付资格。原样复测、网页接管及修订回放按该 Skill 对应分支处理。
 - **硬禁令**：严禁直连 PG/SQLite 改状态；未获明确授权不重启服务、不跑迁移、不改模型/阈值/提示词/规则、不删数据；写请求超时或断连**严禁换键重发**，先按原任务 ID / `request-key` 回读对账。
+
+**ALE专家出题（含 B 组）步骤 4** 默认向作者隐藏整理建议。操作方选材可用整理记录核查可见范围。建题时只转交有依据的实际委托，避免把整理生成的争点、建议方案或交付清单复制到题名、场景、角色和方向中。
+
+**ALE专家出题 · 法律新题**：在任何加载或直通建题前执行[加载前选材](../toolSkills/ale-legal-pre-submit-audit/SKILL.md#加载前选材)。只有用途获准、同版已审且适配的委托进入待派集合。按[锁版操作](../projects/ALE专家出题/Agent精简操作与实验指南.md#法律新题先选材再占用)分别加载和建题，再用明确的工作流 ID 派发。勿用自动选包或全期命令绕过筛选。已建题、用户限定范围和历史返修沿用原身份。
 
 ## 2. 槽位必吃满铁律与 `<30s` 零记忆流水线 SOP
 
 1. **实时槽位必吃满（严禁闲置空槽或人为串行）**：
    - 派发前必查 `GET /api/system/execution-queue`（或 `bun run ai-distill queue show --json`）实时 `capacity`。**只要待执行合法任务数 `≥` 可用空槽数，单波派发必须 100% 填满当前全部可用槽位**；仅当剩余合法任务少于空槽时一次派完剩余项。
-   - **单波满槽锁死（禁拆波）**：ALE（键名保留 `ale_calibrate_8plus1`）默认 `formal_5`=`5`槽（抽测 `sample_3`=`3`槽；历史 `formal_5plus1`/`sample_3plus1` 自动归一为 `formal_5`/`sample_3`）；ALE专家出题（`ale_expert_platform_eval`）默认 `formal_platform_3slots`=`3`槽（`pilot_platform_2slots`=`2`槽）；初牛（`chuniu_l4_rollout_3models`）默认 `formal_3models`=`3`槽（`sample_2models`=`2`槽、`pilot_1model`=`1`槽）。严禁压低 `max_parallel_subruns` 分波跑；止损由内置 `early_stop_failed` 自动杀在途并撤排队保障。
+   - **单波满槽锁死（禁拆波）**：ALE（键名保留 `ale_calibrate_8plus1`）默认 `formal_5`=`5`槽（抽测 `sample_3`=`3`槽；历史 `formal_5plus1`/`sample_3plus1` 自动归一为 `formal_5`/`sample_3`）；ALE专家出题（`ale_expert_platform_eval` 为可选预演，不阻断第 8 步归档）日常盲测默认 `pilot_platform_2slots`（深审通过后 `gpt-6.1-sol / medium` 单模盲答），正式双模 `formal_platform_3slots`=`3`槽，加强 `formal_platform_redteam_5slots`=`5`槽；初牛（`chuniu_l4_rollout_3models`）默认 `formal_3models`=`3`槽（`sample_2models`=`2`槽、`pilot_1model`=`1`槽）。严禁压低 `max_parallel_subruns` 分波跑；止损由内置 `early_stop_failed` 自动杀在途并撤排队保障。
    - **零延迟跨阶衔接与并行只读**：0 槽 `verify_gate`（`internal`）出题后立过并自动接续多槽标定；独立只读查询必须同轮并行。
 2. **三步标准流水线 SOP（禁手拼大清单、禁派 1 题等 1 题）**：
    ```sh
@@ -60,7 +83,7 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 | 豆包法律/改题/医疗 | 法律/改题常配 `combined_material:true`；医疗逐份真实文书名 | `feishu [draft-]sync[-batch]`（必验 `status=succeeded` 且 `verification.status=passed`）；`workflow delivery show --project <UUID> --all` |
 | Work / Skill Dep. | Work 一包一题五件套；Skill Dep. 步骤4组包 | `workflow delivery-package download` / `skill-dependency download` |
 | ALE | `--skill-path legal\|life_science\|manufacturing`（法律 / 生命科学与医疗 / 制造）→ `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/阿里ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
-| ALE专家出题 | `--skill-path legal\|life_health\|manufacturing`（分行业 `skills/*`）+ 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`) → `ale_expert_platform_eval`(`formal_platform_3slots`=3槽：Stage1深审+100分核验 + 双异构模型离线盲测与无标答盲评，官方`<80`，本地硬过关线`x<50, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
+| ALE专家出题 | `--skill-path legal\|life_science\|life_health\|manufacturing`（分行业 `skills/*` + Step 4 单次第 1 级特权成稿）+ 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`；唯一阻断归档门禁)；`dispatch pipeline` 默认直达第 8 步，传 `--preset` 时可选跑 `ale_expert_platform_eval`(日常 `pilot_platform_2slots`，正式双模显式 `formal_platform_3slots`，双模不拒收死线 `x<80, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>_网页直交包.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | 初牛 | `chuniu_pre_authoring_lock`（支持分册 DOCX/混合 PDF/图像 PDF/原件直通） → `chuniu_harbor_verify_gate`(0槽) → `chuniu_l4_rollout_3models`(`formal_3models`=3槽，>60分早停) | 第8步生成 `delivery_<id>.zip`；整批 `bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR> --require-l4-runs` |
 
 - **显式恢复**（[详情](../cli/README.md#显式恢复与交付确认)）：`workflow authoring restore|select|recover-draft`、`library redaction revalidate`、`library name-revision source|review|preview|apply`、`hook retry`、`attempt resume-hooks`、`workflow archive withdraw`、`workflow deleted-sources|restore-deleted`、`queue adopt|abandon-job|abandon-import|reconcile-failed`。

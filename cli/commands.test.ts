@@ -1,10 +1,13 @@
 /** CLI 命令契约测试：题目1为合成夹具，验证范围、稳定步骤身份、多模型派发、轻量／完整等待和只读结果边界。 */
 import {describe, expect, test} from 'bun:test';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ApiClient} from './client';
 import {HELP,runCommand} from './commands';
+import {publicInputZip} from '../server/publishing/public-input';
+import {buildZip} from '../server/document-generation/xlsx';
+import {sha256Hex} from './shared';
 import {validateManifest} from '../server/batch-dispatch/manifest';
 
 const project = '00000000-0000-4000-8000-000000000001';
@@ -21,6 +24,88 @@ function fixture(reply: (url: URL, init?: RequestInit) => unknown) {
 }
 
 describe('命令范围和结果', () => {
+  test('Gemini 盲测按步骤 4 版本分发公开文本与八栏，拒绝跨版、错卷和覆盖',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'ale-blind-'));
+    const zip=join(root,'case.zip'), input=join(root,'input'), output=join(root,'output');
+    const answer=join(root,'answer.txt');
+    const item={id:'R1',score:100,target_and_points:'a',pass_criteria:'b',professional_rationale:'c',
+      source_location:'d',numeric_and_tolerance:'e',acceptable_alternatives:'f',failure_candidates:'g'};
+    const pkg={schema_version:'ale_expert_v1',domain_l2_code:'LEG-01',starter_project_files:[],
+      input_material_manifest:[{filename:'卷.txt',sha256:sha256Hex('材料')}],
+      rubric_items:[{...item,private:'x'}],reference_files:['private']};
+    const result={question:'公开',reference_answer:'私有',question_version:'q',rubric_version:'r',
+      rubric:[{id:'R1',max_score:100}],ale_expert_package:pkg};
+    const {client}=fixture(()=>({workflow:{id:question},project:{parent_name:'ALE专家出题'},
+      steps:[{ordinal:4,status:'succeeded',result}]}));
+    const args=['gemini','blind','answer','--workflow',question,'--file',zip,'--out-dir',input];
+    const grade=['gemini','blind','grade','--workflow',question,'--input-dir',input,'--file',answer,'--out-dir',output];
+    try{
+      await writeFile(zip,buildZip([{name:'卷.txt',data:'另一卷'}]));
+      await expect(runCommand(args,client)).rejects.toThrow('SHA-256');
+      await writeFile(zip,buildZip([{name:'卷.txt',data:'材料'},{name:'authoring-contract.txt',data:'内部'}]));
+      const sent=await runCommand(args,client);
+      const text='公开\n\n===== 卷.txt =====\n材料\n';
+      expect(await readFile(sent.data.upload,'utf8')).toBe(text);
+      await expect(runCommand(args,client)).rejects.toThrow();
+      await writeFile(answer,'答卷');
+      result.rubric_version='r2';
+      await expect(runCommand(grade,client)).rejects.toThrow('跨版');
+      result.rubric_version='r';
+      const graded=await runCommand(grade,client);
+      expect(await readFile(graded.data.upload,'utf8')).toBe(
+        text+'\n【冻结评分细则】\n'+JSON.stringify([item],null,2)+'\n【实际答卷】\n答卷');
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+  test('原生 Gemini 冻结到步骤 4，拒绝混用模型和恢复活动尝试',async()=>{
+    expect((await runCommand(['gemini','task','status','--help'])).help).toContain('space、page 和 URL');
+    const {client,calls}=fixture(url=>url.pathname.endsWith('/recover-draft')
+      ?{id:attempt,input_digest:'abc',status:'running'}:{results:[{workflow_id:question,status:'queued',attempt_id:attempt}]});
+    const args=['step','dispatch','author_question','--project',project,'--ids',question,'--provider','gemini-web','--skill-path','legal'];
+    await runCommand(args,client);
+    expect(JSON.parse(String(calls[0]!.init!.body))).toEqual({workflow_ids:[question],web_settings:{provider:'gemini',mode:'gemini-native'},authoring_settings:{skill_path:'legal'}});
+    await expect(runCommand([...args,'--effort','high'],client)).rejects.toThrow('gemini-web');
+    await expect(runCommand(['gemini','task','resume','--workflow',question,'--attempt',attempt],client)).rejects.toThrow('失败');
+    expect(calls).toHaveLength(2);
+  });
+  test('送测导出只落公开题面和交付卷，保留顺序，独占目录',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'public-input-'));
+    const out=join(root,'公开');
+    const api=new ApiClient(undefined,async(url,init)=>{
+      expect(String(url)).toEndWith('/api/workflows/'+question+'/public-input');
+      expect(init?.method).toBe('POST');
+      const zip=publicInputZip('核算',[{name:'案卷.pdf',bytes:Buffer.from('%PDF-1.4')}]);
+      return new Response(Uint8Array.from(zip).buffer);
+    });
+    try{
+      const args=['workflow','public-input','export','--workflow',question,'--out-dir',out];
+      const result=await runCommand(args,api);
+      expect(result.data.files.map((f:any)=>f.path)).toEqual(['题面.txt','案卷/案卷.pdf']);
+      expect(await readFile(join(out,'题面.txt'),'utf8')).toBe('核算');
+      await expect(runCommand(args,api)).rejects.toThrow();
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
+  test('双附件本地封包隔离公开卷与标答，摘要不匹配和同名换件均在联网前拒绝',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'local-question-'));
+    const input=join(root,'input'),answer=join(root,'answer'),file=join(root,'question.json'),out=join(root,'packed');
+    try{
+      await Promise.all([mkdir(input),mkdir(answer),writeFile(file,JSON.stringify({
+        task_name:'对账',task_type:'法律',question:'核数',rubric:[{criterion:'核准金额'}],reference_answer:'参考值',answer_approach:'复算',
+      }))]);
+      await Promise.all([writeFile(join(input,'卷.pdf'),'%PDF-1.4'),writeFile(join(answer,'意见.pdf'),'%PDF-1.5')]);
+      const packed=await runCommand(['feishu','local-pack','--workflow',question,'--attempt',attempt,'--file',file,'--input-dir',input,'--answer-dir',answer,'--out-dir',out]);
+      const manifest=join(out,'manifest.json');
+      expect((await runCommand(['feishu','local-check','--manifest',manifest])).data).toEqual(packed.data);
+      expect(await readFile(join(out,'公开','题面.txt'),'utf8')).toBe('核数');
+      expect(packed.data.answers[0].name).toBe('意见.pdf');
+      await expect(runCommand(['feishu','local-sync','--manifest',manifest,'--base-token','baseTestToken12345','--table','tblTestTable12345','--out',join(root,'r.json')])).rejects.toThrow('manifest-sha256');
+      const stray=join(out,'公开','内部说明.txt');
+      await writeFile(stray,'未登记');
+      await expect(runCommand(['feishu','local-check','--manifest',manifest])).rejects.toThrow('未列入快照');
+      await rm(stray);
+      await writeFile(join(out,'标答附件','意见.pdf'),'%PDF-1.6');
+      await expect(runCommand(['feishu','local-check','--manifest',manifest])).rejects.toThrow('已变化');
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
   test('批量派发将已归档跳过视为明确完成回执，不要求重新创建attempt',async()=>{
     const {client,calls}=fixture(()=>({results:[{workflow_id:question,status:'already_archived',reason:'题目已归档，已跳过'}]}));
     const result=await runCommand(['step','dispatch','author_question','--project',project,'--ids',question],client);
@@ -573,14 +658,28 @@ describe('工作流配置与显式恢复入口',()=>{
   ])await expect(runCommand(args,client)).rejects.toThrow();
   expect(calls).toHaveLength(0);
  });
+ test('期次设置只回读锚点配置，区分继承与本期显式关闭',async()=>{
+  const inherited=fixture(url=>url.pathname.endsWith('agent-settings')?{}:{
+   project:{parent_name:'ALE专家出题'},steps:[{ordinal:4,config:{}}],
+  });
+  const defaults=await runCommand(['project','settings','show','--project',project],inherited.client);
+  expect(defaults.data).toMatchObject({solution_anchors:{project_default:true,override:null,local_author:true}});
+  expect(inherited.calls.every(call=>call.init?.method===undefined||call.init.method==='GET')).toBe(true);
+  const {client}=fixture(url=>url.pathname.endsWith('agent-settings')?{}:{
+   project:{parent_name:'ALE专家出题'},steps:[{ordinal:4,config:{solution_anchors:false}}],
+  });
+  const result=await runCommand(['project','settings','show','--project',project],client);
+  expect(result.data).toMatchObject({solution_anchors:{project_default:true,override:false,local_author:false}});
+ });
  test('仅允许通过设置文件修改出题步骤配置，非出题步骤被拒绝且不在CLI计算或派发',async()=>{
   const root=await mkdtemp(join(tmpdir(),'cli-decision-config-'));
   const {client,calls}=fixture(()=>({saved:true}));
-  const author={model:'gpt-6.1-sol',reasoning_effort:'high',prompt:'出题规则'};
+  const author={model:'gpt-6.3-astra',reasoning_effort:'medium',prompt:'出题规则',solution_anchors:false};
   try{
    const path=join(root,'settings.json');await writeFile(path,JSON.stringify({steps:{author_question:author}}));
    expect((await runCommand(['project','settings','apply','--project',project,'--file',path],client)).outcome).toBe('complete');
    expect(calls.map(c=>c.url.pathname)).toEqual([`/api/projects/${project}/steps/4/config`]);
+   expect(JSON.parse(String(calls[0]!.init?.body))).toEqual(author);
    await writeFile(path,JSON.stringify({steps:{publish_export:{prompt:'禁止'}}}));
    await expect(runCommand(['project','settings','apply','--project',project,'--file',path],client)).rejects.toThrow('不支持通过设置文件修改步骤');
   }finally{await rm(root,{recursive:true,force:true});}
@@ -807,6 +906,10 @@ describe('网页Agent派发参数', () => {
       const scoped=await runCommand(['queue','--help']);
       expect(scoped.help).toContain('queue abandon-import');
       expect(scoped.help).toContain('queue reconcile-failed');
+      const stepHelp=await runCommand(['step','dispatch','--help']);
+      const pipelineHelp=await runCommand(['dispatch','pipeline','--help']);
+      expect(stepHelp.help).toContain('ALE专家出题（含 B 组）默认隐藏整理建议');
+      expect(pipelineHelp.help).toContain('ALE专家出题（含 B 组）默认隐藏整理建议');
       expect(scoped.help).not.toContain('siriser download');
       await expect(runCommand(['nonexistent-group','--help'])).rejects.toThrow('未知命令前缀');
 
@@ -814,14 +917,14 @@ describe('网页Agent派发参数', () => {
       await writeFile(jsonFile,JSON.stringify({jobs:[{id:attempt,kind:'step'}]}));
       await writeFile(ruleFile,'项目规则内容');
       const settingsFile=join(root,'settings.json');
-      await writeFile(settingsFile,JSON.stringify({codex:{model:'gpt-6.1-sol',reasoning_effort:'high'}}));
+      await writeFile(settingsFile,JSON.stringify({codex:{model:'gpt-6.3-astra',reasoning_effort:'medium'}}));
 
       const {client,calls}=fixture(url=>{
         if(url.pathname===`/api/workflows/${question}`)return{workflow:{id:question,project_id:project},steps:[{ordinal:4,status:'succeeded'},{ordinal:8,status:'succeeded'}]};
         if(url.pathname===`/api/projects/${project}/feishu-delivery`)return{capabilities:{target_override:true,draft_sync:true,attachment_format:true,combined_material:true}};
         if(url.pathname.endsWith('/feishu-draft-sync'))return{status:'succeeded',verification:{status:'passed'}};
         if(url.pathname.endsWith('/run-batch'))return{results:[{workflow_id:question,status:'queued',attempt_id:attempt}]};
-        return{ok:true,project:{id:project,skill_exists:true},model:'gpt-6.1-sol',reasoning_effort:'high'};
+        return{ok:true,project:{id:project,skill_exists:true},model:'gpt-6.3-astra',reasoning_effort:'medium'};
       });
 
       await runCommand(['step','dispatch','author_question','--project',project,'--ids',question,'--provider','agy','--model','gemini-4-carbon','--reasoning-effort','high'],client);
@@ -1321,12 +1424,13 @@ describe('网页Agent派发参数', () => {
       });
 
       await runCommand(
-        ['step', 'dispatch', 'author_question', '--project', project, '--ids', question, '--skill-path', 'legal'],
+        ['step', 'dispatch', 'author_question', '--project', project, '--ids', question, '--skill-path', 'legal',
+          '--provider', 'codex', '--model', 'gpt-6.3-astra', '--reasoning-effort', 'medium'],
         client,
       );
       expect(calls.find((c) => c.path.endsWith('/steps/4/run-batch'))?.body).toMatchObject({
         workflow_ids: [question],
-        authoring_settings: { skill_path: 'legal' },
+        authoring_settings: { skill_path: 'legal', provider: 'codex', model: 'gpt-6.3-astra', reasoning_effort: 'medium' },
       });
 
       await runCommand(['workflow', 'publish', '--workflow', question, '--pilot-skip-optional'], client);
@@ -2327,7 +2431,11 @@ describe('网页Agent派发参数', () => {
       const draftPath = join(tmpDir, 'recover.json');
       const reviewPath = join(tmpDir, 'review.json');
       const applyPath = join(tmpDir, 'apply.json');
-      await writeFile(draftPath, JSON.stringify({ expected_input_digest: 'd1', reason: 'fix', draft: { question: 'q' } }));
+      const recovery = {
+        expected_input_digest: 'd1', reason: '补入标答分件',
+        draft: { question: 'q', reference_answer: '核定结果', reference_files: [{ name: '意见.docx', paragraphs: [1], pdf: false }] },
+      };
+      await writeFile(draftPath, JSON.stringify(recovery));
       await writeFile(reviewPath, JSON.stringify({ project_id: proj, redaction_id: red, candidates: [] }));
       await writeFile(applyPath, JSON.stringify({ project_id: proj, request_key: wf, review_call_id: 'c1', preview_digest: 'p1', reason: 'ok' }));
 
@@ -2340,7 +2448,7 @@ describe('网页Agent派发参数', () => {
       expect(calls).toEqual([
         { method: 'GET', path: `/api/projects/${proj}/workflow-ids?kind=question&page=2&page_size=200`, body: undefined },
         { method: 'GET', path: `/api/workflows/${wf}/authoring-results/${att}/recover-draft`, body: undefined },
-        { method: 'POST', path: `/api/workflows/${wf}/authoring-results/${att}/recover-draft`, body: { expected_input_digest: 'd1', reason: 'fix', draft: { question: 'q' } } },
+        { method: 'POST', path: `/api/workflows/${wf}/authoring-results/${att}/recover-draft`, body: recovery },
         { method: 'GET', path: `/api/material-library/redactions/${red}/name-revision-source?project_id=${proj}`, body: undefined },
         { method: 'POST', path: '/api/material-library/name-revisions/review-mappings', body: { project_id: proj, redaction_id: red, candidates: [] } },
         { method: 'POST', path: `/api/material-library/redactions/${red}/name-revisions/preview`, body: { project_id: proj, review_call_id: 'call-01' } },
@@ -2381,7 +2489,7 @@ test('材料预览清单独占导出且已有文件不覆盖', async () => {
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
-test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设且绝不误路由至 ALE', async () => {
+test('dispatch pipeline 区分 ALE专家出题默认直出、单模摸底与双模反馈', async () => {
   const wfFresh = '00000000-0000-4000-8000-000000000501';
   const batchId = '00000000-0000-4000-8000-000000000599';
   let authoringStatus = 'succeeded';
@@ -2422,6 +2530,17 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
   const resume = await observe(['--from','post-author']);
   validateManifest(resume);
   expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.options).toEqual({feedback_max_question_mean:40});
+  expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.preset).toBe('formal_platform_3slots');
+  expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.max_parallel_subruns).toBe(3);
+  const pilot = await runCommand([
+    'dispatch', 'pipeline', '--project', project, '--ids', wfFresh,
+    '--preset', 'pilot_platform_2slots', '--dry-run',
+  ], client);
+  const pilotManifest = pilot.data.manifest as any;
+  validateManifest(pilotManifest);
+  expect(pilotManifest.tasks.find((t: any) => t.id.endsWith('-cal')).input).toMatchObject({
+    step_key: 'ale_expert_platform_eval', preset: 'pilot_platform_2slots', max_parallel_subruns: 2,
+  });
   expect(resume.tasks.find((t: any) => t.id.endsWith('-gate')).input.options).toBeUndefined();
   authoringStatus = 'failed';
   const main = await observe(['--from','auto','--skip-repair-evaluation']);
@@ -2439,24 +2558,11 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
       input: { project_id: project, workflow_id: wfFresh, step_key: 'ale_expert_package_gate' },
     },
     {
-      id: 'q01-cal',
-      type: 'custom_step',
-      weight: 1,
-      expected_minutes: 25,
-      input: {
-        project_id: project,
-        step_from: 'q01-gate',
-        step_key: 'ale_expert_platform_eval',
-        preset: 'formal_platform_3slots',
-        max_parallel_subruns: 3,
-      },
-    },
-    {
       id: 'q01-archive',
       type: 'deliver',
       weight: 1,
       expected_minutes: 1,
-      input: { project_id: project, step_from: 'q01-cal', mode: 'archive' },
+      input: { project_id: project, step_from: 'q01-gate', mode: 'archive' },
     },
   ]);
 
@@ -2507,7 +2613,6 @@ test('dispatch pipeline 精确识别 ALE专家出题 回退步骤与 3 槽预设
   expect(autoSubmitted.tasks.map((t: any) => t.id)).toEqual([
     'q01-author',
     'q01-gate',
-    'q01-cal',
     'q01-archive',
   ]);
 });
@@ -2518,4 +2623,20 @@ test('ALE 草稿诊断显示本地入口并在缺工作区时拒绝执行', asyn
   expect(help.help).toContain('--workspace');
   await expect(runCommand(['workflow','authoring','check-ale-draft'], client)).rejects.toThrow('缺少 --workspace');
   expect(calls).toHaveLength(0);
+});
+
+test('question list 与 result list 支持 --q 与 --field 并校验非法字段', async () => {
+  const {client,calls} = fixture((url) => url.pathname.endsWith('/questions') ? {workflows:[],page:1,has_more:false} : {items:[],has_more:false});
+  await runCommand(['question','list','--project',project,'--q','韩青慷','--field','task_name'], client);
+  expect(calls[0].url.pathname).toBe(`/api/projects/${project}/questions`);
+  expect(calls[0].url.searchParams.get('q')).toBe('韩青慷');
+  expect(calls[0].url.searchParams.get('field')).toBe('task_name');
+
+  await runCommand(['result','list','--q','五万元','--field','rubric'], client);
+  expect(calls[1].url.pathname).toBe('/api/results');
+  expect(calls[1].url.searchParams.get('q')).toBe('五万元');
+  expect(calls[1].url.searchParams.get('field')).toBe('rubric');
+
+  await expect(runCommand(['result','list','--q','test','--field','bad'], client)).rejects.toThrow('--field 须为');
+  await expect(runCommand(['question','list','--project',project,'--q','test','--field','bad'], client)).rejects.toThrow('--field 须为');
 });

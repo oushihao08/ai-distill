@@ -3,6 +3,7 @@ import type {Pool} from 'pg';
 import {HTTPException} from 'hono/http-exception';
 import {createHash,randomUUID} from 'node:crypto';
 import {renderPublicQuestionPackage} from './executor';
+import {doubaoReferenceVersion} from '../lifecycle/projects/doubao-projection';
 import {logEvent} from '../logging';
 
 export async function reviseQuestionOpening(pool:Pool,workflowId:string,raw:unknown){
@@ -30,7 +31,9 @@ export async function reviseQuestionOpening(pool:Pool,workflowId:string,raw:unkn
   if(!source)throw new HTTPException(409,{message:'缺少当前题目的冻结出题来源'});
   const question=String(v.opening_after)+q.question.slice(String(v.opening_before).length),taskType=typeof v.task_type==='string'?v.task_type.trim():q.task_type;
   if(question===q.question&&taskType===q.task_type){await db.query('COMMIT');return{changed:false,question_version:q.question_version};}
-  const id=randomUUID(),version=createHash('sha256').update(JSON.stringify({question,attachment_ids:q.attachment_ids,answer_requirements:q.answer_requirements})).digest('hex');
+  const id=randomUUID(),version=createHash('sha256').update(JSON.stringify({
+   question,attachment_ids:q.attachment_ids,answer_requirements:q.answer_requirements,...doubaoReferenceVersion(q),
+  })).digest('hex');
   const result={...q,question,task_type:taskType,question_version:version,manual_revision:{attempt_id:id,source_attempt_id:source.id,previous_question_version:q.question_version,previous_rubric_version:q.rubric_version,before:{question:q.question,task_type:q.task_type},reason:v.reason,created_at:new Date().toISOString()}};
   await db.query(`INSERT INTO ai_distill.step_attempts(id,workflow_id,ordinal,attempt,status,input,config,result,finished_at) SELECT $1,$2,4,COALESCE(MAX(attempt),0)+1,'succeeded',$3,$4,$5,now() FROM ai_distill.step_attempts WHERE workflow_id=$2 AND ordinal=4`,[id,workflowId,JSON.stringify(source.input),JSON.stringify({...source.config,execution_kind:'manual_revision'}),JSON.stringify(result)]);
   const content=renderPublicQuestionPackage({question:w.title,project_name:'豆包高经济价值',source_files:source.input.source_files??[]},result);

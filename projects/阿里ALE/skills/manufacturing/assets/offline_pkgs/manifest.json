@@ -1,0 +1,38 @@
+{
+  "verified_at": "2026-12-01T10:56:27.951472+00:00",
+  "pinned_base": "agentslastexam/ale-ubuntu22-docker:v1.1@sha256:0b223c5042bedfa78f37f17881f6b410aa3d745310b667e5dff62637363c5085",
+  "repository_signing_keyring_source": "/usr/share/keyrings/ubuntu-archive-keyring.gpg in pinned base",
+  "keyring_sha256": "1a4dd63e5c76728960a2edddae22e2e0fc53df8e8b87806deb971030ac704eb0",
+  "packages": [
+    {
+      "package": "glpk-utils",
+      "version": "5.0-1",
+      "architecture": "amd64",
+      "depends": "libc6 (>= 2.4), libglpk40 (>= 4.59)",
+      "sha256": "12aaf7fb34f3284b7c3f750975c88952a3985d9cc13584b09c6fc9efd3acb7b5",
+      "size": 214376,
+      "filename": "offline_pkgs/glpk-utils_5.0-1_amd64.deb",
+      "source": "https://archive.ubuntu.com/ubuntu/pool/universe/g/glpk/glpk-utils_5.0-1_amd64.deb",
+      "inrelease": "https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease",
+      "inrelease_sha256": "c14060cd8c6d625874dfcb9523a35a395bf4865c28b6b6a82569ef326fe92dc6",
+      "index": "https://archive.ubuntu.com/ubuntu/dists/jammy/universe/binary-amd64/Packages.xz",
+      "index_sha256": "d29cb24c93fec5f43255706bce7eb46d4779952039d8c68ac1bb14a6f3655ce2",
+      "index_size": 14090084
+    },
+    {
+      "package": "sqlite3",
+      "version": "3.37.2-2ubuntu0.5",
+      "architecture": "amd64",
+      "depends": "libc6 (>= 2.34), libreadline8 (>= 6.0), zlib1g (>= 1:1.2.0), libsqlite3-0 (= 3.37.2-2ubuntu0.5)",
+      "sha256": "932c87dc870c3efed86de613a20243a5f386b41b7a47dbab730bf7d33785ca31",
+      "size": 768642,
+      "filename": "offline_pkgs/sqlite3_3.37.2-2ubuntu0.5_amd64.deb",
+      "source": "https://snapshot.ubuntu.com/ubuntu/20251001T000000Z/pool/main/s/sqlite3/sqlite3_3.37.2-2ubuntu0.5_amd64.deb",
+      "inrelease": "https://snapshot.ubuntu.com/ubuntu/20251001T000000Z/dists/jammy-updates/InRelease",
+      "inrelease_sha256": "332849dc0e862872c201d18b184e6dd9dd7ce7d68a5448af1612971825d1d424",
+      "index": "https://snapshot.ubuntu.com/ubuntu/20251001T000000Z/dists/jammy-updates/main/binary-amd64/Packages.xz",
+      "index_sha256": "08b25cf2386518080dcd949bb166de0b5dd33c6028a67d476755677a66ebe107",
+      "index_size": 2944188
+    }
+  ]
+}

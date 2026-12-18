@@ -1,12 +1,21 @@
 <!-- 文件职责：说明前后端共用的步骤身份、类型契约及其兼容要求。 -->
 # 共享契约与步骤注册表
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+`web-agent.ts` 的 `mode: 'gemini-native'` 仅配 `provider: 'gemini'`，限定步骤 4。禁止同时指定 thinking、model_label 或离线 task。见 [CLI](../cli/README.md#gemini-native)。
+
 供前后端使用的轻量类型与步骤身份定义，不执行数据库查询或模型调用。
 
 | 文件 | 职责 |
 | --- | --- |
+| `reference-files.ts` | 项目共用的私有标答 JSON 契约，正文按段复用、工作表按列序保留值和显式公式，PDF 只存导出选项。`parseReferenceFiles` 校验名称、段号、矩阵和公式边界。 |
+| `agent-defaults.ts` | 服务端、工作台和本机脚本的初始模型与推理档位 |
 | `material-filenames.ts` | DOCX导出和飞书DOCX/PDF交付共用名称净化；去掉历史摘要/UUID片段，同名以顺序号消歧，不修改来源摘要与正文 |
 | `material-paragraph-filter.ts` | 材料入库与材料DOCX导出共用的整段英文过滤；清理完整纯英文句和至少八词、含小写字母的纯英文OCR截断段；保留全大写标题、网址、邮箱、编号、单位和中英混排，表格逐单元格处理 |
+| `step-prompts.ts` | 步骤 4 的主项目锚点缺省值和单作者私有记事本操作指令，由派发端绑定。`types.ts` 的 `ProjectStage.config.solution_anchors` 为可选布尔值，省略继承，false 显式关闭。 |
 | `workflow-config.ts` | 项目阶段扩展配置及旧钩子声明的结构校验（历史 async 兼容读取，新执行统一同步）；缺省不添加字段，不解释业务规则。钩子执行由 server/lifecycle 统一接入，启用所需表仍需按环境核实 |
 | `types.ts` | 项目材料模式、材料包／派生题目身份、材料、步骤、执行尝试与 API 返回类型，含跨项目成果库摘要 |
 | `material-library.ts` | 独立材料库、项目加载关系、材料任务状态和题目材料来源（兼容单包与 `bundle_id` 组合包）的 DTO；不替代旧材料类型 |

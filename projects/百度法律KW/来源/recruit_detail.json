@@ -1,0 +1,188 @@
+{
+  "recruit_list": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "total": 1,
+      "results": [
+        {
+          "recruit_id": 242,
+          "project_id": 10553,
+          "skill_tag": [
+            173
+          ],
+          "project_name": "交付｜法律-Knowledge work项目",
+          "end_time": "2026-12-31T23:59:59+08:00",
+          "end_time_str": "2026-12-31",
+          "status": "招募中",
+          "remaining_days_tip": "",
+          "created_at": "2026-10-21T10:39:54+08:00",
+          "max_price": 0,
+          "min_price": 0,
+          "desc": "{\"ops\":[{\"insert\":\"项目背景\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"您是否在真实工作中遇到过对业务有实际影响、有明确使用场景，同时愿意付费寻求专业协助、但目前AI还难以很好完成的工作任务，这类任务通常涉及多份文档、资料整理、专业工具或复杂的分析判断。我们希望基于您的真实工作经验，还原任务的实际处理过程，撰写对应的任务信息，并提供与任务相关的材料样例或经脱敏、匿名化处理后的文件，以还原真实的多文档工作场景。现诚邀各位有实务经验的法律专业人士参加报名！\\n\\n报名要求\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"本次招募面向【法律】领域，需要实战丰富经验的专家，满足以下条件：\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"本科以上法学、法律相关专业学历，通过法律职业资格考试(A证优先)；\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"毕业于“五院四系”优先；\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"在红圈律师事务有工作经历优先；\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"在大中小型公司从事法务工作3年以上优先；\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"\\n作业流程\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"报名参加招募后会弹出准入考试弹窗，您需要参加一个问卷考试，答完后提交。\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"准入考试通过后会有短信通知，对应的PMO会发您作业流程，根据流程作业。\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"不可私自开始，未取得PMO确认作业无效！\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"\\n结算方式\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"为鼓励大家一次性高质量通过，本次项目按题目轮次计价：\\n一轮通过为1500元\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"二轮通过为1200元\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"三轮通过为900元\"},{\"attributes\":{\"list\":\"bullet\"},\"insert\":\"\\n\"},{\"insert\":\"\\n异常咨询\\n如在参与过程中遇到任何问题，请下载 如流 App，并添加 白倩（如流ID：bzuozuo） 进行咨询，我们将及时为您解答。\\n\"}]}",
+          "reminder_cycle": "now",
+          "reminder_time": "15:30:00",
+          "reminder_week": "monday",
+          "is_public": true,
+          "project_created_at": 1792550201,
+          "exam_rule_switch": 1
+        }
+      ]
+    },
+    "ext": null,
+    "request_id": "307088696",
+    "request_time": "2026-12-07 17:22:22"
+  },
+  "application_check": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "status": 2,
+      "task_ids": [
+        161706,
+        161707
+      ],
+      "is_admin": false,
+      "is_passed": false,
+      "exam_rule": null,
+      "exam_project_infos": null,
+      "has_failed_exam": false
+    },
+    "ext": null,
+    "request_id": "307088700",
+    "request_time": "2026-12-07 17:22:22"
+  },
+  "project_detail": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "id": 10553,
+      "name": "交付｜Knowledge work 项目-法律",
+      "show_name": "交付｜法律-Knowledge work项目",
+      "question_tpl_id": 23181,
+      "question_type": 2,
+      "max_parallel_task": 0,
+      "min_timeout": 0,
+      "max_timeout": 0,
+      "data_type": "文本",
+      "project_type": "正式项目",
+      "data_use": "其他",
+      "target_output": [
+        "其他"
+      ],
+      "project_special": "其他",
+      "flow_params": {
+        "flow_config": [
+          {
+            "by_type": "percent",
+            "flow_type": "marked",
+            "value": 0
+          },
+          {
+            "by_type": "percent",
+            "flow_type": "review",
+            "value": 50
+          }
+        ],
+        "rm_type": 1,
+        "review_auto_revert": {
+          "auto": false,
+          "err_rate": 50,
+          "with_passed": false,
+          "reject_to_group": false
+        },
+        "check_ratio_configured": false,
+        "review_ratio_configured": false,
+        "cur_round_review_sampled": false,
+        "return_disable": true,
+        "content_style": "markdown",
+        "review_status_list": null,
+        "refresh_times": false,
+        "review_historys": null
+      },
+      "follow_up_check": 3,
+      "question_params": {
+        "remarks": null,
+        "scores": null,
+        "pre_rules": null,
+        "query_config": {
+          "label": "",
+          "options": null
+        },
+        "left_sidebar_config": []
+      },
+      "dataset_params": {
+        "cname": "",
+        "name": ""
+      },
+      "comate_stack_project": "",
+      "select_word_params": [],
+      "question_revert_num": 0,
+      "keymap_active": 1,
+      "status": 200,
+      "max_round_limit": 0,
+      "label_standard": {
+        "file_standard_list": [
+          {
+            "name": "法律（非诉业务）任务书.pdf",
+            "url": "https://ailabel-online.bj.bcebos.com/990992f0-9a62-47b1-8b7d-f76bb1608628.pdf?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-08-10T09%3A03%3A23Z%2F-1%2Fhost%2Ff069c5adadb115c14d563305c82f8b799a9d07ac4a29ffd36467032d8b19e18b"
+          }
+        ],
+        "text_standard": "{\"ops\":[{\"insert\":\"常见问题清单\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/6ba50c3d-a789-4cff-b61a-8d810c40fd29.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-12-01T18%3A14%3A16Z%2F-1%2Fhost%2F6b2d1321ca124905359d8b380b04f3d7f11a5256806c6734230436e469da011b\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/51a240d1-5b53-4817-8042-51cdaa2349eb.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A52%3A46Z%2F-1%2Fhost%2F73bc5d19007b7e2725790def14ba12a53a9478759ba62da530d9f499346f7d4f\"}},{\"insert\":\"\\n一、本项目可选择的任务领域与行业如下：\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/bc062336-f516-4a22-ae5b-38385d9e3fd2.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-20T02%3A52%3A22Z%2F-1%2Fhost%2F5e9fce43c72d55a189aae1ebe984dfba95c06ec981fe2b067089f7f94bb17dab\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/55dff1d4-7112-492d-a8de-69dbe8531408.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A45%3A20Z%2F-1%2Fhost%2F26e95a12422787748994d971b67f776467055d03dd1813c33ca6d6c3ed9f98fe\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/c48b5137-748c-43f5-a388-34feeebca6f6.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A45%3A44Z%2F-1%2Fhost%2Fbd269893293723835a7cd50cb3141afa43772384776ec3005c86fc34aec5f379\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/3ad8f015-3255-4c50-a8e7-11c209ff057b.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A46%3A07Z%2F-1%2Fhost%2F31d0799aa3fcf4d1a58992cda59025d4b01a4d6fc667d0cb4f8ce1d314c0c6ac\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/10b73ef4-d733-4bc5-a444-0583749a891f.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A52%3A02Z%2F-1%2Fhost%2F47f1649c42aead86b5d41544acc42d103850ddfd573d1437deb5826ae06ca6d9\"}},{\"insert\":\"如对答题过程中遇到的问题存在疑问，请及时找到bzuozuo沟通。\\n\\n\"}]}",
+        "type": 1
+      },
+      "exam_rule_switch": 1,
+      "exam_rule": {
+        "content": {
+          "logic_rule": "and",
+          "exam_acc_rate_configs": [
+            {
+              "exam_project_ids": [
+                474
+              ],
+              "exam_acc_rate": 90
+            }
+          ]
+        },
+        "project_infos": [
+          {
+            "id": 474,
+            "name": "[474]法律通用考试-1"
+          }
+        ]
+      },
+      "dispatch_type": "system",
+      "created_by": "2946309252",
+      "created_at": 1792550201,
+      "updated_by": "2946309252",
+      "updated_at": 1796148904,
+      "admins": [
+        {
+          "uid": "EFNONqEh9f",
+          "user_name": "Fiona_hsm",
+          "uuap_name": "v_hesaimeng"
+        },
+        {
+          "uid": "U5Ju7zlLD4",
+          "user_name": "bzuozuo",
+          "uuap_name": "v_baiqian"
+        },
+        {
+          "uid": "eMS9rc06VC",
+          "user_name": "h20030215",
+          "uuap_name": "v_haojiajia01"
+        }
+      ],
+      "is_published": true,
+      "multi_mark_per_question": 1,
+      "user_power_type": "groupanduser",
+      "scope": "external",
+      "select_word_config": null,
+      "check_task_distribute_type": 0,
+      "project_source": 2
+    },
+    "ext": null,
+    "request_id": "307088707",
+    "request_time": "2026-12-07 17:22:23"
+  }
+}

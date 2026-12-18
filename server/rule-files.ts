@@ -48,6 +48,30 @@ export function projectRootFromSkillDir(skillDir:string):string{
  if(basename(resolved)==='skill'||basename(resolved)==='skills')return dirname(resolved);
  return dirname(resolved);
 }
+async function inferVerticalSkillByPhase(
+  skillsContainer: string,
+  phaseHints: ReadonlyArray<string | null | undefined>,
+): Promise<string | null> {
+  const hint = phaseHints.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join(' ');
+  if (!hint) return null;
+  const rules: Array<{ pattern: RegExp; folder: string }> = [
+    { pattern: /(?:生命科学|生物科学|生物|life[_ -]?science|biology)/i, folder: 'life_science' },
+    { pattern: /(?:生命健康|医疗健康|医疗|医学|临床|life[_ -]?health|health)/i, folder: 'life_health' },
+    { pattern: /(?:智能制造|制造业|工业工程|制造|manufacturing)/i, folder: 'manufacturing' },
+    { pattern: /(?:法律|法务|合规|legal)/i, folder: 'legal' },
+  ];
+  for (const { pattern, folder } of rules) {
+    if (!pattern.test(hint)) continue;
+    const candidate = join(skillsContainer, folder);
+    const st = await info(candidate);
+    const md = await info(join(candidate, 'SKILL.md'));
+    if (st && !st.isSymbolicLink() && st.isDirectory() && md && !md.isSymbolicLink() && md.isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 async function firstVerticalSkillDir(skillsContainer:string):Promise<string|null>{
  const dirInfo=await info(skillsContainer);
  if(!dirInfo||dirInfo.isSymbolicLink()||!dirInfo.isDirectory())return null;
@@ -71,16 +95,17 @@ export async function resolveRuleWorkspacePaths(project:{material_root?:string|n
  * 解析当前生效的默认 Skill 目录（同时兼容单目录 `skill/` 与多垂类目录 `skills/*`）：
  * 1. 本期覆盖优先（本期 `skill/SKILL.md` 存在时优先使用）；
  * 2. 主项目配置了单 `skill/SKILL.md`（或直接指向某个具体垂类目录）且入口存在时直接采用；
- * 3. 若主项目无根 `skill/SKILL.md`（如纯多垂类项目仅维护 `skills/<垂类>/SKILL.md`，或 `local_skill_path` 指向 `skills` 容器），自动回退至字典序首个有效垂类 Skill，零阻断运行。
+ * 3. 若主项目无根 `skill/SKILL.md`（如纯多垂类项目仅维护 `skills/<垂类>/SKILL.md`，或 `local_skill_path` 指向 `skills` 容器），优先按期次名/项目名精确匹配对应垂类目录，未命中时再回退至字典序首个有效垂类 Skill，零阻断运行。
  */
-export async function resolveEffectiveProjectSkill(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null}){
+export async function resolveEffectiveProjectSkill(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null;phase_name?:string|null;name?:string|null}){
  let rawSkillPath=typeof project.local_skill_path==='string'&&project.local_skill_path.trim()?resolveProjectPath(project.local_skill_path):'';
  if(!rawSkillPath&&project.workspace_path){
   const ws=resolveProjectPath(project.workspace_path);
   const wsSingle=await info(join(ws,'skill','SKILL.md'));
   if(wsSingle&&!wsSingle.isSymbolicLink()&&wsSingle.isFile())rawSkillPath=join(ws,'skill');
   else{
-   const wsVertical=await firstVerticalSkillDir(join(ws,'skills'));
+   const wsSkillsDir=join(ws,'skills');
+   const wsVertical=(await inferVerticalSkillByPhase(wsSkillsDir,[project.phase_name,project.name]))??(await firstVerticalSkillDir(wsSkillsDir));
    if(wsVertical)rawSkillPath=wsVertical;
   }
  }
@@ -89,9 +114,8 @@ export async function resolveEffectiveProjectSkill(project:{workspace_path?:stri
  let projectSkill=rawSkillPath;
  const directEntry=await info(join(rawSkillPath,'SKILL.md'));
  if(!directEntry||directEntry.isSymbolicLink()||!directEntry.isFile()){
-  const fallbackVertical=basename(rawSkillPath)==='skills'
-   ?await firstVerticalSkillDir(rawSkillPath)
-   :await firstVerticalSkillDir(join(projRoot,'skills'));
+  const container=basename(rawSkillPath)==='skills'?rawSkillPath:join(projRoot,'skills');
+  const fallbackVertical=(await inferVerticalSkillByPhase(container,[project.phase_name,project.name]))??(await firstVerticalSkillDir(container));
   if(fallbackVertical)projectSkill=fallbackVertical;
  }
  const workspace=project.workspace_path?resolveProjectPath(project.workspace_path):dirname(project.material_root?resolveProjectPath(project.material_root):projRoot),phaseSkill=join(workspace,'skill');
@@ -123,7 +147,7 @@ async function readSkillMeta(skillDir:string){
  }catch{return null;}
 }
 /** 扫描项目默认 Skill 以及主项目/本期 `skills/*` 下的全部有效可选 Skill（跳过符号链接与无效目录）。 */
-export async function listProjectSkills(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null}):Promise<{default_skill_path:string;items:ProjectSkillOption[]}>{
+export async function listProjectSkills(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null;phase_name?:string|null;name?:string|null}):Promise<{default_skill_path:string;items:ProjectSkillOption[]}>{
  const effective=await resolveEffectiveProjectSkill(project);
  const defaultRel=comparableProjectPath(effective.path);
  const items:ProjectSkillOption[]=[];
@@ -169,7 +193,7 @@ export async function listProjectSkills(project:{workspace_path?:string|null;mat
  return{default_skill_path:defaultRel,items};
 }
 /** 解析本次出题使用的 Skill：未传时用默认生效 Skill；传入时支持相对路径、绝对路径或垂类目录简称（如 `ale-legal`），钩子根目录始终锚定项目笼子根。 */
-export async function resolveAuthoringProjectSkill(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null},requestedSkillPath?:string){
+export async function resolveAuthoringProjectSkill(project:{workspace_path?:string|null;material_root?:string|null;local_skill_path?:string|null;parent_name?:string|null;phase_name?:string|null;name?:string|null},requestedSkillPath?:string){
  const effective=await resolveEffectiveProjectSkill(project);
  const hooksRoot=projectRootFromSkillDir(effective.project_path);
  const raw=typeof requestedSkillPath==='string'?requestedSkillPath.trim():'';

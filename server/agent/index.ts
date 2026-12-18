@@ -8,6 +8,7 @@ export {
  assertNoSymlinksInTree,
  buildSafeCliEnvironment,
  copyRegularFilesRecursive,
+ DEFAULT_AGENT_PRIVILEGE_TIER,
  executeCliProcess,
  unlockStagingPermissionsRecursive,
 } from './cli-runtime';
@@ -15,6 +16,7 @@ export type {
  AgentCapabilities,
  AgentMcpServerSpec,
  AgentMountSpec,
+ AgentPrivilegeTier,
  AgentSettleMode,
  AgentSkillInput,
  AgentTelemetry,

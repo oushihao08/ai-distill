@@ -9,11 +9,12 @@
  *
  * 入口示例：
  *   bun scripts/runtime/phase9-authoring-dispatch.ts --provider agy --model agy:gemini-4-carbon --effort medium
- *   bun scripts/runtime/phase9-authoring-dispatch.ts --provider codex --model gpt-6.1-sol --effort medium
+ *   bun scripts/runtime/phase9-authoring-dispatch.ts --provider codex --model gpt-6.3-astra --effort medium
  *   bun scripts/runtime/phase9-authoring-dispatch.ts --provider agy --model agy:gemini-4-carbon --effort medium --dry-run
  */
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
+import { DEFAULT_AGENT_SETTINGS } from '../../shared/agent-defaults';
 import { randomUUID } from 'node:crypto';
 import { createPool } from '../../server/db';
 
@@ -51,15 +52,17 @@ function parseCliArgs(argv: string[]): CliOptions {
     }
   }
 
-  const rawProvider = (flags.get('provider') || process.env.AUTHORING_PROVIDER || 'agy').trim().toLowerCase();
+  const explicitModel = (flags.get('model') || process.env.AUTHORING_MODEL || '').trim();
+  const defaultProvider = explicitModel.startsWith('agy:') ? 'agy' : 'codex';
+  const rawProvider = (flags.get('provider') || process.env.AUTHORING_PROVIDER || defaultProvider).trim().toLowerCase();
   const provider = rawProvider === 'antigravity' ? 'agy' : rawProvider;
   if (provider !== 'codex' && provider !== 'agy') {
     throw new Error(`--provider 仅支持 codex 或 agy (antigravity)，当前收到: ${rawProvider}`);
   }
 
-  const defaultModel = provider === 'agy' ? 'agy:gemini-4-carbon' : 'gpt-6.1-sol';
-  const model = (flags.get('model') || process.env.AUTHORING_MODEL || defaultModel).trim();
-  const reasoningEffort = (flags.get('effort') || flags.get('reasoning-effort') || process.env.AUTHORING_EFFORT || 'medium').trim().toLowerCase();
+  const defaultModel = provider === 'agy' ? 'agy:gemini-4-carbon' : DEFAULT_AGENT_SETTINGS.model;
+  const model = explicitModel || defaultModel;
+  const reasoningEffort = (flags.get('effort') || flags.get('reasoning-effort') || process.env.AUTHORING_EFFORT || DEFAULT_AGENT_SETTINGS.reasoning_effort).trim().toLowerCase();
   if (!['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(reasoningEffort)) {
     throw new Error(`--effort 无效: ${reasoningEffort}`);
   }

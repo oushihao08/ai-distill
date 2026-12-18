@@ -10,8 +10,9 @@ import {homedir} from 'node:os';
 import {basename,dirname,isAbsolute,resolve} from 'node:path';
 import {HTTPException} from 'hono/http-exception';
 import {validateCodexModelSettings,type AdvertisedModel} from './models';
+import {DEFAULT_AGENT_SETTINGS} from '../../shared/agent-defaults';
 
-export const DEFAULT_CODEX_SETTINGS={model:'agy:gemini-4-carbon',reasoning_effort:'medium'};
+export const DEFAULT_CODEX_SETTINGS=DEFAULT_AGENT_SETTINGS;
 export interface CodexModelSettings {model:string;reasoning_effort:string}
 export type CodexSettingsSource='step'|'project'|'system';
 type CodexSettingsQuery=Pick<Pool,'query'>;

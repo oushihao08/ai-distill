@@ -1,0 +1,10 @@
+{
+  "schema_version": "ai_distill.cage_tools.v1",
+  "shared_office_lint": "scripts/office_lint.py",
+  "office_lint_v2": {
+    "sha256": "c26abadf7c39724ca69027d9355dbe32a7a2c172bdd35d3a5619737e2e1e4e7b",
+    "skill_directories": [
+      "skills/legal-2026.12.06.6"
+    ]
+  }
+}

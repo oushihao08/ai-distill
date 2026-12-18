@@ -18,6 +18,7 @@
 | [`archive-helper.ts`](archive-helper.ts) | `loadVerifiedArchiveAttachments()`、`resolveVerifiedCagedStagedTaskDir()` | 第 8 步 `scripts/archive.ts` 共用的冻结材料加载校验（`library_v1` + 旧 `artifacts`）与 `realpath` 零符号链接越界暂存目录绑定校验 |
 | [`cage-tools-sync.ts`](cage-tools-sync.ts) | `assembleSingleFileVerifierBundle()`、`syncProjectCageTools()`、`syncAllWorkspaceCageTools()`、`ensureCageToolsSyncedForAuthoring()` | 读取 `projects/<名>/scripts/cage-tools.json`，将 [`python/`](python/README.md) 下的零业务规则母版与笼内 `*_tail.py` 确定性组装为单文件 `scripts/<lib>.py`，并自动原子同步至 `skill/assets/` 与全部 `skills/<垂类>/assets/`（支持 `pinned: true` 冻结封版） |
 | [`python/`](python/README.md) | `office_lint.py`、`ooxml_verifier_core.py` | **全仓唯一维护源**的零业务规则 Python 纯标准库公式求值、`.xlsx`/`.docx`/`.md` 提取与尾号匹配核心 |
+| 标答交付包 | 按步骤 4 当前有效尝试（含显式历史选择）验证回执。`readStandardDeliveryArchive` 可传 `expectedSourceDigest` 进一步绑定同步端快照。 |
 | [`delivery-receipt.ts`](delivery-receipt.ts) | `writeStandardDeliveryManifest()`、`readStandardDeliveryArchive()`、`inspectDeliveryPackageMeta()` | ① 供各项目 `scripts/delivery.ts` 落盘后写出 `delivery-package.json`；② 供全局路由 `GET /api/workflows/:id/delivery-package` 校验版本与 SHA-256 后流式下载（优先读 `delivery-package.json`，自动向下兼容 `初牛交付包.json` 与 `Siriser五件套.json`）；③ 供 `GET /api/workflows/:id/delivery-package/meta` 返回下载按钮文案与试归档豁免能力，消除前端项目 `if/else` 硬编码 |
 | [`index.ts`](index.ts) | 模块公共导出门面 | 统一导出契约常量、类型、纯工具同步与交付回执读写函数 |
 | [`project-cage.test.ts`](project-cage.test.ts)、[`cage-tools.test.ts`](cage-tools.test.ts) | 契约、纯工具同步与多项目合规扫描单测 | 验证 `defineProjectCage`、Python 纯底座零业务词与双向能力并集、多垂类自动同步、确定性 DOCX 兼容及在库项目合规性 |

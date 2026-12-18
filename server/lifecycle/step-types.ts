@@ -29,6 +29,7 @@ export interface AuthoringPlan {
 export interface PackageProjection {rubric:string;private_sections:string[];reference_answer:string}
 export interface StepRegistries {
  materialQuestion:SyncProjectImplementations<{project:ProjectIdentity;active:boolean},string|null>;
+ includePreparationAdvice:SyncProjectImplementations<void,boolean>;
  authoringPlan:SyncProjectImplementations<{options:AuthoringOptions;base:Record<string,any>},AuthoringPlan>;
  normalize:SyncProjectImplementations<{value:Record<string,any>;contentContract?:string},Record<string,any>>;
  packageProjection:SyncProjectImplementations<{draft:Record<string,any>;includePrivate:boolean},PackageProjection>;

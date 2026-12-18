@@ -1,21 +1,20 @@
 /**
  * 职责：从显式本地题包清单交付飞书草稿，不请求业务API、不连接数据库。
  * 入口：syncLocalFeishu()供feishu local-sync调用；直接复用共用交付引擎 server/publishing/feishu-delivery.ts（单会话token/schema复用与并发媒体上传）。
- * 边界：仅上传清单快照为未完成草稿；进度文件保存回执，未知写入停止，不更新系统归档状态。
+ * 边界：V1 转换输入 DOCX，V2 分开提交已冻结案卷与标答。仅写未完成草稿；未知写入停止，不更新系统归档状态。
  */
 import {readFile} from 'node:fs/promises';
 import {basename,dirname,resolve,join} from 'node:path';
 import {CliError} from './client';
 import {atomicWriteJson,isUuid,sha256Hex,writeExclusiveJson} from './shared';
 import type {FeishuCliTarget} from './feishu';
-import {createFeishuDeliverySession,deliverQuestionToFeishu,hasExactAttachmentNames} from '../server/publishing/feishu-delivery';
+import {createFeishuDeliverySession,deliverQuestionToFeishu,hasExactAttachmentNames,type FeishuAttachmentProvider} from '../server/publishing/feishu-delivery';
+import {loadLocalQuestion} from './feishu-local-pack';
 import {VerificationError} from '../server/publishing/feishu-verification';
 import {materialPdfAttachments,peekCachedMaterialPdfNames,materialPdfBaseNames,isLegacyHashAttachmentList} from '../server/publishing/material-pdf';
 import {FeishuError} from '../toolSkills/feishu-operations/scripts/client';
 
-export async function syncLocalFeishu(manifestPath:string,output:string,target:FeishuCliTarget,signal?:AbortSignal){
- const manifest=await readFile(resolve(manifestPath));
- const input=JSON.parse(manifest.toString('utf8'));
+async function legacyItems(input:any,manifestPath:string){
  if(input?.version!==1||!Array.isArray(input.items)||!input.items.length||input.items.length>1000)throw new CliError('本地清单须为version=1及1至1000项items');
  const ids=new Set<string>();
  const items=[];
@@ -33,10 +32,35 @@ export async function syncLocalFeishu(manifestPath:string,output:string,target:F
    const filename=typeof file.name==='string'&&file.name.trim()?basename(file.name.trim()):basename(file.path);
    files.push({bytes,filename});
   }
-  items.push({...item,files});
+  items.push({workflow_id:item.workflow_id,question:item.question,files});
  }
+ return items;
+}
+
+async function legacyProvider(item:Awaited<ReturnType<typeof legacyItems>>[number],cacheRoot:string):Promise<FeishuAttachmentProvider>{
+ const legacyStems=materialPdfBaseNames(item.files);
+ const docxNames=legacyStems.map(stem=>`${stem}.docx`),legacyPdfNames=legacyStems.map(stem=>`${stem}.pdf`);
+ const isUpgradeableAttachmentFormat=(field:unknown)=>hasExactAttachmentNames(field,docxNames)||hasExactAttachmentNames(field,legacyPdfNames)||hasExactAttachmentNames(field,['材料.docx'])||isLegacyHashAttachmentList(field);
+ return {
+  knownCurrentNames:await peekCachedMaterialPdfNames(item.files,item.workflow_id,cacheRoot),
+  knownUpgradeableAttachmentFormat:isUpgradeableAttachmentFormat,
+  async prepare(){
+   const pdfs=await materialPdfAttachments(item.files,item.workflow_id,cacheRoot);
+   return {currentNames:pdfs.map(file=>file.name),payloads:pdfs.map(file=>({name:file.name,bytes:file.bytes,mimeType:'application/pdf'})),isUpgradeableAttachmentFormat};
+  },
+ };
+}
+
+export async function syncLocalFeishu(manifestPath:string,output:string,target:FeishuCliTarget,signal?:AbortSignal,confirmedDigest?:string){
+ const manifest=await readFile(resolve(manifestPath));
+ const input=JSON.parse(manifest.toString('utf8'));
+ const digest=sha256Hex(manifest);
+ if(input?.version===2&&confirmedDigest!==digest)throw new CliError('含标答的快照须用 --manifest-sha256 指定 local-check 确认的清单摘要');
+ if(input?.version!==2&&confirmedDigest!==undefined)throw new CliError('--manifest-sha256 仅用于 V2 双附件快照');
+ const snapshot=input?.version===2?await loadLocalQuestion(manifestPath,digest):undefined;
+ const items=snapshot?[snapshot]:await legacyItems(input,manifestPath);
  const path=resolve(output),cacheRoot=join(dirname(path),'local-pdf-cache');
- const state:any={version:1,stage:'draft',mode:'local',target,attachment_format:'pdf',manifest_sha256:sha256Hex(manifest),created_at:new Date().toISOString(),items:items.map(item=>({workflow_id:item.workflow_id,question_version:item.question.question_version,rubric_version:item.question.rubric_version,status:'pending'}))};
+ const state:any={version:input.version,stage:'draft',mode:'local',target,attachment_format:'pdf',manifest_sha256:digest,created_at:new Date().toISOString(),items:items.map(item=>({workflow_id:item.workflow_id,question_version:item.question.question_version,rubric_version:item.question.rubric_version,...(snapshot?{attempt_id:snapshot.attempt_id,answers:snapshot.summary.answers}:{}),status:'pending'}))};
  await writeExclusiveJson(path,state,'无法创建本地交付进度文件；目标须不存在且父目录可写',false);
  const save=()=>atomicWriteJson(path,state,false);
  const tablePath=`/bitable/v1/apps/${target.base_token}/tables/${target.table_id}`;
@@ -49,9 +73,12 @@ export async function syncLocalFeishu(manifestPath:string,output:string,target:F
    const receipt=state.items[index];receipt.status='preparing';await save();
    let enteredRecordWrite=false;
    try{
-    const legacyStems=materialPdfBaseNames(item.files),docxNames=legacyStems.map(stem=>`${stem}.docx`),legacyPdfNames=legacyStems.map(stem=>`${stem}.pdf`);
-    const isUpgradeableAttachmentFormat=(filesField:unknown)=>hasExactAttachmentNames(filesField,docxNames)||hasExactAttachmentNames(filesField,legacyPdfNames)||hasExactAttachmentNames(filesField,['材料.docx'])||isLegacyHashAttachmentList(filesField);
-    const knownCurrentNames=await peekCachedMaterialPdfNames(item.files,item.workflow_id,cacheRoot);
+    const attachments:FeishuAttachmentProvider='files' in item?await legacyProvider(item,cacheRoot):{
+     knownCurrentNames:item.inputs.map(file=>file.name),
+     async prepare(){
+      return {currentNames:item.inputs.map(file=>file.name),payloads:item.inputs,isUpgradeableAttachmentFormat:()=>false};
+     },
+    };
     const delivered=await deliverQuestionToFeishu({
      workflowId:item.workflow_id,
      question:item.question,
@@ -60,18 +87,9 @@ export async function syncLocalFeishu(manifestPath:string,output:string,target:F
      attachmentFormat:'pdf',
      session,
      signal,
-     attachments:{
-      knownCurrentNames,
-      knownUpgradeableAttachmentFormat:isUpgradeableAttachmentFormat,
-      async prepare(){
-       const pdfs=await materialPdfAttachments(item.files,item.workflow_id,cacheRoot);
-       return{
-        currentNames:pdfs.map(file=>file.name),
-        payloads:pdfs.map(file=>({name:file.name,bytes:file.bytes,mimeType:'application/pdf'})),
-        isUpgradeableAttachmentFormat,
-       };
-      },
-     },
+     attachments,
+     referenceAnswers:snapshot?.answers,
+     async beforeCreate(clientToken){receipt.create_client_token=clientToken;await save();},
      async onProgressOperation(operation){
       receipt.operation=operation;
       if(operation==='record_write'){receipt.status='dispatching';enteredRecordWrite=true;}
@@ -93,18 +111,21 @@ export async function syncLocalFeishu(manifestPath:string,output:string,target:F
    if(receipt.status!=='succeeded')break;
   }
 
-  const rows=await session.api.list(listFields(['题目ID','系统同步ID','输入附件']));
+  const rows=await session.api.list(listFields(['题目ID','系统同步ID','输入附件',...(snapshot?['标准答案-附件']:[])]));
   state.reconciliation={checked_at:new Date().toISOString(),missing:[],duplicates:[],non_pdf:[]};
+  if(snapshot)state.reconciliation.attachment_mismatch=[];
   for(const item of state.items){
    const matches=rows.filter(r=>r.fields?.['题目ID']===item.workflow_id||r.fields?.['系统同步ID']===item.workflow_id);
    if(!matches.length)state.reconciliation.missing.push(item.workflow_id);
    if(matches.length>1)state.reconciliation.duplicates.push(item.workflow_id);
-   if(matches.some(r=>!Array.isArray(r.fields?.['输入附件'])||!r.fields['输入附件'].length||r.fields['输入附件'].some((f:any)=>!f.name?.endsWith('.pdf'))))state.reconciliation.non_pdf.push(item.workflow_id);
+   if(snapshot&&matches.some(r=>!hasExactAttachmentNames(r.fields?.['标准答案-附件'],snapshot.answers.map(file=>file.name))||
+    !hasExactAttachmentNames(r.fields?.['输入附件'],snapshot.inputs.map(file=>file.name))))state.reconciliation.attachment_mismatch.push(item.workflow_id);
+   if(matches.some(r=>!Array.isArray(r.fields?.['输入附件'])||!r.fields['输入附件'].length||r.fields['输入附件'].some((f:any)=>!f.name?.toLowerCase().endsWith('.pdf'))))state.reconciliation.non_pdf.push(item.workflow_id);
   }
   await save();
  }finally{
   await session.close();
  }
- const complete=state.items.every((item:any)=>item.status==='succeeded')&&!state.reconciliation.missing.length&&!state.reconciliation.duplicates.length&&!state.reconciliation.non_pdf.length;
+ const complete=state.items.every((item:any)=>item.status==='succeeded')&&!state.reconciliation.missing.length&&!state.reconciliation.duplicates.length&&!state.reconciliation.non_pdf.length&&!state.reconciliation.attachment_mismatch?.length;
  return{outcome:complete?'complete':'partial',data:{progress_file:path,total:state.items.length,succeeded:state.items.filter((i:any)=>i.status==='succeeded').length,reconciliation:state.reconciliation,note:'仅核验本地快照交付；未更新后端状态或核对数据库当前版本。'}};
 }

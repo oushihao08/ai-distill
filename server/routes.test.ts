@@ -493,7 +493,7 @@ test('HTTP新期缺省共享材料库并冻结出题专用默认，首期不猜S
  const app=setup((sql,values)=>{
   if(sql.startsWith('INSERT INTO ai_distill.project_groups'))return{rows:[{id:'55555555-5555-4555-8555-555555555555',name:'新主项目'}],rowCount:1};
   if(sql.startsWith('SELECT id,enabled FROM ai_distill.system_answer_models'))return{rows:[{id:'model',enabled:true}],rowCount:1};
-  if(sql.startsWith('SELECT authoring_defaults'))return{rows:[{authoring_defaults:{model:'gpt-6.1-sol',reasoning_effort:'low'}}],rowCount:1};
+  if(sql.startsWith('SELECT authoring_defaults'))return{rows:[{authoring_defaults:{model:'gpt-6.3-astra',reasoning_effort:'medium'}}],rowCount:1};
   if(sql.startsWith('INSERT INTO ai_distill.projects')){saved.push(values as any[]);return{rows:[{id}],rowCount:1};}
   if(sql.startsWith('INSERT INTO ai_distill.project_step_configs'))configs.push(values as any[]);
   if(sql.startsWith('INSERT INTO ai_distill.workflows'))scanned=true;
@@ -502,7 +502,7 @@ test('HTTP新期缺省共享材料库并冻结出题专用默认，首期不猜S
  const body={name:'新主项目',workspace_path:root,local_skill_path:root};
  const response=await app.request('/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  expect(response.status).toBe(201);expect(saved[0]?.[3]).toBeNull();expect(saved[0]?.[7]).toBe('material_packages');expect(saved[0]?.[9]).toBe('library_v1');expect(saved[0]?.[12]).toBe(1);expect(scanned).toBe(false);
- expect(JSON.parse(configs.find(v=>v[1]===4)![2])).toMatchObject({model:'gpt-6.1-sol',reasoning_effort:'low',material_processing_mode:'aliases',material_source_mode:'redacted'});
+ expect(JSON.parse(configs.find(v=>v[1]===4)![2])).toMatchObject({model:'gpt-6.3-astra',reasoning_effort:'medium',material_processing_mode:'aliases',material_source_mode:'redacted'});
  const medical=await app.request('/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,name:'豆包高经济价值-医疗'})});
  expect(medical.status).toBe(201);
  expect(JSON.parse(configs.filter(v=>v[1]===4).at(-1)![2])).toMatchObject({material_processing_mode:'original',material_source_mode:'original'});

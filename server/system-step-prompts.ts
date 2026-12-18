@@ -6,6 +6,7 @@
 import type {Pool,PoolClient} from 'pg';
 import {validateAgentModelSettings} from './agent/config';
 import {SYSTEM_STEP_PROMPTS} from '../shared/step-prompts';
+import {DEFAULT_AGENT_SETTINGS} from '../shared/agent-defaults';
 
 export type SystemStepPrompts=Record<4|9,string>;
 type Queryable=Pick<Pool,'query'>|Pick<PoolClient,'query'>;
@@ -42,7 +43,7 @@ export async function saveSystemStepPrompts(db:Queryable,value:unknown,authoring
 }
 
 /** 出题专用默认值不继承通用Agent默认，避免影响材料脱敏和整理。 */
-export const DEFAULT_AUTHORING_SETTINGS={model:'agy:gemini-4-hydrogen',reasoning_effort:'high'} as const;
+export const DEFAULT_AUTHORING_SETTINGS=DEFAULT_AGENT_SETTINGS;
 export interface AuthoringDefaults {model:string;reasoning_effort:string}
 export function validateAuthoringDefaults(value:unknown):AuthoringDefaults{
  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('出题默认设置须为JSON对象');

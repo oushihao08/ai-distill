@@ -4,6 +4,8 @@
  * 使用场景：由 `index.ts` 创建本地服务实例；路由处理器调用各业务模块完成读写。
  */
 import {resolveProjectPath,projectPathReference,comparableProjectPath} from './paths';
+import {buildQuestionSearchSql} from './question-search';
+import {QUESTION_SEARCH_MAX_LENGTH,isQuestionSearchField} from '../shared/question-search';
 import {executionAttemptProjection,projectStepExecutions} from './execution-queue/status';
 import {registerExecutionQueueRoutes} from './execution-queue/routes';
 import {localQueueEnabled,localQueue,withLocalQueueRoot} from './execution-queue/runtime';
@@ -38,6 +40,7 @@ import {buildSkillDependencyPackage} from '../projects/Skill Dependency/scripts/
 import {buildProjectExport,verifyProjectAuthoringRules,workbookSha256,withProjectExportLock} from './reporting/export';
 import {enqueuePublication} from './publishing/tasks';
 import {syncArchivedWorkflowToFeishu,syncAuthoredWorkflowToFeishu} from './publishing/feishu';
+import {exportPublicInput} from './publishing/public-input';
 import {registerFeishuTargetRoutes,validateFeishuTarget,validateFeishuAttachmentFormat} from './publishing/feishu-targets';
 import {readArchivedWorkflowWorkbook} from './reporting/archive-workbook';
 import {exportCurrentMaterialDocx,exportRedactedDocx,readCurrentMaterialDocx,buildCurrentMaterialImageDocx} from './materials/redacted-docx-export';
@@ -295,11 +298,13 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   const rawPage=c.req.query('page'),rawSize=c.req.query('page_size');
   const paged=rawPage!==undefined||rawSize!==undefined;
   const search=(c.req.query('q')??'').trim();
+  const searchField=c.req.query('field')??'all';
   const publicationFilter=c.req.query('publication')??'all';
-  if(search.length>120||!['all','archived','pending'].includes(publicationFilter))throw new HTTPException(400,{message:'成果筛选参数无效'});
+  if(search.length>QUESTION_SEARCH_MAX_LENGTH||!['all','archived','pending'].includes(publicationFilter)||!isQuestionSearchField(searchField))throw new HTTPException(400,{message:'成果筛选参数无效'});
   const page=rawPage===undefined?1:Number(rawPage),pageSize=rawSize===undefined?100:Number(rawSize);
   if(paged&&(!Number.isSafeInteger(page)||page<1||!Number.isSafeInteger(pageSize)||pageSize<1||pageSize>500||!Number.isSafeInteger((page-1)*pageSize)))throw new HTTPException(400,{message:'成果分页参数无效'});
-  const result=await pool.query(`SELECT matched.workflow_id,matched.project_id,matched.project_name,matched.title,matched.source_key,matched.source_workflow_id,matched.source_material_package_title,matched.library_package_id,matched.library_package_name,matched.load_estimated_docx_pages,matched.load_eligible,matched.created_at,
+  const searchPredicate=buildQuestionSearchSql({field:searchField,param:'$1',workflowAlias:'w',authoredAlias:'authored',projectAlias:'p',sourcePackageAlias:'source_package',libraryPackageAlias:'library_package',librarySourceAlias:'library_source'});
+  const result=await pool.query(`SELECT matched.workflow_id,matched.project_id,matched.project_name,matched.title,question.result->>'task_name' AS task_name,question.result->>'task_type' AS task_type,matched.source_key,matched.source_workflow_id,matched.source_material_package_title,matched.library_package_id,matched.library_package_name,matched.load_estimated_docx_pages,matched.load_eligible,matched.created_at,
    question.result->>'question_version' AS current_question_version,question.result->>'rubric_version' AS current_rubric_version,
    matched.publication_status,
    EXISTS(SELECT 1 FROM ai_distill.project_exports e WHERE e.project_id=matched.project_id AND e.status='succeeded' AND matched.workflow_id=ANY(e.workflow_ids)) AS exported
@@ -316,7 +321,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
     ${libraryLoadEligibilityLateralSql('load_check','library_source.revision_id','library_source.redaction_id')}
     JOIN ai_distill.steps authored ON authored.workflow_id=w.id AND authored.ordinal=4 AND authored.status='succeeded'
     LEFT JOIN ai_distill.steps publication ON publication.workflow_id=w.id AND publication.ordinal=8
-    WHERE w.deleted_at IS NULL AND ($1::text='' OR concat_ws(' ',p.name,w.title,w.source_key,source_package.title,library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') ILIKE '%'||$1||'%')
+    WHERE w.deleted_at IS NULL AND ($1::text='' OR ${searchPredicate})
     AND ($2::text='all' OR ($2='archived' AND publication.status='succeeded') OR ($2='pending' AND publication.status IS DISTINCT FROM 'succeeded'))
     ORDER BY COALESCE(publication.finished_at,authored.finished_at) DESC NULLS LAST,w.id ${paged?'LIMIT $3 OFFSET $4':''}
    ) matched
@@ -376,34 +381,55 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   if(!result.rowCount)throw new HTTPException(404,{message:'项目不存在'});
   return c.json({project:result.rows[0]});
  });
- // 轻量题目列表：SQL先选最近N题或指定ID，再取交付资格状态；不计算全项目步骤汇总。
+ // 轻量题目列表：SQL先选最近N题、按搜索词筛选或指定ID，再取交付资格状态；不计算全项目步骤汇总。
  app.get('/api/projects/:id/questions',async c=>{
   const projectId=uuid(c.req.param('id')),rawLimit=c.req.query('limit'),rawIds=c.req.query('ids'),rawPage=c.req.query('page');
+  const rawSearch=c.req.query('q'),rawField=c.req.query('field');
+  const search=(rawSearch??'').trim(),searchField=rawField??'all';
   if(rawLimit!==undefined&&(!/^\d+$/.test(rawLimit)||Number(rawLimit)<1||Number(rawLimit)>1000))throw new HTTPException(400,{message:'limit须为1至1000的整数'});
   if(rawLimit!==undefined&&rawIds!==undefined)throw new HTTPException(400,{message:'limit与ids不可同时提供'});
   if(rawPage!==undefined&&(!/^\d+$/.test(rawPage)||Number(rawPage)<1||!Number.isSafeInteger(Number(rawPage))))throw new HTTPException(400,{message:'page须为正整数'});
   if(rawPage!==undefined&&rawIds!==undefined)throw new HTTPException(400,{message:'page与ids不可同时提供'});
+  if(rawIds!==undefined&&(rawSearch!==undefined||rawField!==undefined))throw new HTTPException(400,{message:'搜索条件与ids不可同时提供'});
+  if(search.length>QUESTION_SEARCH_MAX_LENGTH||!isQuestionSearchField(searchField))throw new HTTPException(400,{message:'题目搜索参数无效'});
   const ids=rawIds===undefined?undefined:[...new Set(rawIds.split(',').filter(Boolean).map(value=>uuid(value)))];
   if(ids&&(!ids.length||ids.length>1000))throw new HTTPException(400,{message:'ids须指定1至1000个题目ID'});
   const project=(await pool.query('SELECT id FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL',[projectId])).rows[0];
   if(!project)throw new HTTPException(404,{message:'项目不存在'});
   const limit=rawLimit===undefined?100:Number(rawLimit),page=rawPage===undefined?1:Number(rawPage);
   if(!Number.isSafeInteger((page-1)*limit))throw new HTTPException(400,{message:'分页范围无效'});
-  const rows=(await pool.query(`WITH selected AS (
-    SELECT id,project_id,title,created_at,workflow_kind FROM ai_distill.workflows
+  const searchPredicate=search?buildQuestionSearchSql({field:searchField,param:'$4',workflowAlias:'w',authoredAlias:'authored',sourcePackageAlias:'source_package',libraryPackageAlias:'library_package',librarySourceAlias:'library_source'}):null;
+  const selectedCte=searchPredicate?`WITH selected AS (
+    SELECT w.id,w.project_id,w.title,w.created_at,w.status,w.source_key,w.workflow_kind,w.source_workflow_id,w.scenario,w.role_perspective,w.target_level,w.question_tags,w.authoring_direction
+    FROM ai_distill.workflows w
+    LEFT JOIN ai_distill.steps authored ON authored.workflow_id=w.id AND authored.ordinal=4
+    LEFT JOIN ai_distill.workflows source_package ON source_package.id=w.source_workflow_id AND source_package.workflow_kind='material_package' AND source_package.deleted_at IS NULL
+    LEFT JOIN ai_distill.question_library_sources library_source ON library_source.workflow_id=w.id
+    LEFT JOIN ai_distill.library_packages library_package ON library_package.id=library_source.package_id
+    WHERE w.project_id=$1 AND w.deleted_at IS NULL AND w.workflow_kind='question' AND (${searchPredicate})
+    ORDER BY w.created_at DESC,w.id DESC LIMIT $2 OFFSET $3
+   )`:`WITH selected AS (
+    SELECT id,project_id,title,created_at,status,source_key,workflow_kind,source_workflow_id,scenario,role_perspective,target_level,question_tags,authoring_direction FROM ai_distill.workflows
     WHERE project_id=$1 AND deleted_at IS NULL AND workflow_kind='question'
       AND ($2::uuid[] IS NULL OR id=ANY($2::uuid[]))
     ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4
-   ) SELECT w.*,library_source.package_id,library_source.bundle_id,q.status AS authoring_status,q.result->>'question_version' AS question_version,
+   )`;
+  const params=searchPredicate?[projectId,limit+1,(page-1)*limit,search]:[projectId,ids??null,ids?ids.length:limit+1,ids?0:(page-1)*limit];
+  const rows=(await pool.query(`${selectedCte} SELECT w.*,library_source.package_id,library_source.package_id AS library_package_id,library_source.bundle_id,COALESCE(library_package.name,library_source.snapshot_manifest#>>'{bundle,name}') AS library_package_name,COALESCE(to_jsonb(library_source)->>'bundle_id',library_source.snapshot_manifest#>>'{origin,bundle_id}') AS library_bundle_id,source_package.title AS source_material_package_title,q.status AS authoring_status,q.result->>'task_name' AS current_task_name,q.result->>'task_type' AS current_task_type,q.result->>'question_version' AS question_version,q.result->>'question_version' AS current_question_version,q.result->>'rubric_version' AS current_rubric_version,
     r.status AS publication_status,
+    (SELECT count(*)::int FROM ai_distill.materials m WHERE m.workflow_id=w.id AND m.deleted_at IS NULL) AS material_count,
+    (SELECT jsonb_build_object('model',CASE WHEN a.config->>'provider'='web' THEN 'web:' || (a.config#>>'{web,provider}') ELSE a.config->>'model' END,'reasoning_effort',a.config->>'reasoning_effort') FROM ai_distill.step_attempts a WHERE a.workflow_id=w.id AND a.ordinal=4 ORDER BY a.attempt DESC LIMIT 1) AS authoring_model,
+    EXISTS(SELECT 1 FROM ai_distill.project_exports e WHERE e.project_id=w.project_id AND e.status='succeeded' AND w.id=ANY(e.workflow_ids)) AS exported,
     COALESCE(load_check.estimated_page_count,(library_source.snapshot_manifest#>>'{bundle,estimated_page_count}')::int) AS load_estimated_docx_pages,load_check.load_eligible
    FROM selected w LEFT JOIN ai_distill.steps q ON q.workflow_id=w.id AND q.ordinal=4
    LEFT JOIN ai_distill.steps r ON r.workflow_id=w.id AND r.ordinal=8
+   LEFT JOIN ai_distill.workflows source_package ON source_package.id=w.source_workflow_id AND source_package.workflow_kind='material_package' AND source_package.deleted_at IS NULL
    LEFT JOIN ai_distill.question_library_sources library_source ON library_source.workflow_id=w.id
+   LEFT JOIN ai_distill.library_packages library_package ON library_package.id=library_source.package_id
    ${libraryLoadEligibilityLateralSql('load_check','library_source.revision_id','library_source.redaction_id')}
-   ORDER BY w.created_at DESC,w.id DESC`,[projectId,ids??null,ids?ids.length:limit+1,ids?0:(page-1)*limit])).rows;
+   ORDER BY w.created_at DESC,w.id DESC`,params)).rows;
   const selected=ids?rows:rows.slice(0,limit);
-  return c.json({project_id:projectId,selection:ids?'ids':'recent',limit:ids?ids.length:limit,page,has_more:!ids&&rows.length>limit,workflows:selected,
+  return c.json({project_id:projectId,selection:ids?'ids':searchPredicate?'search':'recent',limit:ids?ids.length:limit,page,has_more:!ids&&rows.length>limit,workflows:selected,
    workflow_status:Object.fromEntries(selected.map((w:any)=>[w.id,{steps:[{ordinal:4,status:w.authoring_status},{ordinal:8,status:w.publication_status}]}]))});
  });
  // 批量派发只取身份，避免为 --all 读取项目详情中的全部步骤和结果。
@@ -909,6 +935,10 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   if(body.replace_record_id!==undefined&&(body.revision_attempt_id!==undefined||typeof body.replace_record_id!=='string'||!/^rec[A-Za-z0-9]+$/.test(body.replace_record_id)))throw new HTTPException(400,{message:'替换旧题须指定有效记录ID，且不可同时指定修订attempt'});
   const result=await syncAuthoredWorkflowToFeishu(pool,uuid(c.req.param('id')),storageRoot,assetExportRoot,target,body.revision_attempt_id===undefined?undefined:uuid(String(body.revision_attempt_id)),attachmentFormat,body.combined_material===true,body.replace_record_id as string|undefined);
   return c.json(result);
+ });
+ app.post('/api/workflows/:id/public-input',async c=>{
+  const bytes=await exportPublicInput(pool,uuid(c.req.param('id')),storageRoot,assetExportRoot);
+  return new Response(Uint8Array.from(bytes).buffer,{headers:{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="public-input.zip"','Cache-Control':'no-store'}});
  });
  app.post('/api/workflows/:id/material-docx',async c=>{
   const workflowId=uuid(c.req.param('id'));

@@ -1,5 +1,11 @@
 # 网页执行器（web-executors）
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+普通 `--web gemini` 通过本目录的网页聊天执行器。`--provider gemini-web` 由步骤 4 直接选用 [Ego 原生 Skill 执行器](../web-agent/README.md#gemini-native)，复用本目录的 Schema 外壳检查。原生模式不得回退到通用聊天或材料整理。
+
 面向维护者。本目录把“网页对话”接成现有两类任务的执行后端：材料整理（`prepare`）、出题（步骤4 `author_question`）；材料脱敏（`redact`）不走自动网页通道，仅离线作业台（`redaction.ts`）可用。它与 `server/agent/`、`server/llm-api/` 并列，是 `execute(task)` 注入点的第三种实现；不新建队列、不新建结果表，入库仍由各自原有的编译器、接收转换和发布事务完成。浏览器操作在 [`../web-agent/`](../web-agent/README.md)。
 
 ## 文件与职责

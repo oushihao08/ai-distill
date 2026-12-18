@@ -269,7 +269,7 @@ async function savedTags(){tagsOpen.value=false;await refresh();}
     </v-card-text>
    </v-card>
   </v-dialog>
-  <v-dialog :model-value="settings!==null" max-width="520" @update:model-value="settings=null"><StepSettings v-if="settings" :key="settings.ordinal" :project-id="data.project.id" :step="settings" :material-source-mode="questionMaterialMode" :allow-original-material-mode="supportsOriginalMaterialMode" @saved="refresh" @close="settings=null" /></v-dialog>
+  <v-dialog :model-value="settings!==null" max-width="520" @update:model-value="settings=null"><StepSettings v-if="settings" :key="settings.ordinal" :project-id="data.project.id" :step="settings" :parent-name="data.project.parent_name" :project-name="data.project.name" :material-source-mode="questionMaterialMode" :allow-original-material-mode="supportsOriginalMaterialMode" @saved="refresh" @close="settings=null" /></v-dialog>
   <v-dialog v-model="deleteOpen" max-width="560"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">删除本期及其题目数据</h2><p class="text-sm text-muted">将从工作台移除本期，并删除本期数据库中的题目、附件记录、步骤结果、执行历史和导出记录。主项目的材料使用历史会保留，不会因此释放材料供同主项目其他期次重用。项目模型与步骤配置、skill 生成历史、全局模型配置、本地来源材料和 skill 文件均保留；此操作无法在页面恢复。</p><Row x="end" :gap="8"><v-btn :disabled="busy==='delete'" @click="deleteOpen=false">取消</v-btn><v-btn color="error" variant="flat" :loading="busy==='delete'" @click="removeProject">删除本期</v-btn></Row></Column></v-dialog>
  </template>
 </Column></template>

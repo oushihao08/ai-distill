@@ -7,10 +7,11 @@
 import WorkflowPolicyEditor from './WorkflowPolicyEditor.vue';
 import type {WorkflowConfig} from '@shared/workflow-config';
 import { api } from '../api/client';
+import {DEFAULT_AGENT_SETTINGS} from '@shared/agent-defaults';
 import type { ProjectStage } from '../types/api';
-import {AUTHORING_FIXED_PROMPT} from '@shared/step-prompts';
+import {AUTHORING_FIXED_PROMPT,defaultSolutionAnchors} from '@shared/step-prompts';
 import {resolveMaterialProcessingMode,materialProcessingSourceMode,type MaterialProcessingMode} from '@shared/material-library';
-const props=defineProps<{ projectId:string; step:ProjectStage; materialSourceMode:'redacted'|'original'; allowOriginalMaterialMode:boolean }>();
+const props=defineProps<{ projectId:string; parentName?:string|null; projectName?:string; step:ProjectStage; materialSourceMode:'redacted'|'original'; allowOriginalMaterialMode:boolean }>();
 const emit=defineEmits<{ saved:[];close:[] }>();
 interface FeishuDeliveryResponse {default_target:{base_token:string;table_id?:string;table_name?:string};source:'phase_default'|'configured';attachment_format?:'docx'|'pdf'}
 const feishuLoading=shallowRef(false);
@@ -21,10 +22,17 @@ const feishuBaseToken=shallowRef('');
 const feishuTableId=shallowRef('');
 const feishuAttachmentFormat=shallowRef<'docx'|'pdf'>('docx');
 const editable=computed(()=>props.step.ordinal===4||(props.step.ordinal===8&&feishuSupported.value));
-const model=shallowRef(props.step.config.model ?? 'gpt-6.1-sol');
-const effort=shallowRef(props.step.config.reasoning_effort ?? 'medium');
+const model=shallowRef(props.step.config.model ?? DEFAULT_AGENT_SETTINGS.model);
+const effort=shallowRef(props.step.config.reasoning_effort ?? DEFAULT_AGENT_SETTINGS.reasoning_effort);
 const authorTimeoutMinutes=shallowRef<number|string>(props.step.config.timeout_ms?props.step.config.timeout_ms/60000:'');
 const authoringProcessingMode=shallowRef<MaterialProcessingMode>(resolveMaterialProcessingMode(props.step.config));
+// 三态区分随主项目和本期显式关闭，保存其他字段时不把继承值固化。
+const anchorMode=shallowRef<'inherit'|'on'|'off'>(props.step.config.solution_anchors===undefined?'inherit':props.step.config.solution_anchors?'on':'off');
+const anchorChoices=computed(()=>[
+ {title:'跟随主项目（'+(defaultSolutionAnchors(props.parentName,props.projectName)?'启用':'关闭')+'）',value:'inherit'},
+ {title:'本期启用',value:'on'},
+ {title:'本期关闭',value:'off'},
+]);
 const openedPrompt=props.step.config.prompt??'';
 const prompt=shallowRef(openedPrompt);
 interface ModelOption {slug:string;supported_reasoning_levels:{effort:string}[]}
@@ -74,7 +82,9 @@ async function save(){
    await api(`/projects/${props.projectId}/feishu-delivery`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
    emit('saved');emit('close');return;
   }
-  const config={model:model.value,reasoning_effort:effort.value,prompt:prompt.value};
+  const config={model:model.value,reasoning_effort:effort.value,prompt:prompt.value,
+   ...(anchorMode.value==='inherit'?{}:{solution_anchors:anchorMode.value==='on'}),
+  };
   const endpoint=`/agent/projects/${props.projectId}/steps/${props.step.ordinal}/config`;
   await api(endpoint,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...config,expected_prompt:openedPrompt,material_processing_mode:authoringProcessingMode.value,material_source_mode:materialProcessingSourceMode(authoringProcessingMode.value),...(authorTimeoutMinutes.value!==''?{timeout_ms:Number(authorTimeoutMinutes.value)*60000}:{}),...(workflowDraft.value?{workflow:workflowDraft.value}:{})})});
   emit('saved');emit('close');
@@ -105,6 +115,8 @@ async function inheritDefaults(){
   <Column v-if="step.ordinal===4" :gap="8" class="rounded border border-line-subtle p-12"><strong class="text-sm">系统固定通用出题规则</strong><pre class="max-h-[320px] overflow-auto whitespace-pre-wrap break-words text-xs">{{ AUTHORING_FIXED_PROMPT }}</pre></Column>
   <v-alert v-if="step.ordinal===4&&authoringProcessingMode==='mask'" type="warning">本期仍为历史遮挡设置，请明确选择Agent化名或原文；保存不会将旧结果改标为化名。</v-alert>
   <v-select v-if="step.ordinal===4&&props.allowOriginalMaterialMode" v-model="authoringProcessingMode" label="本期材料处理方式" :items="[{title:'Agent 主导化名脱敏',value:'aliases'},{title:'不脱敏，使用提取原文',value:'original'}]" :disabled="busy" />
+  <v-select v-if="isCodexStep" v-model="anchorMode" label="解题锚点" :items="anchorChoices" :disabled="busy"
+   hint="本地作者先冻结解题底稿，再据此写考点、标答和判据。仅影响新派发。" persistent-hint />
   <v-combobox :return-object="false" v-if="isCodexStep" v-model="effort" label="推理强度" :items="effortItems" :disabled="busy||loadingModels" />
   <v-combobox :return-object="false" v-if="isCodexStep" v-model="model" label="模型" :items="modelItems" :loading="loadingModels" required :disabled="busy||loadingModels" />
   <v-textarea v-if="step.ordinal===4" v-model="prompt" label="本项目出题提示词（可定制）" rows="8" required :disabled="busy" />

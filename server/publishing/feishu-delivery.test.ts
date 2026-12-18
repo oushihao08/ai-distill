@@ -71,6 +71,55 @@ describe('uploadFeishuAttachments 并发与严格保序',()=>{
 });
 
 describe('deliverQuestionToFeishu 共用函数核心行为',()=>{
+ test('双附件分列上传，拒绝同名异件，归档只向同版未完成草稿补空标答',async()=>{
+  const files=new Map<string,Uint8Array>();
+  let fields:any,creates=0,updates=0;
+  const session={
+   ensureTableSchema:async()=>new Set<string>(),ensureEmptyRowsCleaned:async()=>{},close:async()=>{},
+   api:{
+    close:async()=>{},list:async()=>[],download:async(token:string)=>files.get(token)!,
+    async call(path:string,method='GET',body?:any){
+     if(path.includes('/records/search'))return{items:fields?[{record_id:'rec1',fields}]:[]};
+     if(path.endsWith('/upload_all')){
+      const token=body.get('file_name');
+      files.set(token,new Uint8Array(await body.get('file').arrayBuffer()));
+      return {file_token:token};
+     }
+     if(method==='POST'&&path.includes('/records?')){
+      creates++;fields=body.fields;
+      for(const key of ['输入附件','标准答案-附件'])for(const f of fields[key])f.name=f.file_token;
+     }else if(method==='PUT'){
+      updates++;
+      expect(Object.keys(body.fields).sort()).toEqual(['标准答案-附件','题目是否完成'].sort());
+      Object.assign(fields,body.fields);
+      for(const f of fields['标准答案-附件'])f.name=f.file_token;
+     }else if(method!=='GET')throw Error('不应改写');
+     return {record:{record_id:'rec1',fields}};
+    },
+   },
+  };
+  const send=(stage:'draft'|'archived'='draft')=>deliverQuestionToFeishu({
+   workflowId:WF_A,stage,sourceDigest:stage==='archived'?'a'.repeat(64):undefined,
+   target:{base_token:BASE,table_id:TABLE},question:SAMPLE_QUESTION,attachmentFormat:'pdf',session,
+   attachments:{knownCurrentNames:['卷.pdf'],prepare:async()=>({
+    currentNames:['卷.pdf'],payloads:[{name:'卷.pdf',bytes:new Uint8Array([1]),mimeType:'application/pdf'}],isUpgradeableAttachmentFormat:()=>false,
+   })},
+   referenceAnswers:[{name:'标答.pdf',bytes:new Uint8Array([2]),mimeType:'application/pdf'}],
+  });
+  expect((await send()).verification.attachment_identity).toBe('names_and_upload_tokens');
+  expect(fields['标准答案-附件'][0].name).toBe('标答.pdf');
+  expect(fields['输入附件'][0].name).toBe('卷.pdf');
+  expect((await send()).verification.attachment_identity).toBe('download_sha256');
+  files.set('标答.pdf',new Uint8Array([3]));
+  await expect(send()).rejects.toMatchObject({code:'feishu_snapshot_attachment_mismatch'});
+  await expect(send('archived')).rejects.toMatchObject({code:'feishu_snapshot_attachment_mismatch'});
+  expect(updates).toBe(0);
+  fields['标准答案-附件']=[];
+  expect((await send('archived')).verification.status).toBe('passed');
+  expect(fields['题目是否完成']).toBe('已完成');
+  expect(updates).toBe(1);
+  expect(creates).toBe(1);
+ });
  test('远端已有同题草稿且附件名匹配时，升为归档直接跳过 PDF prepare 与媒体上传，仅更新完成状态',async()=>{
   clearFeishuDeliverySessionCache();
   let prepareCount=0,uploadCount=0,schemaFieldCalls=0;

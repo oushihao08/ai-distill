@@ -92,6 +92,7 @@ export function computeAuthoringSourceDigest(questionAttempt: { id: string; inpu
         question_attempt_id: questionAttempt.id,
         source: questionAttempt.input ?? null,
         question: q?.question ?? '',
+        ...(q?.reference_files !== undefined ? { reference_answer: q.reference_answer, reference_files: q.reference_files } : {}),
         question_version: q?.question_version ?? '',
         rubric: q?.rubric ?? [],
         rubric_version: q?.rubric_version ?? '',

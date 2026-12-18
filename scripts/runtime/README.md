@@ -1,6 +1,8 @@
 <!-- 文件职责：说明本机服务启动和部署脚本的入口及影响。 -->
 # 运行脚本
 
+`phase9-authoring-dispatch.ts` 缺省使用 Codex `gpt-6.3-astra medium`，命令行或环境变量可显式覆盖。`phase9-reprocess-agy-manifest.ts` 的整理环节使用相同初始配置。
+
 | 脚本 | 用途与边界 |
 | --- | --- |
 | `start.sh`、`start.ts` | 从任意目录启动本地 API、worker 和前端；先检查 API/前端端口，已占用时退出，不复用或停止已有进程；不安装依赖、不迁移数据库。 |

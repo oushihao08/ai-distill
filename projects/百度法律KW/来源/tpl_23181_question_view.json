@@ -1,0 +1,745 @@
+{
+  "getView": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "tpl": {
+        "type": 2,
+        "config_export": [],
+        "config_layout": {
+          "layout": 1
+        },
+        "tpl_question": [
+          {
+            "cate": "mark",
+            "component": "codeEditor",
+            "name": "填写题目基本信息",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "chatUid": "91ce7709-613d-436c-8d09-5a9d88fdbcc3",
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 62,
+              "layout": "left",
+              "pre_fill_field": ""
+            },
+            "data": {
+              "label": "<p>填写题目基本信息</p>",
+              "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后自动调用 submit() 上报，无需提交按钮。\n        所有字段均为非必填导入，workData 初始可能为空对象 {}。\n    -->\n    <div class=\"container\">\n        <form class=\"form\" @submit.prevent>\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-domain\">业务领域</label>\n                <div class=\"form-content\">\n                    <div class=\"select\" :class=\"{ 'is-open': openField === 'domain' }\">\n                        <div id=\"f-domain\" class=\"form-control select-trigger\"\n                            :class=\"{ 'is-placeholder': !workData.domain }\" tabindex=\"0\" role=\"combobox\"\n                            :aria-expanded=\"openField === 'domain'\" @click=\"toggleMenu('domain')\"\n                            @keydown.enter.prevent=\"toggleMenu('domain')\" @keydown.esc=\"openField = null\">\n                            {{ workData.domain || '请选择业务领域' }}\n                        </div>\n                        <ul v-if=\"openField === 'domain'\" class=\"select-menu\" role=\"listbox\">\n                            <li v-for=\"item in DOMAIN_OPTIONS.concat(OTHER)\" :key=\"item\" class=\"select-option\"\n                                :class=\"{ 'is-selected': item === workData.domain }\" role=\"option\"\n                                @click=\"choose('domain', item)\">{{ item }}</li>\n                        </ul>\n                    </div>\n                    <input\n                        v-if=\"workData.domain === OTHER\"\n                        class=\"form-control form-control--other\"\n                        type=\"text\"\n                        v-model.trim=\"workData.domainOther\"\n                        placeholder=\"请填写其他业务领域\"\n                    />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-position\">职位</label>\n                <div class=\"form-content\">\n                    <input id=\"f-position\" class=\"form-control\" type=\"text\" v-model.trim=\"workData.position\" placeholder=\"请填写职位\" />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-industry\">所属行业</label>\n                <div class=\"form-content\">\n                    <div class=\"select\" :class=\"{ 'is-open': openField === 'industry' }\">\n                        <div id=\"f-industry\" class=\"form-control select-trigger\"\n                            :class=\"{ 'is-placeholder': !workData.industry }\" tabindex=\"0\" role=\"combobox\"\n                            :aria-expanded=\"openField === 'industry'\" @click=\"toggleMenu('industry')\"\n                            @keydown.enter.prevent=\"toggleMenu('industry')\" @keydown.esc=\"openField = null\">\n                            {{ workData.industry || '请选择所属行业' }}\n                        </div>\n                        <ul v-if=\"openField === 'industry'\" class=\"select-menu\" role=\"listbox\">\n                            <li v-for=\"item in INDUSTRY_OPTIONS.concat(OTHER)\" :key=\"item\" class=\"select-option\"\n                                :class=\"{ 'is-selected': item === workData.industry }\" role=\"option\"\n                                @click=\"choose('industry', item)\">{{ item }}</li>\n                        </ul>\n                    </div>\n                    <input\n                        v-if=\"workData.industry === OTHER\"\n                        class=\"form-control form-control--other\"\n                        type=\"text\"\n                        v-model.trim=\"workData.industryOther\"\n                        placeholder=\"请填写其他所属行业\"\n                    />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-task\">任务类型</label>\n                <div class=\"form-content\">\n                    <input id=\"f-task\" class=\"form-control\" type=\"text\" v-model.trim=\"workData.taskType\" placeholder=\"请填写任务类型\" />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-summary\">一句话概括</label>\n                <div class=\"form-content\">\n                    <div class=\"input-wrap\">\n                        <input\n                            id=\"f-summary\"\n                            class=\"form-control form-control--counter\"\n                            type=\"text\"\n                            v-model=\"workData.summary\"\n                            :maxlength=\"SUMMARY_MAX\"\n                            placeholder=\"请用一句话概括（20字以内）\"\n                        />\n                        <span class=\"counter\" :class=\"{ 'counter--full': summaryLength >= SUMMARY_MAX }\">\n                            {{ summaryLength }}/{{ SUMMARY_MAX }}\n                        </span>\n                    </div>\n                </div>\n            </div>\n        </form>\n    </div>\n</template>\n\n<script setup>\n    import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';\n\n// ── 下拉选项 ──────────────────────────────────────────────────────\nconst OTHER = '其他';\nconst SUMMARY_MAX = 20;\n\nconst DOMAIN_OPTIONS = [\n    '公司与并购', '私募股权交易', '投资基金组建与监管', '资本市场', '银行信贷与融资',\n    '金融监管与合规', '破产与重整', '债务重组与不良资产', '税务', '私人财富、家族信托与家事',\n    '劳动雇佣与职业安全', '知识产权', '争议解决', '商事刑事、调查与合规', '反垄断与竞争法',\n    '国际贸易、海关与国家安全', '海事海商', '环境、气候与安全生产', '项目开发与融资',\n    '房地产与建设工程', '数据、网安与数字化', '移民与跨境用工',\n];\n\nconst INDUSTRY_OPTIONS = [\n    '能源与公用事业', '矿业与金属', '交通运输与物流', '城市基础设施与市政公用', '金融机构',\n    '保险', '金融科技', '医疗健康', '生命科学与制药', '科技与软件',\n    '电信与通信', '媒体、娱乐与体育', '零售与消费品', '休闲、酒店与文旅', '房地产',\n    '教育', '工业与制造业', '农业与食品', '国防与军工', '新兴赛道',\n];\n\n// ── 数据定义 ──────────────────────────────────────────────────────\nconst createEmpty = () => ({\n    domain: '',\n    domainOther: '',\n    position: '',\n    industry: '',\n    industryOther: '',\n    taskType: '',\n    summary: '',\n});\n\nconst workData = ref(createEmpty());   // 可编辑工作数据，UI 渲染和编辑都基于它\n\nconst summaryLength = computed(() => Array.from(workData.value.summary || '').length);\n\nconst missingText = computed(() => {\n    const d = workData.value;\n    const missing = [];\n    if (!d.domain || (d.domain === OTHER && !d.domainOther)) missing.push('业务领域');\n    if (!d.position) missing.push('职位');\n    if (!d.industry || (d.industry === OTHER && !d.industryOther)) missing.push('所属行业');\n    if (!d.taskType) missing.push('任务类型');\n    if (!d.summary) missing.push('一句话概括');\n    return missing.join('、');\n});\n\n// 自定义下拉：同一时间只展开一个\nconst openField = ref(null);\n\nfunction toggleMenu(field) {\n    openField.value = openField.value === field ? null : field;\n    if (openField.value) {\n        nextTick(() => {\n            const selected = document.querySelector('.select-option.is-selected');\n            if (selected) selected.parentElement.scrollTop = selected.offsetTop - selected.parentElement.clientHeight / 2;\n        });\n    }\n}\n\n// 选中后，若不是\"其他\"则清空对应的补充内容\nfunction choose(field, value) {\n    workData.value[field] = value;\n    if (value !== OTHER) workData.value[field + 'Other'] = '';\n    openField.value = null;\n}\n\nfunction onDocumentClick(e) {\n    if (!e.target.closest('.select')) openField.value = null;\n}\n\n// 摘要超长时截断（兜底主应用下发或粘贴的超长内容）\nwatch(() => workData.value.summary, val => {\n    const chars = Array.from(val || '');\n    if (chars.length > SUMMARY_MAX) workData.value.summary = chars.slice(0, SUMMARY_MAX).join('');\n});\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data || {};\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            workData.value = { ...createEmpty(), ...(parsed != null ? parsed : {}) };\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    document.addEventListener('click', onDocumentClick);\n    window.__postToParent('INIT_DATA', {});\n});\n\nonBeforeUnmount(() => {\n    document.removeEventListener('click', onDocumentClick);\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n</script>\n\n<style>\n    .container {\n        padding: 24px;\n        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n            'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n        font-size: 14px;\n        color: #303133;\n    }\n\n    .form {\n        max-width: 560px;\n    }\n\n    .form-item {\n        display: flex;\n        align-items: flex-start;\n        margin-bottom: 22px;\n    }\n\n    .form-label {\n        flex: none;\n        box-sizing: border-box;\n        width: 110px;\n        padding-right: 12px;\n        text-align: right;\n        font-weight: 400;\n        line-height: 32px;\n        color: #606266;\n    }\n\n    .form-item.is-required .form-label::before {\n        content: '*';\n        margin-right: 4px;\n        color: #f56c6c;\n    }\n\n    .form-content {\n        flex: 1;\n        min-width: 0;\n    }\n\n    .form-control {\n        box-sizing: border-box;\n        display: block;\n        width: 100%;\n        height: 32px;\n        padding: 0 15px;\n        border: 1px solid #dcdfe6;\n        border-radius: 4px;\n        background: #fff;\n        font: inherit;\n        line-height: 30px;\n        color: #606266;\n        outline: none;\n        transition: border-color 0.2s;\n    }\n\n    .select {\n        position: relative;\n    }\n\n    .select-trigger {\n        padding-right: 32px;\n        overflow: hidden;\n        white-space: nowrap;\n        text-overflow: ellipsis;\n        cursor: pointer;\n        user-select: none;\n    }\n\n    .select-trigger::after {\n        content: '';\n        position: absolute;\n        top: 11px;\n        right: 14px;\n        width: 6px;\n        height: 6px;\n        border-right: 1.5px solid #a8abb2;\n        border-bottom: 1.5px solid #a8abb2;\n        transform: rotate(45deg);\n        transition: transform 0.2s, top 0.2s;\n    }\n\n    .select.is-open .select-trigger {\n        border-color: #409eff;\n    }\n\n    .select.is-open .select-trigger::after {\n        top: 14px;\n        transform: rotate(-135deg);\n    }\n\n    .select-trigger.is-placeholder {\n        color: #a8abb2;\n    }\n\n    .select-menu {\n        position: absolute;\n        top: 100%;\n        left: 0;\n        z-index: 100;\n        box-sizing: border-box;\n        width: 100%;\n        max-height: 274px;\n        margin: 6px 0 0;\n        padding: 6px 0;\n        overflow-y: auto;\n        list-style: none;\n        border: 1px solid #e4e7ed;\n        border-radius: 4px;\n        background: #fff;\n        box-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.1);\n    }\n\n    .select-menu::-webkit-scrollbar {\n        width: 6px;\n    }\n\n    .select-menu::-webkit-scrollbar-thumb {\n        border-radius: 3px;\n        background: #c0c4cc;\n    }\n\n    .select-menu::-webkit-scrollbar-thumb:hover {\n        background: #909399;\n    }\n\n    .select-option {\n        position: relative;\n        height: 34px;\n        padding: 0 40px 0 20px;\n        overflow: hidden;\n        white-space: nowrap;\n        text-overflow: ellipsis;\n        line-height: 34px;\n        color: #606266;\n        cursor: pointer;\n    }\n\n    .select-option:hover {\n        background: #f5f7fa;\n    }\n\n    .select-option.is-selected {\n        font-weight: 700;\n        color: #409eff;\n    }\n\n    .select-option.is-selected::after {\n        content: '';\n        position: absolute;\n        top: 10px;\n        right: 20px;\n        width: 4px;\n        height: 9px;\n        border-right: 2px solid #409eff;\n        border-bottom: 2px solid #409eff;\n        transform: rotate(45deg);\n    }\n\n    .form-control:hover {\n        border-color: #c0c4cc;\n    }\n\n    .form-control:focus {\n        border-color: #409eff;\n    }\n\n    .form-control::placeholder {\n        color: #a8abb2;\n    }\n\n    .form-control--other {\n        margin-top: 8px;\n    }\n\n    .input-wrap {\n        position: relative;\n    }\n\n    .form-control--counter {\n        padding-right: 60px;\n    }\n\n    .counter {\n        position: absolute;\n        top: 50%;\n        right: 15px;\n        transform: translateY(-50%);\n        font-size: 12px;\n        color: #909399;\n        pointer-events: none;\n    }\n\n    .counter--full {\n        color: #e6a23c;\n    }\n\n    .tip {\n        margin: 0 0 0 110px;\n        font-size: 12px;\n        color: #e6a23c;\n    }\n</style>",
+              "language": "vue"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "codeEditor",
+            "name": "构建题目",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "chatUid": "dac349da-7a8c-40d7-bcd9-cb1c7b763458",
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 63,
+              "layout": "left",
+              "pre_fill_field": ""
+            },
+            "data": {
+              "label": "<p>构建题目</p>",
+              "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后自动调用 submit() 上报，无需提交按钮。\n        所有字段均为非必填导入，workData 初始可能为空对象 {}。\n    -->\n    <div class=\"container\">\n        <header class=\"page-header\">\n            <h2 class=\"page-title\">任务具体 Prompt</h2>\n            <span class=\"page-subtitle\">描述目标、背景和交付标准，不提供执行步骤</span>\n        </header>\n\n        <div class=\"layout\">\n            <section class=\"editor\">\n                <div class=\"editor-head\">\n                    <label class=\"editor-label\" for=\"task-prompt\">任务描述<span class=\"req\">*</span></label>\n                    <div class=\"editor-tools\">\n                        <span class=\"counter\" :class=\"{ 'counter--ok': promptLength >= PROMPT_MIN }\">\n                            {{ promptLength }} / 至少 {{ PROMPT_MIN }} 字\n                        </span>\n                        <button type=\"button\" class=\"copy-btn\" :disabled=\"!workData.prompt\" @click=\"copyPrompt\">{{ copyText }}</button>\n                    </div>\n                </div>\n                <textarea\n                    id=\"task-prompt\"\n                    ref=\"promptRef\"\n                    class=\"editor-input\"\n                    v-model=\"workData.prompt\"\n                    placeholder=\"请使用连贯自然语言说明您的身份、任务背景、需要解决的问题、输入材料、约束条件、时间范围、目标受众和最终交付物。\"\n                ></textarea>\n            </section>\n\n            <aside class=\"side\">\n                <div class=\"card\">\n                    <div class=\"tabs\" role=\"tablist\">\n                        <button\n                            v-for=\"tab in TABS\"\n                            :key=\"tab.key\"\n                            type=\"button\"\n                            role=\"tab\"\n                            class=\"tab\"\n                            :class=\"{ 'tab--active': activeTab === tab.key }\"\n                            :aria-selected=\"activeTab === tab.key\"\n                            @click=\"activeTab = tab.key\"\n                        >{{ tab.title }}</button>\n                    </div>\n                    <p class=\"warning\">使用自然语言描述，禁止完全结构化式的程序语言或者列表，不允许使用 AI 润色。</p>\n                    <div class=\"card-body\">\n                        <ul class=\"card-list\">\n                            <li v-for=\"item in activeItems\" :key=\"item.text\">\n                                <strong v-if=\"item.label\">{{ item.label }}：</strong>{{ item.text }}\n                            </li>\n                        </ul>\n                    </div>\n                </div>\n            </aside>\n        </div>\n    </div>\n</template>\n\n<script setup>\n    import { ref, computed, watch, onMounted } from 'vue';\n\n// ── 常量 ──────────────────────────────────────────────────────────\nconst PROMPT_MIN = 300;\n\nconst GUIDE_ITEMS = [\n    { label: '身份', text: '一句话交代角色、机构、职权范围。' },\n    { label: '情境与触发', text: '什么时候、发生了什么、为什么现在要做。' },\n    { label: '任务', text: '明确需要解决的真实工作问题。' },\n    { label: '给谁看', text: '客户、主管、董事会、甲方或监管。' },\n    { label: '约束与口径', text: '需求模糊时列出全部假设，并标注已定项与待业务方确认项。' },\n    { label: '', text: '时间范围必须落到具体起止日期，不得使用“上个月”“最近”等相对表述。' },\n    { label: '', text: '同名指标存在多套口径时必须收敛为一套，不得并行保留多口径。' },\n    { label: '输入材料', text: '有附件时点名文件名或目录名。' },\n    { label: '要交付什么', text: '明确交付形态和格式，如 Excel、PDF、Word、PPT 或邮件。' },\n];\n\nconst QUALITY_ITEMS = [\n    { label: '专业难度', text: '需要相应职位的专业知识与判断。' },\n    { label: '能力覆盖', text: '体现多文档整合、跨文档查询、复杂计算及主动探索。' },\n    { label: '材料工具', text: '明确输入材料文件名、目录或具体位置。' },\n    { label: '自主探索', text: '只说明目标、边界与交付标准，不提供执行步骤。' },\n    { label: '信息完备', text: '不得遗漏必要背景、隐性知识或内部口径。' },\n];\n\nconst TABS = [\n    { key: 'guide', title: '构成部分', items: GUIDE_ITEMS },\n    { key: 'quality', title: '质量要求', items: QUALITY_ITEMS },\n];\nconst activeTab = ref('guide');\nconst activeItems = computed(() => TABS.find(t => t.key === activeTab.value).items);\n\n// ── 数据定义 ──────────────────────────────────────────────────────\nconst createEmpty = () => ({ prompt: '' });\n\nconst workData = ref(createEmpty());   // 可编辑工作数据，UI 渲染和编辑都基于它\n\n// 字数按非空白字符统计\nconst promptLength = computed(() => Array.from(String(workData.value.prompt ?? '').replace(/\\s/g, '')).length);\n\n// ── 复制 ──────────────────────────────────────────────────────────\nconst promptRef = ref(null);\nconst copied = ref(false);\nlet copiedTimer = null;\n\nconst copyText = computed(() => (copied.value ? '已复制' : '复制'));\n\nasync function copyPrompt() {\n    const text = String(workData.value.prompt ?? '');\n    if (!text) return;\n    try {\n        await navigator.clipboard.writeText(text);\n    } catch (_) {\n        // iframe 内可能没有剪贴板权限，退回 execCommand\n        const el = promptRef.value;\n        if (!el) return;\n        el.select();\n        const ok = document.execCommand('copy');\n        el.setSelectionRange(text.length, text.length);\n        if (!ok) return;\n    }\n    copied.value = true;\n    clearTimeout(copiedTimer);\n    copiedTimer = setTimeout(() => { copied.value = false; }, 1500);\n}\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data || {};\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            const data = { ...createEmpty(), ...(parsed != null ? parsed : {}) };\n            data.prompt = String(data.prompt ?? '');\n            workData.value = data;\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    window.__postToParent('INIT_DATA', {});\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n</script>\n\n<style>\n    .container {\n        padding: 24px;\n        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n            'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n        font-size: 14px;\n        color: #303133;\n    }\n\n    .page-header {\n        display: flex;\n        align-items: baseline;\n        justify-content: space-between;\n        gap: 16px;\n        margin-bottom: 24px;\n    }\n\n    .page-title {\n        margin: 0;\n        font-size: 22px;\n        font-weight: 700;\n        line-height: 1.3;\n        color: #1f2329;\n    }\n\n    .page-subtitle {\n        font-size: 13px;\n        color: #8f959e;\n    }\n\n    .layout {\n        display: grid;\n        grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);\n        gap: 24px;\n        align-items: stretch;\n    }\n\n    .editor-head {\n        display: flex;\n        align-items: center;\n        justify-content: space-between;\n        margin-bottom: 12px;\n    }\n\n    .editor-label {\n        font-size: 16px;\n        font-weight: 600;\n        color: #1f2329;\n    }\n\n    .req {\n        margin-left: 4px;\n        color: #e5342a;\n    }\n\n    .editor-tools {\n        display: flex;\n        align-items: center;\n        gap: 12px;\n    }\n\n    .counter {\n        font-size: 14px;\n        color: #e5342a;\n    }\n\n    .counter--ok {\n        color: #16a34a;\n    }\n\n    .copy-btn {\n        height: 32px;\n        padding: 0 16px;\n        border: none;\n        border-radius: 8px;\n        background: #e8f0ff;\n        font: inherit;\n        font-size: 14px;\n        font-weight: 600;\n        color: #2563eb;\n        cursor: pointer;\n        transition: background 0.2s;\n    }\n\n    .copy-btn:hover:not(:disabled) {\n        background: #d6e4ff;\n    }\n\n    .copy-btn:disabled {\n        background: #f1f3f6;\n        color: #b4bac4;\n        cursor: not-allowed;\n    }\n\n    .editor-input {\n        display: block;\n        box-sizing: border-box;\n        width: 100%;\n        height: 340px;\n        min-height: 240px;\n        padding: 16px 20px;\n        border: 1px solid #dfe3ec;\n        border-radius: 12px;\n        background: #fff;\n        font: inherit;\n        font-size: 15px;\n        line-height: 1.8;\n        color: #1f2329;\n        outline: none;\n        resize: vertical;\n        transition: border-color 0.2s, box-shadow 0.2s;\n    }\n\n    .editor-input:hover {\n        border-color: #c5ccd9;\n    }\n\n    .editor-input:focus {\n        border-color: #3b82f6;\n        box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);\n    }\n\n    .editor-input::placeholder {\n        color: #8f959e;\n    }\n\n    .side {\n        position: relative;\n        min-height: 320px;\n    }\n\n    .card {\n        position: absolute;\n        inset: 0;\n        display: flex;\n        flex-direction: column;\n        box-sizing: border-box;\n        padding: 16px 20px;\n        border: 1px solid #e1e6f0;\n        border-radius: 12px;\n        background: #f8f9fc;\n    }\n\n    .tabs {\n        display: flex;\n        flex: none;\n        gap: 4px;\n        margin-bottom: 12px;\n        padding: 3px;\n        border-radius: 8px;\n        background: #e9edf5;\n    }\n\n    .tab {\n        flex: 1;\n        height: 30px;\n        border: none;\n        border-radius: 6px;\n        background: transparent;\n        font: inherit;\n        font-size: 14px;\n        color: #646a73;\n        cursor: pointer;\n        transition: background 0.2s, color 0.2s;\n    }\n\n    .tab:hover:not(.tab--active) {\n        color: #1f2329;\n    }\n\n    .tab--active {\n        background: #fff;\n        font-weight: 700;\n        color: #2563eb;\n        box-shadow: 0 1px 2px rgba(31, 35, 41, 0.08);\n    }\n\n    .card-body {\n        flex: 1;\n        min-height: 0;\n        overflow-y: auto;\n    }\n\n    .card-list {\n        margin: 0;\n        padding-left: 18px;\n        font-size: 14px;\n        line-height: 1.7;\n        color: #646a73;\n    }\n\n    .card-list li {\n        margin-bottom: 8px;\n    }\n\n    .card-list li:last-child {\n        margin-bottom: 0;\n    }\n\n    .card-list strong {\n        font-weight: 700;\n        color: #1f2329;\n    }\n\n    .warning {\n        flex: none;\n        margin: 0 0 12px;\n        padding: 8px 12px;\n        border-radius: 8px;\n        background: #fff1f0;\n        font-size: 13px;\n        font-weight: 700;\n        line-height: 1.6;\n        color: #d9261c;\n    }\n\n    @media (max-width: 860px) {\n        .layout {\n            grid-template-columns: minmax(0, 1fr);\n        }\n\n        .page-header {\n            flex-direction: column;\n            align-items: flex-start;\n            gap: 4px;\n        }\n    }\n</style>",
+              "language": "vue"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "textarea",
+            "name": "任务附件【右下角上传】",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": true,
+            "config": {
+              "diff_query": [],
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "dynamic_rule": [],
+              "id": 60,
+              "is_count": true,
+              "is_file_upload": true,
+              "layout": "left"
+            },
+            "data": {
+              "label": "<p>任务附件清单</p>",
+              "placeholder": "请将完成这个任务需要读取的⽬录和相关的所有⽂件。材料文件需达到10个及以上，请统一整理后在下方上传附件模块上传压缩包。\n* 可以直接带着对应的工作目录，如果有相对的办公软件/工具，也可以带着相应工具包；\n    * 文档数：越多越好，允许有噪声，但注意完成任务需要的文件要完整；\n    * 文件夹：可以文件夹嵌套、可以一个人任务有多个文件夹，主打还原真实电脑环境；\n\n* 附件格式：保证多样化（可以包括word、Excel、pdf、PPT等）\n> 此处请填写所有附件的清单名称",
+              "format": 0,
+              "file_export_fields": "任务附件【右下角上传】_files"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "fileUpload",
+            "name": "上传任务附件（建议直接上传整个压缩包）",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "accept_preset": "all",
+              "allow_delete": true,
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 65,
+              "layout": "left"
+            },
+            "data": {
+              "label": "<p>上传任务附件（建议直接上传整个压缩包）</p>",
+              "placeholder": "",
+              "format": 0,
+              "accept_exts": [
+                ".zip",
+                ".tar",
+                ".gz",
+                ".tgz",
+                ".tar.gz",
+                ".bz2",
+                ".tbz2",
+                ".tar.bz2",
+                ".rar",
+                ".7z",
+                ".xz",
+                ".tar.xz",
+                ".xlsx",
+                ".docx",
+                ".pptx",
+                ".pdf",
+                ".txt",
+                ".ppt",
+                ".doc",
+                ".xls",
+                ".xlsm",
+                ".xlsb",
+                ".xltx",
+                ".xltm",
+                ".csv",
+                ".docm",
+                ".dotx",
+                ".dotm",
+                ".rtf",
+                ".pptm",
+                ".potx",
+                ".potm",
+                ".ppsx",
+                ".ppsm",
+                ".text",
+                ".md",
+                ".json",
+                ".xml",
+                ".log",
+                ".mobi",
+                ".azw",
+                ".azw3",
+                ".epub",
+                ".jpg",
+                ".png",
+                ".jpeg",
+                ".gif",
+                ".bmp",
+                ".webp",
+                ".mp3",
+                ".wav",
+                ".mp4",
+                ".mov"
+              ],
+              "max_size_mb": 10240,
+              "max_count": 10
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "textarea",
+            "name": "您的标准答案与文字说明【右下角上传】",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": true,
+            "config": {
+              "diff_query": [],
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "dynamic_rule": [],
+              "id": 61,
+              "is_count": true,
+              "is_file_upload": true,
+              "layout": "left"
+            },
+            "data": {
+              "label": "<p>给出题目的标准答案与文字说明【点击本题右下角图标上传】</p>",
+              "placeholder": "请提供可用于验收任务结果的标准答案。如果任务有明确答案，请给出完整结论和关键计算；如果任务较开放，请提供高质量参考交付物，并说明其结构、判断质量、可执行性和专业性为什么符合要求。\n>标准答案文字说明:请概括标准答案的核心结论、关键数字、判断依据，以及该答案满足任务要求的原因。",
+              "format": 0,
+              "file_export_fields": "您的标准答案与文字说明【右下角上传】_files"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "codeEditor",
+            "name": "填写答复要点",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "chatUid": "92e833a9-d364-4d2c-b6d3-105f67d31317",
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 64,
+              "layout": "left",
+              "pre_fill_field": ""
+            },
+            "data": {
+              "label": "<p>填写答复要点</p>",
+              "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后自动调用 submit() 上报，无需提交按钮。\n        所有字段均为非必填导入，workData 初始可能为空对象 {}。\n\n        【数据结构】\n        { points: [{ type: '答复的核心依据' | '必须算出/查出' | '必须覆盖' | '易犯的错法', content: '纯文本', weight: 权重(0-100，全部合计 100) }] }\n    -->\n    <div class=\"container\">\n        <div class=\"form-item is-required\">\n            <div class=\"form-content\">\n                <p class=\"desc\">\n                    给出10及以上条纯文本要点，每条选择类型并填写描述，\n                    所有要点权重合计须为 {{ TOTAL_WEIGHT }}；当前 <b>{{ points.length }}</b> 条，\n                    权重合计 <b :class=\"{ 'is-warn': totalWeight !== TOTAL_WEIGHT }\">{{ totalWeight }}</b>/{{ TOTAL_WEIGHT }}。\n                </p>\n\n                <div class=\"table\">\n                    <div class=\"row row--head\">\n                        <div class=\"cell cell-index\">#</div>\n                        <div class=\"cell cell-desc\">要点描述</div>\n                        <div class=\"cell cell-type\">要点类型</div>\n                        <div class=\"cell cell-weight\">权重%</div>\n                        <div class=\"cell cell-op\">操作</div>\n                    </div>\n\n                    <div v-for=\"(item, index) in points\" :key=\"index\" class=\"row\">\n                        <div class=\"cell cell-index\">{{ index + 1 }}</div>\n                        <div class=\"cell cell-desc\">\n                            <textarea\n                                class=\"point-input\"\n                                rows=\"2\"\n                                v-model=\"item.content\"\n                                :placeholder=\"HINTS[item.type]\"\n                                @blur=\"item.content = item.content.trim()\"\n                            ></textarea>\n                        </div>\n                        <div class=\"cell cell-type\">\n                            <div class=\"select\" :class=\"{ 'is-open': openIndex === index }\">\n                                <div\n                                    class=\"select-trigger\"\n                                    tabindex=\"0\"\n                                    role=\"combobox\"\n                                    :aria-expanded=\"openIndex === index\"\n                                    @click=\"toggleMenu(index)\"\n                                    @keydown.enter.prevent=\"toggleMenu(index)\"\n                                    @keydown.esc=\"openIndex = null\"\n                                >{{ item.type }}</div>\n                                <ul v-if=\"openIndex === index\" class=\"select-menu\" role=\"listbox\">\n                                    <li\n                                        v-for=\"t in TYPES\"\n                                        :key=\"t\"\n                                        class=\"select-option\"\n                                        :class=\"{ 'is-selected': t === item.type }\"\n                                        role=\"option\"\n                                        @click=\"choose(index, t)\"\n                                    >{{ t }}</li>\n                                </ul>\n                            </div>\n                        </div>\n                        <div class=\"cell cell-weight\">\n                            <input\n                                class=\"point-input weight-input\"\n                                type=\"number\"\n                                min=\"0\"\n                                :max=\"TOTAL_WEIGHT\"\n                                step=\"1\"\n                                v-model.number=\"item.weight\"\n                                aria-label=\"权重%\"\n                                @blur=\"normalizeWeight(item)\"\n                            />\n                        </div>\n                        <div class=\"cell cell-op\">\n                            <button\n                                type=\"button\"\n                                class=\"point-remove\"\n                                :disabled=\"points.length <= MIN_POINTS\"\n                                :title=\"points.length <= MIN_POINTS ? `至少保留 ${MIN_POINTS} 条` : '删除该要点'\"\n                                @click=\"removePoint(index)\"\n                            >删除</button>\n                        </div>\n                    </div>\n                </div>\n\n                <div class=\"footer\">\n                    <button type=\"button\" class=\"link-btn\" @click=\"exportJson\">导出</button>\n                    <button \n                        type=\"button\" \n                        class=\"link-btn\" \n                        @click=\"addPoint\"\n                        :disabled=\"points.length >= MAX_POINTS\"\n                    >添加要点</button>\n                </div>\n\n                <p v-if=\"missingText\" class=\"tip\">待完善：{{ missingText }}</p>\n            </div>\n        </div>\n    </div>\n</template>\n\n<script setup>\nimport { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';\n\n// ── 常量 ──────────────────────────────────────────────────────────\nconst MIN_POINTS = 10;\nconst MAX_POINTS = 20;\nconst TOTAL_WEIGHT = 100;\n\nconst CORE = '答复的核心依据';\nconst TYPES = [CORE, '必须算出/查出', '必须覆盖', '易犯的错法'];\n\nconst HINTS = {\n    [CORE]: '主要应参考哪个文件的哪段/哪句话或哪个数值（用到哪个 sheet / 哪几列 / 哪一页）',\n    '必须算出/查出': '关键数字或结论，含预期值或合理区间',\n    '必须覆盖': '不可遗漏的结论点',\n    '易犯的错法': '会踩的坑，例如：口径选错、漏掉某类数据、错过某个细节等',\n};\n\n// ── 数据定义 ──────────────────────────────────────────────────────\nconst createPoint = (type, weight = 0) => ({ type, content: '', weight });\n\n// 默认 10 条、每条权重 10：前四条各一类，其余为\"必须覆盖\"\nconst createEmpty = () => ({\n    points: Array.from({ length: MIN_POINTS }, (_, i) =>\n        createPoint(TYPES[i] || TYPES[2], TOTAL_WEIGHT / MIN_POINTS)),\n});\n\nconst workData = ref(createEmpty());   // 可编辑工作数据，UI 渲染和编辑都基于它\n\nconst points = computed(() => workData.value.points);\n\n// 兜底主应用下发的不规范数据：非数组/缺字段/类型非法/条数越界\nfunction normalize(data) {\n    const list = Array.isArray(data && data.points) ? data.points : [];\n    if (!list.length) return { ...data, ...createEmpty() };\n    const result = list.slice(0, MAX_POINTS).map(p => ({\n        type: TYPES.includes(p && p.type) ? p.type : TYPES[2],\n        content: typeof (p && p.content) === 'string' ? p.content : '',\n        weight: Number(p && p.weight) || 0,\n    }));\n    while (result.length < MIN_POINTS) result.push(createPoint(TYPES[2]));\n    return { ...data, points: result };\n}\n\nconst totalWeight = computed(() =>\n    Math.round(points.value.reduce((sum, p) => sum + (Number(p.weight) || 0), 0) * 100) / 100);\n\nfunction normalizeWeight(item) {\n    const n = Math.round(Number(item.weight));\n    item.weight = Number.isFinite(n) ? Math.min(Math.max(n, 0), TOTAL_WEIGHT) : 0;\n}\n\nconst missingText = computed(() => {\n    const filled = points.value.filter(p => p.content.trim());\n    const missing = [];\n    if (filled.length < MIN_POINTS) missing.push(`填写10条及以上要点（当前 ${filled.length} 条）`);\n    if (!filled.some(p => p.type === CORE)) missing.push(`缺少「${CORE}」`);\n    if (totalWeight.value !== TOTAL_WEIGHT) missing.push(`权重合计 ${totalWeight.value}，需等于 ${TOTAL_WEIGHT}`);\n    return missing.join('；');\n});\n\nfunction addPoint() {\n    if (points.value.length >= MAX_POINTS) return;\n    points.value.push(createPoint(TYPES[2]));\n    nextTick(() => {\n        const inputs = document.querySelectorAll('.point-input');\n        if (inputs.length) inputs[inputs.length - 1].focus();\n    });\n}\n\nfunction removePoint(index) {\n    if (points.value.length <= MIN_POINTS) return;\n    openIndex.value = null;\n    points.value.splice(index, 1);\n}\n\nfunction exportJson() {\n    const blob = new Blob([JSON.stringify(workData.value, null, 2)], { type: 'application/json' });\n    const url = URL.createObjectURL(blob);\n    const a = document.createElement('a');\n    a.href = url;\n    a.download = '答复要点.json';\n    document.body.appendChild(a);\n    a.click();\n    a.remove();\n    URL.revokeObjectURL(url);\n}\n\n// 自定义下拉：同一时间只展开一个\nconst openIndex = ref(null);\n\nfunction toggleMenu(index) {\n    openIndex.value = openIndex.value === index ? null : index;\n}\n\nfunction choose(index, type) {\n    points.value[index].type = type;\n    openIndex.value = null;\n}\n\nfunction onDocumentClick(e) {\n    if (!e.target.closest('.select')) openIndex.value = null;\n}\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data || {};\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            workData.value = normalize(parsed != null ? parsed : {});\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    document.addEventListener('click', onDocumentClick);\n    window.__postToParent('INIT_DATA', {});\n});\n\nonBeforeUnmount(() => {\n    document.removeEventListener('click', onDocumentClick);\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n</script>\n\n<style>\n.container {\n    padding: 24px;\n    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n        'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n    font-size: 14px;\n    color: #303133;\n}\n.form-item {\n    max-width: 960px;\n    margin-bottom: 22px;\n}\n.form-label {\n    display: block;\n    margin-bottom: 4px;\n    font-size: 15px;\n    font-weight: 600;\n    line-height: 24px;\n    text-align: left;\n    color: #303133;\n}\n.form-item.is-required .form-label::before {\n    content: '*';\n    margin-right: 4px;\n    color: #f56c6c;\n}\n.form-content {\n    flex: 1;\n    min-width: 0;\n}\n.desc {\n    margin: 0 0 8px;\n    font-size: 12px;\n    line-height: 20px;\n    color: #909399;\n}\n.desc b {\n    color: #409eff;\n}\n.point-input {\n    box-sizing: border-box;\n    display: block;\n    width: 100%;\n    min-height: 60px;\n    padding: 8px 12px;\n    border: none;\n    border-radius: 6px;\n    background: #f5f7fa;\n    font: inherit;\n    line-height: 1.6;\n    color: #303133;\n    outline: none;\n    resize: vertical;\n    transition: background 0.2s;\n}\n.point-input:hover {\n    background: #eef1f6;\n}\n.point-input:focus {\n    background: #ecf5ff;\n}\n.point-input::placeholder {\n    color: #a8abb2;\n}\n.table {\n    margin-bottom: 8px;\n}\n.row {\n    display: grid;\n    grid-template-columns: 32px minmax(0, 1fr) 190px 88px 56px;\n    column-gap: 12px;\n    align-items: stretch;\n    border-top: 1px solid #f0f2f5;\n}\n.row:first-child {\n    border-top: none;\n}\n.row--head {\n    border-bottom: 1px solid #e4e7ed;\n    font-size: 12px;\n    font-weight: 600;\n    color: #909399;\n}\n.cell {\n    box-sizing: border-box;\n    padding: 10px 0;\n}\n.row--head .cell {\n    padding: 8px 0;\n}\n.cell-index,\n.cell-op,\n.cell-type,\n.cell-weight {\n    display: flex;\n    align-items: center;\n}\n.cell-weight {\n    justify-content: center;\n}\n.weight-input {\n    flex: 1;\n    align-self: stretch;\n    padding: 0 8px;\n    text-align: center;\n    resize: none;\n    appearance: textfield;\n    -moz-appearance: textfield;\n}\n.weight-input::-webkit-outer-spin-button,\n.weight-input::-webkit-inner-spin-button {\n    margin: 0;\n    -webkit-appearance: none;\n}\n.desc b.is-warn {\n    color: #e6a23c;\n}\n.cell-index,\n.cell-op {\n    justify-content: center;\n}\n.cell-index {\n    font-weight: 600;\n    color: #c0c4cc;\n}\n.cell-desc {\n    min-width: 0;\n}\n.select {\n    position: relative;\n    flex: 1;\n    align-self: stretch;\n}\n.select-trigger {\n    box-sizing: border-box;\n    display: flex;\n    align-items: center;\n    height: 100%;\n    min-height: 32px;\n    padding: 0 32px 0 12px;\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    border-radius: 6px;\n    background: #f5f7fa;\n    font-weight: 500;\n    line-height: 32px;\n    color: #303133;\n    cursor: pointer;\n    outline: none;\n    user-select: none;\n    transition: background 0.2s;\n}\n.select-trigger:hover,\n.select.is-open .select-trigger {\n    background: #eef1f6;\n}\n.select-trigger::after {\n    content: '';\n    position: absolute;\n    top: calc(50% - 5px);\n    right: 14px;\n    width: 6px;\n    height: 6px;\n    border-right: 1.5px solid #a8abb2;\n    border-bottom: 1.5px solid #a8abb2;\n    transform: rotate(45deg);\n    transition: transform 0.2s, top 0.2s;\n}\n.select.is-open .select-trigger::after {\n    top: calc(50% - 2px);\n    transform: rotate(-135deg);\n}\n.select-menu {\n    position: absolute;\n    top: 100%;\n    left: 0;\n    z-index: 100;\n    box-sizing: border-box;\n    width: 100%;\n    margin: 6px 0 0;\n    padding: 6px 0;\n    list-style: none;\n    border: 1px solid #e4e7ed;\n    border-radius: 4px;\n    background: #fff;\n    box-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.1);\n}\n.select-option {\n    position: relative;\n    height: 34px;\n    padding: 0 40px 0 20px;\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    line-height: 34px;\n    color: #606266;\n    cursor: pointer;\n}\n.select-option:hover {\n    background: #f5f7fa;\n}\n.select-option.is-selected {\n    font-weight: 700;\n    color: #409eff;\n}\n.select-option.is-selected::after {\n    content: '';\n    position: absolute;\n    top: 10px;\n    right: 20px;\n    width: 4px;\n    height: 9px;\n    border-right: 2px solid #409eff;\n    border-bottom: 2px solid #409eff;\n    transform: rotate(45deg);\n}\n.point-remove {\n    padding: 0 4px;\n    border: none;\n    background: none;\n    font: inherit;\n    font-size: 12px;\n    color: #f56c6c;\n    cursor: pointer;\n}\n.point-remove:hover:not(:disabled) {\n    text-decoration: underline;\n}\n.point-remove:disabled {\n    color: #c0c4cc;\n    cursor: not-allowed;\n}\n.footer {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n}\n.link-btn {\n    height: 32px;\n    padding: 0;\n    border: none;\n    background: none;\n    font: inherit;\n    color: #409eff;\n    cursor: pointer;\n}\n.link-btn:hover:not(:disabled) {\n    text-decoration: underline;\n}\n.link-btn:disabled {\n    color: #c0c4cc;\n    cursor: not-allowed;\n}\n.tip {\n    margin: 10px 0 0;\n    font-size: 12px;\n    color: #e6a23c;\n}\n</style>",
+              "language": "vue"
+            }
+          }
+        ],
+        "create_time": 1794999554,
+        "update_time": 1794999554,
+        "dynamic_rule": []
+      },
+      "mark": [],
+      "mark_fit": [],
+      "mark_tmp": [],
+      "check_tmp": [],
+      "review_tmp": [],
+      "stroke": [],
+      "tag": [],
+      "comment": [],
+      "project_info": {
+        "admin_ids": [
+          "U5Ju7zlLD4",
+          "EFNONqEh9f",
+          "eMS9rc06VC"
+        ],
+        "status": 200,
+        "flow_params": {
+          "flow_config": [
+            {
+              "by_type": "percent",
+              "flow_type": "marked",
+              "value": 0
+            },
+            {
+              "by_type": "percent",
+              "flow_type": "review",
+              "value": 50
+            }
+          ],
+          "rm_type": 1,
+          "review_auto_revert": {
+            "auto": false,
+            "err_rate": 50,
+            "with_passed": false,
+            "reject_to_group": false
+          },
+          "check_ratio_configured": false,
+          "review_ratio_configured": false,
+          "cur_round_review_sampled": false,
+          "return_disable": true,
+          "content_style": "markdown",
+          "review_status_list": null,
+          "refresh_times": false,
+          "review_historys": null
+        },
+        "left_sidebar_config": [],
+        "project_name": "交付｜Knowledge work 项目-法律",
+        "project_id": 10553,
+        "dispatch_type": "system",
+        "user_power_type": "groupanduser",
+        "select_word_config": {
+          "tags": null,
+          "remark": {
+            "type": "",
+            "color": "",
+            "color_name": ""
+          },
+          "advanced_config": {
+            "enable": false,
+            "option_config": {
+              "option_values": null
+            },
+            "comment_config": {
+              "enable": false
+            },
+            "custom_add_tag_config": {
+              "enable": false
+            }
+          }
+        },
+        "project_source": 2
+      },
+      "premark": {},
+      "org_info": {
+        "org_id": 0,
+        "org_name": ""
+      },
+      "question": {
+        "question_id": 7677956,
+        "project_id": 10553,
+        "batch_id": 22871,
+        "task_id": 161707,
+        "flow_id": 442920,
+        "user_id": "AeqrKB2sz3",
+        "flow_user_name": "小黄人很坏",
+        "flow_group_id": 0,
+        "flow_group_name": "",
+        "round_mark": 1,
+        "round_check": 0,
+        "round_review": 0,
+        "status": 12,
+        "type": 2,
+        "cnt_return": 0,
+        "flag_return": 0,
+        "is_multi": 0,
+        "data_query": "",
+        "data_dialog": "",
+        "data_reference": "",
+        "data_other": {
+          "序号": "21"
+        },
+        "dispatcher_time": 1796450228,
+        "check_result": 0,
+        "review_result": 0,
+        "create_time": 1795955904,
+        "update_time": 1796450228
+      },
+      "batch_info": {
+        "status": 0,
+        "deadline": 0
+      },
+      "favorite_info": {
+        "collect_id": 0,
+        "question_id": 0,
+        "collect_uid": "00000000",
+        "collect_uname": "",
+        "is_favorite": false,
+        "collect_time": 0
+      },
+      "task_info": {
+        "name": "交付｜法律-Knowledge work项目_小黄人很坏_2",
+        "select_word_params": [],
+        "select_word_config": null,
+        "label_standard": {
+          "file_standard_list": [
+            {
+              "name": "法律（非诉业务）任务书.pdf",
+              "url": "https://ailabel-online.bj.bcebos.com/990992f0-9a62-47b1-8b7d-f76bb1608628.pdf?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-08-10T09%3A03%3A23Z%2F-1%2Fhost%2Ff069c5adadb115c14d563305c82f8b799a9d07ac4a29ffd36467032d8b19e18b"
+            }
+          ],
+          "text_standard": "{\"ops\":[{\"insert\":\"常见问题清单\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/6ba50c3d-a789-4cff-b61a-8d810c40fd29.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-12-01T18%3A14%3A16Z%2F-1%2Fhost%2F6b2d1321ca124905359d8b380b04f3d7f11a5256806c6734230436e469da011b\"}},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/51a240d1-5b53-4817-8042-51cdaa2349eb.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A52%3A46Z%2F-1%2Fhost%2F73bc5d19007b7e2725790def14ba12a53a9478759ba62da530d9f499346f7d4f\"}},{\"insert\":\"\\n一、本项目可选择的任务领域与行业如下：\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/bc062336-f516-4a22-ae5b-38385d9e3fd2.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-20T02%3A52%3A22Z%2F-1%2Fhost%2F5e9fce43c72d55a189aae1ebe984dfba95c06ec981fe2b067089f7f94bb17dab\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/55dff1d4-7112-492d-a8de-69dbe8531408.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A45%3A20Z%2F-1%2Fhost%2F26e95a12422787748994d971b67f776467055d03dd1813c33ca6d6c3ed9f98fe\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/c48b5137-748c-43f5-a388-34feeebca6f6.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A45%3A44Z%2F-1%2Fhost%2Fbd269893293723835a7cd50cb3141afa43772384776ec3005c86fc34aec5f379\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/3ad8f015-3255-4c50-a8e7-11c209ff057b.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A46%3A07Z%2F-1%2Fhost%2F31d0799aa3fcf4d1a58992cda59025d4b01a4d6fc667d0cb4f8ce1d314c0c6ac\"}},{\"insert\":\"\\n\"},{\"insert\":{\"image\":\"https://ailabel-online.bj.bcebos.com/10b73ef4-d733-4bc5-a444-0583749a891f.png?authorization=bce-auth-v1%2FALTAKCeKSCUZbxVsBD6D8uo1wk%2F2026-10-21T02%3A52%3A02Z%2F-1%2Fhost%2F47f1649c42aead86b5d41544acc42d103850ddfd573d1437deb5826ae06ca6d9\"}},{\"insert\":\"如对答题过程中遇到的问题存在疑问，请及时找到bzuozuo沟通。\\n\\n\"}]}",
+          "type": 1
+        },
+        "flow_params": {
+          "flow_config": [
+            {
+              "by_type": "percent",
+              "flow_type": "marked",
+              "value": 0
+            },
+            {
+              "by_type": "percent",
+              "flow_type": "review",
+              "value": 50
+            }
+          ],
+          "rm_type": 1,
+          "review_auto_revert": {
+            "auto": false,
+            "err_rate": 50,
+            "with_passed": false,
+            "reject_to_group": false
+          },
+          "check_ratio_configured": false,
+          "review_ratio_configured": false,
+          "cur_round_review_sampled": false,
+          "return_disable": true,
+          "content_style": "markdown",
+          "review_status_list": null,
+          "refresh_times": false,
+          "review_historys": null
+        },
+        "complete_num": 0,
+        "remark_num": 0,
+        "min_time": 0,
+        "max_time": 0,
+        "follow_up_check": 0,
+        "status": 200,
+        "keymap_active": 1
+      }
+    },
+    "ext": null,
+    "request_id": "307045176",
+    "request_time": "2026-12-07 15:21:23"
+  },
+  "getPreview": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "tpl": {
+        "type": 2,
+        "config_export": [],
+        "config_layout": {
+          "layout": 1
+        },
+        "tpl_question": [
+          {
+            "cate": "mark",
+            "component": "codeEditor",
+            "name": "填写题目基本信息",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "chatUid": "91ce7709-613d-436c-8d09-5a9d88fdbcc3",
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 62,
+              "layout": "left",
+              "pre_fill_field": ""
+            },
+            "data": {
+              "label": "<p>填写题目基本信息</p>",
+              "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后自动调用 submit() 上报，无需提交按钮。\n        所有字段均为非必填导入，workData 初始可能为空对象 {}。\n    -->\n    <div class=\"container\">\n        <form class=\"form\" @submit.prevent>\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-domain\">业务领域</label>\n                <div class=\"form-content\">\n                    <div class=\"select\" :class=\"{ 'is-open': openField === 'domain' }\">\n                        <div id=\"f-domain\" class=\"form-control select-trigger\"\n                            :class=\"{ 'is-placeholder': !workData.domain }\" tabindex=\"0\" role=\"combobox\"\n                            :aria-expanded=\"openField === 'domain'\" @click=\"toggleMenu('domain')\"\n                            @keydown.enter.prevent=\"toggleMenu('domain')\" @keydown.esc=\"openField = null\">\n                            {{ workData.domain || '请选择业务领域' }}\n                        </div>\n                        <ul v-if=\"openField === 'domain'\" class=\"select-menu\" role=\"listbox\">\n                            <li v-for=\"item in DOMAIN_OPTIONS.concat(OTHER)\" :key=\"item\" class=\"select-option\"\n                                :class=\"{ 'is-selected': item === workData.domain }\" role=\"option\"\n                                @click=\"choose('domain', item)\">{{ item }}</li>\n                        </ul>\n                    </div>\n                    <input\n                        v-if=\"workData.domain === OTHER\"\n                        class=\"form-control form-control--other\"\n                        type=\"text\"\n                        v-model.trim=\"workData.domainOther\"\n                        placeholder=\"请填写其他业务领域\"\n                    />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-position\">职位</label>\n                <div class=\"form-content\">\n                    <input id=\"f-position\" class=\"form-control\" type=\"text\" v-model.trim=\"workData.position\" placeholder=\"请填写职位\" />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-industry\">所属行业</label>\n                <div class=\"form-content\">\n                    <div class=\"select\" :class=\"{ 'is-open': openField === 'industry' }\">\n                        <div id=\"f-industry\" class=\"form-control select-trigger\"\n                            :class=\"{ 'is-placeholder': !workData.industry }\" tabindex=\"0\" role=\"combobox\"\n                            :aria-expanded=\"openField === 'industry'\" @click=\"toggleMenu('industry')\"\n                            @keydown.enter.prevent=\"toggleMenu('industry')\" @keydown.esc=\"openField = null\">\n                            {{ workData.industry || '请选择所属行业' }}\n                        </div>\n                        <ul v-if=\"openField === 'industry'\" class=\"select-menu\" role=\"listbox\">\n                            <li v-for=\"item in INDUSTRY_OPTIONS.concat(OTHER)\" :key=\"item\" class=\"select-option\"\n                                :class=\"{ 'is-selected': item === workData.industry }\" role=\"option\"\n                                @click=\"choose('industry', item)\">{{ item }}</li>\n                        </ul>\n                    </div>\n                    <input\n                        v-if=\"workData.industry === OTHER\"\n                        class=\"form-control form-control--other\"\n                        type=\"text\"\n                        v-model.trim=\"workData.industryOther\"\n                        placeholder=\"请填写其他所属行业\"\n                    />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-task\">任务类型</label>\n                <div class=\"form-content\">\n                    <input id=\"f-task\" class=\"form-control\" type=\"text\" v-model.trim=\"workData.taskType\" placeholder=\"请填写任务类型\" />\n                </div>\n            </div>\n\n            <div class=\"form-item is-required\">\n                <label class=\"form-label\" for=\"f-summary\">一句话概括</label>\n                <div class=\"form-content\">\n                    <div class=\"input-wrap\">\n                        <input\n                            id=\"f-summary\"\n                            class=\"form-control form-control--counter\"\n                            type=\"text\"\n                            v-model=\"workData.summary\"\n                            :maxlength=\"SUMMARY_MAX\"\n                            placeholder=\"请用一句话概括（20字以内）\"\n                        />\n                        <span class=\"counter\" :class=\"{ 'counter--full': summaryLength >= SUMMARY_MAX }\">\n                            {{ summaryLength }}/{{ SUMMARY_MAX }}\n                        </span>\n                    </div>\n                </div>\n            </div>\n        </form>\n    </div>\n</template>\n\n<script setup>\n    import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';\n\n// ── 下拉选项 ──────────────────────────────────────────────────────\nconst OTHER = '其他';\nconst SUMMARY_MAX = 20;\n\nconst DOMAIN_OPTIONS = [\n    '公司与并购', '私募股权交易', '投资基金组建与监管', '资本市场', '银行信贷与融资',\n    '金融监管与合规', '破产与重整', '债务重组与不良资产', '税务', '私人财富、家族信托与家事',\n    '劳动雇佣与职业安全', '知识产权', '争议解决', '商事刑事、调查与合规', '反垄断与竞争法',\n    '国际贸易、海关与国家安全', '海事海商', '环境、气候与安全生产', '项目开发与融资',\n    '房地产与建设工程', '数据、网安与数字化', '移民与跨境用工',\n];\n\nconst INDUSTRY_OPTIONS = [\n    '能源与公用事业', '矿业与金属', '交通运输与物流', '城市基础设施与市政公用', '金融机构',\n    '保险', '金融科技', '医疗健康', '生命科学与制药', '科技与软件',\n    '电信与通信', '媒体、娱乐与体育', '零售与消费品', '休闲、酒店与文旅', '房地产',\n    '教育', '工业与制造业', '农业与食品', '国防与军工', '新兴赛道',\n];\n\n// ── 数据定义 ──────────────────────────────────────────────────────\nconst createEmpty = () => ({\n    domain: '',\n    domainOther: '',\n    position: '',\n    industry: '',\n    industryOther: '',\n    taskType: '',\n    summary: '',\n});\n\nconst workData = ref(createEmpty());   // 可编辑工作数据，UI 渲染和编辑都基于它\n\nconst summaryLength = computed(() => Array.from(workData.value.summary || '').length);\n\nconst missingText = computed(() => {\n    const d = workData.value;\n    const missing = [];\n    if (!d.domain || (d.domain === OTHER && !d.domainOther)) missing.push('业务领域');\n    if (!d.position) missing.push('职位');\n    if (!d.industry || (d.industry === OTHER && !d.industryOther)) missing.push('所属行业');\n    if (!d.taskType) missing.push('任务类型');\n    if (!d.summary) missing.push('一句话概括');\n    return missing.join('、');\n});\n\n// 自定义下拉：同一时间只展开一个\nconst openField = ref(null);\n\nfunction toggleMenu(field) {\n    openField.value = openField.value === field ? null : field;\n    if (openField.value) {\n        nextTick(() => {\n            const selected = document.querySelector('.select-option.is-selected');\n            if (selected) selected.parentElement.scrollTop = selected.offsetTop - selected.parentElement.clientHeight / 2;\n        });\n    }\n}\n\n// 选中后，若不是\"其他\"则清空对应的补充内容\nfunction choose(field, value) {\n    workData.value[field] = value;\n    if (value !== OTHER) workData.value[field + 'Other'] = '';\n    openField.value = null;\n}\n\nfunction onDocumentClick(e) {\n    if (!e.target.closest('.select')) openField.value = null;\n}\n\n// 摘要超长时截断（兜底主应用下发或粘贴的超长内容）\nwatch(() => workData.value.summary, val => {\n    const chars = Array.from(val || '');\n    if (chars.length > SUMMARY_MAX) workData.value.summary = chars.slice(0, SUMMARY_MAX).join('');\n});\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data || {};\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            workData.value = { ...createEmpty(), ...(parsed != null ? parsed : {}) };\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    document.addEventListener('click', onDocumentClick);\n    window.__postToParent('INIT_DATA', {});\n});\n\nonBeforeUnmount(() => {\n    document.removeEventListener('click', onDocumentClick);\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n</script>\n\n<style>\n    .container {\n        padding: 24px;\n        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n            'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n        font-size: 14px;\n        color: #303133;\n    }\n\n    .form {\n        max-width: 560px;\n    }\n\n    .form-item {\n        display: flex;\n        align-items: flex-start;\n        margin-bottom: 22px;\n    }\n\n    .form-label {\n        flex: none;\n        box-sizing: border-box;\n        width: 110px;\n        padding-right: 12px;\n        text-align: right;\n        font-weight: 400;\n        line-height: 32px;\n        color: #606266;\n    }\n\n    .form-item.is-required .form-label::before {\n        content: '*';\n        margin-right: 4px;\n        color: #f56c6c;\n    }\n\n    .form-content {\n        flex: 1;\n        min-width: 0;\n    }\n\n    .form-control {\n        box-sizing: border-box;\n        display: block;\n        width: 100%;\n        height: 32px;\n        padding: 0 15px;\n        border: 1px solid #dcdfe6;\n        border-radius: 4px;\n        background: #fff;\n        font: inherit;\n        line-height: 30px;\n        color: #606266;\n        outline: none;\n        transition: border-color 0.2s;\n    }\n\n    .select {\n        position: relative;\n    }\n\n    .select-trigger {\n        padding-right: 32px;\n        overflow: hidden;\n        white-space: nowrap;\n        text-overflow: ellipsis;\n        cursor: pointer;\n        user-select: none;\n    }\n\n    .select-trigger::after {\n        content: '';\n        position: absolute;\n        top: 11px;\n        right: 14px;\n        width: 6px;\n        height: 6px;\n        border-right: 1.5px solid #a8abb2;\n        border-bottom: 1.5px solid #a8abb2;\n        transform: rotate(45deg);\n        transition: transform 0.2s, top 0.2s;\n    }\n\n    .select.is-open .select-trigger {\n        border-color: #409eff;\n    }\n\n    .select.is-open .select-trigger::after {\n        top: 14px;\n        transform: rotate(-135deg);\n    }\n\n    .select-trigger.is-placeholder {\n        color: #a8abb2;\n    }\n\n    .select-menu {\n        position: absolute;\n        top: 100%;\n        left: 0;\n        z-index: 100;\n        box-sizing: border-box;\n        width: 100%;\n        max-height: 274px;\n        margin: 6px 0 0;\n        padding: 6px 0;\n        overflow-y: auto;\n        list-style: none;\n        border: 1px solid #e4e7ed;\n        border-radius: 4px;\n        background: #fff;\n        box-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.1);\n    }\n\n    .select-menu::-webkit-scrollbar {\n        width: 6px;\n    }\n\n    .select-menu::-webkit-scrollbar-thumb {\n        border-radius: 3px;\n        background: #c0c4cc;\n    }\n\n    .select-menu::-webkit-scrollbar-thumb:hover {\n        background: #909399;\n    }\n\n    .select-option {\n        position: relative;\n        height: 34px;\n        padding: 0 40px 0 20px;\n        overflow: hidden;\n        white-space: nowrap;\n        text-overflow: ellipsis;\n        line-height: 34px;\n        color: #606266;\n        cursor: pointer;\n    }\n\n    .select-option:hover {\n        background: #f5f7fa;\n    }\n\n    .select-option.is-selected {\n        font-weight: 700;\n        color: #409eff;\n    }\n\n    .select-option.is-selected::after {\n        content: '';\n        position: absolute;\n        top: 10px;\n        right: 20px;\n        width: 4px;\n        height: 9px;\n        border-right: 2px solid #409eff;\n        border-bottom: 2px solid #409eff;\n        transform: rotate(45deg);\n    }\n\n    .form-control:hover {\n        border-color: #c0c4cc;\n    }\n\n    .form-control:focus {\n        border-color: #409eff;\n    }\n\n    .form-control::placeholder {\n        color: #a8abb2;\n    }\n\n    .form-control--other {\n        margin-top: 8px;\n    }\n\n    .input-wrap {\n        position: relative;\n    }\n\n    .form-control--counter {\n        padding-right: 60px;\n    }\n\n    .counter {\n        position: absolute;\n        top: 50%;\n        right: 15px;\n        transform: translateY(-50%);\n        font-size: 12px;\n        color: #909399;\n        pointer-events: none;\n    }\n\n    .counter--full {\n        color: #e6a23c;\n    }\n\n    .tip {\n        margin: 0 0 0 110px;\n        font-size: 12px;\n        color: #e6a23c;\n    }\n</style>",
+              "language": "vue"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "codeEditor",
+            "name": "构建题目",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "chatUid": "dac349da-7a8c-40d7-bcd9-cb1c7b763458",
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 63,
+              "layout": "left",
+              "pre_fill_field": ""
+            },
+            "data": {
+              "label": "<p>构建题目</p>",
+              "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后自动调用 submit() 上报，无需提交按钮。\n        所有字段均为非必填导入，workData 初始可能为空对象 {}。\n    -->\n    <div class=\"container\">\n        <header class=\"page-header\">\n            <h2 class=\"page-title\">任务具体 Prompt</h2>\n            <span class=\"page-subtitle\">描述目标、背景和交付标准，不提供执行步骤</span>\n        </header>\n\n        <div class=\"layout\">\n            <section class=\"editor\">\n                <div class=\"editor-head\">\n                    <label class=\"editor-label\" for=\"task-prompt\">任务描述<span class=\"req\">*</span></label>\n                    <div class=\"editor-tools\">\n                        <span class=\"counter\" :class=\"{ 'counter--ok': promptLength >= PROMPT_MIN }\">\n                            {{ promptLength }} / 至少 {{ PROMPT_MIN }} 字\n                        </span>\n                        <button type=\"button\" class=\"copy-btn\" :disabled=\"!workData.prompt\" @click=\"copyPrompt\">{{ copyText }}</button>\n                    </div>\n                </div>\n                <textarea\n                    id=\"task-prompt\"\n                    ref=\"promptRef\"\n                    class=\"editor-input\"\n                    v-model=\"workData.prompt\"\n                    placeholder=\"请使用连贯自然语言说明您的身份、任务背景、需要解决的问题、输入材料、约束条件、时间范围、目标受众和最终交付物。\"\n                ></textarea>\n            </section>\n\n            <aside class=\"side\">\n                <div class=\"card\">\n                    <div class=\"tabs\" role=\"tablist\">\n                        <button\n                            v-for=\"tab in TABS\"\n                            :key=\"tab.key\"\n                            type=\"button\"\n                            role=\"tab\"\n                            class=\"tab\"\n                            :class=\"{ 'tab--active': activeTab === tab.key }\"\n                            :aria-selected=\"activeTab === tab.key\"\n                            @click=\"activeTab = tab.key\"\n                        >{{ tab.title }}</button>\n                    </div>\n                    <p class=\"warning\">使用自然语言描述，禁止完全结构化式的程序语言或者列表，不允许使用 AI 润色。</p>\n                    <div class=\"card-body\">\n                        <ul class=\"card-list\">\n                            <li v-for=\"item in activeItems\" :key=\"item.text\">\n                                <strong v-if=\"item.label\">{{ item.label }}：</strong>{{ item.text }}\n                            </li>\n                        </ul>\n                    </div>\n                </div>\n            </aside>\n        </div>\n    </div>\n</template>\n\n<script setup>\n    import { ref, computed, watch, onMounted } from 'vue';\n\n// ── 常量 ──────────────────────────────────────────────────────────\nconst PROMPT_MIN = 300;\n\nconst GUIDE_ITEMS = [\n    { label: '身份', text: '一句话交代角色、机构、职权范围。' },\n    { label: '情境与触发', text: '什么时候、发生了什么、为什么现在要做。' },\n    { label: '任务', text: '明确需要解决的真实工作问题。' },\n    { label: '给谁看', text: '客户、主管、董事会、甲方或监管。' },\n    { label: '约束与口径', text: '需求模糊时列出全部假设，并标注已定项与待业务方确认项。' },\n    { label: '', text: '时间范围必须落到具体起止日期，不得使用“上个月”“最近”等相对表述。' },\n    { label: '', text: '同名指标存在多套口径时必须收敛为一套，不得并行保留多口径。' },\n    { label: '输入材料', text: '有附件时点名文件名或目录名。' },\n    { label: '要交付什么', text: '明确交付形态和格式，如 Excel、PDF、Word、PPT 或邮件。' },\n];\n\nconst QUALITY_ITEMS = [\n    { label: '专业难度', text: '需要相应职位的专业知识与判断。' },\n    { label: '能力覆盖', text: '体现多文档整合、跨文档查询、复杂计算及主动探索。' },\n    { label: '材料工具', text: '明确输入材料文件名、目录或具体位置。' },\n    { label: '自主探索', text: '只说明目标、边界与交付标准，不提供执行步骤。' },\n    { label: '信息完备', text: '不得遗漏必要背景、隐性知识或内部口径。' },\n];\n\nconst TABS = [\n    { key: 'guide', title: '构成部分', items: GUIDE_ITEMS },\n    { key: 'quality', title: '质量要求', items: QUALITY_ITEMS },\n];\nconst activeTab = ref('guide');\nconst activeItems = computed(() => TABS.find(t => t.key === activeTab.value).items);\n\n// ── 数据定义 ──────────────────────────────────────────────────────\nconst createEmpty = () => ({ prompt: '' });\n\nconst workData = ref(createEmpty());   // 可编辑工作数据，UI 渲染和编辑都基于它\n\n// 字数按非空白字符统计\nconst promptLength = computed(() => Array.from(String(workData.value.prompt ?? '').replace(/\\s/g, '')).length);\n\n// ── 复制 ──────────────────────────────────────────────────────────\nconst promptRef = ref(null);\nconst copied = ref(false);\nlet copiedTimer = null;\n\nconst copyText = computed(() => (copied.value ? '已复制' : '复制'));\n\nasync function copyPrompt() {\n    const text = String(workData.value.prompt ?? '');\n    if (!text) return;\n    try {\n        await navigator.clipboard.writeText(text);\n    } catch (_) {\n        // iframe 内可能没有剪贴板权限，退回 execCommand\n        const el = promptRef.value;\n        if (!el) return;\n        el.select();\n        const ok = document.execCommand('copy');\n        el.setSelectionRange(text.length, text.length);\n        if (!ok) return;\n    }\n    copied.value = true;\n    clearTimeout(copiedTimer);\n    copiedTimer = setTimeout(() => { copied.value = false; }, 1500);\n}\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data || {};\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            const data = { ...createEmpty(), ...(parsed != null ? parsed : {}) };\n            data.prompt = String(data.prompt ?? '');\n            workData.value = data;\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    window.__postToParent('INIT_DATA', {});\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n</script>\n\n<style>\n    .container {\n        padding: 24px;\n        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n            'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n        font-size: 14px;\n        color: #303133;\n    }\n\n    .page-header {\n        display: flex;\n        align-items: baseline;\n        justify-content: space-between;\n        gap: 16px;\n        margin-bottom: 24px;\n    }\n\n    .page-title {\n        margin: 0;\n        font-size: 22px;\n        font-weight: 700;\n        line-height: 1.3;\n        color: #1f2329;\n    }\n\n    .page-subtitle {\n        font-size: 13px;\n        color: #8f959e;\n    }\n\n    .layout {\n        display: grid;\n        grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);\n        gap: 24px;\n        align-items: stretch;\n    }\n\n    .editor-head {\n        display: flex;\n        align-items: center;\n        justify-content: space-between;\n        margin-bottom: 12px;\n    }\n\n    .editor-label {\n        font-size: 16px;\n        font-weight: 600;\n        color: #1f2329;\n    }\n\n    .req {\n        margin-left: 4px;\n        color: #e5342a;\n    }\n\n    .editor-tools {\n        display: flex;\n        align-items: center;\n        gap: 12px;\n    }\n\n    .counter {\n        font-size: 14px;\n        color: #e5342a;\n    }\n\n    .counter--ok {\n        color: #16a34a;\n    }\n\n    .copy-btn {\n        height: 32px;\n        padding: 0 16px;\n        border: none;\n        border-radius: 8px;\n        background: #e8f0ff;\n        font: inherit;\n        font-size: 14px;\n        font-weight: 600;\n        color: #2563eb;\n        cursor: pointer;\n        transition: background 0.2s;\n    }\n\n    .copy-btn:hover:not(:disabled) {\n        background: #d6e4ff;\n    }\n\n    .copy-btn:disabled {\n        background: #f1f3f6;\n        color: #b4bac4;\n        cursor: not-allowed;\n    }\n\n    .editor-input {\n        display: block;\n        box-sizing: border-box;\n        width: 100%;\n        height: 340px;\n        min-height: 240px;\n        padding: 16px 20px;\n        border: 1px solid #dfe3ec;\n        border-radius: 12px;\n        background: #fff;\n        font: inherit;\n        font-size: 15px;\n        line-height: 1.8;\n        color: #1f2329;\n        outline: none;\n        resize: vertical;\n        transition: border-color 0.2s, box-shadow 0.2s;\n    }\n\n    .editor-input:hover {\n        border-color: #c5ccd9;\n    }\n\n    .editor-input:focus {\n        border-color: #3b82f6;\n        box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);\n    }\n\n    .editor-input::placeholder {\n        color: #8f959e;\n    }\n\n    .side {\n        position: relative;\n        min-height: 320px;\n    }\n\n    .card {\n        position: absolute;\n        inset: 0;\n        display: flex;\n        flex-direction: column;\n        box-sizing: border-box;\n        padding: 16px 20px;\n        border: 1px solid #e1e6f0;\n        border-radius: 12px;\n        background: #f8f9fc;\n    }\n\n    .tabs {\n        display: flex;\n        flex: none;\n        gap: 4px;\n        margin-bottom: 12px;\n        padding: 3px;\n        border-radius: 8px;\n        background: #e9edf5;\n    }\n\n    .tab {\n        flex: 1;\n        height: 30px;\n        border: none;\n        border-radius: 6px;\n        background: transparent;\n        font: inherit;\n        font-size: 14px;\n        color: #646a73;\n        cursor: pointer;\n        transition: background 0.2s, color 0.2s;\n    }\n\n    .tab:hover:not(.tab--active) {\n        color: #1f2329;\n    }\n\n    .tab--active {\n        background: #fff;\n        font-weight: 700;\n        color: #2563eb;\n        box-shadow: 0 1px 2px rgba(31, 35, 41, 0.08);\n    }\n\n    .card-body {\n        flex: 1;\n        min-height: 0;\n        overflow-y: auto;\n    }\n\n    .card-list {\n        margin: 0;\n        padding-left: 18px;\n        font-size: 14px;\n        line-height: 1.7;\n        color: #646a73;\n    }\n\n    .card-list li {\n        margin-bottom: 8px;\n    }\n\n    .card-list li:last-child {\n        margin-bottom: 0;\n    }\n\n    .card-list strong {\n        font-weight: 700;\n        color: #1f2329;\n    }\n\n    .warning {\n        flex: none;\n        margin: 0 0 12px;\n        padding: 8px 12px;\n        border-radius: 8px;\n        background: #fff1f0;\n        font-size: 13px;\n        font-weight: 700;\n        line-height: 1.6;\n        color: #d9261c;\n    }\n\n    @media (max-width: 860px) {\n        .layout {\n            grid-template-columns: minmax(0, 1fr);\n        }\n\n        .page-header {\n            flex-direction: column;\n            align-items: flex-start;\n            gap: 4px;\n        }\n    }\n</style>",
+              "language": "vue"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "textarea",
+            "name": "任务附件【右下角上传】",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": true,
+            "config": {
+              "diff_query": [],
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "dynamic_rule": [],
+              "id": 60,
+              "is_count": true,
+              "is_file_upload": true,
+              "layout": "left"
+            },
+            "data": {
+              "label": "<p>任务附件清单</p>",
+              "placeholder": "请将完成这个任务需要读取的⽬录和相关的所有⽂件。材料文件需达到10个及以上，请统一整理后在下方上传附件模块上传压缩包。\n* 可以直接带着对应的工作目录，如果有相对的办公软件/工具，也可以带着相应工具包；\n    * 文档数：越多越好，允许有噪声，但注意完成任务需要的文件要完整；\n    * 文件夹：可以文件夹嵌套、可以一个人任务有多个文件夹，主打还原真实电脑环境；\n\n* 附件格式：保证多样化（可以包括word、Excel、pdf、PPT等）\n> 此处请填写所有附件的清单名称",
+              "format": 0,
+              "file_export_fields": "任务附件【右下角上传】_files"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "fileUpload",
+            "name": "上传任务附件（建议直接上传整个压缩包）",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "accept_preset": "all",
+              "allow_delete": true,
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 65,
+              "layout": "left"
+            },
+            "data": {
+              "label": "<p>上传任务附件（建议直接上传整个压缩包）</p>",
+              "placeholder": "",
+              "format": 0,
+              "accept_exts": [
+                ".zip",
+                ".tar",
+                ".gz",
+                ".tgz",
+                ".tar.gz",
+                ".bz2",
+                ".tbz2",
+                ".tar.bz2",
+                ".rar",
+                ".7z",
+                ".xz",
+                ".tar.xz",
+                ".xlsx",
+                ".docx",
+                ".pptx",
+                ".pdf",
+                ".txt",
+                ".ppt",
+                ".doc",
+                ".xls",
+                ".xlsm",
+                ".xlsb",
+                ".xltx",
+                ".xltm",
+                ".csv",
+                ".docm",
+                ".dotx",
+                ".dotm",
+                ".rtf",
+                ".pptm",
+                ".potx",
+                ".potm",
+                ".ppsx",
+                ".ppsm",
+                ".text",
+                ".md",
+                ".json",
+                ".xml",
+                ".log",
+                ".mobi",
+                ".azw",
+                ".azw3",
+                ".epub",
+                ".jpg",
+                ".png",
+                ".jpeg",
+                ".gif",
+                ".bmp",
+                ".webp",
+                ".mp3",
+                ".wav",
+                ".mp4",
+                ".mov"
+              ],
+              "max_size_mb": 10240,
+              "max_count": 10
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "textarea",
+            "name": "您的标准答案与文字说明【右下角上传】",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": true,
+            "config": {
+              "diff_query": [],
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "dynamic_rule": [],
+              "id": 61,
+              "is_count": true,
+              "is_file_upload": true,
+              "layout": "left"
+            },
+            "data": {
+              "label": "<p>给出题目的标准答案与文字说明【点击本题右下角图标上传】</p>",
+              "placeholder": "请提供可用于验收任务结果的标准答案。如果任务有明确答案，请给出完整结论和关键计算；如果任务较开放，请提供高质量参考交付物，并说明其结构、判断质量、可执行性和专业性为什么符合要求。\n>标准答案文字说明:请概括标准答案的核心结论、关键数字、判断依据，以及该答案满足任务要求的原因。",
+              "format": 0,
+              "file_export_fields": "您的标准答案与文字说明【右下角上传】_files"
+            }
+          },
+          {
+            "cate": "mark",
+            "component": "codeEditor",
+            "name": "填写答复要点",
+            "enable_stroke": false,
+            "shuffle_group_id": "",
+            "required": false,
+            "config": {
+              "chatUid": "92e833a9-d364-4d2c-b6d3-105f67d31317",
+              "displayTitles": [
+                "marked",
+                "checked",
+                "review"
+              ],
+              "id": 64,
+              "layout": "left",
+              "pre_fill_field": ""
+            },
+            "data": {
+              "label": "<p>填写答复要点</p>",
+              "defaultCode": "<template>\n    <!--\n        【数据流】\n        主应用通过 SET_DATA 下发数据 → workData → 编辑后通过 UPDATE_DATA 回传\n        workData 变化后自动调用 submit() 上报，无需提交按钮。\n        所有字段均为非必填导入，workData 初始可能为空对象 {}。\n\n        【数据结构】\n        { points: [{ type: '答复的核心依据' | '必须算出/查出' | '必须覆盖' | '易犯的错法', content: '纯文本', weight: 权重(0-100，全部合计 100) }] }\n    -->\n    <div class=\"container\">\n        <div class=\"form-item is-required\">\n            <div class=\"form-content\">\n                <p class=\"desc\">\n                    给出10及以上条纯文本要点，每条选择类型并填写描述，\n                    所有要点权重合计须为 {{ TOTAL_WEIGHT }}；当前 <b>{{ points.length }}</b> 条，\n                    权重合计 <b :class=\"{ 'is-warn': totalWeight !== TOTAL_WEIGHT }\">{{ totalWeight }}</b>/{{ TOTAL_WEIGHT }}。\n                </p>\n\n                <div class=\"table\">\n                    <div class=\"row row--head\">\n                        <div class=\"cell cell-index\">#</div>\n                        <div class=\"cell cell-desc\">要点描述</div>\n                        <div class=\"cell cell-type\">要点类型</div>\n                        <div class=\"cell cell-weight\">权重%</div>\n                        <div class=\"cell cell-op\">操作</div>\n                    </div>\n\n                    <div v-for=\"(item, index) in points\" :key=\"index\" class=\"row\">\n                        <div class=\"cell cell-index\">{{ index + 1 }}</div>\n                        <div class=\"cell cell-desc\">\n                            <textarea\n                                class=\"point-input\"\n                                rows=\"2\"\n                                v-model=\"item.content\"\n                                :placeholder=\"HINTS[item.type]\"\n                                @blur=\"item.content = item.content.trim()\"\n                            ></textarea>\n                        </div>\n                        <div class=\"cell cell-type\">\n                            <div class=\"select\" :class=\"{ 'is-open': openIndex === index }\">\n                                <div\n                                    class=\"select-trigger\"\n                                    tabindex=\"0\"\n                                    role=\"combobox\"\n                                    :aria-expanded=\"openIndex === index\"\n                                    @click=\"toggleMenu(index)\"\n                                    @keydown.enter.prevent=\"toggleMenu(index)\"\n                                    @keydown.esc=\"openIndex = null\"\n                                >{{ item.type }}</div>\n                                <ul v-if=\"openIndex === index\" class=\"select-menu\" role=\"listbox\">\n                                    <li\n                                        v-for=\"t in TYPES\"\n                                        :key=\"t\"\n                                        class=\"select-option\"\n                                        :class=\"{ 'is-selected': t === item.type }\"\n                                        role=\"option\"\n                                        @click=\"choose(index, t)\"\n                                    >{{ t }}</li>\n                                </ul>\n                            </div>\n                        </div>\n                        <div class=\"cell cell-weight\">\n                            <input\n                                class=\"point-input weight-input\"\n                                type=\"number\"\n                                min=\"0\"\n                                :max=\"TOTAL_WEIGHT\"\n                                step=\"1\"\n                                v-model.number=\"item.weight\"\n                                aria-label=\"权重%\"\n                                @blur=\"normalizeWeight(item)\"\n                            />\n                        </div>\n                        <div class=\"cell cell-op\">\n                            <button\n                                type=\"button\"\n                                class=\"point-remove\"\n                                :disabled=\"points.length <= MIN_POINTS\"\n                                :title=\"points.length <= MIN_POINTS ? `至少保留 ${MIN_POINTS} 条` : '删除该要点'\"\n                                @click=\"removePoint(index)\"\n                            >删除</button>\n                        </div>\n                    </div>\n                </div>\n\n                <div class=\"footer\">\n                    <button type=\"button\" class=\"link-btn\" @click=\"exportJson\">导出</button>\n                    <button \n                        type=\"button\" \n                        class=\"link-btn\" \n                        @click=\"addPoint\"\n                        :disabled=\"points.length >= MAX_POINTS\"\n                    >添加要点</button>\n                </div>\n\n                <p v-if=\"missingText\" class=\"tip\">待完善：{{ missingText }}</p>\n            </div>\n        </div>\n    </div>\n</template>\n\n<script setup>\nimport { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';\n\n// ── 常量 ──────────────────────────────────────────────────────────\nconst MIN_POINTS = 10;\nconst MAX_POINTS = 20;\nconst TOTAL_WEIGHT = 100;\n\nconst CORE = '答复的核心依据';\nconst TYPES = [CORE, '必须算出/查出', '必须覆盖', '易犯的错法'];\n\nconst HINTS = {\n    [CORE]: '主要应参考哪个文件的哪段/哪句话或哪个数值（用到哪个 sheet / 哪几列 / 哪一页）',\n    '必须算出/查出': '关键数字或结论，含预期值或合理区间',\n    '必须覆盖': '不可遗漏的结论点',\n    '易犯的错法': '会踩的坑，例如：口径选错、漏掉某类数据、错过某个细节等',\n};\n\n// ── 数据定义 ──────────────────────────────────────────────────────\nconst createPoint = (type, weight = 0) => ({ type, content: '', weight });\n\n// 默认 10 条、每条权重 10：前四条各一类，其余为\"必须覆盖\"\nconst createEmpty = () => ({\n    points: Array.from({ length: MIN_POINTS }, (_, i) =>\n        createPoint(TYPES[i] || TYPES[2], TOTAL_WEIGHT / MIN_POINTS)),\n});\n\nconst workData = ref(createEmpty());   // 可编辑工作数据，UI 渲染和编辑都基于它\n\nconst points = computed(() => workData.value.points);\n\n// 兜底主应用下发的不规范数据：非数组/缺字段/类型非法/条数越界\nfunction normalize(data) {\n    const list = Array.isArray(data && data.points) ? data.points : [];\n    if (!list.length) return { ...data, ...createEmpty() };\n    const result = list.slice(0, MAX_POINTS).map(p => ({\n        type: TYPES.includes(p && p.type) ? p.type : TYPES[2],\n        content: typeof (p && p.content) === 'string' ? p.content : '',\n        weight: Number(p && p.weight) || 0,\n    }));\n    while (result.length < MIN_POINTS) result.push(createPoint(TYPES[2]));\n    return { ...data, points: result };\n}\n\nconst totalWeight = computed(() =>\n    Math.round(points.value.reduce((sum, p) => sum + (Number(p.weight) || 0), 0) * 100) / 100);\n\nfunction normalizeWeight(item) {\n    const n = Math.round(Number(item.weight));\n    item.weight = Number.isFinite(n) ? Math.min(Math.max(n, 0), TOTAL_WEIGHT) : 0;\n}\n\nconst missingText = computed(() => {\n    const filled = points.value.filter(p => p.content.trim());\n    const missing = [];\n    if (filled.length < MIN_POINTS) missing.push(`填写10条及以上要点（当前 ${filled.length} 条）`);\n    if (!filled.some(p => p.type === CORE)) missing.push(`缺少「${CORE}」`);\n    if (totalWeight.value !== TOTAL_WEIGHT) missing.push(`权重合计 ${totalWeight.value}，需等于 ${TOTAL_WEIGHT}`);\n    return missing.join('；');\n});\n\nfunction addPoint() {\n    if (points.value.length >= MAX_POINTS) return;\n    points.value.push(createPoint(TYPES[2]));\n    nextTick(() => {\n        const inputs = document.querySelectorAll('.point-input');\n        if (inputs.length) inputs[inputs.length - 1].focus();\n    });\n}\n\nfunction removePoint(index) {\n    if (points.value.length <= MIN_POINTS) return;\n    openIndex.value = null;\n    points.value.splice(index, 1);\n}\n\nfunction exportJson() {\n    const blob = new Blob([JSON.stringify(workData.value, null, 2)], { type: 'application/json' });\n    const url = URL.createObjectURL(blob);\n    const a = document.createElement('a');\n    a.href = url;\n    a.download = '答复要点.json';\n    document.body.appendChild(a);\n    a.click();\n    a.remove();\n    URL.revokeObjectURL(url);\n}\n\n// 自定义下拉：同一时间只展开一个\nconst openIndex = ref(null);\n\nfunction toggleMenu(index) {\n    openIndex.value = openIndex.value === index ? null : index;\n}\n\nfunction choose(index, type) {\n    points.value[index].type = type;\n    openIndex.value = null;\n}\n\nfunction onDocumentClick(e) {\n    if (!e.target.closest('.select')) openIndex.value = null;\n}\n\n// workData 变化时自动上报\nwatch(workData, () => submit(), { deep: true });\n\n// ── 监听主应用下发数据 ────────────────────────────────────────────\nwindow.addEventListener('message', event => {\n    const { type, payload } = event.data || {};\n    if (type === 'SET_DATA') {\n        try {\n            let parsed = typeof payload === 'string' ? JSON.parse(payload) : (payload || {});\n            if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch (_) {} }\n            workData.value = normalize(parsed != null ? parsed : {});\n        } catch (e) {\n            console.error('[数据解析失败]', e);\n        }\n    }\n});\n\n// 通知主应用下发数据\nonMounted(() => {\n    document.addEventListener('click', onDocumentClick);\n    window.__postToParent('INIT_DATA', {});\n});\n\nonBeforeUnmount(() => {\n    document.removeEventListener('click', onDocumentClick);\n});\n\n// ── 提交数据到主应用 ─────────────────────────────────────────────\nfunction submit() {\n    window.__postToParent('UPDATE_DATA', JSON.parse(JSON.stringify(workData.value)));\n}\n</script>\n\n<style>\n.container {\n    padding: 24px;\n    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',\n        'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;\n    font-size: 14px;\n    color: #303133;\n}\n.form-item {\n    max-width: 960px;\n    margin-bottom: 22px;\n}\n.form-label {\n    display: block;\n    margin-bottom: 4px;\n    font-size: 15px;\n    font-weight: 600;\n    line-height: 24px;\n    text-align: left;\n    color: #303133;\n}\n.form-item.is-required .form-label::before {\n    content: '*';\n    margin-right: 4px;\n    color: #f56c6c;\n}\n.form-content {\n    flex: 1;\n    min-width: 0;\n}\n.desc {\n    margin: 0 0 8px;\n    font-size: 12px;\n    line-height: 20px;\n    color: #909399;\n}\n.desc b {\n    color: #409eff;\n}\n.point-input {\n    box-sizing: border-box;\n    display: block;\n    width: 100%;\n    min-height: 60px;\n    padding: 8px 12px;\n    border: none;\n    border-radius: 6px;\n    background: #f5f7fa;\n    font: inherit;\n    line-height: 1.6;\n    color: #303133;\n    outline: none;\n    resize: vertical;\n    transition: background 0.2s;\n}\n.point-input:hover {\n    background: #eef1f6;\n}\n.point-input:focus {\n    background: #ecf5ff;\n}\n.point-input::placeholder {\n    color: #a8abb2;\n}\n.table {\n    margin-bottom: 8px;\n}\n.row {\n    display: grid;\n    grid-template-columns: 32px minmax(0, 1fr) 190px 88px 56px;\n    column-gap: 12px;\n    align-items: stretch;\n    border-top: 1px solid #f0f2f5;\n}\n.row:first-child {\n    border-top: none;\n}\n.row--head {\n    border-bottom: 1px solid #e4e7ed;\n    font-size: 12px;\n    font-weight: 600;\n    color: #909399;\n}\n.cell {\n    box-sizing: border-box;\n    padding: 10px 0;\n}\n.row--head .cell {\n    padding: 8px 0;\n}\n.cell-index,\n.cell-op,\n.cell-type,\n.cell-weight {\n    display: flex;\n    align-items: center;\n}\n.cell-weight {\n    justify-content: center;\n}\n.weight-input {\n    flex: 1;\n    align-self: stretch;\n    padding: 0 8px;\n    text-align: center;\n    resize: none;\n    appearance: textfield;\n    -moz-appearance: textfield;\n}\n.weight-input::-webkit-outer-spin-button,\n.weight-input::-webkit-inner-spin-button {\n    margin: 0;\n    -webkit-appearance: none;\n}\n.desc b.is-warn {\n    color: #e6a23c;\n}\n.cell-index,\n.cell-op {\n    justify-content: center;\n}\n.cell-index {\n    font-weight: 600;\n    color: #c0c4cc;\n}\n.cell-desc {\n    min-width: 0;\n}\n.select {\n    position: relative;\n    flex: 1;\n    align-self: stretch;\n}\n.select-trigger {\n    box-sizing: border-box;\n    display: flex;\n    align-items: center;\n    height: 100%;\n    min-height: 32px;\n    padding: 0 32px 0 12px;\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    border-radius: 6px;\n    background: #f5f7fa;\n    font-weight: 500;\n    line-height: 32px;\n    color: #303133;\n    cursor: pointer;\n    outline: none;\n    user-select: none;\n    transition: background 0.2s;\n}\n.select-trigger:hover,\n.select.is-open .select-trigger {\n    background: #eef1f6;\n}\n.select-trigger::after {\n    content: '';\n    position: absolute;\n    top: calc(50% - 5px);\n    right: 14px;\n    width: 6px;\n    height: 6px;\n    border-right: 1.5px solid #a8abb2;\n    border-bottom: 1.5px solid #a8abb2;\n    transform: rotate(45deg);\n    transition: transform 0.2s, top 0.2s;\n}\n.select.is-open .select-trigger::after {\n    top: calc(50% - 2px);\n    transform: rotate(-135deg);\n}\n.select-menu {\n    position: absolute;\n    top: 100%;\n    left: 0;\n    z-index: 100;\n    box-sizing: border-box;\n    width: 100%;\n    margin: 6px 0 0;\n    padding: 6px 0;\n    list-style: none;\n    border: 1px solid #e4e7ed;\n    border-radius: 4px;\n    background: #fff;\n    box-shadow: 0 2px 12px 0 rgba(0, 0, 0, 0.1);\n}\n.select-option {\n    position: relative;\n    height: 34px;\n    padding: 0 40px 0 20px;\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    line-height: 34px;\n    color: #606266;\n    cursor: pointer;\n}\n.select-option:hover {\n    background: #f5f7fa;\n}\n.select-option.is-selected {\n    font-weight: 700;\n    color: #409eff;\n}\n.select-option.is-selected::after {\n    content: '';\n    position: absolute;\n    top: 10px;\n    right: 20px;\n    width: 4px;\n    height: 9px;\n    border-right: 2px solid #409eff;\n    border-bottom: 2px solid #409eff;\n    transform: rotate(45deg);\n}\n.point-remove {\n    padding: 0 4px;\n    border: none;\n    background: none;\n    font: inherit;\n    font-size: 12px;\n    color: #f56c6c;\n    cursor: pointer;\n}\n.point-remove:hover:not(:disabled) {\n    text-decoration: underline;\n}\n.point-remove:disabled {\n    color: #c0c4cc;\n    cursor: not-allowed;\n}\n.footer {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n}\n.link-btn {\n    height: 32px;\n    padding: 0;\n    border: none;\n    background: none;\n    font: inherit;\n    color: #409eff;\n    cursor: pointer;\n}\n.link-btn:hover:not(:disabled) {\n    text-decoration: underline;\n}\n.link-btn:disabled {\n    color: #c0c4cc;\n    cursor: not-allowed;\n}\n.tip {\n    margin: 10px 0 0;\n    font-size: 12px;\n    color: #e6a23c;\n}\n</style>",
+              "language": "vue"
+            }
+          }
+        ],
+        "create_time": 1794999554,
+        "update_time": 1794999554,
+        "dynamic_rule": []
+      },
+      "mark": [],
+      "mark_fit": [],
+      "mark_tmp": [],
+      "check_tmp": [],
+      "review_tmp": [],
+      "stroke": [],
+      "tag": [],
+      "comment": [],
+      "task_info": {
+        "flow_params": {
+          "flow_config": [
+            {
+              "by_type": "percent",
+              "flow_type": "marked",
+              "value": 0
+            },
+            {
+              "by_type": "percent",
+              "flow_type": "review",
+              "value": 50
+            }
+          ],
+          "rm_type": 1,
+          "review_auto_revert": {
+            "auto": false,
+            "err_rate": 50,
+            "with_passed": false,
+            "reject_to_group": false
+          },
+          "check_ratio_configured": false,
+          "review_ratio_configured": false,
+          "cur_round_review_sampled": false,
+          "return_disable": true,
+          "content_style": "markdown",
+          "review_status_list": null,
+          "refresh_times": false,
+          "review_historys": null
+        },
+        "marked_group_id": 1861459145,
+        "checked_group_id": 0,
+        "multi_mark_per_question": 1,
+        "status": 200,
+        "task_name": "交付｜法律-Knowledge work项目_小黄人很坏_2"
+      },
+      "premark": {},
+      "org_info": {
+        "org_id": 0,
+        "org_name": ""
+      },
+      "question": {
+        "question_id": 7677956,
+        "project_id": 10553,
+        "batch_id": 22871,
+        "task_id": 161707,
+        "flow_id": 442920,
+        "user_id": "AeqrKB2sz3",
+        "flow_user_name": "小黄人很坏",
+        "flow_group_id": 0,
+        "flow_group_name": "",
+        "round_mark": 1,
+        "round_check": 0,
+        "round_review": 0,
+        "status": 12,
+        "type": 2,
+        "cnt_return": 0,
+        "flag_return": 0,
+        "is_multi": 0,
+        "data_query": "",
+        "data_dialog": "",
+        "data_reference": "",
+        "data_other": {
+          "序号": "21"
+        },
+        "dispatcher_time": 1796450228,
+        "check_result": 0,
+        "review_result": 0,
+        "create_time": 1795955904,
+        "update_time": 1796450228
+      },
+      "batch_info": {
+        "status": 0,
+        "deadline": 0
+      },
+      "favorite_info": {
+        "collect_id": 0,
+        "question_id": 0,
+        "collect_uid": "00000000",
+        "collect_uname": "",
+        "is_favorite": false,
+        "collect_time": 0
+      },
+      "project_info": {
+        "label_standard": {
+          "file_standard_list": null,
+          "text_standard": "",
+          "type": 0
+        },
+        "select_word_params": null,
+        "select_word_config": null,
+        "flow_params": {
+          "flow_config": null,
+          "rm_type": 0,
+          "check_ratio_configured": false,
+          "review_ratio_configured": false,
+          "cur_round_review_sampled": false,
+          "return_disable": false,
+          "content_style": "",
+          "review_status_list": null,
+          "refresh_times": false,
+          "review_historys": null
+        },
+        "left_sidebar_config": null,
+        "keymap_active": 0,
+        "project_source": 0
+      },
+      "mark_user_id": "00000000",
+      "flow_user_id": "AeqrKB2sz3",
+      "task_label_mutex": false
+    },
+    "ext": null,
+    "request_id": "307045181",
+    "request_time": "2026-12-07 15:21:24"
+  }
+}

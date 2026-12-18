@@ -36,6 +36,7 @@ describe('runAgent',()=>{
   expect(received?.call_id).toBe('12345678-1234-1234-1234-123456789abc');
   expect(received?.directory).toBe('/tmp/agent-task');
   expect(received?.developer_instructions).toContain('独立任务执行器');
+  expect((received as any)?.privilege_tier).toBe('highest');
   expect(result.result).toEqual({ok:true});
   expect(result.provider).toBe('test-backend');
   expect(result.model).toBe('test-model');
@@ -99,6 +100,18 @@ describe('runAgent',()=>{
    expect(res.provider).toBe('custom-cli');
    expect(res.requested_model).toBe('custom-cli:alpha');
    expect(res.returned_model).toBe('alpha-v2');
+
+   let capturedOverride:any;
+   await runAgent({
+    task_type:'smoke',
+    directory:'/tmp/custom-task',
+    prompt:'override tier',
+    model:'custom-cli:alpha',
+    reasoning_effort:'high',
+    privilege_tier:'high',
+    validate:v=>v,
+   },async task=>{capturedOverride=task;return{result:{ok:true},session_id:'s',usage:null,diagnostic_path:'p',duration_ms:1,provider:'fixture',model:'fixture'};});
+   expect(capturedOverride.privilege_tier).toBe('high');
   }finally{
    resetAgentDrivers();
   }

@@ -2,10 +2,11 @@
 import {createHash} from 'node:crypto';
 import {documentBlocksToText} from '../../shared/document-structure';
 import {canonicalJson} from '../../shared/workflow-config';
+import {doubaoReferenceVersion} from '../lifecycle/projects/doubao-projection';
 import {replaceNames,replaceNameTextTree,type NameReplacement} from './name-replacements';
 export const nameRevisionHash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const materialTextKeys=new Set(['text','markdown','title','caption','items','footnote','label']);
-const questionTextKeys=new Set(['header','question','task_name','task_type','answer_approach','reference_answer','answer_requirements','rubric','criterion','rule','description','title','party','direction','scene','core_work','deliverables','notes','material_scope_selection']);
+const questionTextKeys=new Set(['header','question','task_name','task_type','answer_approach','reference_answer','reference_files','answer_requirements','rubric','criterion','rule','description','title','party','direction','scene','core_work','deliverables','notes','material_scope_selection']);
 export interface NameReplacementEvidence{original:string;before:string;count:number;question_hits:number;samples:Array<{file_id:string;page:number;path:string}>}
 
 /** 对照投影检查每个文件与分册；不因重新计算摘要而掩盖旧结构已经损坏。 */
@@ -110,7 +111,10 @@ export function previewQuestionNames(question:any,mappings:NameReplacement[],mat
  const changed=replaceNameTextTree(selected,mappings,questionTextKeys,true);
  if(!Array.isArray(attachmentIds)||!attachmentIds.length||attachmentIds.some(id=>typeof id!=='string'||!id)||new Set(attachmentIds).size!==attachmentIds.length)throw new Error('名称修订后的附件身份无效');
  const next={...question,...changed.value,attachment_ids:[...attachmentIds]};
- next.question_version=nameRevisionHash(canonicalJson({question:next.question,attachment_ids:next.attachment_ids,answer_requirements:next.answer_requirements,material_snapshot_digest:materialDigest}));
+ next.question_version=nameRevisionHash(canonicalJson({
+  question:next.question,attachment_ids:next.attachment_ids,answer_requirements:next.answer_requirements,
+  material_snapshot_digest:materialDigest,...doubaoReferenceVersion(next),
+ }));
  next.rubric_version=nameRevisionHash(canonicalJson(next.scoring_policy?.contract==='model_report_v1'?{rubric:next.rubric,scoring_policy:next.scoring_policy}:next.rubric));
  return{question:next,changes:changed.changes};
 }

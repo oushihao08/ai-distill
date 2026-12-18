@@ -15,7 +15,9 @@ let shared:WebChatTransport|undefined;
 export function defaultWebTransport():WebChatTransport{return shared??=createWebChatTransport();}
 export function setWebTransportForTests(transport:WebChatTransport|undefined){shared=transport;}
 /** 按冻结设置选择传输：mode='offline' 走离线作业台（导出zip/回放交回回复），否则走浏览器自动化。 */
-export function webTransportFor(settings:WebAgentSettings):WebChatTransport{return settings.mode==='offline'&&settings.task?createOfflineChatTransport({task:settings.task}):defaultWebTransport();}
+export function webTransportFor(settings:WebAgentSettings):WebChatTransport{
+  if(settings.mode==='gemini-native')throw new Error('原生 Gemini 必须通过步骤 4 专用执行器');
+  return settings.mode==='offline'&&settings.task?createOfflineChatTransport({task:settings.task}):defaultWebTransport();}
 
 export function webAgentResult<T>(task:AgentTask<T>,settings:WebAgentSettings,started:number,chat:WebJsonChatResult<unknown>,value:T):AgentResult<T>{
   const model=`web:${settings.provider}`;

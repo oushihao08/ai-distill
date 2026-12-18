@@ -5,13 +5,13 @@
  * 项目差异：schema、提示段、转换投影由 lifecycle/steps 注册策略提供，通用执行器不导入项目实现。
  */
 import {createHash,randomUUID} from 'node:crypto';
-import {mkdir,realpath,writeFile,rm} from 'node:fs/promises';
+import {mkdir,readFile,realpath,writeFile,rm} from 'node:fs/promises';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runAgent,type AgentMountSpec,type AgentSkillInput} from '../agent';
 import {projectStepPolicies,resolveStepProjectKey} from '../lifecycle/steps';
 import type {AuthoringPlan} from '../lifecycle/step-types';
-import {AUTHORING_FIXED_PROMPT,DEFAULT_STEP_PROMPTS} from '../../shared/step-prompts';
+import {AUTHORING_FIXED_PROMPT,DEFAULT_STEP_PROMPTS,defaultSolutionAnchors,SOLUTION_ANCHOR_PROMPT} from '../../shared/step-prompts';
 import {validateDraft,type Draft,type ModelDraft} from './receive';
 import {canonicalJson,validateWorkflowConfig,type ScoringPolicy} from '../../shared/workflow-config';
 import type {MaterialScopeContext} from '../../shared/material-preparation-result';
@@ -23,6 +23,10 @@ export interface AuthoringRawFile {name:string;sha256:string;bytes:Uint8Array}
 export type AuthoringRule = {path:string;text:string;bytes?:never}|{path:string;bytes:Uint8Array;text?:never};
 export const FRESH_AUTHORING_CONTRACT='fresh-desktop-v1';
 export interface AuthoringOptions {
+ /** 队列显式传本次冻结值；仅新建的直接调用按项目取缺省。工具只处理作者私有记录。 */
+ solution_anchors?:boolean;
+ /** 原生网页作者只接收项目交办与结构，宿主命令和路径留在本机。 */
+ native_web_author?:boolean;
  project_key?:string|null;material_scope?:MaterialScopeContext;material_bundle?:AuthoringMaterialBundleContext;
  content_contract?:'work_legal_v1';scoring_policy?:ScoringPolicy;project_name?:string;answer_capabilities?:AnswerToolPolicy;workspace_path:string;root:string;question:string;authoring_direction?:string;question_id?:string;source_files?:{name:string;path:string}[];materials:AuthoringMaterial[];raw_files?:ReadonlyArray<AuthoringRawFile>;project_context?:{source_digest:string;files:AuthoringRule[]};rules?:{version_id:string;source_digest:string;files:AuthoringRule[]};
  /** 可选：启用独立干净工作区隔离（物理隐藏未选中的兄弟垂类 Skill、历史观察目录与仓库上层 AGENTS.md）。 */
@@ -123,7 +127,7 @@ main().catch(error=>{
  // 注册项提供唯一维护源；生成自包含脚本随本次输入挂载，隔离工作区无需回读宿主仓库。
  let projectCheckCommand: string[] | undefined;
  if (plan.project_check_entrypoint) {
-  const build=await Bun.build({entrypoints:[plan.project_check_entrypoint],target:'bun',format:'esm',write:false});
+  const build=await Bun.build({entrypoints:[plan.project_check_entrypoint],target:'bun',format:'esm'});
   if (!build.success || build.outputs.length!==1) throw new Error('无法封装项目出题诊断脚本：'+build.logs.join('\n'));
   const scriptName='check-project-draft.mjs';
   const checker=join(input,scriptName);
@@ -131,6 +135,11 @@ main().catch(error=>{
   projectCheckCommand=[process.execPath,cleanroom?'input/'+scriptName:checker,'--workspace',cleanroom?'.':directory];
  }
  const contract=join(input,'delivery.json');
+ // 作者侧工具随本次工作区走，干净工作区使用相对路径，不写入公开题包或评分输入。
+ if(options.solution_anchors){
+  const tool=await readFile(new URL('./solution_anchors.py',import.meta.url));
+  await writeFile(join(input,'solution_anchors.py'),tool,{mode:0o400,flag:'wx'});
+ }
  const contractPromptRef=cleanroom?'input/delivery.json':contract;
  const bundlePromptRef=cleanroom?'input/material-bundle.json':join(input,'material-bundle.json');
  const scopePromptRef=cleanroom?'input/material-scope.json':join(input,'material-scope.json');
@@ -139,7 +148,12 @@ main().catch(error=>{
      ?options.skill_dirs.map(s=>{const p=typeof s==='string'?s:s.path;const slug=(typeof s==='object'&&s.name?.trim()?s.name.trim():p.split('/').filter(Boolean).pop()||'skill').replace(/[^A-Za-z0-9._-]/g,'_');return `skills/${slug}/SKILL.md`;}).join('、')
      :paths.skillPath.slice(directory.length+1))
   :paths.skillPath;
- await writeFile(contract,JSON.stringify({schema:plan.schema,...plan.delivery_fields,...(projectCheckCommand?{project_check_command:projectCheckCommand}:{}),result_path:resultPath,document_path:documentPath,check_command:checkCommand,render_command:renderCommand,note:'同一会话完成完整题包、自检及核算，再保存result.json。check_command仅检查结果文件可读且为有效JSON对象。result.json直接入库；题目.md为可选阅读稿，缺失或与JSON不同不阻止保存。渲染不改写内容。'}),{mode:0o600,flag:'wx'});
+ await writeFile(contract,JSON.stringify({schema:plan.schema,...plan.delivery_fields,...(options.solution_anchors?{solution_anchors:true}:{}),...(projectCheckCommand?{project_check_command:projectCheckCommand}:{}),result_path:resultPath,document_path:documentPath,check_command:checkCommand,render_command:renderCommand,note:'同一会话完成完整题包、自检及核算，再保存result.json。check_command仅检查结果文件可读且为有效JSON对象。result.json直接入库；题目.md为可选阅读稿，缺失或与JSON不同不阻止保存。渲染不改写内容。'}),{mode:0o600,flag:'wx'});
+ if(options.native_web_author){
+  const brief={...plan.delivery_fields,contract:plan.contract_prefix,task_instruction:plan.task_instruction,
+   ...(plan.delivery_fields.registered_tool_names?{runner_instruction:plan.runner_instruction}:{})};
+  await writeFile(join(input,'native-brief.json'),JSON.stringify(brief),{mode:0o600,flag:'wx'});
+ }
  const bundlePromptBlock=options.material_bundle?[
   `<材料包组合出题契约>`,
   `本题当前使用的是【材料包组合】（由 ${options.material_bundle.member_count} 份原本独立的业务材料包组成，已分别挂载为 附件1..附件${options.material_bundle.member_count}）。`,
@@ -187,8 +201,20 @@ function validateOptions(options: AuthoringOptions) {
         throw new Error('出题固定输入无效');
 }
 export async function runAuthoring(options:AuthoringOptions):Promise<AuthoringResult>{
- if(options.signal?.aborted)throw new Error('出题执行已取消');const plan=authoringPlan(options);validateOptions(options);const execute=options.execute??runAgent,attempt=randomUUID();
+ if(options.signal?.aborted)throw new Error('出题执行已取消');
+ // 旧任务和直调也必须在生成 Schema、提示词与沙盒文件前应用同一策略，保留原冻结记录。
+ if(options.material_scope && !projectStepPolicies.includePreparationAdvice.execute(resolveStepProjectKey(options))){
+  options={...options,material_scope:undefined};
+ }
+ const plan=authoringPlan(options);
+ validateOptions(options);
+ const execute=options.execute??runAgent,attempt=randomUUID();
  const authorDirectory=await roleDirectory(options.root,attempt);
+ const anchors=options.provider!=='web' && (options.solution_anchors??defaultSolutionAnchors(options.project_key,options.project_name));
+ options={...options,solution_anchors:anchors};
+ if(anchors && options.system_authoring_prompt===undefined){
+  options.system_authoring_prompt=AUTHORING_FIXED_PROMPT+'\n\n'+SOLUTION_ANCHOR_PROMPT;
+ }
  const useCleanroom=Boolean(options.isolate_workspace||options.skill_dirs?.length||options.extra_mounts?.length);
  try{
  const paths=await writeInput(authorDirectory,options);
@@ -212,7 +238,8 @@ export async function runAuthoring(options:AuthoringOptions):Promise<AuthoringRe
     load_project_docs:true,
    },
   }:{}),
-  prompt:await freshPrompt(options,authorDirectory,paths,plan,useCleanroom)+plan.prompt_suffix,
+  prompt:await freshPrompt(options,authorDirectory,paths,plan,useCleanroom)+plan.prompt_suffix+
+    (anchors?'\n【出题记事本】先定题面，再用交付说明旁的 solution_anchors.py 保存并冻结解题锚点。换阶段或恢复上下文先 focus。封包前从公开要求反查漏项。':''),
   provider:options.provider,
   model:options.model,
   reasoning_effort:options.reasoning_effort,
@@ -238,9 +265,15 @@ export async function runAuthoring(options:AuthoringOptions):Promise<AuthoringRe
   if(options.signal?.aborted)throw new Error('出题执行已取消');
  }
  await writeFile(join(resolve(options.root),'draft.json'),JSON.stringify(draft),{mode:0o600,flag:'wx'});
- const {reference_answer:_privateReference,...publicDraft}=draft;void _privateReference;
+ const {question,attachment_ids,answer_requirements,rubric}=draft;
  await writeFile(join(resolve(options.root),'draft-package.txt'),renderPackage(options,draft,true),{mode:0o600,flag:'wx'});
- return {question_id:options.question_id?.trim()||options.question,draft,question_version:digest({question:publicDraft.question,attachment_ids:publicDraft.attachment_ids,answer_requirements:publicDraft.answer_requirements,...projectStepPolicies.authoringVersion.execute(resolveStepProjectKey(options),{options,draft})}),rubric_version:options.scoring_policy?.contract==='model_report_v1'?digest(JSON.parse(canonicalJson({rubric:publicDraft.rubric,scoring_policy:options.scoring_policy}))):digest(publicDraft.rubric),package_text:renderPackage(options,draft,false),codex:{session_id:author.session_id,usage:author.usage,duration_ms:author.duration_ms}};
+ return {
+  question_id:options.question_id?.trim()||options.question,draft,
+  question_version:digest({question,attachment_ids,answer_requirements,...projectStepPolicies.authoringVersion.execute(resolveStepProjectKey(options),{options,draft})}),
+  rubric_version:options.scoring_policy?.contract==='model_report_v1'?digest(JSON.parse(canonicalJson({rubric,scoring_policy:options.scoring_policy}))):digest(rubric),
+  package_text:renderPackage(options,draft,false),
+  codex:{session_id:author.session_id,usage:author.usage,duration_ms:author.duration_ms},
+ };
  }finally{
   // 题目冻结来源是权威正文（旧题脱敏产物或共享库所选模式）；普通出题只在作者执行期间保留本次可分段阅读的文件。
   await rm(join(authorDirectory,'input','attachments'),{recursive:true,force:true});

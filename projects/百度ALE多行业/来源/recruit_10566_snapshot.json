@@ -1,0 +1,264 @@
+{
+  "captured_at": "2026-12-07T17:23:16+08:00",
+  "project_id": 10566,
+  "recruit_id": 248,
+  "recruit_list": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "total": 1,
+      "results": [
+        {
+          "recruit_id": 248,
+          "project_id": 10566,
+          "skill_tag": [
+            146,
+            167,
+            173,
+            174,
+            180,
+            203,
+            144,
+            109,
+            101,
+            102,
+            103,
+            104,
+            105,
+            106,
+            108,
+            113,
+            116,
+            118,
+            159,
+            160,
+            161
+          ],
+          "project_name": "ALE-多行业工作流项目",
+          "end_time": "2026-12-31T23:59:59+08:00",
+          "end_time_str": "2026-12-31",
+          "status": "招募中",
+          "remaining_days_tip": "",
+          "created_at": "2026-10-27T10:38:28+08:00",
+          "max_price": 0,
+          "min_price": 0,
+          "desc": "{\"ops\":[{\"insert\":\"任务简介\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"目标：把你过去真实交付过的一项复杂专业工作（耗时数小时到数周），连同当时用到的软件和文件（可脱敏），交给 Agent（GCUA）端到端完成；并且提供参考产物和考点清单，以此来评价 Agent 是否真正可以把活干完。现诚邀各位有实务经验的人士参加报名！\\n作业形式：\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"在【文心专家平台】对应项目中完成对应的任务；\\n不方便平台作业的同学可将完整任务包交付于对接的PMO。\\n结算/奖励机制\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"为鼓励大家一次性高质量通过，本次项目按题目轮次计价：\\n一轮通过为1500元\\n二轮通过为1200元\\n三轮通过为900元\\n截止时间\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"如需返修，需要在48小时内完成返修；\\n首轮提交时间节点：领取后72小时内。\\n项目截止时间：2026.11.30日\\n⚠️声明\"},{\"attributes\":{\"header\":2},\"insert\":\"\\n\"},{\"insert\":\"如果您提交的数据与其他成员提交的数据高度相似（包括表述方式、数据内容等），则会判定为风险数据，一经核实将直接暂停作业权限并不予结算。\\n不得交付同质化/模板化严重的数据，且提交的附件必须合理不得凑数/糊弄，否则取消合作不予结算。\\n\\n\"}]}",
+          "reminder_cycle": "now",
+          "reminder_time": "15:30:00",
+          "reminder_week": "monday",
+          "is_public": true,
+          "project_created_at": 1793068626,
+          "exam_rule_switch": 1
+        }
+      ]
+    },
+    "ext": null,
+    "request_id": "307089115",
+    "request_time": "2026-12-07 17:23:16"
+  },
+  "message_list": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "total": 6,
+      "results": [
+        {
+          "id": 247757,
+          "type": "recruit_approved",
+          "platform": 0,
+          "title": "【通过】您已通过项目报名申请审核",
+          "content": "{\"application_id\":0,\"end_time_str\":\"2026-12-31\",\"project_id\":10717,\"project_name\":\"多模态工作流项目\",\"recruit_id\":262,\"review_status\":2,\"skill_tag\":\"法律综合\",\"user_id\":\"\",\"user_name\":\"\"}",
+          "project_id": 10717,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796484014,
+          "updated_at": 1796626757,
+          "is_read": 1,
+          "status": 2,
+          "task_ids": [
+            161734
+          ],
+          "is_admin": false
+        },
+        {
+          "id": 247569,
+          "type": "exam_ready",
+          "platform": 0,
+          "title": "待考试提醒",
+          "content": "{\"exam_project_id\":477,\"invalid_at\":\"2027-05-31 00:00\",\"text\":\"您有待考试的项目，请及时完成准入考试\",\"exam_project_name\":\"MKA通用考试\",\"project_name\":\"多模态工作流项目\"}",
+          "project_id": 0,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796450567,
+          "updated_at": 1796540650,
+          "is_read": 1,
+          "is_admin": false
+        },
+        {
+          "id": 247393,
+          "type": "recruit_approved",
+          "platform": 0,
+          "title": "【通过】您已通过项目报名申请审核",
+          "content": "{\"application_id\":0,\"end_time_str\":\"2026-12-31\",\"project_id\":10553,\"project_name\":\"交付｜法律-Knowledge work项目\",\"recruit_id\":242,\"review_status\":2,\"skill_tag\":\"法律综合\",\"user_id\":\"\",\"user_name\":\"\"}",
+          "project_id": 10553,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796383030,
+          "updated_at": 1796450214,
+          "is_read": 1,
+          "status": 2,
+          "task_ids": [
+            161707,
+            161706
+          ],
+          "is_admin": false
+        },
+        {
+          "id": 247313,
+          "type": "recruit_approved",
+          "platform": 0,
+          "title": "【通过】您已通过项目报名申请审核",
+          "content": "{\"application_id\":0,\"end_time_str\":\"2026-12-31\",\"project_id\":10566,\"project_name\":\"ALE-多行业工作流项目\",\"recruit_id\":248,\"review_status\":2,\"skill_tag\":\"法律综合\",\"user_id\":\"\",\"user_name\":\"\"}",
+          "project_id": 10566,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796373317,
+          "updated_at": 1796628948,
+          "is_read": 1,
+          "status": 2,
+          "task_ids": [
+            161668,
+            161669
+          ],
+          "is_admin": false
+        },
+        {
+          "id": 247087,
+          "type": "exam_ready",
+          "platform": 0,
+          "title": "待考试提醒",
+          "content": "{\"exam_project_id\":474,\"invalid_at\":\"2027-05-31 00:00\",\"text\":\"您有待考试的项目，请及时完成准入考试\",\"exam_project_name\":\"法律通用考试\",\"project_name\":\"交付｜法律-Knowledge work项目\"}",
+          "project_id": 0,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796351610,
+          "updated_at": 1796450610,
+          "is_read": 1,
+          "is_admin": false
+        },
+        {
+          "id": 247077,
+          "type": "exam_ready",
+          "platform": 0,
+          "title": "待考试提醒",
+          "content": "{\"exam_project_id\":475,\"invalid_at\":\"2027-05-31 00:00\",\"text\":\"您有待考试的项目，请及时完成准入考试\",\"exam_project_name\":\"ALE通用考试\",\"project_name\":\"ALE-多行业工作流项目\"}",
+          "project_id": 0,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796350858,
+          "updated_at": 1796540654,
+          "is_read": 1,
+          "is_admin": false
+        }
+      ],
+      "unread": 0
+    },
+    "ext": null,
+    "request_id": "307089118",
+    "request_time": "2026-12-07 17:23:16"
+  },
+  "initial_detail_netlog": [
+    {
+      "type": "xhr",
+      "url": "/api/v1/message/has_new?business_mode=vertical&last_read_time=1796627322&module=mark&_v=1.10.17",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"has_new_message\":false},\"ext\":null,\"request_id\":\"307040389\",\"request_time\":\"2026-12-07 15:08:57\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/bulletin/latest?business_mode=vertical&module=mark",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"bulletin_id\":\"147\",\"version\":\"1.10.17\",\"time\":1782309050,\"is_show\":false},\"ext\":null,\"request_id\":\"307040395\",\"request_time\":\"2026-12-07 15:08:57\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/message/has_new?business_mode=vertical&last_read_time=1796627337&module=mark&_v=1.10.17",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"has_new_message\":false},\"ext\":null,\"request_id\":\"307040511\",\"request_time\":\"2026-12-07 15:09:12\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/bulletin/latest?business_mode=vertical&module=mark",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"bulletin_id\":\"147\",\"version\":\"1.10.17\",\"time\":1782309050,\"is_show\":false},\"ext\":null,\"request_id\":\"307040519\",\"request_time\":\"2026-12-07 15:09:12\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/message/has_new?business_mode=vertical&last_read_time=1796627352&module=mark&_v=1.10.17",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"has_new_message\":false},\"ext\":null,\"request_id\":\"307040646\",\"request_time\":\"2026-12-07 15:09:27\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/bulletin/latest?business_mode=vertical&module=mark",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"bulletin_id\":\"147\",\"version\":\"1.10.17\",\"time\":1782309050,\"is_show\":false},\"ext\":null,\"request_id\":\"307040648\",\"request_time\":\"2026-12-07 15:09:27\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/user/agreement/status?business_mode=vertical&_v=1.10.17",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"statuses\":[{\"protocol_type\":1,\"signed_status\":1,\"create_time\":1796348051,\"update_time\":1796348051},{\"protocol_type\":2,\"signed_status\":1,\"create_time\":1796348051,\"update_time\":1796348051},{\"protocol_type\":3,\"signed_status\":1,\"create_time\":1796348051,\"update_time\":1796348051},{\"protocol_type\":4,\"signed_status\":1,\"create_time\":1796350817,\"update_time\":1796350817}]},\"ext\":null,\"request_id\":\"307040712\",\"request_time\":\"2026-12-07 15:09:39\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/project/recruit/list?business_mode=vertical&recruit_id=248&_v=1.10.17",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"total\":1,\"results\":[{\"recruit_id\":248,\"project_id\":10566,\"skill_tag\":[146,167,173,174,180,203,144,109,101,102,103,104,105,106,108,113,116,118,159,160,161],\"project_name\":\"ALE-多行业工作流项目\",\"end_time\":\"2026-12-31T23:59:59+08:00\",\"end_time_str\":\"2026-12-31\",\"status\":\"招募中\",\"remaining_days_tip\":\"\",\"created_at\":\"2026-10-27T10:38:28+08:00\",\"max_price\":0,\"min_price\":0,\"desc\":\"{\\\"ops\\\":[{\\\"insert\\\":\\\"任务简介\\\"},{\\\"attributes\\\":{\\\"header\\\":2},\\\"insert\\\":\\\"\\\\n\\\"},{\\\"insert\\\":\\\"目标：把你过去真实交付过的一项复杂专业工作（耗时数小时到数周），连同当时用到的软件和文件（可脱敏），交给 Agent（GCUA）端到端完成；并且提供参考产物和考点清单，以此来评价 Agent 是否真正可以把活干完。现诚邀各位有实务经验的人士参加报名！\\\\n作业形式：\\\"},{\\\"attributes\\\":{\\\"header\\\":2},\\\"insert\\\":\\\"\\\\n\\\"},{\\\"insert\\\":\\\"在【文心专家平台】对应项目中完成对应的任务；\\\\n不方便平台作业的同学可将完整任务包交付于对接的PMO。\\\\n结算/奖励机制\\\"},{\\\"attributes\\\":{\\\"header\\\":2},\\\"insert\\\":\\\"\\\\n\\\"},{\\\"insert\\\":\\\"为鼓励大家一次性高质量通过，本次项目按题目轮次计价：\\\\n一轮通过为1500元\\\\n二轮通过为1200元\\\\n三轮通过为900元\\\\n截止时间\\\"},{\\\"attributes\\\":{\\\"header\\\":2},\\\"insert\\\":\\\"\\\\n\\\"},{\\\"insert\\\":\\\"如需返修，需要在48小时内完成返修；\\\\n首轮提交时间节点：领取后72小时内。\\\\n项目截止时间：2026.11.30日\\\\n⚠️声明\\\"},{\\\"attributes\\\":{\\\"header\\\":2},\\\"insert\\\":\\\"\\\\n\\\"},{\\\"insert\\\":\\\"如果您提交的数据与其他成员提交的数据高度相似（包括表述方式、数据内容等），则会判定为风险数据，一经核实将直接暂停作业权限并不予结算。\\\\n不得交付同质化/模板化严重的数据，且提交的附件必须合理不得凑数/糊弄，否则取消合作不予结算。\\\\n\\\\n\\\"}]}\",\"reminder_cycle\":\"now\",\"reminder_time\":\"15:30:00\",\"reminder_week\":\"monday\",\"is_public\":true,\"project_created_at\":1793068626,\"exam_rule_switch\":1}]},\"ext\":null,\"request_id\":\"307040713\",\"request_time\":\"2026-12-07 15:09:39\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/recruit/application/check?business_mode=vertical&project_id=10566&recruit_id=248&_v=1.10.17",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"status\":2,\"task_ids\":[161668,161669],\"is_admin\":false,\"is_passed\":false,\"exam_rule\":null,\"exam_project_infos\":null,\"has_failed_exam\":false},\"ext\":null,\"request_id\":\"307040715\",\"request_time\":\"2026-12-07 15:09:39\"}"
+    },
+    {
+      "type": "xhr",
+      "url": "/api/v1/bulletin/latest?business_mode=vertical&module=mark",
+      "method": "GET",
+      "reqBody": null,
+      "status": 200,
+      "body": "{\"code\":0,\"message\":\"success\",\"data\":{\"bulletin_id\":\"147\",\"version\":\"1.10.17\",\"time\":1782309050,\"is_show\":false},\"ext\":null,\"request_id\":\"307040720\",\"request_time\":\"2026-12-07 15:09:39\"}"
+    }
+  ]
+}

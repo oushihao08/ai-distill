@@ -8,6 +8,7 @@ export {SCORE_ISOLATION_CONFIG} from '../codex/client';
 import type {
  AgentCapabilities,
  AgentMountSpec,
+ AgentPrivilegeTier,
  AgentSettleMode,
  AgentSkillInput,
  AgentTelemetry,
@@ -17,6 +18,7 @@ import type {
  CodexDriverOptions,
  CollectedArtifactFile,
 } from './cli-runtime';
+import {DEFAULT_AGENT_PRIVILEGE_TIER} from './cli-runtime';
 import {resolveAgentDriver} from './driver';
 
 /** 单次任务的模型、上下文工作区、挂载范围、工具能力与输出契约由调用方声明传入。 */
@@ -38,6 +40,8 @@ export interface AgentTask<T=unknown>{
  scratch_directory?:string;
  /** 可选显式系统/开发者指令覆盖：传入字符串（含空串 `''`）时按传入值生效；未传时沿用原默认边界策略。 */
  system_prompt?:string;
+ /** 提示词特权档位（默认 `DEFAULT_AGENT_PRIVILEGE_TIER`；仅当存在非空指令或挂载 Skill 时生效，盲测自动保持 0 规则）。 */
+ privilege_tier?:AgentPrivilegeTier;
  prompt:string;
  provider?:string;
  model:string;
@@ -98,7 +102,8 @@ export async function runAgent<T>(task:AgentTask<T>,adapter:AgentAdapter<T>=conf
  if(task.execution_profile==='project_delivery'&&task.task_type!=='project_delivery')throw new Error('项目交付执行配置无效');
  const defaultDevInstructions=task.execution_profile==='fresh_authoring'?'':AGENT_DEVELOPER_INSTRUCTIONS;
  const developer_instructions=task.system_prompt!==undefined?task.system_prompt:defaultDevInstructions;
- const result=await adapter({...task,developer_instructions});
+ const privilege_tier=task.privilege_tier??DEFAULT_AGENT_PRIVILEGE_TIER;
+ const result=await adapter({...task,privilege_tier,developer_instructions});
  return {...result,requested_model:task.model,returned_model:result.returned_model??null};
 }
 

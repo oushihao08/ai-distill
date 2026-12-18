@@ -126,6 +126,63 @@ test('authoring writes a private complete draft and public package omits private
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
+test('出题记事本仅挂载给开启的作者，按卡恢复、保护冻结版本并隔离修订去向',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'author-anchors-'));
+ try{
+  // 每次派发独立保存 draft.json，关闭场景另用一个尝试目录。
+  const task=options(join(root,'enabled'),async call=>{
+   const tool=join(call.directory,'input/solution_anchors.py');
+   const delivery=await Bun.file(join(call.directory,'input/delivery.json')).json();
+   expect(delivery.solution_anchors).toBe(true);
+   expect(delivery.schema.required).toContain('reference_answer');
+   expect(delivery.schema.properties).not.toHaveProperty('reference_files');
+   expect(delivery.schema.required).not.toContain('reference_files');
+   const python=Bun.which('python3');
+   if(!python)throw new Error('记事本需要 python3');
+   expect(await Bun.file(tool).bytes()).toEqual(await Bun.file(new URL('./solution_anchors.py',import.meta.url)).bytes());
+   const read=async(action:string,payload?:unknown,exitCode=0,...ids:string[])=>{
+    const proc=Bun.spawn([python,'-I','-B',tool,action,...ids],{
+     // 与作者工具保持相同的本机边界，不把项目服务环境带入 Python。
+     env:{PATH:process.env.PATH??'',HOME:process.env.HOME??'',LANG:'en_US.UTF-8'},
+     cwd:call.directory,stdin:'pipe',stdout:'pipe',stderr:'pipe',
+    });
+    if(payload!==undefined)proc.stdin.write(JSON.stringify(payload));
+    proc.stdin.end();
+    const [status,stdout,stderr]=await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()]);
+    if(status!==exitCode)throw new Error(python+' '+tool+' '+action+' exit='+status+' signal='+proc.signalCode+' '+stderr+stdout);
+    return status===0?JSON.parse(stdout):null;
+   };
+   const {memo}=await read('save',{notes:{legacy:1},brief:{id:'B'}});
+   expect(await read('focus')).toMatchObject({cards:{},links:{},next:expect.any(String)});
+   const other={依据:{原文:'source',位置:'p2'},条件:['x'],结果:2,例外:['y']};
+   await read('save',{desk:{active:['A']},cards:{A:{x:1},B:other}});
+   expect((await read('focus')).cards).toEqual({A:{x:1}});
+   expect((await read('freeze')).frozen).toBe(true);
+   await read('save',{cards:{A:{x:2}}},2);
+   await read('save',{desk:{active:[]},links:{A:{id:'R1'},B:{id:'R2'}}});
+   expect(await read('focus')).toMatchObject({cards:{},links:{},next:expect.any(String)});
+   expect(await read('brief')).toEqual({version:1,frozen:true,brief:{id:'B'}});
+   await read('save',{links:{B:{实证:{位置:'p3',原文:'value'}}}});
+   const group=await read('focus',undefined,0,'B');
+   expect(group.cards).toEqual({B:other});
+   expect(group.links).toEqual({B:{id:'R2',实证:{位置:'p3',原文:'value'}}});
+   expect((await read('revise')).version).toBe(2);
+   await read('save',{desk:{active:['A']},cards:{A:{x:3}}});
+   const stored=await Bun.file(memo).json();
+   expect(stored.legacy).toBe(1);
+   expect(stored.solution_anchors[0]).toMatchObject({cards:{A:{x:1}},links:{A:{id:'R1'}}});
+   expect(await read('focus')).toMatchObject({cards:{A:{x:3}},links:{},frozen:false});
+   return {result:call.validate(draft),session_id:'fixture',usage:{},duration_ms:1};
+  });
+  await runAuthoring({...task,project_name:'豆包高经济价值 - 第一期'});
+  await runAuthoring({...options(join(root,'disabled'),async call=>{
+   expect(await Bun.file(join(call.directory,'input/solution_anchors.py')).exists()).toBe(false);
+   expect(await Bun.file(join(call.directory,'input/delivery.json')).json()).not.toHaveProperty('solution_anchors');
+   return {result:call.validate(draft),session_id:'fixture',usage:{},duration_ms:1};
+  }),project_name:'豆包高经济价值',solution_anchors:false});
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
 test('ordinary authoring removes temporary attachment text after execution fails',async()=>{
  const root=await mkdtemp(join(tmpdir(),'authoring-cleanup-'));let authorDirectory='';
  try{
@@ -228,6 +285,28 @@ test('Work交付说明冻结附件映射名称，作者不依赖不存在的模�
    throw new Error('fixture-inspected');
   }})).rejects.toThrow('fixture-inspected');
  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('ALE专家出题及 B 组直调旧快照时隔离整理文件、提示路径和组合选择，保留附件与交办',async()=>{
+ const scope={preparation_id:'prep',result:{format:'material-preparation-v2' as const,package_summary:'摘要',documents:[],combinations:[],warnings:[]},used_combinations:[{direction:'方向',scene:'场景'}]};
+ for(const project_name of ['ALE专家出题','ALE专家出题-B组对照 - 第一期']){
+  const root=await mkdtemp(join(tmpdir(),'author-ale-scope-'));
+  try{
+   const task=options(root,async call=>{
+    const input=await Bun.file(join(call.directory,'input/input.json')).json();
+    const delivery=await Bun.file(join(call.directory,'input/delivery.json')).json();
+    expect(await Bun.file(join(call.directory,'input/material-scope.json')).exists()).toBe(false);
+    expect(input).not.toHaveProperty('material_scope');
+    expect(call.prompt).not.toContain('material-scope.json');
+    expect(call.schema.properties).not.toHaveProperty('material_scope_selection');
+    expect(delivery.schema.required).not.toContain('material_scope_selection');
+    expect(input.authoring_direction).toBe('明确交办');
+    expect(await Bun.file(join(call.directory,input.materials[0].path)).text()).toBe(task.materials[0]!.text);
+    return{result:draft,session_id:'fixture',usage:null,duration_ms:1};
+   });
+   await runAuthoring({...task,project_name,material_scope:scope,authoring_direction:'明确交办'});
+  }finally{await rm(root,{recursive:true,force:true});}
+ }
 });
 
 test('内部设计选择元数据不进入公开或完整题包正文',async()=>{

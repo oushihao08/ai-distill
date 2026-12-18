@@ -60,6 +60,7 @@ const ALE_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     mode: 'queued_single',
     lane: 'internal',
     allow_explicit_pilot_skip: false,
+    blocks_downstream_ordinal: 8,
     ui_presets: [],
   },
   {
@@ -67,6 +68,7 @@ const ALE_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     mode: 'queued_subruns',
     lane: 'agent',
     allow_explicit_pilot_skip: true,
+    blocks_downstream_ordinal: 8,
     ui_presets: [
       { value: 'formal_5', default_parallel_slots: 5 },
       { value: 'sample_3', default_parallel_slots: 3 },
@@ -80,6 +82,7 @@ const ALE_EXPERT_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     mode: 'queued_single',
     lane: 'internal',
     allow_explicit_pilot_skip: false,
+    blocks_downstream_ordinal: 8,
     ui_presets: [],
   },
   {
@@ -88,8 +91,10 @@ const ALE_EXPERT_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     lane: 'agent',
     allow_explicit_pilot_skip: true,
     ui_presets: [
-      { value: 'formal_platform_3slots', default_parallel_slots: 3 },
       { value: 'pilot_platform_2slots', default_parallel_slots: 2 },
+      { value: 'formal_platform_3slots', default_parallel_slots: 3 },
+      { value: 'stage1_review_only', default_parallel_slots: 1 },
+      { value: 'formal_platform_redteam_5slots', default_parallel_slots: 5 },
     ],
   },
 ];
@@ -100,6 +105,7 @@ const CHUNIU_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     mode: 'queued_single',
     lane: 'internal',
     allow_explicit_pilot_skip: false,
+    blocks_downstream_ordinal: 8,
     ui_presets: [],
   },
   {
@@ -107,6 +113,7 @@ const CHUNIU_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     mode: 'queued_subruns',
     lane: 'agent',
     allow_explicit_pilot_skip: true,
+    blocks_downstream_ordinal: 8,
     ui_presets: [
       { value: 'formal_3models', default_parallel_slots: 3 },
       { value: 'sample_2models', default_parallel_slots: 2 },
@@ -181,7 +188,19 @@ function inferFallbackStepsFromProject(projPayload: any): DiscoveredCustomStep[]
   if (candidates.some((c) => c === 'ALE专家出题' || c.startsWith('ALE专家出题'))) {
     return ALE_EXPERT_FALLBACK_STEPS;
   }
-  if (candidates.some((c) => c === 'ALE' || c.startsWith('ALE ') || c.startsWith('ALE-') || c.startsWith('ALE_'))) {
+  if (
+    candidates.some(
+      (c) =>
+        c === 'ALE' ||
+        c.startsWith('ALE ') ||
+        c.startsWith('ALE-') ||
+        c.startsWith('ALE_') ||
+        c === '阿里ALE' ||
+        c.startsWith('阿里ALE ') ||
+        c.startsWith('阿里ALE-') ||
+        c.startsWith('阿里ALE_'),
+    )
+  ) {
     return ALE_FALLBACK_STEPS;
   }
   if (candidates.some((c) => c === '初牛' || c.startsWith('初牛'))) {
@@ -475,7 +494,9 @@ export async function runDispatchPipeline(
     throw new CliError('--level 须为 L2 至 L5');
   }
   const direction = strFlag('direction');
-  const explicitPreset = strFlag('preset');
+  // 共同得分反馈依赖两份异构答卷。重评优先使用历史预设。
+  const explicitPreset = strFlag('preset') ??
+    (feedbackMax !== undefined && !regradeOnly ? 'formal_platform_3slots' : undefined);
   const agentLimit = flags.has('agent-limit') ? parseBoundedInt(strFlag('agent-limit')!, 'agent-limit', 32) : undefined;
   const deliveryLimit = flags.has('delivery-limit')
     ? parseBoundedInt(strFlag('delivery-limit')!, 'delivery-limit', 32)
@@ -512,6 +533,14 @@ export async function runDispatchPipeline(
     ...timeoutFields,
   });
 
+  const includeOptionalNonBlockingEval =
+    explicitPreset !== undefined || regradeOnly || feedbackMax !== undefined;
+  const shouldSkipOptionalSubruns = (stepDef: DiscoveredCustomStep): boolean =>
+    (pilotSkipOptional && stepDef.allow_explicit_pilot_skip) ||
+    (stepDef.step_key === 'ale_expert_platform_eval' &&
+      stepDef.blocks_downstream_ordinal !== 8 &&
+      !includeOptionalNonBlockingEval);
+
   const appendFullCustomAndDeliverChain = (
     prefix: string,
     authorTaskId: string,
@@ -541,7 +570,7 @@ export async function runDispatchPipeline(
         upstreamStepId = taskId;
       } else if (stepDef.mode === 'queued_subruns') {
         const idx = subrunIdx++;
-        if (pilotSkipOptional && stepDef.allow_explicit_pilot_skip) continue;
+        if (shouldSkipOptionalSubruns(stepDef)) continue;
         const { preset, maxParallelSubruns } = resolveFullWavePreset(stepDef, explicitPreset);
         const taskId = `${prefix}-${stepSuffix(stepDef, idx, subrunCount)}`;
         chain.push({
@@ -838,7 +867,7 @@ export async function runDispatchPipeline(
           lastTaskId = taskId;
         } else if (stepDef.mode === 'queued_subruns') {
           const idx = subrunIdx++;
-          if (pilotSkipOptional && stepDef.allow_explicit_pilot_skip) continue;
+          if (shouldSkipOptionalSubruns(stepDef)) continue;
 
           const qualStatus = live?.summary?.qualification_status;
           if (status === 'succeeded') {

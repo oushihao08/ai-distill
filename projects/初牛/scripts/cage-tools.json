@@ -1,0 +1,11 @@
+{
+  "schema_version": "ai_distill.cage_tools.v1",
+  "pinned": false,
+  "shared_office_lint": "scripts/office_lint.py",
+  "verifier_bundle": {
+    "tail_path": "scripts/chuniu_verifier_tail.py",
+    "output_script_path": "scripts/chuniu_verifier_lib.py",
+    "skill_asset_filename": "chuniu_verifier_lib.py",
+    "banner": "职责：初牛（Chuniu）Harbor Verifier 标准公共判分底座库（由 server/project-cage/python/ooxml_verifier_core.py + scripts/chuniu_verifier_tail.py 自动组装，请勿直接手改生成副本；随每题自动装入私有 tests/chuniu_verifier_lib.py）。"
+  }
+}

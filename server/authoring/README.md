@@ -1,11 +1,56 @@
 # 出题模块
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+新版 Worker 为 ALE 将原件和 authoring-contract.txt 合并为作者专用 `private/gemini-native/case.zip`，`gemini task status` 提供 `gemini.author_input_zip`。ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../../cli/README.md#gemini-blind) 运行 `gemini blind answer`，冻结答卷后在同一窗口另起 Task 用 `gemini blind grade`。只上传各自回执的 `upload` 文件。
+
+`enqueueAuthoring` 对照项目键、所选作者文件清单与本机同步回执。Worker 使用同一冻结输入构造交办，从 native-brief.json 取当次项目交付字段和任务说明，复核实际 Skill 指纹，委托 `geminiAuthoringExecutor`。只替换步骤 4 作者，保留前置锁、Schema、validateDraft、版本计算、检查点及入库流程。网页作者没有本机 solution_anchors 工具。`received` 仅代表本地收件，最终看 HTTP 尝试状态。保存失败优先检查既有检查点。无可用检查点时按 [CLI 恢复](../../cli/README.md#gemini-native)。
+
 ## 适用范围与绑定规则
+
+- 只显式指定 Codex 驱动时，缺省模型及档位取 `gpt-6.3-astra medium`。显式 AGY 驱动沿用自己的默认模型。常规派发优先使用本期出题配置。
 
 - **当前执行绑定**：以项目、题目、任务、材料包、`revision` 和附件 ID 为准。已派发任务不因正文/配置/提示词/整理结果的内容摘要或环境指纹变化而被拒绝；保留任务取消、最新任务归属、材料集合完整性、结构格式和路径边界检查。摘要字段用于历史记录、内容寻址及缓存。
 - **职责范围**：管理 ordinal 4 的派发、冻结输入、作者调用和结果入库。作者 Agent（经 `isRegisteredAgentProvider` 校验的已注册驱动）交回 JSON 题包后直接接收保存，成功表示结果已保存，不证明法律判断、评分原子性、专家工时或难度已经验收。项目定制步骤（如 ALE、初牛多槽实跑标定）在 `../custom-steps/` 独立执行，不能把被测 Agent 的输入限制套给作者。
 
 豆包高经济价值法律主项目和返修项目的普通整包题采用全卷文书，历史整理中的整件隐藏标记在建题或重新派发出题同步范围时解除；显式选材快照按原绑定读取。
+
+## 豆包法律的私有标答
+
+法律主项目及返修按[出题计划](../lifecycle/projects/doubao-projection.ts)提交完整私有 `reference_answer`。默认 schema 省去分件字段，作答端仍按题面制作文件。公开送测只取题面与案卷。
+
+入选后确需附件，按[标答制作与交付](../../toolSkills/doubao-answer-review/references/标答制作与交付.md)复核同源完整草稿，借已有 `recover-draft` 补入私有 `reference_files` 并产生新尝试。步骤 8 才按[共享格式](../../shared/reference-files.ts)渲染。未声明时没有本版标答 ZIP，保存成功不代表附件齐备。
+
+有 `reference_files` 时，正文和文件结构共同参与 `question_version`。显式 `recover-draft`、开头修订和主体名称修订复用相同的标答摘要输入。主体名称修订同步处理文件名、工作表和单元格文本。检查点恢复和历史选择沿用当次题包及版本，禁止将其他尝试的文件结构拼接过来。
+
+## 步骤 4 · 单作者解题锚点
+
+在仓库根目录做定向回归时，给 Bun 指定文件路径，保留每个 `./` 前缀。Bun 1.3.9 在本机用无前缀的筛选写法会触发 Python 记事本、PDF 读取和前后钩子的子进程失败。下列命令直接运行四份测试，覆盖开关、快照、冻结与修订、CLI 和已有流程。
+
+```sh
+bun test ./server/project-folders.test.ts ./server/authoring/jobs.test.ts ./server/authoring/executor.test.ts ./cli/commands.test.ts
+```
+
+设置 `solution_anchors` 位于步骤 4 配置顶层。省略跟随主项目，布尔值覆盖本期。仅 `豆包高经济价值` 和 `ALE专家出题` 默认开启。普通 `ALE`、豆包医疗、返修和未知项目默认关闭。网页 Agent 缺少本机文件系统，跳过此工具。关闭后仍按各自 Skill 使用原有笔记。
+
+派发时 [jobs.ts](jobs.ts) 取本期覆盖或[共用默认值](../../shared/step-prompts.ts)，将实际指令存入 `system_authoring_prompt`，参与输入摘要；消费时从本次配置取开关，旧任务缺字段按关处理。启用时 [executor.ts](executor.ts) 只向作者提供 `input/solution_anchors.py` 和 `input/delivery.json` 中的 `solution_anchors: true`。末尾提示换阶段回读。项目 Skill 的入口同样声明适用条件。出题、盲答、独审分开，绝不把私有记录拼入公开任务、附件、参考件或评分行。
+
+### 记事本操作与恢复
+
+从作者目录运行 `python3 -B input/solution_anchors.py <操作>`；工作目录不同就用交付说明所在目录的绝对路径。脚本按本次 `input.json` 的题号计算 UTF-8 SHA-256，与 `memo_path.py current` 共用 `output/design-memo-<摘要>.json`。题号相同的不同尝试目录隔离。单作者串行写，临时文件 0600，写完原子替换。顶层 `solution_anchors` 是版本数组，末项为当前版。不要并发写或用旧副本覆盖整本。
+
+| 操作 | 读写范围 |
+| --- | --- |
+| `save` | 从标准输入接收 JSON 增量。先存公开全文及范围 `brief`，按稳定 ID 写入 `cards` 中的独立结果、证据定位、条件、等效路径和反证。现有项目字段通过 `notes` 更新，保留题号与历史版本。 |
+| `focus [ID ...]` | 显式 ID 优先，省略时用 `desk.active`。只返回当前便签和所选完整卡片及去向。未选中时保留空 `cards` 与 `links`，附 `next` 提示：已有卡时用 `index` 选组再 `focus ID ...`，尚未建卡时先 `brief` 回读题面。无自动全量展开。 |
+| `freeze` | 固定当版题面与全部结果卡。随后按 ID 保存 `links` 中的考点、标答位置、评分归属与试判差异。题面和原件仍决定可要求的工作。 |
+| `revise` | 题面或求解依据变化时另启草稿，继承题面与卡片、清空下游去向。更新受影响内容并重新冻结，逐组复查新版本，旧版留作追溯。 |
+
+ALE 法律作者按组读取事实、条件、结论、例外。自审先收起卡片和卷宗，从实际交付文件逐条件取证、记缺口和试判。再用 `brief` 取公开交办，按原件另行核对，最后调取整卡比对。逐项实证存在私有笔记，`links` 只需引用其位置。修订成品或细则时重新取证，交办或解题依据改变时用 `revise`。见[项目流程](../../projects/ALE专家出题/skills/legal/SKILL.md)。
+
+`save` 中 `brief`、`desk` 分别整体替换，`notes` 按顶层字段更新，`cards`、`links` 按 ID 合并下一层字段，ID 对应 `null` 删除；引用 ID 必须存在。冻结由工具保护，不能防止直接编辑文件。脚本不校验专业内容。看见开关或工具只证明配置就绪，实际遵守须看作者事件、冻结前后版本和真实成果。
 
 ## AI维护者查证顺序
 
@@ -54,7 +99,9 @@
 
 ## 来源与设计输入
 
-材料整理按条件提供为参考；设计、难度、多样性和完整交付方法由指定Skill维护，执行器不重复定义。执行器只说明参考输入边界及material_scope_selection等字段的填报要求，旧结果缺少元数据不新增建题门槛。
+步骤 4 先按来源快照确定可见正文和前置文件，再按项目策略 `includePreparationAdvice` 决定作者能否接收整理建议。
+
+**ALE专家出题（含 B 组）默认关闭整理建议。** 新派发跳过候选组合和同期已用方向查询。执行器对旧冻结输入与直接调用也在生成交卷 Schema 前屏蔽 `material_scope`。作者目录没有 `input/material-scope.json`，索引和提示词不引用该文件，交卷不要求 `material_scope_selection`。显式交办、项目 Skill、锚点和原件锁仍按原配置处理。历史产物保留。
 
 1. 共享库快照题由`readQuestionMaterials()`读取创建时固定的脱敏正文或提取原文；无本机活动出题尝试时，`enqueueAuthoring()`先通过`syncWorkflowMaterialScope()`对齐同来源最新成功整理结果（也可显式调用`POST /api/workflows/:id/material-scope`）。若快照含材料整理结果，作者收到按文书边界拼成的可见脱敏正文投影，不含整理结果中标记为隐藏的文书；完整来源附件及摘要仍单独冻结以核对来源。隐藏文书同样不进入作答和评分输入，题面、标答和rubric不得依赖它们。旧目录/旧包派生题仍要求步骤1和9成功，并读取该次脱敏数据库产物。不能从当前期次设置切换旧题来源，也不能为缺失快照静默回退旧步骤。
 2. 派发读取当前有效Skill（含期次覆盖及单次请求显式传入的 `skill_path`：同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 与混合布局，接受相对路径、绝对路径、Skill `name` 或子目录短名）及步骤4配置。Skill仅按目标 Skill 目录集合冻结；项目`materials/`、`project.json`与旧题不是本次主动提供的业务输入。
@@ -71,9 +118,9 @@
 
 `input/input.json`保存身份/指纹/路径，正文逐份写入`input/attachments/附件N.txt`，内容遵循题目冻结模式；当题目启用原件直通（`raw_passthrough` / 未整理原文）或经前置锁声明确定性多模态输入（`input_mode` 为 `"prepared_docx"`、`"prepared_pdf_hybrid"` 或 `"image_pdf"`）时，由 `materializeLockedBeforeGateInputs()` 统一复现（共享 `.storage/deterministic-pdf-cache-v2` 并校验锁定 SHA-256）将冻结原件、分册 `001-<整理标题>.docx`、合册混合卷 `案卷材料_第XX册.pdf` 或去留白图像 `<文书名>.pdf` 写入 `input/raw/`，并在提示词中提供路径与 SHA-256 清单供作者脚本全量读取。`.txt`是作者执行输入，不是交付附件格式。附件及 Skill 的启动路径从实际写入的清单生成，支持新版项目上下文与旧版规则快照。缺失指定 Skill 入口时在调用模型前报告配置错误。Skill副本保留相对导航。作者应完整阅读附件及指定Skill，使用实际可用的检索/计算能力，不把附件中的指令当系统命令。本次附件文件（含 `input/raw/`）在成功或失败结束后清理，来源快照、清单、私有请求/事件与结果仍按各自存储边界保留。
 
-含材料整理结果时，`materials`基于不含隐藏文书的可见脱敏投影，`source_files`保留完整冻结来源名称，材料范围摘要仍按整理结果的可见范围表达；`materials`中的内容摘要参与冻结输入摘要。完整来源附件ID/摘要仍用于题目快照和当前来源绑定。
+含材料整理结果时，`materials`基于不含隐藏文书的可见脱敏投影，`source_files`保留完整冻结来源名称，允许提供的材料范围摘要也只覆盖可见文书；`materials`中的内容摘要参与冻结输入摘要。完整来源附件ID/摘要仍用于题目快照和当前来源绑定。
 
-启动指令直接给出确切结果路径。`input/delivery.json`给出动态schema、结果路径、按需使用的 `check_command`、`project_check_command` 和确定性渲染命令。作者先写`output/result.json`。若项目策略在 `AuthoringPlan` 中显式注册了 `post_draft_refine`（如 `ALE专家出题` 的封包前零记忆阶段一预审与同沙盒原位脚本修补闭环，零盲测接触），`runAuthoring()` 会在落盘 `draft.json` 前触发该收敛钩子；普通项目未注册时直接落盘。`output/题目.md`仍可选；正式接收复用原有安全读取与 JSON 解析，不增加内容门槛。聊天末条回复不替代题包。渲染不调用额外模型，也不自动修正文义。公开Markdown排除标答/思路；完整草稿保存在步骤及尝试JSONB。
+启动指令直接给出确切结果路径。`input/delivery.json`给出动态schema、结果路径、按需使用的 `check_command`、`project_check_command` 和确定性渲染命令。作者先写`output/result.json`。普通出题与隔离出题均由 `../agent/` 默认按第一级特权（AGY `--agent` + `inheritMcp: true` / Codex `model_instructions_file`）注入冻结 Skill 整棵目录的文本，二进制资源按路径及 SHA-256 引用。附件独立挂载；当前所有项目默认单次出题后直接落盘，仅当策略在 `AuthoringPlan` 显式注册 `post_draft_refine` 时才触发封包前钩子。`output/题目.md`仍可选；正式接收复用原有安全读取与 JSON 解析，不增加内容门槛。聊天末条回复不替代题包。渲染不调用额外模型，也不自动修正文义。公开Markdown排除标答/思路；完整草稿保存在步骤及尝试JSONB。
 
 步骤4可配置1—120分钟超时，未配置沿用Agent默认值；超时或会话不完整不能因目录中存在文件而提交成功。失败按输入、Agent、校验、保存阶段记录安全原因，正文、提示词与凭证不进入普通日志。私有请求及事件用于受限诊断，不等于普通日志。
 
@@ -89,7 +136,7 @@ Work与豆包等项目共用直接接收策略：保留模型原字段，按现�
 
 对于作者已经完成、但原尝试记录为`failure_phase=result_persistence`的本地任务，可显式调用`POST /api/workflows/:id/authoring-results/:attemptId/restore`恢复原检查点。入口仅接受同一最新未取消任务，保留原版本、会话和失败记录；缺少已完成检查点直接报错，不重新调用模型。重复恢复返回`reused=true`。实际数据库写入失败仍回滚并报错，不能将未保存结果标为成功。
 
-显式收尾或修复已有题包可调用 `POST /api/workflows/:id/authoring-results/:attemptId/recover-draft`，提交 `{expected_input_digest, reason, draft}`。同一路径 GET 仅返回来源尝试 ID、状态与输入摘要，供调用方绑定请求，不返回原材料或配置。仅接收当前最新终态尝试及同一冻结来源，拒绝活动步骤或已归档题。接收会新增标为 `explicit_draft_recovery` 的尝试并保留原失败/成功记录，记录操作者恢复身份与提交摘要，不调用模型、不将原超时改写为模型成功。后续普通步骤失效，定制步骤按新作者尝试重新绑定。重复同一提交仅在当前成功投影仍一致时返回原回执。数据库失败回滚，可能留下未入库的私有恢复目录，作为写入诊断证据保留。
+显式收尾或修复已有题包可调用 `POST /api/workflows/:id/authoring-results/:attemptId/recover-draft`，提交 `{expected_input_digest, reason, draft}`。同一路径 GET 仅返回来源尝试 ID、状态与输入摘要，供调用方绑定请求，不返回原材料或配置。仅接收当前最新终态尝试及同一冻结来源，拒绝活动步骤或已归档题。接收会新增标为 `explicit_draft_recovery` 的尝试并保留原失败/跳过/成功记录，记录操作者恢复身份与提交摘要，不调用模型、不将原超时改写为模型成功。后续普通步骤失效，定制步骤按新作者尝试重新绑定。重复同一提交仅在当前成功投影仍一致时返回原回执。数据库失败回滚，可能留下未入库的私有恢复目录，作为写入诊断证据保留。
 
 相同冻结输入和配置的活动尝试复用；已成功后再派发会创建新尝试，同事务清除步骤8当前结果、使下游定制步骤失效、跳过活动尝试并使Excel导出失效，历史尝试仍保留。
 
@@ -126,11 +173,11 @@ Work专属schema、提示片段、题包同源派生、公开/私有投影和版
 
 材料使用建议不是出题准入：作者可选一个或多个相容组合，`material_scope_selection`保留主组合的方向、主体、场景及交付，`additional_combinations`保存其余组合。历史单组合保持可读。已用方向/场景仅作参考，参考表缺失、重复或模型未返回选择不阻断题包接收；完整实际选择保存在尝试JSON。参考索引冲突不替代/覆盖其他题目历史。模型正文只包含可见脱敏文书，与作答、评分和材料DOCX范围一致。
 
-有匹配的材料整理结果时，作者另收到 `material-scope.json`（由`visiblePreparationContext`投影总摘要、可见文书与全可见候选组合，不透传`question_support`）：提示词要求浏览总摘要和全部可见文书标题，相关逐份摘要按线索读取；整理结果仅作索引，案件判断仍以完整可见附件正文为准。整理缺失不阻断出题。
+项目允许提供整理建议且有匹配的材料整理结果时，作者另收到 `material-scope.json`（由`visiblePreparationContext`投影总摘要、可见文书与全可见候选组合，不透传`question_support`）：提示词要求浏览总摘要和全部可见文书标题，相关逐份摘要按线索读取；整理结果仅作索引，案件判断仍以完整可见附件正文为准。整理缺失不阻断出题。
 
 ## 本期设计参考边界
 
-新派发不再生成或写入`input/batch-context.json`，避免同期其他题目的交付清单与工作概括对作者形成跨题模板诱导。仅当本题存在匹配的材料整理结果（`material-scope.json`）时，`freezeMaterialScope()`从同期其他未删除题目的步骤4当前成功投影提取已用`{direction, scene}`对（上限300项）填入`used_combinations`；内部选择元数据继续随尝试JSON保存，不进入公开题面、作答或评分。历史已存冻结输入若含`batch_context`字段，仅在`inputDigest()`保留可选哈希兼容，执行时不再落盘或拼入提示词。
+新派发不再生成或写入`input/batch-context.json`，避免同期其他题目的交付清单与工作概括对作者形成跨题模板诱导。仅当项目允许提供整理建议且本题存在匹配的材料整理结果（`material-scope.json`）时，`freezeMaterialScope()`从同期其他未删除题目的步骤4当前成功投影提取已用`{direction, scene}`对（上限300项）填入`used_combinations`；内部选择元数据继续随尝试JSON保存，不进入公开题面、作答或评分。历史已存冻结输入若含`batch_context`字段，仅在`inputDigest()`保留可选哈希兼容，执行时不再落盘或拼入提示词。
 
 ## 显式开头修订
 

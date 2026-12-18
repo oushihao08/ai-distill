@@ -11,6 +11,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_AGENT_SETTINGS } from '../../shared/agent-defaults';
 
 const API_BASE = process.env.API_BASE || 'http://127.0.0.1:3700';
 const PROJECT_ID = '68619f74-c864-49a0-bbe6-495202e62556'; // 豆包高经济价值 - 第九期
@@ -18,7 +19,6 @@ const MANIFEST_PATH = resolve('执行观察/phase9-materials-intake-20261110/agy
 const LEDGER_PATH = resolve('执行观察/phase9-materials-intake-20261110/reprocess_manifest_ledger.json');
 
 const REDACT_MODEL = 'gpt-5.6-sol';
-const PREPARE_MODEL = 'gpt-6.1-sol';
 const REASONING_EFFORT = 'medium';
 
 export interface ReprocessItem {
@@ -306,8 +306,8 @@ async function dispatchPrepare(item: ReprocessItem) {
     request_key: requestKey,
     project_id: PROJECT_ID,
     agent_settings: {
-      model: PREPARE_MODEL,
-      reasoning_effort: REASONING_EFFORT,
+      model: DEFAULT_AGENT_SETTINGS.model,
+      reasoning_effort: DEFAULT_AGENT_SETTINGS.reasoning_effort,
     },
     force: true,
   };

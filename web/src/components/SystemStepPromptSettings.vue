@@ -2,13 +2,14 @@
 <script setup lang="ts">
 import {api} from '../api/client';
 import {AUTHORING_FIXED_PROMPT} from '@shared/step-prompts';
+import {DEFAULT_AGENT_SETTINGS} from '@shared/agent-defaults';
 type PromptKey='4'|'9';
 type PromptSet=Record<PromptKey,string>;
 const labels:Record<PromptKey,string>={'9':'脱敏','4':'出题'};
 const order:PromptKey[]=['4'];
 const prompts=shallowRef<PromptSet>({'4':'','9':''});
 const saved=shallowRef<PromptSet>({'4':'','9':''});
-const authoringDefaults=ref({model:'gpt-6.1-sol',reasoning_effort:'low'});
+const authoringDefaults=ref<{model:string;reasoning_effort:string}>({...DEFAULT_AGENT_SETTINGS});
 const savedAuthoring=shallowRef('');
 const selected=shallowRef<PromptKey>('4');
 const open=shallowRef(false),loading=shallowRef(false),busy=shallowRef(false),error=shallowRef('');

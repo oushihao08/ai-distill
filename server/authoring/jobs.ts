@@ -5,7 +5,7 @@
  */
 import {resolveProjectPath,storageDirectory} from '../paths';
 import {emitProjectLifecycle as emitLifecycle} from '../lifecycle';
-import {resolveStepProjectKey} from '../lifecycle/steps';
+import {projectStepPolicies,resolveStepProjectKey} from '../lifecycle/steps';
 import {customStepRegistry,invalidateDownstreamCustomSteps,readLatestCustomRepairEvaluation,runBeforeAnchorGates} from '../custom-steps';
 import {ensureCageToolsSyncedForAuthoring} from '../project-cage/cage-tools-sync';
 import {materializeRegisteredBeforeGateInputs} from '../project-cage/pre-authoring-lock';
@@ -26,13 +26,15 @@ import {mkdir,realpath,rm,writeFile} from 'node:fs/promises';
 import {dirname,join,relative,resolve} from 'node:path';
 import {validateStepConfigForExecution} from '../project-folders';
 import {validateWebAgentSettings,type WebAgentSettings} from '../../shared/web-agent';
+import {geminiAuthoringExecutor} from '../web-agent/gemini-native/bridge';
+import {boundProject} from '../web-agent/gemini-native/skills';
 import {webAuthoringExecutor} from '../web-executors/authoring';
 import {readRuleFile,readProjectPrompt,resolveAuthoringProjectSkill,scanProjectPrompt,verifyRuleSnapshot,type ProjectPromptSnapshot} from '../rule-files';
 import {freezeStageHooks,recoverInterruptedStageHooks,executeWithStageHooks,prepareCommittedStageHooks,runCommittedStageHooks,StageHookError,type FrozenStageHooks} from '../lifecycle/scripts';
 import {canonicalJson,validateWorkflowConfig,type ScoringPolicy} from '../../shared/workflow-config';
 import {readCurrentRedactionForDocx,readOriginalFilesForDelivery} from '../materials/redacted-docx-export';
 import {hookAdditionText} from '../workflow-hooks';
-import {AUTHORING_FIXED_PROMPT,DEFAULT_STEP_PROMPTS} from '../../shared/step-prompts';
+import {AUTHORING_FIXED_PROMPT,DEFAULT_STEP_PROMPTS,defaultSolutionAnchors,SOLUTION_ANCHOR_PROMPT} from '../../shared/step-prompts';
 
 function isTransientDbError(err: unknown) {
     const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -289,9 +291,11 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   }
   const optProvider=options?.provider?(options.provider.trim().toLowerCase()==='antigravity'?'agy':options.provider.trim().toLowerCase()):undefined;
   const hasExplicitAgent=Boolean(optProvider||options?.model||options?.reasoning_effort);
-  const skipDbStepConfig=Boolean(hasExplicitAgent&&options?.prompt);
-  const stepConfigRows=skipDbStepConfig?[]:(await db.query('SELECT ordinal,config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=4',[source.workflow.project_id])).rows;
-  const raw=skipDbStepConfig?undefined:stepConfigRows[0]?.config;
+  const overrideAgentAndPrompt=Boolean(hasExplicitAgent&&options?.prompt);
+  // 显式模型和提示词可以替代旧配置，但本期的锚点选择仍须随本次任务冻结。
+  const stepConfigRows=(await db.query('SELECT ordinal,config FROM ai_distill.project_step_configs WHERE project_id=$1 AND ordinal=4',[source.workflow.project_id])).rows;
+  const savedConfig=stepConfigRows[0]?.config;
+  const raw=overrideAgentAndPrompt?{solution_anchors:savedConfig?.solution_anchors}:savedConfig;
   let mergedConfig:Record<string,unknown>;
   if(options?.web){
    mergedConfig=webStepConfig(raw,options.web);
@@ -300,8 +304,11 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
    const {model:_dbModel,reasoning_effort:_dbEffort,provider:_dbProvider,web:_dbWeb,...restRaw}=(raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{}) as Record<string,unknown>;
    void _dbModel;void _dbEffort;void _dbProvider;void _dbWeb;
    const inferredProvider=optProvider??(options?.model?(()=>{try{return resolveAgentDriver(options.model).driver.id;}catch{return 'codex';}})():'codex');
-   const resolvedModel=options?.model??(inferredProvider==='agy'?DEFAULT_AUTHORING_SETTINGS.model:'gpt-5.4');
-   const resolvedEffort=options?.reasoning_effort??DEFAULT_AUTHORING_SETTINGS.reasoning_effort;
+   const providerDefaults=inferredProvider==='agy'
+    ?{model:'agy:gemini-4-neon',reasoning_effort:'high'}
+    :DEFAULT_AUTHORING_SETTINGS;
+   const resolvedModel=options?.model??providerDefaults.model;
+   const resolvedEffort=options?.reasoning_effort??providerDefaults.reasoning_effort;
    mergedConfig={
     ...restRaw,
     provider:inferredProvider,
@@ -319,6 +326,10 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
    if(options?.timeout_ms!==undefined)mergedConfig.timeout_ms=options.timeout_ms;
   }
   const config=validateStepConfigForExecution(4,mergedConfig);
+  // 旧任务消费时不再查当前默认值。网页作者没有可持久读写的本机工作区。
+  const useAnchors=config.provider!=='web' && (config.solution_anchors??defaultSolutionAnchors(source.workflow.parent_name,source.workflow.project_name));
+  if(useAnchors || config.solution_anchors!==undefined)config.solution_anchors=useAnchors;
+  const systemPrompt=useAnchors?AUTHORING_FIXED_PROMPT+'\n\n'+SOLUTION_ANCHOR_PROMPT:AUTHORING_FIXED_PROMPT;
   const answerCapabilities:AnswerToolPolicy={server_tools:[],local_tools:[]};
   const stepWorkflow=config.workflow;
   const scoringPolicy:ScoringPolicy|undefined=stepWorkflow?.contract==='model_report_v1'?{contract:stepWorkflow.contract,rules_text:stepWorkflow.rules_text,reference_answer:stepWorkflow.reference_answer}:stepWorkflow?.content_contract==='work_legal_v1'?{contract:'model_report_v1',rules_text:'',reference_answer:'none'}:undefined;
@@ -326,9 +337,17 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   if(config.provider==='web'&&!localQueueEnabled())throw new HTTPException(409,{message:'网页Agent出题需要本机独立队列（EXECUTION_QUEUE_MODE=local）'});
   const hooks=await freezeStageHooks(source.hooks_root,config.workflow);
   const loggingConfig=(config.provider==='web'?{model:`web:${config.web.provider}`,provider:'web'}:{model:config.model,reasoning_effort:config.reasoning_effort,provider:config.provider}) as {model?:string;reasoning_effort?:string;provider?:string};
-  const materialScope=await freezeMaterialScope(db,source.workflow.project_id,id,'loaded_materials' in source?source.loaded_materials?.material_scope:undefined);
   const projectKey=resolveStepProjectKey({parent_name:source.workflow.parent_name,project_name:source.workflow.project_name});
   const loadedMaterials='loaded_materials'in source?source.loaded_materials:undefined;
+  if(config.provider==='web'&&config.web.mode==='gemini-native'){
+   if(hasExplicitAgent||options?.prompt)throw new HTTPException(400,{message:'Gemini 原生出题不能混用 Agent 参数'});
+   const project=await boundProject(source.project_prompt.files);
+   if(project!==projectKey)throw new HTTPException(409,{message:'Gemini Skill 与主项目不匹配'});
+  }
+  // 只控制作者参考输入。原整理快照仍用于可见范围、来源校验与前置文件锁。
+  const materialScope=projectStepPolicies.includePreparationAdvice.execute(projectKey)
+   ?await freezeMaterialScope(db,source.workflow.project_id,id,loadedMaterials?.material_scope)
+   :undefined;
   const fallbackDocx=loadedMaterials&&loadedMaterials.attachments.length===1&&!loadedMaterials.attachments[0]?.prepared_documents?await readCurrentRedactionForDocx(db,id).catch(()=>undefined):undefined;
   const fallbackPreparedDocs=fallbackDocx&&'prepared_documents'in fallbackDocx&&Array.isArray(fallbackDocx.prepared_documents)?fallbackDocx.prepared_documents:undefined;
   const hasOrganizedDocs=Boolean(loadedMaterials&&(loadedMaterials.material_scope||(loadedMaterials.origin.kind==='library_v1'&&loadedMaterials.origin.material_mode==='redacted')||loadedMaterials.attachments.some(a=>a.prepared_documents?.length)||fallbackPreparedDocs?.length));
@@ -340,7 +359,7 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   const latestRepairEvaluation=options?.skip_repair_evaluation===true?null:await readLatestCustomRepairEvaluation(db,customStepRegistry,projectKey,id);
   const customBeforeGates=baseBeforeGates||latestRepairEvaluation?{...(baseBeforeGates??{}),...(latestRepairEvaluation?{repair_evaluation:latestRepairEvaluation as unknown as Record<string,unknown>}:{})}:undefined;
   const materialBundle='material_bundle'in source?source.material_bundle:undefined;
-  const frozen:Omit<FrozenInput,'digest'>={...(config.workflow?.content_contract?{content_contract:config.workflow.content_contract}:{}),...(hooks?{hooks}:{}),...(customBeforeGates?{custom_before_gates:customBeforeGates}:{}),...(scoringPolicy?{scoring_policy:scoringPolicy}:{}),system_authoring_prompt:AUTHORING_FIXED_PROMPT,project_name:source.workflow.project_name,answer_capabilities:answerCapabilities,authoring_contract:FRESH_AUTHORING_CONTRACT,title:source.workflow.title,...(designContext(source.workflow)?{design_context:designContext(source.workflow)}:{}),...(source.workflow.authoring_direction?{authoring_direction:source.workflow.authoring_direction}:{}),...(materialScope?{material_scope:materialScope}:{}),...(materialBundle?{material_bundle:materialBundle}:{}),question_id:questionId(source.workflow),source_files:'source_files'in source?source.source_files:sourceFiles(source.workflow),project_prompt:source.project_prompt,...materialIdentity({material_origin:source.origin}),materials:source.materials,...('model_materials'in source&&source.model_materials?{model_materials:source.model_materials}:{})};
+  const frozen:Omit<FrozenInput,'digest'>={...(config.workflow?.content_contract?{content_contract:config.workflow.content_contract}:{}),...(hooks?{hooks}:{}),...(customBeforeGates?{custom_before_gates:customBeforeGates}:{}),...(scoringPolicy?{scoring_policy:scoringPolicy}:{}),system_authoring_prompt:systemPrompt,project_name:source.workflow.project_name,answer_capabilities:answerCapabilities,authoring_contract:FRESH_AUTHORING_CONTRACT,title:source.workflow.title,...(designContext(source.workflow)?{design_context:designContext(source.workflow)}:{}),...(source.workflow.authoring_direction?{authoring_direction:source.workflow.authoring_direction}:{}),...(materialScope?{material_scope:materialScope}:{}),...(materialBundle?{material_bundle:materialBundle}:{}),question_id:questionId(source.workflow),source_files:'source_files'in source?source.source_files:sourceFiles(source.workflow),project_prompt:source.project_prompt,...materialIdentity({material_origin:source.origin}),materials:source.materials,...('model_materials'in source&&source.model_materials?{model_materials:source.model_materials}:{})};
   const input:FrozenInput={...frozen,digest:inputDigest(frozen)};
   await supersedeForeignPending(db,{kind:'step',id,ordinal:4});
   const previous=(await db.query("SELECT id FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 AND input->>'digest'=$2 AND config=$3::jsonb AND status IN ('waiting','running') ORDER BY attempt DESC LIMIT 1",[id,input.digest,JSON.stringify(config)])).rows[0];
@@ -613,6 +632,8 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
                             source_digest: job.input.project_prompt.source_digest, files: projectContextFiles
                         }
                     }),
+                    ...(job.config.provider==='web'&&job.config.web.mode==='gemini-native'?{native_web_author:true}:{}),
+                    solution_anchors: job.config.provider !== 'web' && job.config.solution_anchors === true,
                     system_authoring_prompt: job.input.system_authoring_prompt ?? '',
                     step_prompt: (job.config.prompt ?? DEFAULT_STEP_PROMPTS[4])
                         + (job.input.custom_before_gates && Object.entries(job.input.custom_before_gates).some(([k]) => k !== 'repair_evaluation')
@@ -628,7 +649,10 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
                     signal,
                     execute: options => runExternalCall({
                         attempt_id: job.id, operation: 'author'
-                    }, call_id => (job.config.provider === 'web' ? webAuthoringExecutor(job.config.web) : runAgent)({
+                    }, call_id => (job.config.provider !== 'web' ? runAgent :
+                        job.config.web.mode === 'gemini-native'
+                            ? geminiAuthoringExecutor({workflow:job.workflow_id,attempt:job.id,digest:job.input.digest},root)
+                            : webAuthoringExecutor(job.config.web))({
                         ...options, call_id, task_type: 'question_authoring', provider: job.config.provider
                     }))
                 };

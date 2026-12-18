@@ -14,6 +14,7 @@ import type { CustomStepRegistry } from '../custom-steps/registry';
 import { resolveStepProjectKey } from '../lifecycle/steps';
 import { questionResultDirectory, resolveWorkflowExportQuestionLabel } from '../materials/redacted-docx-export';
 import { authorOnlySourceDigest } from '../publishing/tasks';
+import { readCurrentAuthoringResult } from '../authoring/current-result';
 import {
   DELIVERY_PACKAGE_MANIFEST_FILENAME,
   type StandardDeliveryPackageManifest,
@@ -115,14 +116,8 @@ async function resolveArchivedDirectoryAndExpectedBinding(
     ).rows[0];
     if (!row) throw new HTTPException(404, { message: '该题目尚未完成归档交付' });
 
-    const step4 = (await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=4', [workflowId])).rows[0];
-    const author = (
-      await db.query(
-        'SELECT id, status, input, result FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 ORDER BY attempt DESC LIMIT 1',
-        [workflowId],
-      )
-    ).rows[0];
-    if (step4?.status !== 'succeeded' || author?.status !== 'succeeded') {
+    const author = await readCurrentAuthoringResult(db,workflowId);
+    if (author?.status !== 'succeeded') {
       throw new HTTPException(409, { message: '归档已不对应当前出题版本，请重新归档' });
     }
     const digest = authorOnlySourceDigest(author);
@@ -284,6 +279,7 @@ export async function readStandardDeliveryArchive(
   pool: Pool,
   workflowId: string,
   assetRoot: string,
+  expectedSourceDigest?: string,
 ): Promise<{
   bytes: Uint8Array;
   filename: string;
@@ -297,6 +293,7 @@ export async function readStandardDeliveryArchive(
     throw new HTTPException(404, { message: '当前归档目录未声明可下载的标准交付包（delivery-package.json）' });
   }
   if (
+    (expectedSourceDigest !== undefined && expectedSourceDigest !== ctx.digest) ||
     receipt.workflow_id !== workflowId ||
     receipt.source_digest !== ctx.digest ||
     (ctx.currentQuestionVersion && receipt.question_version && receipt.question_version !== ctx.currentQuestionVersion) ||

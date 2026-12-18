@@ -130,6 +130,15 @@ test('recover-draft新增独立成功尝试，保留原失败身份并绑定当�
  }finally{await f.cleanup();}
 });
 
+test('recover-draft支持从skipped终态尝试恢复且保留活动拦截',async()=>{
+ const f=await draftRecoveryFixture();try{
+  f.setLatest({...f.latest,status:'skipped',error:'手动取消'});
+  const result=await f.recover();
+  expect(result).toMatchObject({status:'succeeded',reused:false});
+  expect(f.latest.result.draft_recovery).toMatchObject({source_attempt_id:f.sourceId,source_status:'skipped',model_called:false});
+ }finally{await f.cleanup();}
+});
+
 test('recover-draft重复和同时提交只新增一次，重用返回两项绑定版本',async()=>{
  const f=await draftRecoveryFixture();try{
   const [a,b]=await Promise.all([f.recover(),f.recover()]);

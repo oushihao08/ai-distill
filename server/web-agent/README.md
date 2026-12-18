@@ -1,5 +1,21 @@
 # web-agent：网页聊天（DeepSeek / Gemini）双后端驱动（BrowserSkill 优先 + 独立 CDP 备选）
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+用户要求按历史单卷独立验证 ALE Skill 时，先走[独立网页复现](../../projects/ALE专家出题/Agent精简操作与实验指南.md#ale-replay)，沿用原交办、原附件与实件盲测。下方步骤 4 派发会追加系统契约，适用于工作流建题。
+
+原生驱动使用一个 `AI Distill Gemini jac` 窗口。并行任务各占一页，最多 5 页，满时先取件，再补位。回执按 `space + page + url` 定位。单项完成仅回收对应的 Agent 页签，最后一页完成后结束窗口。旧回执仍回原窗口。用户接管或发送状态未明时保留现场。
+
+新版 Worker 为 ALE 将原件和 authoring-contract.txt 合并为作者专用 `private/gemini-native/case.zip`，`gemini task status` 提供 `gemini.author_input_zip`。ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../../cli/README.md#gemini-blind) 运行 `gemini blind answer`，冻结答卷后在同一窗口另起 Task 用 `gemini blind grade`。只上传各自回执的 `upload` 文件。
+
+[原生桥接](gemini-native/bridge.ts) 由步骤 4 专用入口调用，独立于通用聊天驱动。Ego 在 jac 账号新建 Task · 4 Neon 会话，选择一个 da- 原生 Skill，上传冻结原件和 JSON 编码的 `authoring-contract.txt`。原件缺省时使用冻结 TXT。运行交接单提供项目契约、交办、适用范围、材料 ID、文件名、SHA-256 与 Schema。多份原件可对应同一材料 ID，无法确定对应关系时拒绝猜配。
+
+- `STORAGE_DIR/gemini-native/jac/` 保存同步回执。源目录只读，上传副本仅给入口名加 da-。本机指纹证明当次上传版本，网页名称无法检测后续手工替换。覆盖前撤销旧指纹登记，回执丢失时先对账。同步期间避免操作同名云端项。
+- `STORAGE_DIR/<workflow>/<attempt>/private/gemini-native/` 存放交接单、state.json 和 result.zip。独占创建，发送前记 sending，拿到原会话记 running，原包哈希登记后记 downloaded，原执行器收件记 received。缺 session 时人工对账。轮询间隔 30 秒，沿用任务超时和取消信号。
+- [收件器](gemini-native/package.ts) 只读 ZIP，核对项目载荷、文件、哈希、材料 ID 和 Schema。恢复要求原 ID 和输入摘要一致，随后由 HTTP 事务校验最新状态与来源。见 [操作命令](../../cli/README.md#gemini-native)。离线包回放与真实云端派发、正式入库分别验收。
+
 读者：写 worker “web agent” 执行器或排查网页聊天故障的工程师。本目录驱动 DeepSeek 网页与 Gemini 网页完成一次（或多轮）对话；零新增 npm 依赖（Bun `WebSocket`/`fetch`/`Bun.spawn`），不读取数据库、队列、`.env` 或浏览器 cookie。
 
 支持两种后端（`backend: 'auto' | 'bsk' | 'cdp'`，默认 `'auto'`，可由 `WEB_AGENT_BACKEND` 覆盖）：

@@ -13,7 +13,7 @@ import type {Pool} from 'pg';
 import {enqueueAuthoring,runNextAuthoring,inputDigest} from './jobs';
 import {scanProjectPrompt} from '../rule-files';
 import {canonicalJson} from '../../shared/workflow-config';
-import {AUTHORING_FIXED_PROMPT} from '../../shared/step-prompts';
+import {AUTHORING_FIXED_PROMPT,defaultSolutionAnchors,SOLUTION_ANCHOR_PROMPT} from '../../shared/step-prompts';
 // SQL替身不得继承工作台local模式并向真实队列登记意图。
 const originalQueueMode=process.env.EXECUTION_QUEUE_MODE;
 beforeAll(()=>{process.env.EXECUTION_QUEUE_MODE='legacy';});
@@ -64,7 +64,7 @@ async function projectFixture(){
 
   if(sql.includes("a.status='running' AND COALESCE(a.heartbeat_at"))return empty;
   if(sql.startsWith('SELECT a.*'))return{rows:state.job?[state.job]:[],rowCount:state.job?1:0};
-  if((sql.startsWith('SELECT w.project_id')||sql.startsWith('SELECT w.*')))return{rows:[{project_id:'project',project_name:'项目名称',material_backend:state.library?'library_v1':'legacy',has_library_snapshot:!!state.library,title:state.title,source_key:'题目1',source_manifest:[],local_skill_path:skill,material_root:join(root,'questions'),ingestion_status:'succeeded',redaction_status:'succeeded'}],rowCount:1};
+  if((sql.startsWith('SELECT w.project_id')||sql.startsWith('SELECT w.*')))return{rows:[{project_id:'project',parent_name:state.parentName,project_name:'项目名称',material_backend:state.library?'library_v1':'legacy',has_library_snapshot:!!state.library,title:state.title,source_key:'题目1',source_manifest:[],local_skill_path:skill,material_root:join(root,'questions'),ingestion_status:'succeeded',redaction_status:'succeeded'}],rowCount:1};
   if(sql.startsWith('SELECT id,project_id FROM ai_distill.workflows'))return{rows:state.deleted?[]:[{id:'workflow',project_id:'project'}],rowCount:state.deleted?0:1};
   if(sql.startsWith('SELECT id FROM ai_distill.step_attempts')&&sql.includes('ordinal=9'))return{rows:[{id:'redaction'}],rowCount:1};
   if(sql.startsWith('SELECT ar.id'))return{rows:[{id:'attachment',sha256:hash(state.text)}],rowCount:1};
@@ -132,6 +132,33 @@ test.each([
   expect(f.calls.some(c=>c.sql.includes('ordinal=7'))).toBe(false);
   expect(f.calls.filter(c=>c.sql.includes('FROM ai_distill.project_step_configs'))).toHaveLength(1);
   const {digest,...input}=f.saved.input;expect(inputDigest(input)).toBe(digest);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+test('解题锚点缺省仅匹配两个主项目，未知、同名前缀和其他项目不继承',()=>{
+ expect(defaultSolutionAnchors(null,'ALE专家出题 - 第一期')).toBe(true);
+ expect(defaultSolutionAnchors('豆包高经济价值')).toBe(true);
+ for(const name of ['ALE','豆包高经济价值-医疗','豆包高经济价值-返修','其他',undefined]){
+  expect(defaultSolutionAnchors(name)).toBe(false);
+ }
+});
+test.each([
+ {parent:'豆包高经济价值',override:undefined,enabled:true},
+ {parent:'豆包高经济价值',override:false,enabled:false},
+ {parent:'其他',override:true,enabled:true},
+])('步骤 4 冻结 $parent 的解题锚点设置 $override，消费时不读新设置',async({parent,override,enabled})=>{
+ const f=await projectFixture();
+ try{
+  f.state.parentName=parent;
+  f.state.projectConfig.solution_anchors=override;
+  await enqueueAuthoring(f.pool,'workflow',{provider:'codex',model:'fixture-model',reasoning_effort:'low',prompt:'题目设置'});
+  f.state.job=f.saved;
+  f.state.projectConfig.solution_anchors=!enabled;
+  const {digest,...input}=f.saved.input;
+  expect(inputDigest(input)).toBe(digest);
+  expect(input.system_authoring_prompt).toBe(enabled?AUTHORING_FIXED_PROMPT+'\n\n'+SOLUTION_ANCHOR_PROMPT:AUTHORING_FIXED_PROMPT);
+  let active:boolean|undefined;
+  await runNextAuthoring(f.pool,join(f.root,'storage'),async options=>{active=options.solution_anchors;return authored;});
+  expect(active).toBe(enabled);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 test('active attempts are reused while terminal reauthoring creates a new attempt',async()=>{

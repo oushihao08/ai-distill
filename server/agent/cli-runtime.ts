@@ -12,6 +12,7 @@
  */
 import {spawn} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
+import {isUtf8} from 'node:buffer';
 import {constants} from 'node:fs';
 import {appendFile,chmod,cp,lstat,mkdir,mkdtemp,open,readdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -22,6 +23,8 @@ import {classifyLogError,logEvent,withLogContext} from '../logging';
 
 export type AgentWorkspaceMode='default'|'cleanroom'|'direct';
 export type AgentSettleMode='strict'|'observe';
+export type AgentPrivilegeTier='highest'|'high';
+export const DEFAULT_AGENT_PRIVILEGE_TIER:AgentPrivilegeTier='highest';
 export type AgentSkillInput=string|{path:string;name?:string};
 
 export interface AgentMountSpec {
@@ -104,6 +107,8 @@ export interface AgyDriverOptions {
  stall_timeout_ms?:number;
  /** 是否对 `direct_ro` 目录使用 `--add-dir` 原地挂载（默认 false，默认拷入只读以防 `--dangerously-skip-permissions` 误改原件）。 */
  allow_inplace_add_dir?:boolean;
+ /** 仅测试覆盖用：自定义全局自定义 Agent 目录，避免单测写入真实用户配置目录。 */
+ agents_dir?:string;
 }
 
 export interface CliInputFile {
@@ -185,6 +190,8 @@ export interface CliClientOptions<T> {
  signal?:AbortSignal;
  credentialsHome?:string;
  developer_instructions?:string;
+ /** 提示词特权档位：`'highest'`（System Prompt 第 0 节，`--agent` / `model_instructions_file`）| `'high'`（沙盒 `AGENTS.md` `<user_rules>`）。 */
+ privilege_tier?:AgentPrivilegeTier;
  call_id?:string;
  onProcess?:(pid:number|null)=>void;
  onKillCleanup?:()=>void;
@@ -529,11 +536,71 @@ export interface PreparedCliWorkspace {
  directReadDirs:string[];
  directWriteDirs:string[];
  generatedAgentsMd:boolean;
+ effectivePrivilegeTier:AgentPrivilegeTier;
+ privilegedInstructions:string|null;
  persistOutput:()=>Promise<{files:CollectedArtifactFile[];symlinkRejected:boolean}>;
  cleanupStaging:()=>Promise<void>;
  recordExecutionFailure:(error:unknown,startedAt:number)=>Promise<void>;
  recordNonZeroExit:(code:number|null,stderr:string,startedAt:number)=>Promise<never>;
  writeRequestSnapshot:(extra:Record<string,unknown>)=>Promise<void>;
+}
+
+function stripSkillFrontmatter(markdown:string):string{
+ const trimmed=markdown.trim();
+ const fm=trimmed.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+ return fm?trimmed.slice(fm[0].length).trim():trimmed;
+}
+
+// 仅遍历已绑定的 Skill 根。工具源码与示例保留其文件用途，二进制资源按原路径读取。
+async function readBoundSkill(entry:string,name:string,tier:AgentPrivilegeTier):Promise<string>{
+ const root=dirname(entry);
+ if(await realpath(root)!==root)throw new Error('Skill 根路径不能经过符号链接');
+ const sections=[`## Bound Skill (${name})`];
+ async function visit(path:string,relative:string):Promise<void>{
+  const info=await lstat(path);
+  if(info.isSymbolicLink())throw new Error('Skill 禁止符号链接');
+  if(info.isDirectory()){
+   const children=(await readdir(path)).sort();
+   for(const child of children){
+    if(!relative&&child==='SKILL.md')continue;
+    await visit(join(path,child),posix.join(relative,child));
+   }
+   return;
+  }
+  if(!info.isFile())throw new Error('Skill 文件类型无效');
+  const bytes=await readFile(path);
+  const binary=bytes.includes(0)||!isUtf8(bytes);
+  if(relative==='SKILL.md'&&binary)throw new Error('Skill 入口必须为 UTF-8 文本');
+  sections.push(`### ${JSON.stringify(relative)}`,binary
+   ?`Binary asset, read the mounted file. SHA-256: ${createHash('sha256').update(bytes).digest('hex')}`
+   :bytes.toString('utf8'));
+ }
+ if(tier==='high'){
+  sections.push(stripSkillFrontmatter(await readFile(entry,'utf8')));
+ }else{
+  sections.push('Apply the complete bound Skill. Use its examples and tool source only in the roles defined by SKILL.md.');
+  await visit(entry,'SKILL.md');
+  await visit(root,'');
+ }
+ return sections.join('\n');
+}
+
+export async function buildPrivilegedInstructionsPayload(params:{
+ directory:string;
+ developerInstructions?:string;
+ mountedSkills:MountedSkillInfo[];
+ extraSkillFiles?:Array<{name:string;path:string}>;
+ tier?:AgentPrivilegeTier;
+}):Promise<string|null>{
+ const devText=params.developerInstructions?.trim()??'';
+ const entries=[
+  ...params.mountedSkills.map(skill=>({name:skill.name,path:join(params.directory,skill.entry_rel_path)})),
+  ...(params.extraSkillFiles??[]),
+ ];
+ const skillBodies=await Promise.all(entries.map(skill=>
+  readBoundSkill(skill.path,skill.name,params.tier??DEFAULT_AGENT_PRIVILEGE_TIER)));
+ if(!devText&&skillBodies.length===0)return null;
+ return [devText,...skillBodies].filter(Boolean).join('\n\n');
 }
 
 function buildCleanroomAgentsGuide(params:{
@@ -586,6 +653,8 @@ export async function prepareCliWorkspace<T>(
  const directWriteDirs:string[]=[];
  const copiedMounts:Array<{target:string;readonly:boolean}>=[];
  let generatedAgentsMd=false;
+ const effectivePrivilegeTier:AgentPrivilegeTier=options.privilege_tier??DEFAULT_AGENT_PRIVILEGE_TIER;
+ let privilegedInstructions:string|null=null;
 
  try{
   const sourceDirectory=await realpath(resolve(options.directory));
@@ -661,7 +730,7 @@ export async function prepareCliWorkspace<T>(
     throw new Error(`指定的 Skill 目录缺少有效 SKILL.md: ${specObj.path}`);
    }
    const slug=(specObj.name?.trim()||basename(srcAbs)).replace(/[^A-Za-z0-9._-]/g,'_');
-   if(!slug||seenSkillSlugs.has(slug))throw new Error(`Skill挂载名称冲突或无效: ${slug}`);
+   if(!slug||slug==='.'||slug==='..'||seenSkillSlugs.has(slug))throw new Error(`Skill挂载名称冲突或无效: ${slug}`);
    seenSkillSlugs.add(slug);
    const relDir=`skills/${slug}`;
    await copyRegularFilesRecursive(srcAbs,join(directory,'skills',slug),{readonly:true});
@@ -716,20 +785,50 @@ export async function prepareCliWorkspace<T>(
    writtenInputNames.push(relName);
   }
 
-  // 4. cleanroom 模式下若挂载了 skill_dirs 或 mounts 且未禁止项目文档，生成极简确定性 AGENTS.md 工作区导航
-  if(
+  const extraSkillFiles:Array<{name:string;path:string}>=[];
+  if(options.execution_profile==='fresh_authoring'&&mountedSkills.length===0){
+   for(const relSkill of ['input/project-context/skill/SKILL.md','input/rules/skill/SKILL.md']){
+    const absSkill=join(sourceDirectory,relSkill);
+    const st=await lstat(absSkill).catch(error=>{
+     if(error.code==='ENOENT')return null;
+     throw error;
+    });
+    if(!st)continue;
+    if(!st.isFile())throw new Error('Skill 入口必须为普通文件');
+    extraSkillFiles.push({name:'project-skill',path:absSkill});
+    break;
+   }
+  }
+  privilegedInstructions=await buildPrivilegedInstructionsPayload({
+   directory,
+   developerInstructions:options.developer_instructions,
+   tier:effectivePrivilegeTier,
+   mountedSkills,
+   extraSkillFiles,
+  });
+
+  // 4. cleanroom 模式下生成受管 AGENTS.md（含 Tier-2 提权规则或极简工作区导航）
+  const shouldWriteCleanroomAgents=
    workspaceMode==='cleanroom'&&
    options.capabilities?.load_project_docs!==false&&
-   (mountedSkills.length>0||copiedMounts.length>0)&&
    !writtenInputNames.includes('AGENTS.md')&&
-   !copiedMounts.some(m=>m.target==='AGENTS.md')
-  ){
-   const agentsGuide=buildCleanroomAgentsGuide({
+   !copiedMounts.some(m=>m.target==='AGENTS.md')&&
+   (mountedSkills.length>0||copiedMounts.length>0||(effectivePrivilegeTier==='high'&&Boolean(privilegedInstructions)));
+  if(shouldWriteCleanroomAgents){
+   const navGuide=buildCleanroomAgentsGuide({
     skills:mountedSkills,
     copiedMounts,
     inputFileNames:writtenInputNames,
    });
-   await writeFile(join(directory,'AGENTS.md'),agentsGuide,{mode:0o444});
+   const agentsBody=
+    effectivePrivilegeTier==='high'&&privilegedInstructions
+     ?`# Privileged Execution Rules\n\n${privilegedInstructions}\n\n${navGuide}`
+     :navGuide;
+   const agentsBytes=Buffer.byteLength(agentsBody,'utf8');
+   if(effectivePrivilegeTier==='high'&&agentsBytes>22_000){
+    withLogContext({call_id,provider:spec.provider,model,reasoning_effort},()=>logEvent('agent.high_tier_payload_large',{level:'warn',bytes:agentsBytes,threshold:22_000}));
+   }
+   await writeFile(join(directory,'AGENTS.md'),agentsBody,{mode:0o444});
    generatedAgentsMd=true;
   }
 
@@ -830,6 +929,9 @@ export async function prepareCliWorkspace<T>(
     reasoning_effort,
     input_manifest,
     mounted_skills:mountedSkills.map(s=>({name:s.name,entry:s.entry_rel_path})),
+    privilege_tier:effectivePrivilegeTier,
+    privileged_instructions_sha256:privilegedInstructions
+     ?createHash('sha256').update(privilegedInstructions).digest('hex'):null,
     ...(sanitizedMcp?{mcp_servers:sanitizedMcp}:{}),
     developer_instructions:options.developer_instructions,
     schema:options.schema,
@@ -855,6 +957,8 @@ export async function prepareCliWorkspace<T>(
   directReadDirs,
   directWriteDirs,
   generatedAgentsMd,
+  effectivePrivilegeTier,
+  privilegedInstructions,
   persistOutput,
   cleanupStaging,
   recordExecutionFailure,

@@ -13,9 +13,13 @@ import {exportCurrentMaterialDocx,readCurrentMaterialDocx,readCurrentRedactionFo
 import {logEvent} from '../logging';
 import {canonicalJson} from '../../shared/workflow-config';
 import {VerificationError} from './feishu-verification';
+import {readStandardDeliveryArchive} from '../project-cage/delivery-receipt';
+import {listZipEntries} from '../materials/raw-package-inspector';
+import {parseReferenceFiles} from '../../shared/reference-files';
+import {combinedPdfSource} from './public-input';
 import {SyncError,createFeishuTable} from './feishu-api';
 import {readFeishuDeliveryConfig,validateFeishuTarget,type FeishuTarget,type FeishuAttachmentFormat} from './feishu-targets';
-import {materialPdfAttachments,peekCachedMaterialPdfNames,materialPdfBaseNames,materialCleanPdfBaseNames,isLegacyHashAttachmentList,COMBINED_MATERIAL_PDF_STEM} from './material-pdf';
+import {materialPdfAttachments,peekCachedMaterialPdfNames,materialPdfBaseNames,materialCleanPdfBaseNames,isLegacyHashAttachmentList} from './material-pdf';
 import {
  clearFeishuDeliverySessionCache,
  createFeishuDeliverySession,
@@ -39,6 +43,22 @@ const DOUBAO_LEGAL_GROUP='315407cd-43db-49d1-8eb3-c2dff77af859';
 const DOUBAO_REVISION_GROUP='95e1e1d7-a567-4d48-90a6-3191821d93d6';
 const TABLE_WRITE_LOCK_WAIT_MS=15_000;
 const TABLE_WRITE_LOCK_POLL_MS=250;
+
+/** 只取同一归档实际生成的文件，禁止再次渲染、复制题包私有字段或上传整包。 */
+export function archivedReferenceAttachments(zip:Uint8Array,question:{reference_answer:string;reference_files:unknown}){
+ const files=parseReferenceFiles(question.reference_files,question.reference_answer);
+ const entries=listZipEntries(Buffer.from(zip),512*1024*1024);
+ const names=files.flatMap(file=>file.pdf?[file.name,file.name.slice(0,-5)+'.pdf']:[file.name]);
+ if(!names.length||entries.size!==names.length)throw new VerificationError('feishu_reference_package_mismatch',['标准答案-附件']);
+ return names.map(name=>{
+  const bytes=entries.get('标准答案附件/'+name)?.();
+  if(!bytes?.length)throw new VerificationError('feishu_reference_package_mismatch',['标准答案-附件']);
+  const mimeType=name.endsWith('.pdf')?'application/pdf':name.endsWith('.docx')
+   ?'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+   :'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  return {name,bytes,mimeType};
+ });
+}
 
 async function readRevisionOrigin(db:Pick<Pool,'query'>,workflowId:string):Promise<{orig_workflow_id:string;orig_task_name:string}|null>{
  const row=(await db.query(`
@@ -150,6 +170,10 @@ async function syncWorkflowToFeishu(
   if(stage==='archived'&&(initial.archive.question_version!==initial.question.question_version||initial.archive.rubric_version!==initial.question.rubric_version))throw new SyncError('feishu_current_archive_required');
   archiveId=snapshotKey(initial);archiveAttemptId=initial.archive_attempt_id;
   await releaseDb(false);
+  const references=initial.question.reference_files;
+  const referenceAnswers=stage==='archived'&&Array.isArray(references)&&references.length
+   ?archivedReferenceAttachments((await readStandardDeliveryArchive(pool,workflowId,assetRoot,archiveId)).bytes,initial.question)
+   :undefined;
 
   const assertCurrentOn=async(conn:Pick<PoolClient,'query'>)=>{
    const current=(await conn.query(`SELECT q.result=$2::jsonb
@@ -190,7 +214,7 @@ async function syncWorkflowToFeishu(
   }
   if(combinedMaterial&&files.length!==1)throw new SyncError('feishu_combined_attachment_count');
 
-  const pdfSourceFiles=combinedMaterial?files.map(file=>({...file,filename:`${COMBINED_MATERIAL_PDF_STEM}.docx`})):files;
+  const pdfSourceFiles=combinedMaterial?combinedPdfSource(files):files;
   const pdfStems=materialPdfBaseNames(files),cleanPdfStems=materialCleanPdfBaseNames(pdfSourceFiles);
   const allPdfStems=[...new Set([...cleanPdfStems,...materialCleanPdfBaseNames(files),...pdfStems])];
   const docxNames=combinedMaterial?['材料.docx']:pdfStems.map(stem=>`${stem}.docx`);
@@ -206,6 +230,7 @@ async function syncWorkflowToFeishu(
   return await deliverQuestionToFeishu({
    workflowId,
    question:initial.question,
+   referenceAnswers,
    stage,
    target:'table_id' in resolvedDefaultTarget?resolvedDefaultTarget:{base_token:base,table_name:String(resolvedDefaultTarget.table_name||context.phase_name||'').trim()},
    attachmentFormat,

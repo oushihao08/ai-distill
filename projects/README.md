@@ -1,6 +1,14 @@
 <!-- 文件职责：说明各期出题项目的目录结构、文件用途与资料边界。 -->
 # 出题项目目录与文件说明
 
+<a id="gemini-native"></a>
+
+## Gemini 原生 Skill 出题
+
+项目交接页统一放在 `~/.agents/skills/gemini-web-authoring/projects/<主项目>/交接.md`。每个主项目独立记录垂类、输入、返回结构、映射与恢复限制。当前 [ALE 专家法律](ALE专家出题/README.md#gemini-native) 和 [豆包高经济价值](豆包高经济价值/README.md#gemini-native) 接通步骤 4。其他项目仅有交接说明，新增接入须同时登记云端入口、实现项目收件和离线回放。交接页留在操作 Skill，避免改变作者目录指纹。
+
+步骤 4 的新期初始值为 `gpt-6.3-astra medium`。定制评测以项目运行组配置和订单要求为准。
+
 一个主项目可以包含多个期次；主项目级 `materials/` 和 `skill/` 跨期共用，每期单独保存题目来源、更新记录、成果和历史快照，并在数据库中保留独立工作流。推荐目录位于仓库 `projects/` 下。
 
 ```text
@@ -134,8 +142,8 @@ projects/
 
 | 能力维度 | 支持形态 | API / CLI / 批次清单传参方式 |
 | --- | --- | --- |
-| **Skill 布局** | ① 单目录 `skill/SKILL.md`<br>② 纯多垂类 `skills/<垂类名>/SKILL.md`（无需根 `skill/`）<br>③ 混合 `skill/` + `skills/*` | • 查可用列表：`GET /api/projects/:id/skills` 或 `bun run ai-distill project skills --project <UUID>`<br>• 单题/批量派发：`skill_path`（传相对路径 `projects/ALE/skills/legal`、绝对路径、Skill `name` 或目录短名 `legal` 均可）<br>• CLI：`step dispatch author_question --project <UUID> --ids <UUID> --skill-path life_science`<br>• 批次清单：`author.input.skill_path` |
-| **出题材料输入** | ① **数据库材料包**（`library_v1`：支持 `aliases` 脱敏或 `original` 提取原文）<br>② **指定本地路径直通**（`raw_passthrough`：免云端 OCR、免脱敏，原样保留 `.xlsx`/`.csv`/`.pdf`/`.docx`/`.md` 二进制） | • 数据库材料包：`project materials onboard --project <UUID> --package <UUID>`<br>• 本地路径直通：`POST /api/projects/:id/direct-raw-questions`（JSON `{"source_dir": "projects/ALE/raw-materials/包01", "title": "...", "skill_path": "life_science", "auto_author": true}` 或 `{"file_paths": [...]}`）<br>• CLI：`project materials direct-question --project <UUID> --source-dir <目录> --title <标题> --request-key <UUID> [--skill-path <名>] [--auto-author]`<br>• 批次清单：`author.input.source_dir`（递归扫描时自动对同名子目录文件按 `subdir__filename` 消歧） |
+| **Skill 布局** | ① 单目录 `skill/SKILL.md`<br>② 纯多垂类 `skills/<垂类名>/SKILL.md`（无需根 `skill/`）<br>③ 混合 `skill/` + `skills/*` | • 查可用列表：`GET /api/projects/:id/skills` 或 `bun run ai-distill project skills --project <UUID>`<br>• 单题/批量派发：`skill_path`（传相对路径 `projects/阿里ALE/skills/legal`、绝对路径、Skill `name` 或目录短名 `legal` 均可）<br>• CLI：`step dispatch author_question --project <UUID> --ids <UUID> --skill-path life_science`<br>• 批次清单：`author.input.skill_path` |
+| **出题材料输入** | ① **数据库材料包**（`library_v1`：支持 `aliases` 脱敏或 `original` 提取原文）<br>② **指定本地路径直通**（`raw_passthrough`：免云端 OCR、免脱敏，原样保留 `.xlsx`/`.csv`/`.pdf`/`.docx`/`.md`/`.bam`/`.tar.gz`/`.gtf`/`.vcf`/`.h5ad`/`.nrrd`/`.dcm` 等二进制与文本原件） | • 数据库材料包：`project materials onboard --project <UUID> --package <UUID>`<br>• 本地路径直通：`POST /api/projects/:id/direct-raw-questions`（JSON `{"source_dir": "projects/阿里ALE/raw-materials/包01", "title": "...", "skill_path": "life_science", "auto_author": true}` 或 `{"file_paths": [...]}`）<br>• CLI：`project materials direct-question --project <UUID> --source-dir <目录> --title <标题> --request-key <UUID> [--skill-path <名>] [--auto-author]`<br>• 批次清单：`author.input.source_dir`（递归扫描时自动对同名子目录文件按 `subdir__filename` 消歧） |
 | **定制步骤与统一交付** | • 多槽位事务运行组（**1 Agent = 1 槽位**：`formal_5`=5 槽、`5+1`=6 槽、`3+1`=4 槽、`3models`=3 槽）<br>• 第 8 步统一交付回执 `delivery-package.json` | • 定制步骤：`projects/<主项目>/custom-steps/index.ts`（配合 `server/run-group/`），前端按 `ui_presets` 自动渲染按钮<br>• 统一交付：`projects/<主项目>/scripts/delivery.ts` 落盘压缩包并写 `delivery-package.json` → 前端详情页自动展示下载按钮，CLI 运行 `workflow delivery-package download --workflow <UUID> --out <新路径.zip>`，批次清单支持 `deliver.input.mode = "archive"` |
 | **底层纯工具单源同步（告别多写）** | • 跨项目唯一零业务规则母版：`server/project-cage/python/{office_lint.py, ooxml_verifier_core.py}` + TS `deterministic-materials.ts`<br>• 项目笼内仅维护买方专属尾文件 `scripts/*_tail.py`（约 200 行）与 `scripts/cage-tools.json` | • **严禁直接手改自动生成的 `scripts/*_lib.py` 或 `skill(s)/*/assets/*_lib.py` 副本**；只改 `scripts/*_tail.py` 或公共母版<br>• 出题派发前由 `ensureCageToolsSyncedForAuthoring()` 自动在计算指纹前原子同步全部垂类副本；手动同步/对账运行 `bun scripts/runtime/sync-cage-tools.ts [--project <名>] [--check]`；结项项目设 `"pinned": true` 即可永久冻结 |
 

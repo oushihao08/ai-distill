@@ -564,3 +564,34 @@ test('project detail pushes pagination into inner workflows query and results sl
  expect(resultsSql.sql).toContain('LIMIT $3 OFFSET $4\n   ) matched');
  expect(resultsSql.values).toEqual(['题','archived',2,1]);
 });
+
+test('results and project questions endpoints validate field and push authored field filters into SQL',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'question-search-routes-'));directories.push(dir);
+ const calls:{sql:string;values?:unknown[]}[]=[];
+ const pool={query:async(sql:string,values?:unknown[])=>{
+  calls.push({sql,values});
+  if(sql==='SELECT id FROM ai_distill.projects WHERE id=$1 AND deleted_at IS NULL')return{rows:[{id:projectId}],rowCount:1};
+  if(sql.includes('FROM ai_distill.workflows w')&&sql.includes('authored.ordinal=4'))return{rows:[{id:'w-1',project_id:projectId,title:'原包名',current_task_name:'韩青慷两案判后追索与...',current_task_type:'民事诉讼判后法律咨询'}],rowCount:1};
+  if(sql.startsWith('SELECT matched.workflow_id'))return{rows:[{workflow_id:'w-1',project_id:projectId,project_name:'豆包高经济价值',title:'原包名',task_name:'韩青慷两案判后追索与...',task_type:'民事诉讼判后法律咨询',created_at:'2026-12-01T00:00:00Z',publication_status:'waiting',exported:false}],rowCount:1};
+  return{rows:[],rowCount:0};
+ }} as unknown as Pool;
+ const app=createApp(pool,dir);
+ expect((await app.request('/api/results?field=bogus&q=test')).status).toBe(400);
+ expect((await app.request(`/api/projects/${projectId}/questions?field=bogus&q=test`)).status).toBe(400);
+ expect((await app.request(`/api/projects/${projectId}/questions?ids=${projectId}&q=test`)).status).toBe(400);
+
+ const res=await app.request('/api/results?page=1&page_size=20&q=韩青慷&field=rubric');
+ expect(res.status).toBe(200);
+ const resSql=calls.find(c=>c.sql.startsWith('SELECT matched.workflow_id'))!;
+ expect(resSql.sql).toContain("concat_ws(' ',(authored.result->'rubric')::text) ILIKE '%'||$1||'%'");
+ expect(resSql.sql).not.toContain("authored.result->>'reference_answer'");
+ expect(resSql.values).toEqual(['韩青慷','all',21,0]);
+
+ const projRes=await app.request(`/api/projects/${projectId}/questions?page=1&limit=50&q=韩青慷&field=task_name`);
+ expect(projRes.status).toBe(200);
+ const projBody=await projRes.json() as any;
+ expect(projBody.selection).toBe('search');
+ expect(projBody.workflows[0]).toMatchObject({id:'w-1',current_task_name:'韩青慷两案判后追索与...',current_task_type:'民事诉讼判后法律咨询'});
+ const projSql=calls.find(c=>c.sql.includes("authored.result->>'task_name'"))!;
+ expect(projSql.values).toEqual([projectId,51,0,'韩青慷']);
+});

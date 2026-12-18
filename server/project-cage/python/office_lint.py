@@ -1416,6 +1416,20 @@ def _check_xlsx_xml_hygiene(path: Path) -> list[dict[str, str]]:
     return xml_issues
 
 
+def _check_strict_xml_dom(path: Path) -> list[dict[str, str]]:
+    dom_errors: list[dict[str, str]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        for zname in sorted(zf.namelist()):
+            low = zname.lower()
+            if not (low.endswith(".xml") or low.endswith(".rels")):
+                continue
+            try:
+                ET.fromstring(zf.read(zname))
+            except ET.ParseError as exc:
+                dom_errors.append({"entry": zname, "error": f"#XML_MALFORMED: {exc}"})
+    return dom_errors
+
+
 DEFAULT_SCRUB_APP_NAME = "LibreOffice/24.8"
 DEFAULT_SCRUB_TIMESTAMP = "2026-01-15T09:30:00Z"
 _PYTHON_DOCX_TEMPLATE_TS = "2013-12-23T23:15:00Z"
@@ -2001,13 +2015,14 @@ def _extract_all_text_for_code_scan(path: Path) -> str:
 
 
 def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
+    strict_xml_dom_errors = _check_strict_xml_dom(path)
     xml_hygiene_errors = _check_xlsx_xml_hygiene(path)
     with zipfile.ZipFile(path, "r") as zf_meta:
         meta_map = {n: zf_meta.read(n) for n in ("docProps/app.xml", "docProps/core.xml") if n in zf_meta.namelist()}
     docprops = extract_ooxml_docprops_summary(meta_map, is_docx=False)
     wb = WorkbookLinter(path)
     sheets_report: list[dict[str, Any]] = []
-    total_errors = len(xml_hygiene_errors)
+    total_errors = len(xml_hygiene_errors) + len(strict_xml_dom_errors)
 
     for sh_idx, sh_name in enumerate(wb.order):
         sh = wb.sheets[sh_name]
@@ -2096,6 +2111,7 @@ def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
         "size_bytes": path.stat().st_size,
         "sheet_count": len(wb.order),
         "total_formula_errors": total_errors,
+        "strict_xml_dom_errors": strict_xml_dom_errors,
         "status": "OK" if total_errors == 0 else "HAS_FORMULA_ERRORS",
         "docprops": docprops,
         "sheets": sheets_report,
@@ -2103,6 +2119,7 @@ def inspect_xlsx(path: Path, max_rows: int = 25) -> dict[str, Any]:
 
 
 def inspect_docx(path: Path, max_rows: int = 20) -> dict[str, Any]:
+    strict_xml_dom_errors = _check_strict_xml_dom(path)
     paragraphs: list[str] = []
     tables_info: list[dict[str, Any]] = []
 
@@ -2146,7 +2163,8 @@ def inspect_docx(path: Path, max_rows: int = 20) -> dict[str, Any]:
         "size_bytes": path.stat().st_size,
         "paragraph_count": len(paragraphs),
         "table_count": len(tables_info),
-        "status": "OK" if has_body else "EMPTY_DOCUMENT",
+        "strict_xml_dom_errors": strict_xml_dom_errors,
+        "status": "HAS_XML_ERRORS" if strict_xml_dom_errors else ("OK" if has_body else "EMPTY_DOCUMENT"),
         "docprops": docprops,
         "preview_paragraphs": paragraphs[:max_rows],
         "tables": tables_info,
@@ -2159,6 +2177,9 @@ def format_human_report(rep: dict[str, Any]) -> str:
     dp = rep.get("docprops")
     if isinstance(dp, dict) and dp.get("generator_warnings"):
         lines.append(f"  ! DOCPROPS_WARNINGS: {', '.join(dp['generator_warnings'])} (Application={dp.get('application')}, created={dp.get('created')})")
+    dom_errs = rep.get("strict_xml_dom_errors")
+    if isinstance(dom_errs, list) and dom_errs:
+        lines.append(f"  ! STRICT_XML_DOM_ERRORS ({len(dom_errs)}): " + "; ".join(f"{e.get('entry')}: {e.get('error')}" for e in dom_errs[:5]))
     if rep["type"] == "xlsx":
         lines.append(f"Sheets: {rep['sheet_count']} | Total Formula Errors: {rep['total_formula_errors']}")
         for sh in rep["sheets"]:
@@ -2283,6 +2304,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.scrub_docprops:
                     scrub_docx_docprops(f, app_name=args.app_name)
                 rep = inspect_docx(f, max_rows=args.max_rows)
+                if rep.get("strict_xml_dom_errors"):
+                    exit_code = 1
                 if args.verify_cn_codes:
                     cn = verify_cn_codes_in_text(_extract_all_text_for_code_scan(f))
                     rep["cn_code_verification"] = cn

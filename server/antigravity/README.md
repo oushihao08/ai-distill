@@ -19,12 +19,14 @@
    - `init` 事件返回实际加载模型标识时，写入 `returned_model`。
 
 2. **普通出题（`execution_profile=fresh_authoring`）**
+   - 分片的结构字段以本次 `delivery.json` 的 Schema 为准。仅在提供 `material_scope_selection` 时填写整理组合选择。
    - 在项目 `working_directory` 下运行：`agy --model <model> --effort <effort> --input-format stream-json --output-format stream-json --disable-slash-commands --dangerously-skip-permissions --print=`。
    - 不启用 `--sandbox` 或 `--settings '{}'`，完整保留工作区 `AGENTS.md`、任务提示词指定的项目 `SKILL.md`、文件读写、Shell/计算、网络检索及已配置 MCP 工具；通过 `--disable-slash-commands` 与边界指令屏蔽非交互模式下的斜杠命令/无关宿主全局 Skill 扩展。
    - 长文本落盘采用 `_part_rubric.json` + 纯文本 `_part_approach.txt` / `_part_ref_*.txt`（兼容 `_part_question.txt` 及旧 `_part_*.json`），由脚本或 `assembleAgyChunkedOutput()` 无损合并为 `output/result.json`（校验普通文件、非外部软链、$\le 32\text{ MiB}$），聊天末条回复保存至 `output/completion.txt`。
 
-3. **受限沙箱隔离任务（含脱敏、材料整理及各项目定制步骤子任务）**
+3. **受限沙箱隔离任务与第一级特权 `--agent`（含普通出题、脱敏、材料整理及定制步骤）**
    - 复制输入至系统临时目录 `/tmp/ai-distill-agy-*`（脱离宿主仓库 `AGENTS.md` 与 `.agents/`），在临时工作区 `.agents/skills.json` 与 `.agents/plugins.json` 写入全局 `~/.gemini/config/` 与 `~/.agents/skills` 的 `exclude` 清单（不触碰真实用户目录、不随 `output/` 考回），并附加 `--sandbox --disable-slash-commands --dangerously-skip-permissions --settings '{}'`。
+   - **第一级特权（`privilege_tier: 'highest'`）与垃圾回收**：存在 `developer_instructions`、绑定 `skill_dirs` 或普通出题 `fresh_authoring` 存在冻结 `input/project-context/skill/SKILL.md` 时（绑定目录全部文本进入同一角色，二进制资源列路径与摘要），按进程存活与 `6h` 阈值调用 `cleanupStaleEphemeralAgyAgents()` 清理遗留 `ai-distill-run-<pid>-*.md`（绝不触碰用户 `jack-core.md`），写入带显式 CLI 工具白名单（`fresh_authoring` 自动开启 `inheritMcp: true`，其余隔离场景设为 `false`）的临时 `~/.gemini/config/agents/ai-distill-run-*.md` 并传递 `--agent`（置于 `--effort` 之后以便 `--conversation` 续跑保留）且在 `finally` 中必删；盲测（`system_prompt: ''` 且无 `skill_dirs`）绝不传 `--agent`。
    - 结构化任务传入 `--json-schema <schemaPath>`，提取 `result.structured_output` 落盘至 `output/result.json`；纯文本任务将 `result.response` 落盘至 `output/result.txt`，并将 `output/` 同步回源目录。
 
 4. **瞬时断网同会话续跑**

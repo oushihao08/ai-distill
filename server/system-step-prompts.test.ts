@@ -3,7 +3,7 @@ import {test,expect} from 'bun:test';
 import {DEFAULT_AUTHORING_SETTINGS,readSystemAuthoringDefaults,validateAuthoringDefaults,saveSystemStepPrompts} from './system-step-prompts';
 import {SYSTEM_STEP_PROMPTS} from '../shared/step-prompts';
 test('出题默认独立于全局Agent并校验显式覆盖',async()=>{
- expect(await readSystemAuthoringDefaults({query:async()=>({rows:[]})} as any)).toEqual(DEFAULT_AUTHORING_SETTINGS);
+ expect(await readSystemAuthoringDefaults({query:async()=>({rows:[]})} as any)).toEqual({model:'gpt-6.3-astra',reasoning_effort:'medium'});
  expect(await readSystemAuthoringDefaults({query:async()=>({rows:[{authoring_defaults:{model:'custom-model',reasoning_effort:'high'}}]})} as any)).toEqual({model:'custom-model',reasoning_effort:'high'});
  for(const bad of [null,[],{model:'x',reasoning_effort:'bad effort'},{model:'x',reasoning_effort:'low',api_key:'secret'}])expect(()=>validateAuthoringDefaults(bad)).toThrow();
 });

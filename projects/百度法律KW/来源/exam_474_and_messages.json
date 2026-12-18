@@ -1,0 +1,488 @@
+{
+  "exam_pass": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "is_passed": true,
+      "exam_rule": {
+        "id": 586,
+        "content": {
+          "logic_rule": "and",
+          "exam_acc_rate_configs": [
+            {
+              "exam_project_ids": [
+                474
+              ],
+              "exam_acc_rate": 90
+            }
+          ]
+        },
+        "created_by": "2946309252",
+        "created_at": 1796009331,
+        "updated_by": "2946309252",
+        "updated_at": 1796148904
+      },
+      "exam_project_infos": [
+        {
+          "project_id": 474,
+          "project_name": "法律通用考试-1",
+          "exempt_status": 0,
+          "attend_status": 200,
+          "passed_status": 1,
+          "acc_rate": 100,
+          "exam_detail_check_info": [
+            {
+              "id": 9875,
+              "acc_rate": 100,
+              "status": 350,
+              "passed_status": 1
+            }
+          ]
+        }
+      ]
+    },
+    "ext": null,
+    "request_id": "307088717",
+    "request_time": "2026-12-07 17:22:24"
+  },
+  "exam_project_474": {
+    "attend_status": 200,
+    "answer_rounds": 0,
+    "avg_answer_cost": 128,
+    "id": 474,
+    "invalid_at": 1811692800,
+    "name": "法律通用考试-1",
+    "publish_at": 1796009209,
+    "question_type": [
+      2
+    ],
+    "question_num": 1,
+    "question_list_num": 0,
+    "repeat_times": 1,
+    "show_name": "法律通用考试",
+    "status": 200,
+    "question_list": {
+      "import": null,
+      "select": null,
+      "favorite": null,
+      "favorite_valid_num": 0,
+      "total_num": 0
+    },
+    "question_tags": [],
+    "exam_type": 1,
+    "exempt_status": 0
+  },
+  "messages": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "total": 6,
+      "results": [
+        {
+          "id": 247757,
+          "type": "recruit_approved",
+          "platform": 0,
+          "title": "【通过】您已通过项目报名申请审核",
+          "content": "{\"application_id\":0,\"end_time_str\":\"2026-12-31\",\"project_id\":10717,\"project_name\":\"多模态工作流项目\",\"recruit_id\":262,\"review_status\":2,\"skill_tag\":\"法律综合\",\"user_id\":\"\",\"user_name\":\"\"}",
+          "project_id": 10717,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796484014,
+          "updated_at": 1796626757,
+          "is_read": 1,
+          "status": 2,
+          "task_ids": [
+            161734
+          ],
+          "is_admin": false
+        },
+        {
+          "id": 247569,
+          "type": "exam_ready",
+          "platform": 0,
+          "title": "待考试提醒",
+          "content": "{\"exam_project_id\":477,\"invalid_at\":\"2027-05-31 00:00\",\"text\":\"您有待考试的项目，请及时完成准入考试\",\"exam_project_name\":\"MKA通用考试\",\"project_name\":\"多模态工作流项目\"}",
+          "project_id": 0,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796450567,
+          "updated_at": 1796540650,
+          "is_read": 1,
+          "is_admin": false
+        },
+        {
+          "id": 247393,
+          "type": "recruit_approved",
+          "platform": 0,
+          "title": "【通过】您已通过项目报名申请审核",
+          "content": "{\"application_id\":0,\"end_time_str\":\"2026-12-31\",\"project_id\":10553,\"project_name\":\"交付｜法律-Knowledge work项目\",\"recruit_id\":242,\"review_status\":2,\"skill_tag\":\"法律综合\",\"user_id\":\"\",\"user_name\":\"\"}",
+          "project_id": 10553,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796383030,
+          "updated_at": 1796450214,
+          "is_read": 1,
+          "status": 2,
+          "task_ids": [
+            161707,
+            161706
+          ],
+          "is_admin": false
+        },
+        {
+          "id": 247313,
+          "type": "recruit_approved",
+          "platform": 0,
+          "title": "【通过】您已通过项目报名申请审核",
+          "content": "{\"application_id\":0,\"end_time_str\":\"2026-12-31\",\"project_id\":10566,\"project_name\":\"ALE-多行业工作流项目\",\"recruit_id\":248,\"review_status\":2,\"skill_tag\":\"法律综合\",\"user_id\":\"\",\"user_name\":\"\"}",
+          "project_id": 10566,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796373317,
+          "updated_at": 1796628948,
+          "is_read": 1,
+          "status": 2,
+          "task_ids": [
+            161668,
+            161669
+          ],
+          "is_admin": false
+        },
+        {
+          "id": 247087,
+          "type": "exam_ready",
+          "platform": 0,
+          "title": "待考试提醒",
+          "content": "{\"exam_project_id\":474,\"invalid_at\":\"2027-05-31 00:00\",\"text\":\"您有待考试的项目，请及时完成准入考试\",\"exam_project_name\":\"法律通用考试\",\"project_name\":\"交付｜法律-Knowledge work项目\"}",
+          "project_id": 0,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796351610,
+          "updated_at": 1796450610,
+          "is_read": 1,
+          "is_admin": false
+        },
+        {
+          "id": 247077,
+          "type": "exam_ready",
+          "platform": 0,
+          "title": "待考试提醒",
+          "content": "{\"exam_project_id\":475,\"invalid_at\":\"2027-05-31 00:00\",\"text\":\"您有待考试的项目，请及时完成准入考试\",\"exam_project_name\":\"ALE通用考试\",\"project_name\":\"ALE-多行业工作流项目\"}",
+          "project_id": 0,
+          "batch_id": 0,
+          "task_id": 0,
+          "question_ids": null,
+          "question_round": 0,
+          "created_at": 1796350858,
+          "updated_at": 1796540654,
+          "is_read": 1,
+          "is_admin": false
+        }
+      ],
+      "unread": 0
+    },
+    "ext": null,
+    "request_id": "307088710",
+    "request_time": "2026-12-07 17:22:23"
+  },
+  "task_list_10553": {
+    "code": 0,
+    "message": "success",
+    "data": {
+      "total": 2,
+      "results": [
+        {
+          "batch_id": 22871,
+          "project_id": 10553,
+          "marked_group_id": 0,
+          "marked_group_name": "",
+          "checked_group_id": 0,
+          "checked_group_name": "",
+          "marked_user_type": "user",
+          "marked_org_id": 0,
+          "marked_org_name": "",
+          "checked_org_id": 0,
+          "checked_org_name": "",
+          "review_id": [
+            "U5Ju7zlLD4"
+          ],
+          "review_name": "",
+          "review_user_type": 1,
+          "id": 161707,
+          "name": "交付｜法律-Knowledge work项目_小黄人很坏_2",
+          "status": 200,
+          "created_at": 1796383026,
+          "created_by": "2946309252",
+          "updated_at": 1796383026,
+          "updated_by": "2946309252",
+          "deliver_at": 0,
+          "question_num": 0,
+          "last_review_at": 0,
+          "last_reject_at": 0,
+          "mark_type": "single",
+          "question_total_num": 0,
+          "question_reverted_num": 0,
+          "question_returned_num": 0,
+          "question_marked_num": 0,
+          "question_marked_total_num": 1,
+          "question_review_total_num": 0,
+          "question_review_num": 0,
+          "question_review_pass_num": 0,
+          "question_review_correct_num": 0,
+          "question_checked_total_num": 0,
+          "question_checked_num": 0,
+          "question_has_checked_num": 0,
+          "question_mark_ready_assigned_user_num": 0,
+          "question_mark_ready_num": 0,
+          "question_check_ready_num": 0,
+          "question_review_ready_num": 0,
+          "question_reviewing_num": 0,
+          "question_review_sample_num": 0,
+          "question_mark_done_num": 0,
+          "question_check_done_num": 0,
+          "question_review_done_num": 0,
+          "reviewed_accuracy": null,
+          "checked_accuracy": null,
+          "checked_pass_accuracy": 0,
+          "latest_review_accuracy": null,
+          "latest_round_review_num": 0,
+          "latest_round_manual_review_num": 0,
+          "latest_round_sample_review_num": 0,
+          "question_reviewed_num": 0,
+          "mark_finish_num": null,
+          "checked_revert_times": 0,
+          "review_revert_times": null,
+          "follow_up_check": 3,
+          "marked_avg_time": null,
+          "marked_avg_first_round_time": null,
+          "task_max_marker": 1,
+          "task_cur_marker": 0,
+          "question_return_num": 0,
+          "check_wait_repair_num": 0,
+          "flow_params": {
+            "flow_config": [
+              {
+                "by_type": "percent",
+                "flow_type": "marked",
+                "value": 0
+              },
+              {
+                "by_type": "percent",
+                "flow_type": "review",
+                "value": 50
+              }
+            ],
+            "rm_type": 1,
+            "review_auto_revert": {
+              "auto": false,
+              "err_rate": 50,
+              "with_passed": false,
+              "reject_to_group": false
+            },
+            "check_ratio_configured": false,
+            "review_ratio_configured": false,
+            "cur_round_review_sampled": false,
+            "return_disable": true,
+            "content_style": "markdown",
+            "review_status_list": null,
+            "refresh_times": false,
+            "review_historys": null
+          },
+          "user_marked_num": 0,
+          "user_mark_wait_repair_num": 0,
+          "user_checked_num": 0,
+          "user_check_wait_repair_num": 0,
+          "check_num": 0,
+          "abandon_num": 0,
+          "data_num": "",
+          "flow_list": [
+            {
+              "id": 442920,
+              "project_id": 10553,
+              "batch_id": 22871,
+              "task_id": 161707,
+              "flow_type": "marked",
+              "flow_index": 0,
+              "round": 0,
+              "status": 200,
+              "created_by": "2946309252",
+              "created_at": 1796383026,
+              "updated_by": "2946309252",
+              "updated_at": 1796383026
+            }
+          ],
+          "admin_ids": [
+            "U5Ju7zlLD4",
+            "EFNONqEh9f",
+            "eMS9rc06VC"
+          ],
+          "marking_user_ids": [
+            "AeqrKB2sz3"
+          ],
+          "banned_user_ids": [],
+          "show_name": "交付｜Knowledge work 项目-法律",
+          "dispatch_type": "system",
+          "user_power_type": "groupanduser",
+          "claim_status": 0,
+          "multi_mark_per_question": 1,
+          "mark_user_infos": [
+            "小黄人很坏:AeqrKB2sz3"
+          ],
+          "check_user_infos": null
+        },
+        {
+          "batch_id": 22733,
+          "project_id": 10553,
+          "marked_group_id": 0,
+          "marked_group_name": "",
+          "checked_group_id": 0,
+          "checked_group_name": "",
+          "marked_user_type": "user",
+          "marked_org_id": 0,
+          "marked_org_name": "",
+          "checked_org_id": 0,
+          "checked_org_name": "",
+          "review_id": [
+            "U5Ju7zlLD4"
+          ],
+          "review_name": "",
+          "review_user_type": 1,
+          "id": 161706,
+          "name": "交付｜法律-Knowledge work项目_小黄人很坏_1",
+          "status": 200,
+          "created_at": 1796383026,
+          "created_by": "2946309252",
+          "updated_at": 1796383026,
+          "updated_by": "2946309252",
+          "deliver_at": 0,
+          "question_num": 0,
+          "last_review_at": 0,
+          "last_reject_at": 0,
+          "mark_type": "single",
+          "question_total_num": 0,
+          "question_reverted_num": 0,
+          "question_returned_num": 0,
+          "question_marked_num": 0,
+          "question_marked_total_num": 0,
+          "question_review_total_num": 0,
+          "question_review_num": 0,
+          "question_review_pass_num": 0,
+          "question_review_correct_num": 0,
+          "question_checked_total_num": 0,
+          "question_checked_num": 0,
+          "question_has_checked_num": 0,
+          "question_mark_ready_assigned_user_num": 0,
+          "question_mark_ready_num": 0,
+          "question_check_ready_num": 0,
+          "question_review_ready_num": 0,
+          "question_reviewing_num": 0,
+          "question_review_sample_num": 0,
+          "question_mark_done_num": 0,
+          "question_check_done_num": 0,
+          "question_review_done_num": 0,
+          "reviewed_accuracy": null,
+          "checked_accuracy": null,
+          "checked_pass_accuracy": 0,
+          "latest_review_accuracy": null,
+          "latest_round_review_num": 0,
+          "latest_round_manual_review_num": 0,
+          "latest_round_sample_review_num": 0,
+          "question_reviewed_num": 0,
+          "mark_finish_num": null,
+          "checked_revert_times": 0,
+          "review_revert_times": null,
+          "follow_up_check": 3,
+          "marked_avg_time": null,
+          "marked_avg_first_round_time": null,
+          "task_max_marker": 1,
+          "task_cur_marker": 0,
+          "question_return_num": 0,
+          "check_wait_repair_num": 0,
+          "flow_params": {
+            "flow_config": [
+              {
+                "by_type": "percent",
+                "flow_type": "marked",
+                "value": 0
+              },
+              {
+                "by_type": "percent",
+                "flow_type": "review",
+                "value": 50
+              }
+            ],
+            "rm_type": 1,
+            "review_auto_revert": {
+              "auto": false,
+              "err_rate": 50,
+              "with_passed": false,
+              "reject_to_group": false
+            },
+            "check_ratio_configured": false,
+            "review_ratio_configured": false,
+            "cur_round_review_sampled": false,
+            "return_disable": true,
+            "content_style": "markdown",
+            "review_status_list": null,
+            "refresh_times": false,
+            "review_historys": null
+          },
+          "user_marked_num": 0,
+          "user_mark_wait_repair_num": 0,
+          "user_checked_num": 0,
+          "user_check_wait_repair_num": 0,
+          "check_num": 0,
+          "abandon_num": 0,
+          "data_num": "",
+          "flow_list": [
+            {
+              "id": 442919,
+              "project_id": 10553,
+              "batch_id": 22733,
+              "task_id": 161706,
+              "flow_type": "marked",
+              "flow_index": 0,
+              "round": 0,
+              "status": 200,
+              "created_by": "2946309252",
+              "created_at": 1796383026,
+              "updated_by": "2946309252",
+              "updated_at": 1796383026
+            }
+          ],
+          "admin_ids": [
+            "U5Ju7zlLD4",
+            "EFNONqEh9f",
+            "eMS9rc06VC"
+          ],
+          "marking_user_ids": [
+            "AeqrKB2sz3"
+          ],
+          "banned_user_ids": [],
+          "show_name": "交付｜Knowledge work 项目-法律",
+          "dispatch_type": "system",
+          "user_power_type": "groupanduser",
+          "claim_status": 0,
+          "multi_mark_per_question": 1,
+          "mark_user_infos": [
+            "小黄人很坏:AeqrKB2sz3"
+          ],
+          "check_user_infos": null
+        }
+      ]
+    },
+    "ext": null,
+    "request_id": "307089113",
+    "request_time": "2026-12-07 17:23:15"
+  }
+}

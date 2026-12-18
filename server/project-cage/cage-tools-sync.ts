@@ -350,8 +350,14 @@ export async function syncAllWorkspaceCageTools(
     .filter((name: string) => !name.startsWith('.'))
     .sort((a: string, b: string) => a.localeCompare(b, 'en'));
   const results: CageToolsSyncResult[] = [];
+  const matchesFilter = (dirName: string, filter?: string): boolean => {
+    if (!filter) return true;
+    if (dirName === filter) return true;
+    if ((filter === 'ALE' && dirName === '阿里ALE') || (filter === '阿里ALE' && dirName === 'ALE')) return true;
+    return false;
+  };
   for (const name of entries) {
-    if (options.projectFilter && name !== options.projectFilter) continue;
+    if (!matchesFilter(name, options.projectFilter)) continue;
     const full = join(projectsDir, name);
     const st = await lstat(full).catch(() => null);
     if (!st?.isDirectory() || st.isSymbolicLink()) continue;

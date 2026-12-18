@@ -4,6 +4,7 @@
  * 项目配置保存仓库相对路径；旧ai-distill仓库内绝对路径按稳定项目子树映射，不改历史快照。
  * 存储、凭证和仓库外历史来源仍保持原语义，不把项目目录映射应用到它们。
  */
+import {existsSync} from 'node:fs';
 import {resolve,relative,isAbsolute,sep,win32} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {HTTPException} from 'hono/http-exception';
@@ -11,23 +12,34 @@ export const repositoryRoot=fileURLToPath(new URL('../',import.meta.url));
 export function resolveRepositoryPath(path:string){return resolve(repositoryRoot,path);}
 export function storageDirectory(env:NodeJS.ProcessEnv=process.env){return resolveRepositoryPath(env.STORAGE_DIR??'.storage');}
 
+function remapLegacyRepoProjectRelPath(relPath:string):string{
+ const norm=relPath.replaceAll('\\','/');
+ if(norm==='projects/ALE'||norm.startsWith('projects/ALE/')){
+  if(!existsSync(resolve(repositoryRoot,'projects/ALE'))&&existsSync(resolve(repositoryRoot,'projects/阿里ALE'))){
+   return `projects/阿里ALE${norm.slice('projects/ALE'.length)}`;
+  }
+ }
+ return relPath;
+}
+
 /** 项目配置专用：优先当前仓库，兼容另一台机器的旧ai-distill/projects及托管project-skills绝对路径。 */
 export function resolveProjectPath(value:string):string{
  const portable=value.replaceAll('\\','/');
  const absolute=isAbsolute(value)||win32.isAbsolute(value);
  if(absolute){
   const local=relative(repositoryRoot,resolve(value));
-  if(local===''||(!isAbsolute(local)&&local!=='..'&&!local.startsWith(`..${sep}`)))return resolve(value);
+  if(local===''||(!isAbsolute(local)&&local!=='..'&&!local.startsWith(`..${sep}`)))return resolveRepositoryPath(remapLegacyRepoProjectRelPath(local));
   for(const tree of ['projects/','.storage/project-skills/']){
    const marker=`/ai-distill/${tree}`,index=portable.lastIndexOf(marker);
    if(index<0)continue;
    const suffix=portable.slice(index+marker.length);
    if(suffix.split('/').some(part=>part==='.'||part==='..'||!part))throw new HTTPException(400,{message:'项目目录路径无效'});
-   return resolveRepositoryPath(tree+suffix);
+   return resolveRepositoryPath(remapLegacyRepoProjectRelPath(tree+suffix));
   }
   return value; // 仓库外历史目录不猜测映射，也不自动移动原件。
  }
- return resolveRepositoryPath(portable.startsWith('ai-distill/')?portable.slice('ai-distill/'.length):portable);
+ const rel=portable.startsWith('ai-distill/')?portable.slice('ai-distill/'.length):portable;
+ return resolveRepositoryPath(remapLegacyRepoProjectRelPath(rel));
 }
 
 /** 保存项目配置：新指定目录必须在仓库内，数据库统一使用正斜杠相对路径。 */

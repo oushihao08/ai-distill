@@ -27,7 +27,11 @@ if(mode==='stderr_heartbeat'){for(let i=0;i<5;i++){process.stderr.write('progres
 if(mode==='silent_pause'){await Bun.sleep(220);}
 const text=mode==='malformed'?'invalid json':JSON.stringify({ok:true});
 if(mode!=='missing')await Bun.write(out,text);
-if(mode==='file_result')await Bun.write(path.join(path.dirname(out),'result.json'),JSON.stringify({ok:true}));
+if(mode==='file_result'){
+ const instructions=args.find(arg=>arg.startsWith('model_instructions_file='));
+ if(instructions)fs.copyFileSync(JSON.parse(instructions.slice('model_instructions_file='.length)),out+'.instructions');
+ await Bun.write(path.join(path.dirname(out),'result.json'),JSON.stringify({ok:true}));
+}
 if(mode==='file_malformed')await Bun.write(path.join(path.dirname(out),'result.json'),'invalid json');
 if(mode==='file_large')fs.writeFileSync(path.join(path.dirname(out),'result.json'),'x'.repeat(33*1024*1024));
 if(mode==='file_symlink'){const foreign=path.join(process.cwd(),'foreign.json');fs.writeFileSync(foreign,JSON.stringify({ok:true}));fs.symlinkSync(foreign,path.join(path.dirname(out),'result.json'));}
@@ -263,4 +267,55 @@ test('Codex stall_timeout_ms defaults to 35m, supports disabling with 0, kills s
   const resStderr=await runCodex({...fStderr.options,timeout_ms:5000,codex_options:{stall_timeout_ms:160}});
   expect(resStderr.result).toEqual({ok:true});
  }finally{await rm(fStderr.root,{recursive:true,force:true});}
+});
+
+test('Codex supports highest (model_instructions_file) vs high (cleanroom AGENTS.md) and keeps blind eval 0-rule clean',async()=>{
+ const f=await fixture();
+ const skillDir=join(f.root,'skill-legal');
+ await mkdir(skillDir,{recursive:true});
+ await writeFile(join(skillDir,'SKILL.md'),'---\nname: legal\ndescription: d\n---\n# 最高特权测试规则');
+ try{
+  await runCodex({...f.options,workspace_mode:'cleanroom',privilege_tier:'highest',developer_instructions:'系统边界A',skill_dirs:[skillDir]});
+  const reqHighest=JSON.parse(await readFile(join(f.options.directory,'output','result.json.request.json'),'utf8'));
+  const miArg=reqHighest.args.find((a:string)=>a.startsWith('model_instructions_file='));
+  expect(miArg).toBeDefined();
+
+  await runCodex({...f.options,workspace_mode:'cleanroom',privilege_tier:'high',developer_instructions:'系统边界B',skill_dirs:[skillDir]});
+  const reqHigh=JSON.parse(await readFile(join(f.options.directory,'output','result.json.request.json'),'utf8'));
+  expect(reqHigh.args.some((a:string)=>a.startsWith('model_instructions_file='))).toBe(false);
+
+  await runCodex({...f.options,workspace_mode:'cleanroom',privilege_tier:'highest',developer_instructions:''});
+  const reqBlind=JSON.parse(await readFile(join(f.options.directory,'output','result.json.request.json'),'utf8'));
+  expect(reqBlind.args.some((a:string)=>a.startsWith('model_instructions_file='))).toBe(false);
+
+  // fresh_authoring with input/project-context/skill/SKILL.md: passes model_instructions_file & cleans up temp file in output
+  const fFresh=await fixture('file_result');
+  try{
+   const bound=join(fFresh.options.directory,'input','project-context','skill');
+   await mkdir(join(bound,'references','nested'),{recursive:true});
+   await mkdir(join(bound,'assets'));
+   await writeFile(join(bound,'references','nested','细则.txt'),'nested rule');
+   await writeFile(join(bound,'assets','test.py'),'print(42)');
+   await writeFile(join(bound,'assets','blob.bin'),new Uint8Array([255,0,7]));
+   await runCodex({...fFresh.options,workspace_mode:'cleanroom',developer_instructions:''});
+   const blind=JSON.parse(await readFile(join(fFresh.options.directory,'output','request.json'),'utf8'));
+   expect(blind.privileged_instructions_sha256).toBeNull();
+   await writeFile(join(fFresh.options.directory,'input','project-context','skill','SKILL.md'),'---\nname: legal\ndescription: d\n---\n# Codex出题最高特权规则');
+   await runCodex({...fFresh.options,execution_profile:'fresh_authoring',working_directory:fFresh.root});
+   const reqFresh=JSON.parse(await readFile(join(fFresh.options.directory,'output','completion.txt.request.json'),'utf8'));
+   const freshMi=reqFresh.args.find((a:string)=>a.startsWith('model_instructions_file='));
+   expect(freshMi).toBeDefined();
+   const body=await readFile(join(fFresh.options.directory,'output','completion.txt.instructions'),'utf8');
+   expect(body).toContain('references/nested/细则.txt"\nnested rule');
+   expect(body).toContain('assets/test.py"\nprint(42)');
+   expect(body).toContain('assets/blob.bin"\nBinary asset');
+   expect(body).not.toContain('public input');
+   const outFiles=await readdir(join(fFresh.options.directory,'output'));
+   expect(outFiles.some(n=>n.startsWith('model_instructions_'))).toBe(false);
+  }finally{
+   await rm(fFresh.root,{recursive:true,force:true});
+  }
+ }finally{
+  await rm(f.root,{recursive:true,force:true});
+ }
 });

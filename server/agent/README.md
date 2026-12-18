@@ -29,7 +29,9 @@
 2. **指定垂类 Skill 绑定（`skill_dirs`）与附加文件挂载（`mounts`）**
    - `skill_dirs`：传入 1..N 个具体 Skill 目录（如 `'projects/ALE/skills/legal'`），底座校验无符号链接与 `SKILL.md` 存在后，将整棵子树（含 `references/`、`assets/`）只读拷入工作区 `skills/<slug>/` 与 `.agents/skills/<slug>/`，同时屏蔽宿主全局无关 Skill（AGY 自动从 `.agents/skills.json` 排除清单豁免已绑定白名单）。
    - `mounts`：支持 `'copy_ro'`（默认只读拷贝）、`'copy_rw'`、`'direct_ro'`（Codex 写入 `permissions.distill_role.filesystem="read"`，严禁用可写的 `--add-dir` 挂载只读目录）、`'direct_rw'`；临时沙箱清理前统一递归解锁只读权限，防止 `0o444`/`0o555` 导致残留。
-3. **提示词、工具能力与驱动参数（`system_prompt` / `capabilities` / `codex_options` / `agy_options`）**
+3. **两档提示词特权提升与盲测零污染隔离（`privilege_tier`）**
+   - `privilege_tier` 支持 `'highest'`（默认 `DEFAULT_AGENT_PRIVILEGE_TIER = 'highest'`）与 `'high'`：当调用方存在 `developer_instructions`、绑定了 `skill_dirs` 或普通出题 `fresh_authoring` 目录内存在 `input/project-context/skill/SKILL.md`（或旧 `input/rules/skill/SKILL.md`）时，`'highest'` 自动将 `developer_instructions` 与绑定目录中全部 UTF-8 文本（含入口元数据、嵌套规则、模板与工具源码，按相对路径分节，二进制列路径和 SHA-256）合并为特权载荷并提权至顶层指令位（AGY 通过临时 `--agent <ai-distill-run-*>` + 显式工具白名单置于 System Prompt 第 0 节，`fresh_authoring` 设 `inheritMcp: true` 保住桌面端 MCP；Codex 写入 `scratchDir` 或 `sourceOutput` 并在 `finally` 清理，透传 `-c model_instructions_file=...`）；`'high'` 则在 `cleanroom` 写入 `<workspace>/AGENTS.md`（超 `22 KB` 记录结构化预警，不阻断运行）。仅 `fresh_authoring` 自动发现冻结目录。盲测作答（`system_prompt: ''` 且无 `skill_dirs`）时 `privilegedInstructions` 严格为 `null`，物理零规则注入。
+4. **提示词、工具能力与驱动参数（`system_prompt` / `capabilities` / `codex_options` / `agy_options`）**
    - `system_prompt`：显式覆盖 `developer_instructions`（传空串强制置空，未传保持历史任务默认）。
    - `capabilities`：独立控制 `shell`、`network`、`web_search`、`load_project_docs`、`skills_mode`（`'none'|'scoped'|'host'`）、`runtime_read_dirs` 及单次动态注入的 `mcp_servers`（仅当次命令行生效，敏感 `env` 值不写入 `request.json`）。
    - `codex_options` / `agy_options`：支持 Codex `auth_policy`（默认 `'chatgpt_only'`）、`session_mode: 'isolated_home'`（单次独立 `CODEX_HOME` 仅拷 `auth.json` 并归档脱敏原生 `codex_session.jsonl`）、`scrub_work_root`（`direct` 模式外层沙盒根路径脱敏）、`host_output_writable`、`config_overrides`，以及 AGY `mode`、`settings`、`new_project`、`auto_resume`。

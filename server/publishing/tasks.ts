@@ -10,7 +10,7 @@ import type {Pool} from 'pg';
 import {HTTPException} from 'hono/http-exception';
 import {fileURLToPath} from 'node:url';
 import {canonicalJson} from '../../shared/workflow-config';
-import {createHash} from 'node:crypto';
+import {computeAuthoringSourceDigest} from '../custom-steps/jobs';
 import {exportCurrentMaterialDocx} from '../materials/redacted-docx-export';
 import {writeArchivedWorkflowWorkbook} from '../reporting/archive-workbook';
 import {publishWorkflow,type PublicationBinding} from './jobs';
@@ -23,22 +23,8 @@ import {logEvent,classifyLogError,withLogContext} from '../logging';
 
 type Identity={task_id:string;org:string};
 const assetRoot=fileURLToPath(new URL('../../assets/out/',import.meta.url));
-export function authorOnlySourceDigest(questionAttempt:{id:string;input?:unknown;result?:any}){
- const q=questionAttempt.result;
- // 保持 mode 摘要盐不变，确保已落盘 delivery-package.json 的 source_digest 兼容可验。
- return createHash('sha256').update(canonicalJson({
-  mode:'author_only_sealed',
-  question_attempt_id:questionAttempt.id,
-  source:questionAttempt.input??null,
-  question:q?.question??'',
-  question_version:q?.question_version??'',
-  rubric:q?.rubric??[],
-  rubric_version:q?.rubric_version??'',
-  attachment_ids:q?.attachment_ids??[],
-  ...(q?.scoring_policy?{scoring_policy:q.scoring_policy}:{}),
-  answer_requirements:q?.answer_requirements??null,
- })).digest('hex');
-}
+/** 定制步骤、归档和下载共用同一来源身份，兼容旧版无结构化附件的摘要。 */
+export {computeAuthoringSourceDigest as authorOnlySourceDigest};
 async function publicationBinding(db:Pick<Pool,'query'>,workflowId:string):Promise<PublicationBinding>{
  const workflow=(await db.query(`SELECT w.project_id,w.title,w.source_key,p.parent_name,p.phase_name
   FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL
@@ -48,7 +34,7 @@ async function publicationBinding(db:Pick<Pool,'query'>,workflowId:string):Promi
  const author=await readCurrentAuthoringResult(db,workflowId);
  const q=author?.result;
  if(!author||!q?.question?.trim()||!q.question_version||!q.rubric_version||!Array.isArray(q.rubric)||!q.rubric.length)throw new HTTPException(409,{message:'当前版本尚未完成有效出题'});
- return{project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:author.id,source_digest:authorOnlySourceDigest(author),delivery_digest:delivery.digest};
+ return{project_id:workflow.project_id,title:workflow.title,parent_name:workflow.parent_name??null,phase_name:workflow.phase_name??null,source_key:workflow.source_key??null,acceptance_attempt_id:author.id,source_digest:computeAuthoringSourceDigest(author),delivery_digest:delivery.digest};
 }
 
 export type PublicationDispatchOptions=(Identity&{pilot_skip_optional?:boolean})|{pilot_skip_optional?:boolean};

@@ -26,7 +26,7 @@ export class ApiClient {
 
   private async response(path: string, method: string, body?: BodyInit, signal?: AbortSignal, headers:Record<string,string>={},timeoutMs=35000) {
     if (!path.startsWith('/api/') || path.includes('\\') || path.includes('#')) throw new CliError('API 路径无效');
-    const maxTimeoutMs=/^\/api\/(?:workflows\/[0-9a-f-]+\/(?:feishu-(?:draft-sync|sync)|material-pdf)|material-library\/name-revisions\/review-mappings)$/.test(path)?900000:180000;
+    const maxTimeoutMs=/^\/api\/(?:workflows\/[0-9a-f-]+\/(?:feishu-(?:draft-sync|sync)|material-pdf|public-input)|material-library\/name-revisions\/review-mappings)$/.test(path)?900000:180000;
     if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>maxTimeoutMs)throw new CliError(`请求超时须为1至${maxTimeoutMs}毫秒`);
     const url=new URL(path,this.base);
     if (url.origin!==this.base) throw new CliError('API 路径越界');
@@ -78,8 +78,8 @@ export class ApiClient {
     return{path:out,bytes:bytes.length};
   }
 
-  async download(path: string, signal?: AbortSignal): Promise<Uint8Array> {
-    const response=await this.response(path,'GET',undefined,signal);
+  async download(path: string, signal?: AbortSignal, method:'GET'|'POST'='GET'): Promise<Uint8Array> {
+    const response=await this.response(path,method,undefined,signal,{},method==='POST'?600000:35000);
     if (!response.ok) throw new CliError('下载失败', {kind:'http_error',http_status:response.status,request_id:response.headers.get('X-Request-ID')});
     try { return new Uint8Array(await response.arrayBuffer()); }
     catch { throw new CliError('下载连接中断',{kind:'network_error'}); }

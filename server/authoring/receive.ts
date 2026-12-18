@@ -5,6 +5,7 @@
  * 项目差异：同源派生通过 lifecycle/steps 注册策略；此入口只做通用缺省/兼容字段，不新增准入。
  */
 import type {WorkContent} from './work-contract';
+import type {ReferenceFile} from '../../shared/reference-files';
 import {INTERNAL_BUNDLE_JARGON_PATTERN} from '../../shared/material-bundle';
 import {projectStepPolicies,resolveStepProjectKey} from '../lifecycle/steps';
 import {formatCriterionRule} from '../lifecycle/default-projection';
@@ -15,6 +16,8 @@ export interface Draft {
  rubric:{id:string;criterion:string;max_score:number}[];
  answer_approach:string;
  reference_answer:string;
+ /** 按需补入的私有标答源，写文件前须用 parseReferenceFiles 校验。 */
+ reference_files?:ReferenceFile[];
  answer_requirements:{input_mode:'text'|'image';output_mode:'text'|'file';tools:string[]};
  material_scope_selection?:import('../../shared/material-preparation-result').MaterialScopeSelection;
 }

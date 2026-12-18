@@ -10,7 +10,7 @@
  * - `fresh_authoring` 下采用结构化 `_part_rubric.json` + 纯文本 `_part_*.txt` 分片落盘，避免长文本 JSON 转义失败与单步流式超时，严禁缩减正文质量或关闭可用工具。
  */
 import {existsSync} from 'node:fs';
-import {mkdir,readdir,readFile,stat,writeFile} from 'node:fs/promises';
+import {mkdir,readdir,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -24,6 +24,7 @@ import {
  prepareCliWorkspace,
  readSafeCliResultText,
  runWithCliTimeoutBoundary,
+ type AgentCapabilities,
  type AgentTelemetry,
  type ArtifactsOutputPayload,
  type CliClientOptions,
@@ -83,6 +84,22 @@ export function createAgyStreamSessionState():AgyStreamSessionState{
  * 末尾 event='result' 仍会携带历史脏标记 status='ERROR'；
  * 此处依据步进状态机判别：仅当最后一步为 DONE 的 agent_response 且晚于所有 error_message 步时，视为自愈完成。
  */
+export function parseAgyJsonResponseText(raw:string):unknown{
+ const trimmed=raw.trim();
+ if(!trimmed)throw new SyntaxError('empty json response');
+ try{
+  return JSON.parse(trimmed);
+ }catch(err){
+  const lines=trimmed.split(/\r?\n/);
+  for(let i=lines.length-1;i>=0;i--){
+   const line=lines[i]!.trim();
+   if(!line||(!line.startsWith('{')&&!line.startsWith('[')))continue;
+   try{return JSON.parse(line);}catch{}
+  }
+  throw err;
+ }
+}
+
 export function ingestAgyStreamLine(state:AgyStreamSessionState,line:string):void{
  const trimmed=line.trim();
  if(!trimmed)return;
@@ -333,6 +350,77 @@ async function collectCustomizationEntryNames(dirs:string[]):Promise<string[]>{
  * 在受限临时工作区写入 `.agents/skills.json` 与 `.agents/plugins.json` 排除清单，
  * 屏蔽 `~/.gemini/config/` 与 `~/.agents/skills` 中的无关全局宿主 Skill/插件（若存在显式挂载的 `allowedSkillNames`，自动从排除清单豁免）。
  */
+const EPHEMERAL_AGY_AGENT_RE=/^ai-distill-run-(\d+)-[A-Za-z0-9_-]+\.md$/;
+const STALE_EPHEMERAL_AGENT_AGE_MS=6*3600*1000;
+
+function isProcessAlive(pid:number):boolean{
+ if(!Number.isSafeInteger(pid)||pid<=0)return false;
+ try{
+  process.kill(pid,0);
+  return true;
+ }catch(error){
+  return (error as NodeJS.ErrnoException)?.code==='EPERM';
+ }
+}
+
+/** 清理死进程或超过 6 小时的 ai-distill 临时受管 Agent 文件，严禁触碰用户自有文件（如 `jack-core.md`）。 */
+export async function cleanupStaleEphemeralAgyAgents(agentsDir=join(homedir(),'.gemini','config','agents')):Promise<string[]>{
+ const removed:string[]=[];
+ try{
+  const entries=await readdir(agentsDir);
+  const now=Date.now();
+  for(const entry of entries){
+   const match=entry.match(EPHEMERAL_AGY_AGENT_RE);
+   if(!match)continue;
+   const fullPath=join(agentsDir,entry);
+   const pid=Number(match[1]);
+   const info=await stat(fullPath).catch(()=>null);
+   if(!info||!info.isFile())continue;
+   if(!isProcessAlive(pid)||(now-info.mtimeMs)>STALE_EPHEMERAL_AGENT_AGE_MS){
+    await rm(fullPath,{force:true}).catch(()=>{});
+    removed.push(entry);
+   }
+  }
+ }catch{/* 目录尚未存在时无需清理 */}
+ return removed;
+}
+
+function buildAgyAgentTools(capabilities?:AgentCapabilities):string[]{
+ const tools=['read_file','write_file','edit_file','schedule'];
+ if(capabilities?.shell!==false){
+  tools.push('run_command','manage_task');
+ }
+ if(capabilities?.web_search!==false&&capabilities?.web_search!=='disabled'){
+  tools.push('search_web');
+ }
+ return tools;
+}
+
+function renderEphemeralAgyAgentMarkdown(params:{
+ name:string;
+ body:string;
+ capabilities?:AgentCapabilities;
+ fresh?:boolean;
+}):string{
+ const toolsYaml=buildAgyAgentTools(params.capabilities).map(t=>`  - ${t}`).join('\n');
+ const inheritCustomizations=params.fresh?'true':(params.capabilities?.skills_mode==='none'?'false':'true');
+ const inheritMcp=params.fresh?'true':'false';
+ return [
+  '---',
+  `name: ${params.name}`,
+  'description: ai-distill managed tier-1 execution role',
+  'mainAgent: true',
+  'subagent: false',
+  `inheritCustomizations: ${inheritCustomizations}`,
+  `inheritMcp: ${inheritMcp}`,
+  'tools:',
+  toolsYaml,
+  '---',
+  params.body.trim(),
+  '',
+ ].join('\n');
+}
+
 async function writeIsolatedAgyCustomizationExclusions(
  workspaceDir:string,
  allowedSkillNames?:ReadonlySet<string>
@@ -447,7 +535,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
   :'';
  const chunkedAuthoringHint=fresh||(options.execution_profile==='fresh_authoring'&&workspaceMode==='cleanroom');
  const boundaryInstruction=chunkedAuthoringHint
-  ?`【执行环境边界】仅读取当前项目工作区与本次任务目录（${fresh?options.directory:'.'}）内的文件；禁止搜索或读取 ~/.gemini/antigravity/brain 等外部会话记录；禁止读取或调用与本题无关的宿主全局 Skill（~/.agents/skills、~/.gemini/*/skills）及仓库操作 Skill（.agents/skills），仅读取本次提示词明确指定的项目 Skill 及其引用文件。\n【纯文本分片落盘防断流与免转义约束（严禁删减质量与篇幅）】Antigravity 单步流式输出受网关单步时限约束，且将数万字长文内联进 JSON 字符串极易引发转义报错。必须保持题面、rubric、作答思路与标准答案的最高完整度与深度，严禁为缩减单步耗时而删减、压缩或省略任何实质内容；写入 ${ws.resultPath} 时，禁止在单次工具调用中一次性内联全部字段，也禁止将长篇 answer_approach 或 reference_answer 手写转义进 JSON 文件：第 1 步先将题面、表头、material_scope_selection、answer_requirements 与 rubric 写入 ${ws.output}/_part_rubric.json（题面较长时也可单独写纯文本 ${ws.output}/_part_question.txt）；第 2 步将 answer_approach 直接以纯文本（无需 JSON 转义）写入 ${ws.output}/_part_approach.txt；第 3 步起将 reference_answer 按自然章节分 1 至 3 片以纯文本直接写入 ${ws.output}/_part_ref_1.txt（及 _part_ref_2.txt、_part_ref_3.txt）；最后可用简短脚本按文件流读取分片拼装写入 ${ws.resultPath}（若未手动拼装，宿主也会在会话结束时自动无损合并上述分片为 ${ws.resultPath}），核验通过后立即结束会话。`
+  ?`【执行环境边界】仅读取当前项目工作区与本次任务目录（${fresh?options.directory:'.'}）内的文件；禁止搜索或读取 ~/.gemini/antigravity/brain 等外部会话记录；禁止读取或调用与本题无关的宿主全局 Skill（~/.agents/skills、~/.gemini/*/skills）及仓库操作 Skill（.agents/skills），仅读取本次提示词明确指定的项目 Skill 及其引用文件。\n【纯文本分片落盘防断流与免转义约束（严禁删减质量与篇幅）】Antigravity 单步流式输出受网关单步时限约束，且将数万字长文内联进 JSON 字符串极易引发转义报错。必须保持题面、rubric、作答思路与标准答案的最高完整度与深度，严禁为缩减单步耗时而删减、压缩或省略任何实质内容；写入 ${ws.resultPath} 时，禁止在单次工具调用中一次性内联全部字段，也禁止将长篇 answer_approach 或 reference_answer 手写转义进 JSON 文件：第 1 步先将题面、表头、answer_requirements、rubric 及本次 delivery.json 的 schema 指定的其余结构字段 写入 ${ws.output}/_part_rubric.json（题面较长时也可单独写纯文本 ${ws.output}/_part_question.txt）；第 2 步将 answer_approach 直接以纯文本（无需 JSON 转义）写入 ${ws.output}/_part_approach.txt；第 3 步起将 reference_answer 按自然章节分 1 至 3 片以纯文本直接写入 ${ws.output}/_part_ref_1.txt（及 _part_ref_2.txt、_part_ref_3.txt）；最后可用简短脚本按文件流读取分片拼装写入 ${ws.resultPath}（若未手动拼装，宿主也会在会话结束时自动无损合并上述分片为 ${ws.resultPath}），核验通过后立即结束会话。`
   :'【执行环境边界】当前为独立沙箱目录。仅读取和操作当前工作目录（.）内的文件；禁止搜索、读取或遍历上层目录（..）、用户主目录（~ / /Users）或任何外部路径（含宿主全局 Skill 目录）。';
  const combinedDeveloperInstructions=[options.developer_instructions?.trim(),skillNotice,boundaryInstruction].filter(Boolean).join('\n\n');
  const effectivePrompt=`<developer_instructions>\n${combinedDeveloperInstructions}\n</developer_instructions>\n\n${options.prompt}`;
@@ -460,9 +548,30 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
  const useSandbox=!fresh&&options.capabilities?.network!==true;
  const disableSlashCommands=options.capabilities?.skills_mode!=='host';
 
+ let ephemeralAgentName:string|undefined;
+ let ephemeralAgentFile:string|undefined;
+ if(ws.privilegedInstructions&&ws.effectivePrivilegeTier==='highest'){
+  const agentsDir=options.agy_options?.agents_dir??join(homedir(),'.gemini','config','agents');
+  await cleanupStaleEphemeralAgyAgents(agentsDir);
+  await mkdir(agentsDir,{recursive:true,mode:0o700});
+  ephemeralAgentName=`ai-distill-run-${process.pid}-${call_id.slice(0,8)}`;
+  ephemeralAgentFile=join(agentsDir,`${ephemeralAgentName}.md`);
+  await writeFile(
+   ephemeralAgentFile,
+   renderEphemeralAgyAgentMarkdown({
+    name:ephemeralAgentName,
+    body:ws.privilegedInstructions,
+    capabilities:options.capabilities,
+    fresh,
+   }),
+   {mode:0o600},
+  );
+ }
+
  const baseArgs=[
   '--model',resolved.model,
   '--effort',resolved.effort,
+  ...(ephemeralAgentName?['--agent',ephemeralAgentName]:[]),
   ...(options.agy_options?.mode?['--mode',options.agy_options.mode]:[]),
   ...(options.agy_options?.new_project?['--new-project']:[]),
   ...addDirArgs,
@@ -657,6 +766,10 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
    if(recovered)return recovered;
   }
   throw error;
+ }finally{
+  if(ephemeralAgentFile){
+   await rm(ephemeralAgentFile,{force:true}).catch(()=>{});
+  }
  }
  await ws.cleanupStaging();
  if(!observeMode&&invocation.code!==0){
@@ -711,7 +824,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
      let parsedFromResponse=false;
      if(typeof completedEvent!.response==='string'&&completedEvent!.response.trim()){
       try{
-       value=JSON.parse(completedEvent!.response);
+       value=parseAgyJsonResponseText(completedEvent!.response);
        parsedFromResponse=true;
        await writeFile(ws.resultPath,JSON.stringify(value),{mode:0o600});
       }catch{

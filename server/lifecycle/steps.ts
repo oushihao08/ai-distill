@@ -8,6 +8,7 @@ import {defaultPackageProjection} from './default-projection';
 import {defaultAuthoringPlan} from './default-authoring-plan';
 import type {ProjectIdentity,StepRegistries} from './step-types';
 import {registerWorkSteps} from './projects/work';
+import {registerAleSteps} from './projects/ale';
 import {registerAleExpertSteps} from './projects/ale-expert';
 import {registerDoubaoProjections} from './projects/doubao-projection';
 import {registerSkillDependencySteps} from './projects/skill-dependency';
@@ -22,6 +23,7 @@ export function resolveStepProjectKey(project:ProjectIdentity={}):string|null {
 }
 export const projectStepPolicies:StepRegistries={
  materialQuestion:new SyncProjectImplementations(()=>null),
+ includePreparationAdvice:new SyncProjectImplementations(()=>true),
  authoringPlan:new SyncProjectImplementations(({options,base})=>defaultAuthoringPlan(options,base)),
  normalize:new SyncProjectImplementations(({value})=>value),
  packageProjection:new SyncProjectImplementations(input=>defaultPackageProjection(input)),
@@ -30,6 +32,7 @@ export const projectStepPolicies:StepRegistries={
  archiveDownload:new SyncProjectImplementations(()=>false),
 };
 registerWorkSteps(projectStepPolicies,projectKeys);
+registerAleSteps(projectKeys);
 registerAleExpertSteps(projectStepPolicies,projectKeys);
 registerDoubaoProjections(projectStepPolicies);
 registerSkillDependencySteps(projectStepPolicies);

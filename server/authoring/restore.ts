@@ -45,7 +45,7 @@ export async function recoverAuthoringDraft(pool:Pool,root:string,workflowId:str
   if(latest?.status==='succeeded'&&projection?.status==='succeeded'&&projection.result?.draft_recovery?.source_attempt_id===sourceAttemptId&&projection.result?.question_version===latest.result?.question_version&&projection.result?.rubric_version===latest.result?.rubric_version&&recovery?.source_attempt_id===sourceAttemptId&&recovery.submitted_sha256===submittedDigest&&latest.input?.digest===body.expected_input_digest){
    await db.query('COMMIT');return{id:latest.id,status:'succeeded',reused:true,question_version:latest.result.question_version,rubric_version:latest.result.rubric_version};
   }
-  if(latest?.id!==sourceAttemptId||!['failed','succeeded'].includes(latest.status)||latest.input?.digest!==body.expected_input_digest)throw new HTTPException(409,{message:'来源尝试或冻结输入已变化，未接收恢复题包'});
+  if(latest?.id!==sourceAttemptId||!['failed','succeeded','skipped'].includes(latest.status)||latest.input?.digest!==body.expected_input_digest)throw new HTTPException(409,{message:'来源尝试或冻结输入已变化，未接收恢复题包'});
   if((await db.query("SELECT 1 FROM ai_distill.step_attempts WHERE workflow_id=$1 AND status IN ('waiting','running') LIMIT 1",[workflowId])).rowCount)throw new HTTPException(409,{message:'题目仍有活动任务'});
   if((await db.query("SELECT 1 FROM ai_distill.custom_step_runs WHERE workflow_id=$1 AND status IN ('waiting','running') LIMIT 1",[workflowId])).rowCount)throw new HTTPException(409,{message:'题目仍有活动定制步骤'});
   if((await db.query("SELECT 1 FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=8 AND status='succeeded'",[workflowId])).rowCount)throw new HTTPException(409,{message:'已归档题目须先撤回归档'});

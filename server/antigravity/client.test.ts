@@ -3,10 +3,11 @@
  * 验证边界：使用临时目录中的替身 CLI 脚本验证客户端契约，不调用真实远端模型。
  */
 import {describe,expect,it,setDefaultTimeout} from 'bun:test';
-import {chmod,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {chmod,mkdir,mkdtemp,readdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {agyLoginStatus,assembleAgyChunkedOutput,createAgyStreamSessionState,ingestAgyStreamLine,runAgy,type AgyOptions} from './client';
+import {agyLoginStatus,assembleAgyChunkedOutput,cleanupStaleEphemeralAgyAgents,createAgyStreamSessionState,ingestAgyStreamLine,parseAgyJsonResponseText,runAgy,type AgyOptions} from './client';
 import {readAgyModelCatalog,resolveAgyModelAndEffort} from './models';
 
 setDefaultTimeout(20000);
@@ -365,6 +366,149 @@ describe('Antigravity models & client',()=>{
    expect(probe.resumedConv).toBe('agy-resume-conv-1');
   }finally{
    await rm(resumed.root,{recursive:true,force:true});
+  }
+ });
+
+ it('parses newline-concatenated multi-turn JSON responses from agy CLI',()=>{
+  const multi='{"plan_file":"output/material-plan.json"}\n{"plan_file":"output/material-plan.json"}\n';
+  expect(parseAgyJsonResponseText(multi)).toEqual({plan_file:'output/material-plan.json'});
+  expect(()=>parseAgyJsonResponseText('not json\nstill not json')).toThrow();
+ });
+
+ it('promotes privileged rules across highest (--agent + stale GC) and high (cleanroom AGENTS.md + hooks), while keeping blind eval 0-rule clean',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'agy-priv-tier-'));
+  try{
+   const agentsDir=join(root,'host-agents');
+   await mkdir(agentsDir,{recursive:true});
+   await writeFile(join(agentsDir,'jack-core.md'),'---\nname: jack-core\n---\nUser main agent');
+   await writeFile(join(agentsDir,'ai-distill-run-999999-deadbeef.md'),'stale dead pid agent');
+
+   const skillDir=join(root,'skill-legal');
+   await mkdir(skillDir,{recursive:true});
+   await writeFile(join(skillDir,'SKILL.md'),'---\nname: legal\ndescription: test\n---\n# 铁律内容\n严禁手填派生格。');
+
+   const fakeAgy=join(root,'fake-agy-tier');
+   await writeFile(fakeAgy,`#!${process.execPath}
+import {existsSync,readdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+const args=process.argv.slice(2);
+await Bun.stdin.text();
+const cwd=process.cwd();
+const agentIdx=args.indexOf('--agent');
+const agentName=agentIdx>=0?args[agentIdx+1]:null;
+const agentsDir=${JSON.stringify(agentsDir)};
+const agentBody=agentName&&existsSync(join(agentsDir,agentName+'.md'))?readFileSync(join(agentsDir,agentName+'.md'),'utf8'):null;
+const agentsMd=existsSync(join(cwd,'AGENTS.md'))?readFileSync(join(cwd,'AGENTS.md'),'utf8'):null;
+const hooksJson=existsSync(join(cwd,'.agents/hooks.json'))?readFileSync(join(cwd,'.agents/hooks.json'),'utf8'):null;
+const out={ok:true,agentName,agentBody,agentsMd,hooksJson,agentFiles:readdirSync(agentsDir).sort()};
+console.log(JSON.stringify({event:'init',conversation_id:'conv-tier',init:{model:'gemini-4-neon'}}));
+console.log(JSON.stringify({event:'step_update',step_update:{conversation_id:'conv-tier',step_index:1,state:'DONE',step_type:'agent_response'}}));
+console.log(JSON.stringify({event:'result',result:{conversation_id:'conv-tier',status:'SUCCESS',structured_output:out,response:JSON.stringify(out),usage:{input_tokens:10,output_tokens:5,total_tokens:15}}}));
+`);
+   await chmod(fakeAgy,0o755);
+
+   const baseOpts:AgyOptions<any>={
+    binary:fakeAgy,
+    directory:join(root,'t1'),
+    workspace_mode:'cleanroom',
+    prompt:'执行核查',
+    model:'agy:gemini-4-neon',
+    reasoning_effort:'high',
+    schema:{type:'object'},
+    validate:v=>v,
+   };
+   await mkdir(baseOpts.directory,{recursive:true});
+
+   await mkdir(join(skillDir,'references'),{recursive:true});
+   await writeFile(join(skillDir,'references','extra.md'),'attached rule');
+   // 1) highest tier: ephemeral --agent created + dead PID GC'd + jack-core preserved + cleaned up in finally
+   const highestRes=await runAgy({
+    ...baseOpts,
+    privilege_tier:'highest',
+    developer_instructions:'红队审计边界',
+    skill_dirs:[{path:skillDir,name:'legal'}],
+    agy_options:{agents_dir:agentsDir,auto_resume:false},
+   });
+   expect(highestRes.result.agentName).toMatch(/^ai-distill-run-\d+-/);
+   expect(highestRes.result.agentBody).toContain('严禁手填派生格');
+   expect(highestRes.result.agentBody).toContain('references/extra.md"\nattached rule');
+   expect(highestRes.result.agentBody).toContain('红队审计边界');
+   expect(highestRes.result.agentBody).toContain('run_command');
+   expect(highestRes.result.agentFiles).not.toContain('ai-distill-run-999999-deadbeef.md');
+   expect(highestRes.result.agentFiles).toContain('jack-core.md');
+   expect(highestRes.result.hooksJson).toBeNull();
+   // Ephemeral file must be removed in finally
+   expect(await readdir(agentsDir)).toEqual(['jack-core.md']);
+
+   // 2) high tier: no --agent, rules inlined into cleanroom AGENTS.md
+   const t2Dir=join(root,'t2');
+   await mkdir(t2Dir,{recursive:true});
+   const highRes=await runAgy({
+    ...baseOpts,
+    directory:t2Dir,
+    privilege_tier:'high',
+    developer_instructions:'二级规则测试',
+    skill_dirs:[{path:skillDir,name:'legal'}],
+    agy_options:{agents_dir:agentsDir,auto_resume:false},
+   });
+   expect(highRes.result.agentName).toBeNull();
+   expect(highRes.result.agentsMd).toContain('# Privileged Execution Rules');
+   expect(highRes.result.agentsMd).toContain('严禁手填派生格');
+
+   // 3) blind eval (system_prompt: '' + no skill_dirs): ZERO --agent, ZERO AGENTS.md rules
+   const t3Dir=join(root,'t3');
+   await mkdir(t3Dir,{recursive:true});
+   const blindRes=await runAgy({
+    ...baseOpts,
+    directory:t3Dir,
+    privilege_tier:'highest',
+    developer_instructions:'',
+    agy_options:{agents_dir:agentsDir,auto_resume:false},
+   });
+   expect(blindRes.result.agentName).toBeNull();
+   expect(blindRes.result.agentsMd).toBeNull();
+   expect(await cleanupStaleEphemeralAgyAgents(agentsDir)).toEqual([]);
+
+   // 4) fresh_authoring with input/project-context/skill/SKILL.md: promotes SKILL.md via --agent with inheritMcp: true & cleans up
+   const freshDir=join(root,'fresh-role');
+   await mkdir(join(freshDir,'input','project-context','skill'),{recursive:true});
+   await writeFile(join(freshDir,'input','project-context','skill','SKILL.md'),'---\nname: ale\ndescription: d\n---\n# 出题最高特权铁律');
+   const freshWork=join(root,'fresh-work');
+   await mkdir(join(freshWork,'output'),{recursive:true});
+   const fakeAgyFresh=join(root,'fake-agy-fresh');
+   await writeFile(fakeAgyFresh,`#!${process.execPath}
+import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+const args=process.argv.slice(2);
+await Bun.stdin.text();
+const agentIdx=args.indexOf('--agent');
+const agentName=agentIdx>=0?args[agentIdx+1]:null;
+const agentsDir=${JSON.stringify(agentsDir)};
+const agentBody=agentName&&existsSync(join(agentsDir,agentName+'.md'))?readFileSync(join(agentsDir,agentName+'.md'),'utf8'):null;
+writeFileSync(join(${JSON.stringify(freshDir)},'output','result.json'),JSON.stringify({ok:true,agentName,agentBody}));
+console.log(JSON.stringify({event:'init',conversation_id:'conv-fresh-t1',init:{model:'gemini-4-neon'}}));
+console.log(JSON.stringify({event:'step_update',step_update:{conversation_id:'conv-fresh-t1',step_index:1,state:'DONE',step_type:'agent_response'}}));
+console.log(JSON.stringify({event:'result',result:{conversation_id:'conv-fresh-t1',status:'SUCCESS',response:JSON.stringify({ok:true}),usage:{input_tokens:10,output_tokens:5,total_tokens:15}}}));
+`);
+   await chmod(fakeAgyFresh,0o755);
+   const freshTierRes=await runAgy({
+    binary:fakeAgyFresh,
+    directory:freshDir,
+    execution_profile:'fresh_authoring',
+    working_directory:freshWork,
+    prompt:'执行出题',
+    model:'agy:gemini-4-neon',
+    reasoning_effort:'high',
+    schema:{type:'object'},
+    validate:v=>v as any,
+    agy_options:{agents_dir:agentsDir,auto_resume:false},
+   });
+   expect(freshTierRes.result.agentName).toMatch(/^ai-distill-run-\d+-/);
+   expect(freshTierRes.result.agentBody).toContain('inheritMcp: true');
+   expect(freshTierRes.result.agentBody).toContain('出题最高特权铁律');
+   expect(await readdir(agentsDir)).toEqual(['jack-core.md']);
+  }finally{
+   await rm(root,{recursive:true,force:true});
   }
  });
 });

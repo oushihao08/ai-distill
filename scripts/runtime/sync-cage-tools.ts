@@ -12,7 +12,7 @@ async function main(): Promise<void> {
   const projIdx = args.indexOf('--project');
   const projectFilter = projIdx >= 0 ? args[projIdx + 1]?.trim() : undefined;
   if (projIdx >= 0 && (!projectFilter || projectFilter.startsWith('--'))) {
-    console.error('参数错误：--project 需要指定主项目目录名（如 ALE 或 初牛）');
+    console.error('参数错误：--project 需要指定主项目目录名（如 阿里ALE 或 初牛）');
     process.exit(1);
   }
 

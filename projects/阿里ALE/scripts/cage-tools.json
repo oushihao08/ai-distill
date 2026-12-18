@@ -1,0 +1,11 @@
+{
+  "schema_version": "ai_distill.cage_tools.v1",
+  "pinned": false,
+  "shared_office_lint": "scripts/office_lint.py",
+  "verifier_bundle": {
+    "tail_path": "scripts/ale_grader_tail.py",
+    "output_script_path": "scripts/ale_grader_lib.py",
+    "skill_asset_filename": "ale_grader_lib.py",
+    "banner": "ALE deterministic offline grading library (OOXML formula evaluator, document extractor, frozen input hash verifier, and GradeReporter)."
+  }
+}

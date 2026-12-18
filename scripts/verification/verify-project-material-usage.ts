@@ -203,7 +203,7 @@ try{
  check('新题只创建出题与归档步骤',(await pool.query('SELECT ordinal FROM ai_distill.steps WHERE workflow_id=$1 ORDER BY ordinal',[questionId])).rows.map(r=>r.ordinal).join(',')==='4,8');
  await mkdir(join(root,'skill'),{recursive:true});await writeFile(join(root,'skill','SKILL.md'),'---\nname: synthetic-period-flow\ndescription: Synthetic queue verification only\n---\n只使用本次附件，生成文字计算题。');
  await pool.query('UPDATE ai_distill.projects SET local_skill_path=$2 WHERE id=$1',[winner.id,join(root,'skill')]);
- await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config",[winner.id,JSON.stringify({provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low'})]);
+ await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config",[winner.id,JSON.stringify({provider:'codex',model:'gpt-6.3-astra',reasoning_effort:'medium'})]);
  const author=await request(`/workflows/${questionId}/author`,{});
  check('出题经真实HTTP入队',author.status===202);
  await runNextAuthoring(pool,root,async options=>{
@@ -227,7 +227,7 @@ try{
  const redactedWorkbook=await request(`/projects/${winner.id}/export`,{});check('脱敏题生成项目XLSX导出',redactedWorkbook.status===201&&redactedWorkbook.body.status==='succeeded'&&redactedWorkbook.body.workflow_count===1);
  const originalPhase=await phase('原文模式验收项目',1);
  await pool.query('UPDATE ai_distill.projects SET local_skill_path=$2 WHERE id=$1',[originalPhase.id,join(root,'skill')]);
- const originalConfig={provider:'codex',model:'gpt-6.1-sol',reasoning_effort:'low',material_source_mode:'original'};
+ const originalConfig={provider:'codex',model:'gpt-6.3-astra',reasoning_effort:'medium',material_source_mode:'original'};
  await pool.query("INSERT INTO ai_distill.project_step_configs(project_id,ordinal,config) VALUES($1,4,$2) ON CONFLICT(project_id,ordinal) DO UPDATE SET config=EXCLUDED.config,updated_at=now()",[originalPhase.id,JSON.stringify(originalConfig)]);
  const originalLoad=await request(`/projects/${originalPhase.id}/loaded-materials`,{package_id:pkg,revision_id:rev});
  check('原文项目加载原文提取版本而非脱敏结果',originalLoad.status===201&&originalLoad.body.selected_revision_id===rev&&originalLoad.body.selected_redaction_id===null);
@@ -251,7 +251,7 @@ try{
  check('原文题最终材料生成original_docx并写入原文模式manifest',[200,201].includes(originalDocx.status)&&originalDocxRow?.kind==='original_docx'&&originalDocxRow.storage_path.endsWith('.docx')&&JSON.parse(originalManifest??'{}').material_mode==='original');
  const originalXml=spawnSync('python3',['-c',"import zipfile,sys,xml.etree.ElementTree as E; print(''.join(E.fromstring(zipfile.ZipFile(sys.argv[1]).read('word/document.xml')).itertext()))",join(root,'exports',originalDocxRow.storage_path)],{encoding:'utf8'});
  check('实际原文DOCX保留原始号码且无脱敏占位符',originalXml.status===0&&originalXml.stdout.includes('13800138000')&&!originalXml.stdout.includes('138******00'));
- const modeChange=await request(`/projects/${originalPhase.id}/steps/4/config`,{model:'gpt-6.1-sol',reasoning_effort:'low',prompt:'使用本次冻结材料',material_processing_mode:'aliases'},'PUT');
+ const modeChange=await request(`/projects/${originalPhase.id}/steps/4/config`,{model:'gpt-6.3-astra',reasoning_effort:'medium',prompt:'使用本次冻结材料',material_processing_mode:'aliases'},'PUT');
  const frozenAfterModeChange=await readQuestionMaterials(pool,originalQuestionId);
  check('期次切换化名后旧题仍读取冻结原文',modeChange.status===200&&frozenAfterModeChange.origin.kind==='library_v1'&&frozenAfterModeChange.origin.material_mode==='original'&&frozenAfterModeChange.attachments[0]?.content.includes('13800138000'));
  const originalWorkbook=await request(`/projects/${originalPhase.id}/export`,{});

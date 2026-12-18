@@ -55,3 +55,7 @@ description: 创建和管理飞书多维表格、字段、记录和附件；执�
 用户要求将业务题目交付到飞书（含拼接材料PDF/DOCX＋填写出题信息）时，统一复用公共交付实现 `server/publishing/feishu-delivery.ts`（`deliverQuestionToFeishu` / `createFeishuDeliverySession`，由服务端草稿/归档HTTP同步、`batch-dispatch` 与 `feishu local-sync` 共用，支持任意配置了目标或显式传入 `--base-token --table` 的项目），不要自己手拼字段与逐份串行上传：当前业务题目用草稿/归档HTTP同步，显式 `attachment_format:"pdf",combined_material:true`；用户要求CLI时用项目 `feishu draft-sync[-batch]` / `sync[-batch]` 加 `--attachment-format pdf --combined-material [--concurrency 4]`。已核验的冻结材料先合册再多核转换并缓存分册结果，远端附件一致时自动跳过转换与上传。模式、CLI示例与恢复的唯一说明见[项目CLI](../../cli/README.md#豆包飞书交付)，HTTP与共用函数契约见[发布模块](../../server/publishing/README.md#豆包飞书交付)。这些是源码能力，需运行服务加载对应能力标记。
 
 本工具的 file upload / record update 只负责通用传输，不能替代题目版本、材料包身份和完整回执。`feishu local-sync`只适用于用户明确要求本地快照交付，不读取数据库当前版本，也不自动合并多DOCX。批次前后做范围内全表对账；逐题交付按稳定ID搜索后回读命中行，避免重复拉取整表正文。
+
+豆包法律题默认只有文本标答。按当期要求需交附件时，先补齐同版分件再由步骤 8 生成归档 ZIP。正式归档同步自动复用同版文件，核对两列附件与回执。送测输入从 `workflow public-input export` 取得。独立的本地快照路径仅用于另行指定的草稿。
+
+豆包含专家实件的单题按[标答制作与交付](../doubao-answer-review/references/标答制作与交付.md)核验。先 `feishu local-pack`、`local-check`，核对冻结记录和原清单摘要后，显式授权的 V2 `local-sync` 加 `--manifest-sha256`。检查「输入附件」和「标准答案-附件」各自回读。已有行只核验，缺件或不同版停止。写入不明先按原回执、题目 ID、client_token 对账。
