@@ -22,7 +22,7 @@ export async function importPreparedLibraryMaterials(pool:Pool,revisionId:string
  try{
   await db.query('BEGIN');
   const identity=(await db.query('SELECT package_id FROM ai_distill.library_revisions WHERE id=$1',[revisionId])).rows[0];if(!identity)throw conflict('来源版本不存在');
-  const pkg=(await db.query('SELECT id,deleted_at FROM ai_distill.library_packages WHERE id=$1 FOR UPDATE',[identity.package_id])).rows[0];if(!pkg||pkg.deleted_at)throw conflict('材料包不可用');
+  const pkg=(await db.query('SELECT id,deleted_at FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL FOR UPDATE',[identity.package_id])).rows[0];if(!pkg||pkg.deleted_at)throw conflict('材料包不可用');
   const revision=(await db.query('SELECT state,file_count FROM ai_distill.library_revisions WHERE id=$1 FOR UPDATE',[revisionId])).rows[0];if(revision?.state!=='ready')throw conflict('来源版本尚未入库');
   const prior=(await db.query('SELECT j.id,j.input_digest,r.id AS redaction_id FROM ai_distill.library_jobs j LEFT JOIN ai_distill.library_redactions r ON r.redaction_job_id=j.id WHERE j.package_id=$1 AND j.request_key=$2',[pkg.id,requestKey])).rows[0];
   if(prior){if(prior.input_digest!==digest||!prior.redaction_id)throw conflict('请求标识与已有任务不匹配');await db.query('COMMIT');return{job_id:prior.id,redaction_id:prior.redaction_id,reused:true};}

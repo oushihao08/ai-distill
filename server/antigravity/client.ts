@@ -16,6 +16,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {classifyLogError,logEvent,withLogContext} from '../logging';
 import {defaultAgyBinary,resolveAgyModelAndEffort} from './models';
+import {assertAgyGoalCompleted,runAgyFork} from './authoring-session';
 import {
  buildSafeCliEnvironment,
  copyRegularFilesRecursive,
@@ -501,6 +502,13 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
  const fresh=options.execution_profile==='fresh_authoring'&&workspaceMode==='default';
  const outputFormat=options.output_format??'json';
  const observeMode=options.settle_mode==='observe';
+ const session=options.authoring_session;
+ if(session&&(!fresh||observeMode||!session.objective.trim()||options.privilege_tier==='high')){
+  throw new Error('Antigravity 目标与分支仅支持全量注入的普通出题');
+ }
+ if(session?.mode==='fork'&&(options.agy_options?.mode||options.agy_options?.new_project||options.agy_options?.settings)){
+  throw new Error('Antigravity ACP 分支不支持 print 专用设置');
+ }
  if(fresh&&(!options.working_directory||options.isolate_context||options.developer_instructions||outputFormat==='text'||outputFormat==='artifacts'||options.input_files?.length||options.skill_dirs?.length||options.mounts?.length)){
   throw new Error('普通出题执行配置冲突');
  }
@@ -539,18 +547,18 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
   :'【执行环境边界】当前为独立沙箱目录。仅读取和操作当前工作目录（.）内的文件；禁止搜索、读取或遍历上层目录（..）、用户主目录（~ / /Users）或任何外部路径（含宿主全局 Skill 目录）。';
  const combinedDeveloperInstructions=[options.developer_instructions?.trim(),skillNotice,boundaryInstruction].filter(Boolean).join('\n\n');
  const effectivePrompt=`<developer_instructions>\n${combinedDeveloperInstructions}\n</developer_instructions>\n\n${options.prompt}`;
- const stdinMessage=JSON.stringify({event:'user',message:{content:effectivePrompt}})+'\n';
+ const stdinMessage=JSON.stringify({event:'user',message:{content:session?.mode==='goal'?`/goal ${session.objective}`:effectivePrompt}})+'\n';
 
  const mergedSettings={
   ...AGY_SCORE_ISOLATION_SETTINGS,
   ...(options.agy_options?.settings??{}),
  };
  const useSandbox=!fresh&&options.capabilities?.network!==true;
- const disableSlashCommands=options.capabilities?.skills_mode!=='host';
+ const disableSlashCommands=!session&&options.capabilities?.skills_mode!=='host';
 
  let ephemeralAgentName:string|undefined;
  let ephemeralAgentFile:string|undefined;
- if(ws.privilegedInstructions&&ws.effectivePrivilegeTier==='highest'){
+ if((ws.privilegedInstructions||session)&&ws.effectivePrivilegeTier==='highest'){
   const agentsDir=options.agy_options?.agents_dir??join(homedir(),'.gemini','config','agents');
   await cleanupStaleEphemeralAgyAgents(agentsDir);
   await mkdir(agentsDir,{recursive:true,mode:0o700});
@@ -560,7 +568,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
    ephemeralAgentFile,
    renderEphemeralAgyAgentMarkdown({
     name:ephemeralAgentName,
-    body:ws.privilegedInstructions,
+    body:session?[ws.privilegedInstructions,options.prompt].filter(Boolean).join('\n\n'):ws.privilegedInstructions!,
     capabilities:options.capabilities,
     fresh,
    }),
@@ -568,7 +576,10 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
   );
  }
 
- const baseArgs=[
+ const baseArgs=session?.mode==='fork'?[
+  'acp','--disable-telemetry','--dangerously-skip-permissions','--agent',ephemeralAgentName!,...addDirArgs,
+ ]:[
+  ...(session?['--no-server','--settings',JSON.stringify({...mergedSettings,useG1Credits:false})]:[]),
   '--model',resolved.model,
   '--effort',resolved.effort,
   ...(ephemeralAgentName?['--agent',ephemeralAgentName]:[]),
@@ -588,7 +599,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
  ];
 
  const deadline=noTimeout?Infinity:started+timeout_ms;
- const autoResumeAllowed=options.agy_options?.auto_resume!==false&&!observeMode;
+ const autoResumeAllowed=!session&&options.agy_options?.auto_resume!==false&&!observeMode;
  const maxResumes=autoResumeAllowed?MAX_AGY_TRANSIENT_RESUMES:0;
  const maxColdRetries=autoResumeAllowed?MAX_AGY_COLD_RETRIES:0;
  const stallTimeoutMs=options.agy_options?.stall_timeout_ms??(noTimeout?0:AGY_STALL_TIMEOUT_MS);
@@ -600,10 +611,13 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
 
  const buildTelemetry=(termStatus:AgentTelemetry['termination_status']):AgentTelemetry=>{
   const usageObj=accumulatedUsage&&typeof accumulatedUsage==='object'?(accumulatedUsage as Record<string,unknown>):(streamState.completed_result?.usage as Record<string,unknown>|undefined);
-  const inTok=typeof usageObj?.input_tokens==='number'?usageObj.input_tokens:null;
-  const cachedTok=typeof usageObj?.cached_input_tokens==='number'?usageObj.cached_input_tokens:null;
+  const rawIn=typeof usageObj?.input_tokens==='number'?usageObj.input_tokens:null;
+  const cachedTok=session&&typeof usageObj?.cache_read_tokens==='number'?usageObj.cache_read_tokens:
+   typeof usageObj?.cached_input_tokens==='number'?usageObj.cached_input_tokens:null;
+  const inTok=session&&rawIn!==null?rawIn+(cachedTok??0):rawIn;
   const outTok=typeof usageObj?.output_tokens==='number'?usageObj.output_tokens:null;
-  const reasonTok=typeof usageObj?.reasoning_output_tokens==='number'?usageObj.reasoning_output_tokens:null;
+  const reasonTok=session&&typeof usageObj?.thinking_tokens==='number'?usageObj.thinking_tokens:
+   typeof usageObj?.reasoning_output_tokens==='number'?usageObj.reasoning_output_tokens:null;
   const totTok=typeof usageObj?.total_tokens==='number'?usageObj.total_tokens:(inTok!==null&&outTok!==null?inTok+outTok:null);
   return{
    termination_status:termStatus,
@@ -626,7 +640,7 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
  };
 
  const recoverFromDisk=async(reason:string):Promise<AgyRunOutput<T>|undefined>=>{
-  if(!chunkedAuthoringHint)return undefined;
+  if(session||!chunkedAuthoringHint)return undefined;
   try{
    await assembleAgyChunkedOutput(ws.sourceOutput,ws.resultPath,fresh);
    const validated=options.validate(JSON.parse(await readSafeCliResultText(ws.sourceOutput,ws.resultPath,fresh)));
@@ -663,10 +677,24 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
   }
   await ws.writeRequestSnapshot({
    argv:baseArgs,
+   ...(session?{authoring_mode:session.mode,transport:session.mode==='goal'?'agy-print':'agy-acp'}:{}),
    resolved_model:resolved.model,
    configuration_home:options.credentialsHome??process.env.AGY_HOME??join(homedir(),'.gemini','antigravity-cli'),
   });
-  for(let attempt=0;attempt<=maxResumes+maxColdRetries;attempt++){
+  if(session?.mode==='fork'){
+   const fork=await runAgyFork({
+    binary,args:baseArgs,cwd:ws.directory,env:childEnv,signal:options.signal,
+    onProcess:options.onProcess,onKillCleanup:options.onKillCleanup,
+    objective:session.objective,model:resolved.model,effort:resolved.effort,
+    record:async event=>{await ws.eventsFile.write(JSON.stringify(event)+'\n');},
+   });
+   streamState.session_id=fork.parentId;
+   streamState.returned_model=resolved.model;
+   streamState.completed_result={response:fork.response,usage:fork.usage,status:'SUCCESS'};
+   totalTurns=fork.turns;
+   totalTools=fork.tools;
+   invocation={stdout:'',stderr:'',code:0};
+  }else for(let attempt=0;attempt<=maxResumes+maxColdRetries;attempt++){
    const resumingSessionId=attempt>0?streamState.session_id:undefined;
    const prevModel=streamState.returned_model;
    streamState=createAgyStreamSessionState();
@@ -756,6 +784,10 @@ async function runAgyInternal<T>(options:AgyOptions<T>):Promise<AgyRunOutput<T>>
     await ws.eventsFile.write(JSON.stringify({type:'distill.session_resume',conversation_id:streamState.session_id,attempt:nextAttempt,exit_code:invocation.code})+'\n');
    }
    await abortableDelay(backoffMs,options.signal);
+  }
+  if(session?.mode==='goal'){
+   assertAgyGoalCompleted(invocation.code,streamState);
+   await ws.eventsFile.write(JSON.stringify({type:'distill.goal_completed',conversation_id:streamState.session_id})+'\n');
   }
   await ws.eventsFile.close();
   persisted=await ws.persistOutput();

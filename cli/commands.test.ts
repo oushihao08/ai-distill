@@ -1,6 +1,6 @@
 /** CLI 命令契约测试：题目1为合成夹具，验证范围、稳定步骤身份、多模型派发、轻量／完整等待和只读结果边界。 */
 import {describe, expect, test} from 'bun:test';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ApiClient} from './client';
@@ -24,6 +24,57 @@ function fixture(reply: (url: URL, init?: RequestInit) => unknown) {
 }
 
 describe('命令范围和结果', () => {
+  test('作者用量仅投影本地数值，区分增量、轮合计、AGY 原始回执和缺失记录', async () => {
+    const root=await mkdtemp(join(tmpdir(),'usage-cli-'));
+    const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
+    const args=['workflow','authoring','usage','--workspace',root,'--json'];
+    const path=join(root,'output','events.jsonl');
+    try {
+      await mkdir(join(root,'output'));
+      const delta={input_tokens:10,cached_input_tokens:7,output_tokens:3,reasoning_output_tokens:1};
+      const usage={input_tokens:20,cached_input_tokens:14,output_tokens:6,reasoning_output_tokens:2};
+      const events=[
+        {type:'turn.started'}, {type:'distill.usage_delta',delta}, {type:'distill.usage_delta',delta},
+        {type:'turn.completed',usage}, {type:'turn.started'}, {type:'distill.usage_delta',delta},
+        {type:'turn.completed',usage}, {type:'turn.started'}, {type:'turn.completed',usage},
+        {type:'distill.acp_turn',usage:{inputTokens:5,cachedReadTokens:3}},
+        {event:'result',result:{response:'private',usage:{input_tokens:8,other:123}}},
+      ];
+      await writeFile(path,events.map(e=>JSON.stringify(e)).join('\n')+'\n{');
+      const {data}=await runCommand(args,client);
+      expect(data.invalid_lines).toBe(1);
+      expect(data.records.map((r:any)=>r.reconciled).filter((x:any)=>x!==undefined)).toEqual([true,false,null]);
+      expect(data.records[2]).toMatchObject({source:'codex.turn',turn:1,usage:{uncached_input_tokens:6}});
+      expect(data.records.slice(-2)).toEqual([
+        {source:'agy.acp_turn',line:10,usage:{inputTokens:5,cachedReadTokens:3}},
+        {source:'agy.result',line:11,usage:{input_tokens:8}},
+      ]);
+      await rm(path);
+      await writeFile(join(root,'other'),'{}');
+      await symlink(join(root,'other'),path);
+      await expect(runCommand(args,client)).rejects.toThrow('无法读取');
+      expect(calls).toHaveLength(0);
+    } finally {
+      await rm(root,{recursive:true,force:true});
+    }
+  });
+  test('authoring-mode 仅透传到本地作者，本地旧命令保持原请求体', async () => {
+    const {client,calls}=fixture(()=>({results:[{workflow_id:question,status:'queued',attempt_id:attempt}]}));
+    const args=['step','dispatch','author_question','--project',project,'--ids',question];
+    await runCommand(args,client);
+    expect(JSON.parse(String(calls[0]!.init!.body))).toEqual({workflow_ids:[question]});
+    for(const [provider,mode] of [['codex','goal'],['agy','goal'],['agy','fork'],['agy','standard']] as const){
+      await runCommand([...args,'--provider',provider,'--authoring-mode',mode],client);
+      expect(JSON.parse(String(calls.at(-1)!.init!.body))).toEqual({
+        workflow_ids:[question],authoring_settings:{provider,authoring_mode:mode},
+      });
+    }
+    await expect(runCommand([...args,'--authoring-mode','invalid'],client)).rejects.toThrow('authoring-mode');
+    await expect(runCommand([...args,'--web','gemini','--authoring-mode','goal'],client)).rejects.toThrow('authoring-mode');
+    await expect(runCommand([...args,'--provider','gemini-web','--authoring-mode','fork'],client)).rejects.toThrow('authoring-mode');
+    await expect(runCommand(['step','dispatch','publish_export','--authoring-mode','fork'],client)).rejects.toThrow('authoring-mode');
+    expect(calls).toHaveLength(5);
+  });
   test('Gemini 盲测按步骤 4 版本分发公开文本与八栏，拒绝跨版、错卷和覆盖',async()=>{
     const root=await mkdtemp(join(tmpdir(),'ale-blind-'));
     const zip=join(root,'case.zip'), input=join(root,'input'), output=join(root,'output');
@@ -80,6 +131,8 @@ describe('命令范围和结果', () => {
       const args=['workflow','public-input','export','--workflow',question,'--out-dir',out];
       const result=await runCommand(args,api);
       expect(result.data.files.map((f:any)=>f.path)).toEqual(['题面.txt','案卷/案卷.pdf']);
+      expect((await readdir(out)).sort()).toEqual(['案卷','题面.txt']);
+      expect(await readdir(join(out,'案卷'))).toEqual(['案卷.pdf']);
       expect(await readFile(join(out,'题面.txt'),'utf8')).toBe('核算');
       await expect(runCommand(args,api)).rejects.toThrow();
     }finally{await rm(root,{recursive:true,force:true});}
@@ -908,8 +961,14 @@ describe('网页Agent派发参数', () => {
       expect(scoped.help).toContain('queue reconcile-failed');
       const stepHelp=await runCommand(['step','dispatch','--help']);
       const pipelineHelp=await runCommand(['dispatch','pipeline','--help']);
-      expect(stepHelp.help).toContain('ALE专家出题（含 B 组）默认隐藏整理建议');
-      expect(pipelineHelp.help).toContain('ALE专家出题（含 B 组）默认隐藏整理建议');
+      expect(stepHelp.help).toContain('豆包高经济价值（含返修）及 ALE专家出题（含 B 组）隐藏整理建议');
+      expect(pipelineHelp.help).toContain('豆包高经济价值（含返修）及 ALE专家出题（含 B 组）隐藏整理建议');
+      for(const result of [stepHelp,pipelineHelp]){
+        expect(result.help).toContain('按业务填写 answer_requirements');
+        expect(result.help).toContain('--reasoning-effort high 仅覆盖本次出题');
+      }
+      expect(stepHelp.help).toContain('以所选 Skill 目录为工作目录');
+      expect(pipelineHelp.help).toContain('以所选 Skill 目录为工作目录');
       expect(scoped.help).not.toContain('siriser download');
       await expect(runCommand(['nonexistent-group','--help'])).rejects.toThrow('未知命令前缀');
 
@@ -1451,6 +1510,117 @@ describe('网页Agent派发参数', () => {
     }
   });
 
+  describe('library bundle compose', () => {
+    const design = {
+      name: '双卷采购', target_level: 'L4', level_basis: '报价口径影响预算内的选择',
+      blueprint: {
+        unifying_role: '采购负责人', business_scenario: '评选供应商',
+        shared_constraint: '采购预算', cross_pack_coupling: '统一报价口径后择优',
+      },
+    };
+    const roles = [
+      {member_label: '甲', member_role: '甲方含税报价', evidence: '报价单第 1 行'},
+      {member_label: '乙', member_role: '乙方折扣报价', evidence: '折扣表第 2 行'},
+    ];
+
+    test('本地显式选件，独占输出并在后续成员越界时清理半成品', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'compose-local-'));
+      const source = join(root, 'source'), plan = join(root, 'plan.json'), out = join(root, 'out');
+      const {client, calls} = fixture(() => ({}));
+      const args = ['library', 'bundle', 'compose', '--file', plan, '--source-dir', source, '--out-dir'];
+      const members = roles.map((role, i) => ({...role, files: [i === 0 ? 'a.txt' : 'b.txt']}));
+      try {
+        await mkdir(source);
+        await Promise.all([
+          writeFile(join(source, 'a.txt'), '甲\r\n'),
+          writeFile(join(source, 'b.txt'), '乙'),
+          writeFile(plan, JSON.stringify({bundles: [{...design, members}]})),
+        ]);
+        const result = await runCommand([...args, out], client);
+        expect(result.data.bundles[0].target_level).toBe('L4');
+        expect((await stat(out)).mode & 0o777).toBe(0o700);
+        expect((await stat(join(out, '001', 'manifest.json'))).mode & 0o777).toBe(0o600);
+        await expect(runCommand([...args, out], client)).rejects.toThrow();
+        expect(await readFile(join(out, '001', 'materials', '附件1', 'a.txt'), 'utf8')).toBe('甲\r\n');
+        expect(await readFile(join(out, '001', 'materials', '附件2', 'b.txt'), 'utf8')).toBe('乙');
+        members[1].files = ['../plan.json'];
+        await writeFile(plan, JSON.stringify({bundles: [{...design, members}]}));
+        const invalid = join(root, 'invalid');
+        await expect(runCommand([...args, invalid], client)).rejects.toThrow();
+        await expect(stat(invalid)).rejects.toMatchObject({code: 'ENOENT'});
+        expect(calls).toHaveLength(0);
+      } finally {
+        await rm(root, {recursive: true, force: true});
+      }
+    });
+
+    test('化名期次仍只检视基础原文，按计划顺序导出提取身份并拒绝跨版及旧化名响应', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'compose-library-'));
+      const plan = join(root, 'plan.json'), out = join(root, 'out');
+      const members = roles.map((role, i) => ({
+        ...role, package_id: [attempt, second][i], revision_id: crypto.randomUUID(),
+        extraction_job_id: crypto.randomUUID(),
+      }));
+      const candidates = members.map(({package_id, revision_id, extraction_job_id}) => ({
+        package_id, used_in_project_group: false,
+        resolved_source: {revision_id, extraction_job_id, redaction_id: null, current_stage: 'extracted'},
+      })).reverse();
+      const response = {
+        material_mode: 'original', candidates, cross_package_collisions: [],
+        project_load_policy: {allow_bundle: true, material_mode: 'redacted', processing_mode: 'aliases', require_prepared: true},
+      };
+      const {client, calls} = fixture(() => response);
+      const args = ['library', 'bundle', 'compose', '--file', plan, '--project', project, '--out-dir'];
+      try {
+        await writeFile(plan, JSON.stringify({bundles: [{...design, members}]}));
+        await runCommand([...args, out], client);
+        expect(JSON.parse(String(calls[0].init?.body))).toEqual({
+          package_ids: [attempt, second], project_id: project, material_mode: 'original',
+        });
+        const payload = JSON.parse(await readFile(join(out, '001', 'create.json'), 'utf8'));
+        expect(payload.request_key).toEqual(expect.any(String));
+        expect(payload.blueprint).toEqual({...design.blueprint, target_level: 'L4'});
+        expect(payload.level_basis).toBeUndefined();
+        expect(payload.members.map((m: {package_id: string}) => m.package_id)).toEqual([attempt, second]);
+        expect(payload.members[0].evidence).toBeUndefined();
+        expect(payload.material_mode).toBe('original');
+        expect(payload.members[0].extraction_job_id).toBe(members[0].extraction_job_id);
+        expect(payload.members[0].redaction_id).toBeUndefined();
+        expect(payload.alias_overrides).toBeUndefined();
+        await expect(runCommand([...args, join(root, 'bad'), '--source-mode', 'redacted'], client)).rejects.toThrow();
+        response.material_mode = 'redacted';
+        await expect(runCommand([...args, join(root, 'old')], client)).rejects.toThrow();
+        response.material_mode = 'original';
+        candidates[0].resolved_source.revision_id = crypto.randomUUID();
+        const stale = join(root, 'stale');
+        await expect(runCommand([...args, stale], client)).rejects.toThrow();
+        await expect(stat(stale)).rejects.toMatchObject({code: 'ENOENT'});
+        expect(calls.map(({url, init}) => [init?.method, url.pathname])).toEqual([
+          ['POST', '/api/material-library/bundles/inspect-candidates'],
+          ['POST', '/api/material-library/bundles/inspect-candidates'],
+          ['POST', '/api/material-library/bundles/inspect-candidates'],
+        ]);
+      } finally {
+        await rm(root, {recursive: true, force: true});
+      }
+    });
+
+    test('永久删除使用独立路径和版本锁，任务目录残留按部分完成返回', async () => {
+      const response = {id: attempt, deleted: true, deleted_redactions: 2, cleanup_pending_job_ids: [second]};
+      const {client, calls} = fixture(() => response);
+      const result = await runCommand(['library', 'bundle', 'delete', '--bundle', attempt, '--version', '4'], client);
+      expect(result.outcome).toBe('partial');
+      expect(result.data).toEqual(response);
+      expect(calls[0].url.pathname).toBe(`/api/material-library/bundles/${attempt}/permanent`);
+      expect(calls[0].init?.method).toBe('DELETE');
+      expect(new Headers(calls[0].init?.headers).get('If-Match')).toBe('4');
+      response.cleanup_pending_job_ids = [];
+      const replay = await runCommand(['library', 'bundle', 'delete', '--bundle', attempt, '--version', '4'], client);
+      expect(replay.outcome).toBe('complete');
+      expect(new Headers(calls[1].init?.headers).get('If-Match')).toBe('4');
+    });
+  });
+
   test('CLI 支持项目级材料加载准入策略查询修改、材料包组合模板/碰撞预检/创建与期次组合建题闭环', async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), 'ai-distill-cli-bundle-'));
     const bundleFile = join(tmpDir, 'bundle.json');
@@ -1460,8 +1630,8 @@ describe('网页Agent派发参数', () => {
         name: '双卷组合',
         template_key: 'budget_pool_competition',
         members: [
-          { package_id: attempt, revision_id: attempt, redaction_id: attempt, member_label: '甲卷' },
-          { package_id: second, revision_id: second, redaction_id: second, member_label: '乙卷' },
+          { package_id: attempt, revision_id: attempt, extraction_job_id: attempt, member_label: '甲卷' },
+          { package_id: second, revision_id: second, extraction_job_id: second, member_label: '乙卷' },
         ],
       }),
     );
@@ -1489,10 +1659,15 @@ describe('网页Agent派发参数', () => {
         return Response.json({ templates: [{ key: 'budget_pool_competition', title: '共享预算池与拨款顺位竞争' }] });
       }
       if (url.pathname === '/api/material-library/bundles/inspect-candidates') {
-        return Response.json({ can_create_redacted_bundle: true, alias_collisions: [] });
+        return Response.json({
+          material_mode: 'original', cross_package_collisions: [],
+          candidates: [attempt, second].map(id => ({
+            package_id: id, resolved_source: {revision_id: id, extraction_job_id: id, redaction_id: null, current_stage: 'extracted'},
+          })),
+        });
       }
       if (url.pathname === '/api/material-library/bundles' && method === 'POST') {
-        return Response.json({ id: bundleId, name: body.name, member_count: 2 });
+        return Response.json({ id: bundleId, name: body.name, member_count: 2, material_mode: 'original', source_revision_id: attempt, source_extraction_job_id: second });
       }
       if (url.pathname === `/api/projects/${project}/loaded-bundles` && method === 'POST') {
         return Response.json({ id: bundleLinkId, project_id: project, bundle_id: bundleId, lock_version: 1 });
@@ -1517,13 +1692,21 @@ describe('网页Agent派发参数', () => {
       expect(tpl.data.templates).toHaveLength(1);
 
       const insp = await runCommand(['library', 'bundle', 'inspect', '--packages', `${attempt},${second}`, '--project', project], client);
-      expect(insp.data.can_create_redacted_bundle).toBe(true);
+      expect(insp.data.material_mode).toBe('original');
+      expect(calls.find(c => c.path.endsWith('/inspect-candidates'))?.body).toEqual({
+        package_ids: [attempt, second], project_id: project, material_mode: 'original',
+      });
 
       const createdBundle = await runCommand(
         ['library', 'bundle', 'create', '--file', bundleFile, '--request-key', attempt],
         client,
       );
       expect(createdBundle.data.id).toBe(bundleId);
+      expect(calls.find(c => c.path.endsWith('/bundles'))?.body).toMatchObject({material_mode:'original',original_first:true});
+      const invalid = JSON.parse(await readFile(bundleFile, 'utf8'));
+      invalid.members[0].redaction_id = attempt;
+      await writeFile(bundleFile, JSON.stringify(invalid));
+      await expect(runCommand(['library','bundle','create','--file',bundleFile], client)).rejects.toThrow();
 
       const loadedBundle = await runCommand(['project', 'materials', 'load-bundle', '--project', project, '--bundle', bundleId], client);
       expect(loadedBundle.data.id).toBe(bundleLinkId);
@@ -1983,6 +2166,22 @@ describe('网页Agent派发参数', () => {
         },
       },
     ]);
+  });
+
+  test('dispatch pipeline --bundles 预览只用中性题名和明确的材料档位', async () => {
+    const {client} = fixture(url => {
+      if (url.pathname === `/api/projects/${project}`) return {project: {id: project, name: '初牛', parent_name: '初牛'}};
+      if (url.pathname === `/api/material-library/bundles/${attempt}`) {
+        return {name: '原始企业名-L3', source_revision_id: second, blueprint: {target_level: 'L4-C+'}};
+      }
+      return {};
+    });
+    const result = await runCommand(['dispatch', 'pipeline', '--project', project, '--bundles', attempt, '--dry-run'], client);
+    expect(result.data.manifest.tasks[0].input).toMatchObject({
+      load_bundle_id: attempt,
+      title: `业务任务_${attempt.slice(0, 8)}`,
+      target_level: 'L4',
+    });
   });
 
   test('dispatch pipeline --source-dirs 生成完整四段式流水线清单并支持 --out 与 --dry-run', async () => {
@@ -2531,7 +2730,7 @@ test('dispatch pipeline 区分 ALE专家出题默认直出、单模摸底与双�
   validateManifest(resume);
   expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.options).toEqual({feedback_max_question_mean:40});
   expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.preset).toBe('formal_platform_3slots');
-  expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.max_parallel_subruns).toBe(3);
+  expect(resume.tasks.find((t: any) => t.id.endsWith('-cal')).input.max_parallel_subruns).toBe(2);
   const pilot = await runCommand([
     'dispatch', 'pipeline', '--project', project, '--ids', wfFresh,
     '--preset', 'pilot_platform_2slots', '--dry-run',
@@ -2539,7 +2738,7 @@ test('dispatch pipeline 区分 ALE专家出题默认直出、单模摸底与双�
   const pilotManifest = pilot.data.manifest as any;
   validateManifest(pilotManifest);
   expect(pilotManifest.tasks.find((t: any) => t.id.endsWith('-cal')).input).toMatchObject({
-    step_key: 'ale_expert_platform_eval', preset: 'pilot_platform_2slots', max_parallel_subruns: 2,
+    step_key: 'ale_expert_platform_eval', preset: 'pilot_platform_2slots', max_parallel_subruns: 1,
   });
   expect(resume.tasks.find((t: any) => t.id.endsWith('-gate')).input.options).toBeUndefined();
   authoringStatus = 'failed';
@@ -2639,4 +2838,31 @@ test('question list 与 result list 支持 --q 与 --field 并校验非法字段
 
   await expect(runCommand(['result','list','--q','test','--field','bad'], client)).rejects.toThrow('--field 须为');
   await expect(runCommand(['question','list','--project',project,'--q','test','--field','bad'], client)).rejects.toThrow('--field 须为');
+});
+
+test('library import 与 library package list 支持批次、分级与画像参数', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lib-meta-'));
+  const manifest = join(root, 'manifest.json');
+  const src = join(root, 'a.txt');
+  const profile = join(root, 'profile.json');
+  const {client, calls} = fixture(() => ({id:'job-1',status:'queued',items:[],total_count:0}));
+  try {
+    await writeFile(src, '案件材料正文');
+    await writeFile(manifest, JSON.stringify({files:[{path:'a.txt'}]}));
+    await writeFile(profile, JSON.stringify({domain:'民间借贷',source_quality:'unreviewed'}));
+    await runCommand(['library','import','--name','测试包','--request-key',project,'--manifest',manifest,'--source-batch','wx-b1','--material-grade','L4','--description','首批材料','--tags','wx,civil','--profile-file',profile], client);
+    const body = calls[0].init!.body as FormData;
+    expect(body.get('source_batch')).toBe('wx-b1');
+    expect(body.get('material_grade')).toBe('L4');
+    expect(body.get('description')).toBe('首批材料');
+    expect(JSON.parse(String(body.get('tags')))).toEqual(['wx','civil']);
+    expect(JSON.parse(String(body.get('package_profile')))).toEqual({domain:'民间借贷',source_quality:'unreviewed'});
+
+    await runCommand(['library','package','list','--source-batch','wx-b1','--material-grade','ungraded','--domain','民间借贷'], client);
+    expect(calls[1].url.searchParams.get('source_batch')).toBe('wx-b1');
+    expect(calls[1].url.searchParams.get('material_grade')).toBe('ungraded');
+    expect(calls[1].url.searchParams.get('domain')).toBe('民间借贷');
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
 });

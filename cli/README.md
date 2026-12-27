@@ -1,5 +1,9 @@
 # 本机与远程工作流 CLI
 
+`step dispatch author_question` 可加 `--authoring-mode standard|goal|fork`，仅本地 Codex、AGY，传入 `authoring_settings.authoring_mode`。指定 `goal` 时由服务端冻结主项目 `GOAL.md`，缺省沿用 Skill 入口。详见[限制与恢复](../server/authoring/README.md#原生作者会话)。
+
+在 Worker 所在机器运行 `bun run ai-distill workflow authoring usage --workspace <本次author目录> --json`，离线读取 `output/events.jsonl`。查看[明细、合计与缺失值口径](../server/authoring/README.md#本地作者工具)。
+
 <a id="gemini-native"></a>
 
 ## Gemini 原生 Skill 出题
@@ -13,14 +17,13 @@
 ```sh
 bun run ai-distill gemini skill list --json
 bun run ai-distill gemini skill sync --project ALE专家出题 --skill legal
-bun run ai-distill gemini skill sync --project 豆包高经济价值
 bun run ai-distill queue show --json
 bun run ai-distill step dispatch author_question --project "$PROJECT_ID" --ids "$WORKFLOW_ID" --provider gemini-web --skill-path legal --json
 bun run ai-distill gemini task status --workflow "$WORKFLOW_ID" --attempt "$ATTEMPT_ID" --json
 bun run ai-distill gemini task resume --workflow "$WORKFLOW_ID" --attempt "$ATTEMPT_ID" --json
 ```
 
-两条 sync 按项目选一条，仅在授权安装时执行。同名默认拒绝，明确授权覆盖才加 `--replace`。先前手动安装的同名项缺本机指纹登记。list 仅核对可见名称。派发使用期次 UUID 和既有工作流 UUID，豆包省略 `--skill-path legal`。禁止混用 `--model`、`--effort`、`--web`。派发沿用步骤 4 run-batch，取返回的 attempt ID。
+仅在授权安装时执行 `sync`。同名默认拒绝，明确授权覆盖才加 `--replace`。先前手动安装的同名项缺本机指纹登记。list 仅核对可见名称。派发使用期次 UUID 和既有工作流 UUID（仅 `ALE专家出题` 支持 `gemini-web`；`豆包高经济价值` 与 `豆包高经济价值-返修` 统一走系统 Worker 出题：`step dispatch author_question` 或 `dispatch pipeline`）。禁止混用 `--model`、`--effort`、`--web`。派发沿用步骤 4 run-batch，取返回的 attempt ID。
 
 status 合并本机回执和 HTTP 原尝试状态。仅原尝试 failed、已有会话且需要回收时执行 resume。每次只取原包或查询原会话一次，仍在生成时稍后再查。收件走 recover-draft 新增尝试，核对返回的新 ID。断线先查原 ID 和当前投影。无回执、发送结果不明或来源变化时先对账，禁止自动重发。详见 [运行边界](../server/web-agent/README.md#gemini-native)。
 
@@ -44,13 +47,13 @@ bun run ai-distill gemini blind grade --workflow "$WORKFLOW_ID" --input-dir "$RU
 
 `agent config show` 查看通用 Agent，`system prompts show` 查看新期出题的 `authoring_defaults`，二者初始值为 `gpt-6.3-astra medium`。既有期次用 `project settings show --project UUID` 核对步骤覆盖。
 
-出题用 `--skill-path` 选择目录，`--provider codex --model gpt-6.3-astra --reasoning-effort medium` 指定本次模型与强度。Codex / AGY 默认最高级注入所选 Skill 的全部文本，二进制列路径与摘要。
+所有项目可用 `project update --project <UUID> --skill-path <目录>` 设置主项目共享 Skill（影响同主项目各期）。出题用 `--skill-path` 单次选择目录，本地 Worker 以所选目录作为作者 `cwd`。用 `--provider codex --model gpt-6.3-astra --reasoning-effort medium` 指定本次模型与强度。临时高档用 `--provider codex --model gpt-6.3-astra --reasoning-effort high`，只覆盖本次派发。Codex / AGY 默认最高级注入所选 Skill 的全部文本，二进制列路径与摘要。
 
 现有 Hono HTTP API 的命令行客户端与受限本地文件工具。Agent 默认直接调用本机 `http://127.0.0.1:3700` API；用户明确要求命令行时使用本 CLI。任何命令均不直连 PostgreSQL 或 SQLite 改写状态、不内置第二套评分/达标算法。
 
 ### 步骤 4 解题锚点
 
-本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`ALE专家出题` 两个主项目默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。网页端没有本机工具。运行 `bun run ai-distill project settings show --project <UUID> --json`，`solution_anchors` 返回主项目默认值 `project_default`、本期覆盖 `override`（继承时为 null）和本地生效值 `local_author`。
+本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`豆包高经济价值-返修`、`ALE专家出题` 默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地 Worker 作者。网页端没有本机工具。运行 `bun run ai-distill project settings show --project <UUID> --json`，`solution_anchors` 返回主项目默认值 `project_default`、本期覆盖 `override`（继承时为 null）和本地生效值 `local_author`。
 
 用 `project settings apply --project <UUID> --file <设置.json>` 提交本期**完整**的 `steps.author_question` 配置。保留已有模型、提示、材料模式和流程字段，在该对象顶层设置 `solution_anchors` 为布尔值，省略此键恢复继承。该接口整体替换步骤配置。`show` 仅展示配置。作者在本次工作区用 `focus ID ...` 取整卡，空选时按 `next` 提示处理。使用 [私有记事本](../server/authoring/README.md) 核对执行，设置回读只说明选择。
 
@@ -105,7 +108,7 @@ bun run ai-distill queue --help
 
 ## 3. 全局材料库、期次加载与分页
 
-1. **原子提取入库与版本**：`library import --name 名称 --request-key UUID --manifest JSON [--pdf-provider glm-ocr|mineru-api|mineru-cli] [--preserve-images]`（提取全部成功才生成正式包/版本；`manifest` 为 `{"files":[{"path":"...","redaction_mode":"model"|"declared_redacted","image_review_required"?:true}]}`）；已有包更新用 `library revision create --package UUID --version N ...`，查看包详情/引用与版本用 `library package show|usage --package UUID`、`library package revisions --package UUID`；均用 `library job wait --job UUID` 等待终态。
+1. **原子提取入库与版本**：`library import --name 名称 --request-key UUID --manifest JSON [--description 说明] [--tags 标签1,标签2] [--source-batch 批次] [--material-grade L1|L2|L3|L4|L4+|L4-C+|L5] [--profile-file JSON] [--pdf-provider glm-ocr|mineru-api|mineru-cli] [--preserve-images]`（提取全部成功才生成正式包/版本；`manifest` 为 `{"files":[{"path":"...","redaction_mode":"model"|"declared_redacted","image_review_required"?:true}]}`；`library package list` 与 `library package update` 支持 `--source-batch`/`--material-grade`/`--domain` 检索及 `package_profile` 结构化画像维护）；已有包更新用 `library revision create --package UUID --version N ...`，查看包详情/引用与版本用 `library package show|usage --package UUID`、`library package revisions --package UUID`；均用 `library job wait --job UUID` 等待终态。
 2. **提取与脱敏任务**：`library job start --revision UUID --kind intake|extract|redact --target local|server --request-key UUID [--project 期次UUID] [--extraction-job UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON]`。`aliases` 默认走本机 Agent 化名，也可显式指定统一 API 模型通道；`original` 期次无需 `redact`。
 3. **期次模式查询、高效加载与一键建题（推荐 Agent 优先使用 `onboard`）**：
    - **速查期次处理模式与加载统计**：`project materials mode --project UUID`；`project materials summary --project UUID [--processing-mode aliases|original|mask]`（省略 `--processing-mode` 时自动读取当前期次模式）。
@@ -133,10 +136,12 @@ bun run ai-distill queue --help
      bun run ai-distill project materials policy-update --project <期次UUID> --required-stage prepared --allow-bundle false --json
      bun run ai-distill project materials policy-reset --project <期次UUID> --json
 
-     # 轻量检视多个候选单包的字数/估算Token、分册目录、主项目占用及跨包同名冲突，创建组合落库并加载/移除/恢复/建题：
+     # 检视基础包原文目录、提取身份、主项目占用和文件同名冲突，创建组合后按下文单独处理整包脱敏：
      bun run ai-distill library bundle templates --json
      bun run ai-distill library bundle inspect --packages <UUID1,UUID2,UUID3> --project <期次UUID> --json
      bun run ai-distill library bundle create --file bundle.json --request-key <UUID> --json
+     bun run ai-distill library bundle show --bundle <BUNDLE_UUID> --json
+     # 确认组合包已满足期次模式和整理要求后，再执行已授权的加载/移除/恢复/建题：
      bun run ai-distill project materials load-bundle --project <期次UUID> --bundle <BUNDLE_UUID> --json
      bun run ai-distill project materials bundles --project <期次UUID> [--include-removed] --json
      bun run ai-distill project materials remove-bundle --project <期次UUID> --link <BUNDLE_LINK_UUID> --version 1 --json
@@ -146,6 +151,63 @@ bun run ai-distill queue --help
 4. **搜索批处理**：`library batch plan --kind intake|extract|redact|prepare (--project-query 简称 | --project UUID | --q 词) [...] --out 清单.json`（全分页扫描并以 **AND** 冻结范围）→ `library batch run --file 清单.json`（容量不足或未知写入自动停止，同文件可幂等续跑）。
 5. **Codex 本地材料计划导出/导入**：`library documents export --plan JSON --out 新目录` 校验原文摘要并机械生成分册预览；`library documents import --plan JSON --request-key UUID` 正式入库脱敏结果。
 6. **分页与轻量参数**：`library package list`（默认 30，按 `total_count` 翻页）、`library imports list`（默认 50）、`library package revisions`、`library prepare list [--summary-only]`（默认 20，`--summary-only` 省去完整 JSONB）、`library redaction show [--metadata-only]`、`project materials list`、`project material uses/events`、`question list`（`--page/--limit`，1–1000；支持 `--q` 与 `--field all|title|task_name|task_type|question|attachments|rubric|answer_approach|reference_answer` 按出题内容与附件字段检索）、`material-package list`、`result list`（默认 100，最大 500；支持 `--q` 与 `--field` 多字段检索）、`export list` 均支持服务端分页。
+
+<a id="bundle-compose"></a>
+
+## 按目标规格组合材料
+
+CLI 创建时携带 `original_first: true` 并核对返回的组合原文版本与提取任务。服务端原件使用 `library job start --target server` 配合 API 设置。本机离线任务键按组合自身的 `redact-<原文版本ID>`、`prepare-<化名ID>` 绑定。
+
+由 [material-bundle-composer](../toolSkills/material-bundle-composer/SKILL.md) 读取**未脱敏原文**并写方案。CLI 可批量复制本地选件或核对库内原文版本，入口为 [bundle-compose.ts](bundle-compose.ts) 和 [bundle-local.ts](bundle-local.ts)。三种用法任选其一。
+
+```sh
+bun run ai-distill library bundle compose --file plan.json --source-dir ./原始材料 --out-dir ./本地候选 --json
+bun run ai-distill library bundle compose --file plan.json --project "$PROJECT" --out-dir ./期次候选 --json
+bun run ai-distill library bundle compose --file plan.json --out-dir ./全局候选 --json
+```
+
+方案根为 `{"bundles":[... ]}`。完整本地例子见手册第 3 节。每组使用以下字段。
+
+| 字段 | 约定 |
+|---|---|
+| `name`、`target_level`、`level_basis` | 名称（1–180 字）、目标 L3 / L4 / L4+ / L4-C+ / L5、私有选档依据。档位由操作人或 Agent 按来源指定，不能自动换算为题目级别或验证结果 |
+| `blueprint` | 作者可见的四个文本字段 `unifying_role`、`business_scenario`、`shared_constraint`、`cross_pack_coupling`。可选的 `template_key` 放在组合顶层，默认 custom |
+| `members` | 按附件顺序列 2–12 个成员。每项包含 `member_label`、`member_role` 和私有 `evidence`，另按来源选下方一种身份 |
+| 本地成员 | `"files":["甲卷/合同.pdf","甲卷/结算.xlsx"]`。显式相对路径，拒绝越界、链接、隐藏或临时路径、空文件、成员内同文件名和同组合重复字节。按原文件名复制，不做提取、裁剪、改写或脱敏 |
+| 库内成员 | 将 `inspect` 的 `package_id` 和 `resolved_source` 里的 `revision_id`、`extraction_job_id` 平铺在成员中。每个成员须为完整基础包，禁止嵌套组合包。成员不传 `redaction_id`、`preparation_id` 或 `files`，组合不传 `alias_overrides` |
+
+库内先用 `library bundle inspect --packages UUID1,UUID2 --project "$PROJECT" --json` 取身份和目录。按原件逐份运行 `library documents show --revision "$REV" --extraction-job "$EXTRACT" --file "$FILE_ID" --json` 读取正文。只接受完整原文提取，排除声明已脱敏的文件和原件直通导览。库内 `inspect`、`compose` 固定向 `POST /api/material-library/bundles/inspect-candidates` 发送 `material_mode: original`，可显式加 `--source-mode original`。即使期次要求化名或整理，选材也只核对原文身份、组合开关和占用。省略 `--project` 时仅检查全局来源。期次加载另核对准入条件。
+
+**收件与恢复**
+
+- `--out-dir` 必须指向来源外已有父目录下的新目录。目录 0700、文件 0600。按计划顺序生成 `001/`、`002/` 等。每组 `manifest.json` 留存证据与设计依据。整批成功后写 `index.json`，状态为 `candidate`。正常异常退出会清理本次新建目录，进程强杀后缺索引的目录不能视为成功。
+- 本地组可取 `001/materials/附件1/` 等文件，清单内 `source` 相对源根，`path` 相对 materials，附大小与 SHA-256。仅复制选定材料，未获得库内 ID。跨组引用相同文件可用于方案对照，登记互斥关系后再决定采用哪组。
+- 库内组输出 `001/create.json`，不下载原件。目标写入蓝图、标签和可搜索说明。私有依据与检视冲突仅存本地。确认要保存时用 `library bundle create --file ./期次候选/001/create.json --json`，接 `library bundle show --bundle "$ID" --json`。保持原请求键和原文件，断连按原键对账，不要重新 compose 以重试写入。
+- `create` 固定使用 `material_mode: original`，冻结基础包、版本和提取任务，生成独立组合包。创建时不派模型。通过 `library bundle list` 查询组合包，`library package list` 查询基础包。`bundle list --source-mode original` 可查原文创建的组合，`--source-mode redacted` 可查具备整包化名结果的组合及历史化名组合。同一新组合可能同时出现在两种筛选中。指定 `--project` 只返回可供新增加载的新组合。历史组合保留已有引用。
+
+**保存后整包脱敏**
+
+回读 `library bundle show`，取组合自身的 `source_revision_id` 和 `source_extraction_job_id` 作为下方 `REV`、`EXTRACT`。每个脱敏请求使用独立请求键。获得派发授权后，按原件所在执行端发起一次整包化名。下例为本机执行。
+
+```sh
+bun run ai-distill library job start --kind redact --template aliases --target local --revision "$REV" --extraction-job "$EXTRACT" --request-key "$REQUEST" --json
+bun run ai-distill library job wait --job "$JOB" --timeout 1h --json
+bun run ai-distill library bundle show --bundle "$ID" --json
+```
+
+超时沿原任务 ID 查询。核对任务终态、`redaction_status` 和 `bundle_redaction_id`。期次要求整理时再按加载模式对组合自身办理整理。成员已有化名结果不参与组合或整包脱敏。
+
+**归档与永久删除**
+
+`library bundle archive` 保留版本和脱敏结果，可用 `restore` 恢复。明确要永久删除时用 `show` 返回的 `lock_version` 作为 `VERSION`。期次仍加载、题目已有冻结引用或存在在途任务时，服务拒绝删除。
+
+```sh
+bun run ai-distill library bundle delete --bundle "$ID" --version "$VERSION" --json
+```
+
+该命令向 `DELETE /api/material-library/bundles/:id/permanent` 发送 `If-Match`，永久删除组合包及其独立脱敏结果，保留基础包、基础包脱敏结果及永久占用。回执 `deleted_redactions` 为已删除的整包脱敏数。若 `cleanup_pending_job_ids` 非空，CLI 返回 `partial`（退出码 2），记录已删除，到对应任务执行端以原 `--bundle` 和原 `--version` 重放，直至待清理列表为空。断连后使用同一组参数取回删除回执。历史共享目录或归属不明时先核实归属。
+
+`dispatch pipeline --bundles` 为新组合生成中性题名，按 `--level` 或蓝图中的明确档位建题。L4+、L4-C+ 映射到建题接口的 L4，组合自身保留原标注。
 
 ## OFD与超限PDF上传前准备
 
@@ -157,9 +219,12 @@ bun run ai-distill library files prepare --manifest /绝对路径/原件清单.j
 
 成功后使用输出目录下的 `manifest.json` 执行 `library import` 或 `library revision create`；任一文件失败写 `failed.json` 且不生成 `manifest.json`。
 
-## 材料整理
+## 材料整理（暂时废弃）
 
-`step dispatch author_question` 与 `dispatch pipeline` 采用同一项目策略。ALE专家出题（含 B 组）默认隐藏整理摘要、候选组合及同期已用方向。`workflow material-scope sync` 仍同步来源与可见范围。
+> [!WARNING]
+> **当前暂时废弃（2026-12-22 起）**：Agent/API 材料整理（`library prepare start|resume|diagnose|list|show`、`--require-prepared`、`--required-stage prepared` 及 `batch`/`offline` 的 `prepare` 阶段）已在所有环境默认关闭（`require_prepared=false`）。完成脱敏（`redacted`）后直接加载建题与导出 DOCX/PDF（零影响）。仅保留命令与接口用于历史记录只读兼容；`library files prepare` 本地格式预处理**不受影响**。
+
+`step dispatch author_question` 与 `dispatch pipeline` 采用同一项目策略。豆包高经济价值（含返修）与 ALE专家出题（含 B 组）隐藏整理摘要、候选组合及同期已用方向。`workflow material-scope sync` 仍同步来源与可见范围。
 
 - **启动与续作**：`library prepare start --revision UUID (--redaction UUID | --extraction-job UUID) --request-key UUID [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 30m|0 | --no-timeout] [--force]`；失败/取消任务显式恢复用 `library prepare resume --job UUID --request-key UUID [--execution-timeout 30m|0 | --no-timeout]`。同样地，`library job start`、`library batch run`、`step dispatch`、`custom-step run` 与 `dispatch pipeline` 均支持 `--execution-timeout <时长|0|none>`（如 `45m`、`2h`、`0`）或 `--no-timeout` 按单次请求自定义超时或显式关闭超时。
 - **查询与诊断**：`library prepare list --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N --page-size N] [--summary-only]`；`library prepare show --preparation UUID [--content]`；`library prepare diagnose --job UUID`（仅返回阶段、停止原因与安全计数，不含正文）。
@@ -203,7 +268,7 @@ bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-i
   - `step dispatch author_question` 支持单次指定垂类 Skill `--skill-path <路径/Skill名/目录短名>`、覆盖 `--provider codex|agy --model 模型 --reasoning-effort 等级`，或改走网页通道 `--web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]`。
 - **项目隔离定制步骤单题控制（`custom-step`）**：
   - `custom-step list --workflow UUID` 查看该项目注册的定制步骤、就绪状态与活跃子任务数；
-  - `custom-step run --workflow UUID --step KEY [--file JSON]` 入队运行（**必须按所选 `preset` 单波全量并发入队，严禁压低 `max_parallel_subruns` 分波跑**：如 ALE 持久化键 `ale_calibrate_8plus1` 默认传 `{"preset":"formal_5","max_parallel_subruns":5}`［对齐买方恰 5 次校准规范；快速抽测传 `{"preset":"sample_3","max_parallel_subruns":3}`］、ALE专家出题 `ale_expert_platform_eval` 默认 `pilot_platform_2slots`（深审后 `gpt-6.1-sol / medium` 单模盲答），正式双模传 `{"preset":"formal_platform_3slots","max_parallel_subruns":3}`、初牛传 `{"preset":"formal_3models","max_parallel_subruns":3}`；仅修判分脚本未改题面时传 `{"regrade_only":true}` 秒级重评）；
+  - `custom-step run --workflow UUID --step KEY [--file JSON]` 入队运行（**必须按所选 `preset` 单波全量并发入队，严禁压低 `max_parallel_subruns` 分波跑**：如 ALE 持久化键 `ale_calibrate_8plus1` 默认传 `{"preset":"formal_5","max_parallel_subruns":5}`［对齐买方恰 5 次校准规范；快速抽测传 `{"preset":"sample_3","max_parallel_subruns":3}`］、ALE专家出题 `ale_expert_platform_eval` 默认关闭红黄牌深审直接跑盲测（`pilot_platform_2slots`=`1`槽 `gpt-6.1-sol / medium` 单模盲答，正式双模传 `{"preset":"formal_platform_3slots","max_parallel_subruns":2}`；显式传 `"enable_stage1_review":true` 或选 `stage1_review_only` / `formal_platform_redteam_5slots` 时才跑红黄牌）、初牛传 `{"preset":"formal_3models","max_parallel_subruns":3}`；仅修判分脚本未改题面时传 `{"regrade_only":true}` 秒级重评）；
   - `custom-step wait --workflow UUID --step KEY [--timeout 1h]` 有界等待至终态（最长支持 `24h`；全部子运行收束且 `status=succeeded` 返回 `complete`）；
   - `custom-step cancel --workflow UUID --step KEY` 取消在途子任务；`custom-step repair-evaluation --workflow UUID --step KEY --file JSON` 保存结构化返修评价 JSON。
 - **网页 Agent 通道（`web`）**：独立 6 槽位（需 064 迁移），仅支持 `library prepare start --web` 与 `step dispatch author_question --web`；管理命令：`web status`、`web doctor`、`web login --provider deepseek|gemini`、`web close`。
@@ -255,7 +320,7 @@ bun run ai-distill feishu local-check --manifest <快照目录/manifest.json> --
 bun run ai-distill feishu local-sync --manifest <快照目录/manifest.json> --manifest-sha256 <已审清单摘要> --out <新回执.json> --base-token <BASE> --table <TABLE> --json
 ```
 
-`public-input export` 请求 `POST /api/workflows/:id/public-input`，按有效出题版本和当前合册交付格式导出 `题面.txt`、`案卷/`，返回各件顺序、大小及 SHA-256。核对送测权限与冻结输入后只给答题端这两项。出题默认只保存文本标答。需附件的入选题在归档前用 `workflow authoring recover-draft --workflow <UUID> --attempt <最新尝试UUID> --inspect` 核对来源，再将 `--inspect` 换为 `--file <同源恢复请求.json>`。请求须含 `expected_input_digest`、`reason`、完整 `draft`（内含 `reference_answer` 与非空 `reference_files`）。按[制作与核验](../toolSkills/doubao-answer-review/references/标答制作与交付.md)核对新增尝试及新版本，重新核验下游。带 `reference_files` 的豆包题在步骤 8 自动生成可下载标答 ZIP，已归档的 `feishu sync` 从该 ZIP 分件上传，端到端取件不需本地再封包。
+`public-input export` 请求 `POST /api/workflows/:id/public-input`，按有效出题版本和当前合册交付格式导出 `题面.txt`、`案卷/`，返回各件顺序、大小及 SHA-256。核对送测权限与冻结输入后只给答题端这两项。出题时同步保存标答正文和私有分件声明，交付时生成文件。只有旧题缺少所需声明时才在归档前用 `workflow authoring recover-draft --workflow <UUID> --attempt <最新尝试UUID> --inspect` 核对来源，再将 `--inspect` 换为 `--file <同源恢复请求.json>`。请求须含 `expected_input_digest`、`reason`、完整 `draft`（内含 `reference_answer` 与非空 `reference_files`）。按[制作与核验](../toolSkills/doubao-answer-review/references/标答制作与交付.md)核对新增尝试及新版本，重新核验下游。带 `reference_files` 的豆包题在步骤 8 自动生成可下载标答 ZIP，已归档的 `feishu sync` 从该 ZIP 分件上传，端到端取件不需本地再封包。
 
 V1 沿用 DOCX 输入清单。V2 将题面、案卷 PDF、独立标答 DOCX/XLSX/PDF 分区复制，按文件名排序。父目录须存在，快照独占创建。清单含私有答案和判据，仅 `公开/` 用于答题。离线命令核验结构、文件头与字节绑定，工作流和尝试 ID 由操作方对应冻结记录。按[标答核验指引](../toolSkills/doubao-answer-review/references/标答制作与交付.md)另验内容、功能和版式。核对原封包与回读的 `manifest_sha256` 后才可使用该摘要同步。V2 在同一记录分列交付，只新建或核验同版未完成草稿，冲突即停。保留回执，未知状态按原题目 ID、client_token 对账。此路径不写业务库或推进归档。
 

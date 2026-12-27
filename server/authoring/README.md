@@ -1,5 +1,24 @@
 # 出题模块
 
+## 本地作者工具
+
+本地步骤 4 的 standard、Goal、Fork 由 `runAuthoring` 统一挂载 `input/author_work.py`，用法随环境提示传入，项目无需声明。网页作者不挂载。工具按需调用，只依赖 Python 3 标准库。
+
+- 批读时从作者目录运行 `python3 -B input/author_work.py 1:1-50 2 1:51-`。附件序号和行号从 1 开始，闭区间，省略末行即读至末尾。按参数顺序输出来源与行段。某项失败保留其他结果，错误写入 stderr，退出码为 1。仅针对清单文本，原件仍按项目要求读取。
+- 将本次 input 目录加入 Python 模块搜索路径后，`import author_work as w`。用 `w.batch(a=fn_a, b=fn_b)` 并行执行无依赖的零参函数，分别检查返回的 `ok` 及 `value` 或 `error`。相互依赖的工作按顺序执行。
+- 在允许写入的阶段使用 `w.save("v1", data)` 原子发布 JSON 底稿至私有 `output/.author-v1.json`，同名拒绝覆盖。只在本次尝试内用 `w.load("v1")` 引用同口径数据。原件复核与冻结锚点仍按项目要求执行，底稿不进入公开题包、结果 Schema 或后续作答。
+- 在 Worker 本机运行 `bun run ai-distill workflow authoring usage --workspace <authoring-UUID/author> --json`。按事件行号读取 `output/events.jsonl`，只投影用量和定位字段。Codex Goal/Fork 的 `codex.update` 是相邻累计回执的增量，可能跨多个工具。未缓存输入为输入减缓存。对账以 `codex.turn` 为准，避免将两层相加。缺少明细时 `reconciled` 为 null。标准 Codex 可能只有轮合计。AGY 按 `agy.result` 或 `agy.acp_turn` 原回执保留字段，缓存口径依协议而定。
+- 空明细、缺字段、未结束轮次均不能当作零消耗。解析失败的行记在 `invalid_lines`。该命令不触发派发或恢复。工具调用、实际成本及出题质量需结合真实运行核实。
+
+## 原生作者会话
+
+`bun run ai-distill step dispatch author_question --project <期次UUID> --ids <工作流UUID> --authoring-mode goal` 可为本地 Codex、AGY 指定本次模式。省略即 `standard`，原有默认指纹不变。HTTP 使用 `authoring_settings.authoring_mode`。仅适用于本地普通作者，网页和额外挂载的隔离执行不支持原生模式。
+
+- `goal` 在派发时从主项目根（`resolveAuthoringProjectSkill` 的 `hooks_root`）读取可选的 `GOAL.md`，与 `skill/` 或 `skills/` 平级。共享同一主项目根的期次与垂类共用此目标。缺文件和历史无独立目标的任务沿用本次冻结的 `skill/SKILL.md`。目标必须是非空 UTF-8 普通文本文件，目录、符号链接及无效目标拒绝入队。Codex 目标上限 4000 个 Unicode 字符，超限拒绝派发。
+- 项目目标原文与 SHA-256 保存在本次尝试的 `input.authoring_goal`，目标摘要参与输入指纹，Skill 指纹单独保留。Worker 校验目标摘要，把原文作为原生会话目标，沿用完整 Skill、材料清单与交付契约。修改项目目标只影响新派发。普通与分支模式忽略该文件。编码和长度由派发端检查，业务内容由作者执行。
+- `fork` 由父会话读卷后分支，子会话提出候选路线，父会话独立构思后比较并交付。各轮顺序共用一个槽，分支只继承分叉时的上下文。
+- Worker 冻结模式、检查 Skill 指纹，按原契约接收 result.json。取消或断连先用原 attempt 对账，检查私有 output/events.jsonl 与题包，避免重复派发。
+
 <a id="gemini-native"></a>
 
 ## Gemini 原生 Skill 出题
@@ -10,6 +29,10 @@
 
 ## 适用范围与绑定规则
 
+组合题按冻结附件顺序接收。化名组合只传脱敏后可见的各卷附件和中性索引。题面措辞由作者与审查人核对，接收端保留原文。
+
+- 离线出题派发的任务键须为 `author-<workflow_id>`，按题目隔离导出、交回和重放目录。材料库的脱敏与整理任务各用独立键，禁止混用。
+
 - 只显式指定 Codex 驱动时，缺省模型及档位取 `gpt-6.3-astra medium`。显式 AGY 驱动沿用自己的默认模型。常规派发优先使用本期出题配置。
 
 - **当前执行绑定**：以项目、题目、任务、材料包、`revision` 和附件 ID 为准。已派发任务不因正文/配置/提示词/整理结果的内容摘要或环境指纹变化而被拒绝；保留任务取消、最新任务归属、材料集合完整性、结构格式和路径边界检查。摘要字段用于历史记录、内容寻址及缓存。
@@ -19,9 +42,9 @@
 
 ## 豆包法律的私有标答
 
-法律主项目及返修按[出题计划](../lifecycle/projects/doubao-projection.ts)提交完整私有 `reference_answer`。默认 schema 省去分件字段，作答端仍按题面制作文件。公开送测只取题面与案卷。
+法律主项目及返修按[出题计划](../lifecycle/projects/doubao-projection.ts)提交完整私有 `reference_answer` 及轻量 `reference_files`（DOCX 仅存空行分节 `paragraphs` 段号索引，XLSX 仅存无样式 `sheets` 值与白名单公式，纯文本题填 `[]`，零二进制/Base64/样式）。步骤 8 按[共享格式](../../shared/reference-files.ts)实时渲染标答 ZIP；作答端仍按题面制作文件，公开送测只取题面与案卷。
 
-入选后确需附件，按[标答制作与交付](../../toolSkills/doubao-answer-review/references/标答制作与交付.md)复核同源完整草稿，借已有 `recover-draft` 补入私有 `reference_files` 并产生新尝试。步骤 8 才按[共享格式](../../shared/reference-files.ts)渲染。未声明时没有本版标答 ZIP，保存成功不代表附件齐备。
+已出旧题若未声明 `reference_files` 仍保持兼容（不生成标答 ZIP）；确需补入时按[标答制作与交付](../../toolSkills/doubao-answer-review/references/标答制作与交付.md)复核同源完整草稿，借已有 `recover-draft` 补入私有 `reference_files` 并产生新尝试。
 
 有 `reference_files` 时，正文和文件结构共同参与 `question_version`。显式 `recover-draft`、开头修订和主体名称修订复用相同的标答摘要输入。主体名称修订同步处理文件名、工作表和单元格文本。检查点恢复和历史选择沿用当次题包及版本，禁止将其他尝试的文件结构拼接过来。
 
@@ -33,7 +56,7 @@
 bun test ./server/project-folders.test.ts ./server/authoring/jobs.test.ts ./server/authoring/executor.test.ts ./cli/commands.test.ts
 ```
 
-设置 `solution_anchors` 位于步骤 4 配置顶层。省略跟随主项目，布尔值覆盖本期。仅 `豆包高经济价值` 和 `ALE专家出题` 默认开启。普通 `ALE`、豆包医疗、返修和未知项目默认关闭。网页 Agent 缺少本机文件系统，跳过此工具。关闭后仍按各自 Skill 使用原有笔记。
+设置 `solution_anchors` 位于步骤 4 配置顶层。省略跟随主项目，布尔值覆盖本期。`豆包高经济价值`、`豆包高经济价值-返修` 和 `ALE专家出题` 默认开启。普通 `ALE`、豆包医疗和未知项目默认关闭。网页 Agent 缺少本机文件系统，跳过此工具。关闭后仍按各自 Skill 使用原有笔记。
 
 派发时 [jobs.ts](jobs.ts) 取本期覆盖或[共用默认值](../../shared/step-prompts.ts)，将实际指令存入 `system_authoring_prompt`，参与输入摘要；消费时从本次配置取开关，旧任务缺字段按关处理。启用时 [executor.ts](executor.ts) 只向作者提供 `input/solution_anchors.py` 和 `input/delivery.json` 中的 `solution_anchors: true`。末尾提示换阶段回读。项目 Skill 的入口同样声明适用条件。出题、盲答、独审分开，绝不把私有记录拼入公开任务、附件、参考件或评分行。
 
@@ -101,7 +124,7 @@ ALE 法律作者按组读取事实、条件、结论、例外。自审先收起�
 
 步骤 4 先按来源快照确定可见正文和前置文件，再按项目策略 `includePreparationAdvice` 决定作者能否接收整理建议。
 
-**ALE专家出题（含 B 组）默认关闭整理建议。** 新派发跳过候选组合和同期已用方向查询。执行器对旧冻结输入与直接调用也在生成交卷 Schema 前屏蔽 `material_scope`。作者目录没有 `input/material-scope.json`，索引和提示词不引用该文件，交卷不要求 `material_scope_selection`。显式交办、项目 Skill、锚点和原件锁仍按原配置处理。历史产物保留。
+**豆包高经济价值（含返修）与 ALE专家出题（含 B 组）关闭整理建议。** 新派发跳过候选组合和同期已用方向查询。执行器对旧冻结输入与直接调用也在生成交卷 Schema 前屏蔽 `material_scope`。作者目录没有 `input/material-scope.json`，索引和提示词不引用该文件，交卷不要求 `material_scope_selection`。显式交办、项目 Skill、锚点和原件锁仍按原配置处理。历史产物保留。
 
 1. 共享库快照题由`readQuestionMaterials()`读取创建时固定的脱敏正文或提取原文；无本机活动出题尝试时，`enqueueAuthoring()`先通过`syncWorkflowMaterialScope()`对齐同来源最新成功整理结果（也可显式调用`POST /api/workflows/:id/material-scope`）。若快照含材料整理结果，作者收到按文书边界拼成的可见脱敏正文投影，不含整理结果中标记为隐藏的文书；完整来源附件及摘要仍单独冻结以核对来源。隐藏文书同样不进入作答和评分输入，题面、标答和rubric不得依赖它们。旧目录/旧包派生题仍要求步骤1和9成功，并读取该次脱敏数据库产物。不能从当前期次设置切换旧题来源，也不能为缺失快照静默回退旧步骤。
 2. 派发读取当前有效Skill（含期次覆盖及单次请求显式传入的 `skill_path`：同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 与混合布局，接受相对路径、绝对路径、Skill `name` 或子目录短名）及步骤4配置。Skill仅按目标 Skill 目录集合冻结；项目`materials/`、`project.json`与旧题不是本次主动提供的业务输入。
@@ -110,7 +133,7 @@ ALE 法律作者按组读取事实、条件、结论、例外。自审先收起�
 
 ## 执行及隔离
 
-作者每次使用`fresh-desktop-v1`和新会话，在校验过的项目工作目录通过`fresh_authoring`配置运行。固定通用出题规则来自`shared/step-prompts.ts`，项目可配置提示词来自系统默认快照或期次步骤设置；任务输入分别保存并冻结两段内容，出题调用中明确分区。能力、配置目录、权限和MCP初始化由`../agent/`及`../codex/`决定；完整权限下，排除历史文件依靠任务指令，不是文件系统硬隔离。不能仅从声明的工具列表推断真实调用成功。
+作者每次使用`fresh-desktop-v1`和新会话，通过 `fresh_authoring` 运行。所有项目的本地 Worker 都以 `project_prompt.skill_path` 指向的目录为作者 `cwd`，在 `output/request.json` 核对。优先使用本次 `skill_path`，未指定时沿用本题上次仍有效的选择，再按项目配置解析默认 Skill。`project_prompt.workspace_path` 保留项目身份与原有绑定，钩子仍从项目根装配。案卷、记事本和交卷文件随本次尝试独立存放。固定通用出题规则来自`shared/step-prompts.ts`，项目可配置提示词来自系统默认快照或期次步骤设置；任务输入分别保存并冻结两段内容，出题调用中明确分区。能力、配置目录、权限和MCP初始化由`../agent/`及`../codex/`决定；完整权限下，排除历史文件依靠任务指令，不是文件系统硬隔离。不能仅从声明的工具列表推断真实调用成功。
 
 作者执行使用派发时冻结的`timeout_ms`，未设置时默认2小时；到时由现有失败结算释放本机容量。修改项目步骤配置只影响新派发任务，已排队或运行的任务沿用原冻结值。
 
@@ -120,7 +143,7 @@ ALE 法律作者按组读取事实、条件、结论、例外。自审先收起�
 
 含材料整理结果时，`materials`基于不含隐藏文书的可见脱敏投影，`source_files`保留完整冻结来源名称，允许提供的材料范围摘要也只覆盖可见文书；`materials`中的内容摘要参与冻结输入摘要。完整来源附件ID/摘要仍用于题目快照和当前来源绑定。
 
-启动指令直接给出确切结果路径。`input/delivery.json`给出动态schema、结果路径、按需使用的 `check_command`、`project_check_command` 和确定性渲染命令。作者先写`output/result.json`。普通出题与隔离出题均由 `../agent/` 默认按第一级特权（AGY `--agent` + `inheritMcp: true` / Codex `model_instructions_file`）注入冻结 Skill 整棵目录的文本，二进制资源按路径及 SHA-256 引用。附件独立挂载；当前所有项目默认单次出题后直接落盘，仅当策略在 `AuthoringPlan` 显式注册 `post_draft_refine` 时才触发封包前钩子。`output/题目.md`仍可选；正式接收复用原有安全读取与 JSON 解析，不增加内容门槛。聊天末条回复不替代题包。渲染不调用额外模型，也不自动修正文义。公开Markdown排除标答/思路；完整草稿保存在步骤及尝试JSONB。
+启动指令直接给出确切结果路径。`input/delivery.json`给出动态schema、结果路径、按需使用的 `check_command`、`project_check_command` 与确定性渲染命令。作者先写`output/result.json`。普通出题与隔离出题均由 `../agent/` 默认按第一级特权（AGY `--agent` + `inheritMcp: true` / Codex `model_instructions_file`）注入冻结 Skill 整棵目录的文本，二进制资源按路径及 SHA-256 引用。附件独立挂载；当前所有项目默认单次出题后直接落盘，仅当策略在 `AuthoringPlan` 显式注册 `post_draft_refine` 时才触发封包前钩子。`output/题目.md`仍可选；正式接收复用原有安全读取与 JSON 解析，不增加内容门槛。聊天末条回复不替代题包。渲染不调用额外模型，也不自动修正文义。公开Markdown排除标答/思路；完整草稿保存在步骤及尝试JSONB。
 
 步骤4可配置1—120分钟超时，未配置沿用Agent默认值；超时或会话不完整不能因目录中存在文件而提交成功。失败按输入、Agent、校验、保存阶段记录安全原因，正文、提示词与凭证不进入普通日志。私有请求及事件用于受限诊断，不等于普通日志。
 
@@ -164,7 +187,7 @@ before/after钩子由[生命周期模块](../lifecycle/README.md)处理：冻结
 
 ## 项目生命周期隔离
 
-Work专属schema、提示片段、题包同源派生、公开/私有投影和版本字段由[lifecycle/projects/work.ts](../lifecycle/projects/work.ts)注册，经`lifecycle/steps.ts`调用。豆包在`lifecycle/projects/doubao-projection.ts`允许声明文字或文件成果及系统已登记工具需求。`answer_capabilities`如实提供冻结运行现状；作者说明未启用工具、PDF生成或像素渲染等缺口，保留必要工作，不冒充可执行。公共executor不判断项目名称来执行业务。`work-contract.ts`保留旧导入兼容，实际契约在`lifecycle/projects/work-contract.ts`。生成阅读稿的子进程调用同一接收/渲染入口，不序列化第二套项目函数。
+Work专属schema、提示片段、题包同源派生、公开/私有投影和版本字段由[lifecycle/projects/work.ts](../lifecycle/projects/work.ts)注册，经`lifecycle/steps.ts`调用。豆包法律与返修通过 `lifecycle/projects/doubao-projection.ts` 隐藏作答端配置。`answer_capabilities` 保留在队列冻结快照，作者的 `input.json` 与 `delivery.json` 均省略该字段。`registered_tool_names` 仅供统一命名，`result.json` 仍要求按业务填写 `answer_requirements` 和 `reference_files`。公共executor不判断项目名称来执行业务。`work-contract.ts`保留旧导入兼容，实际契约在`lifecycle/projects/work-contract.ts`。生成阅读稿的子进程调用同一接收/渲染入口，不序列化第二套项目函数。
 
 提示正文、schema、字段投影及版本摘要的迁移回归基线位于生命周期模块；当前接收不执行内容准入或Markdown一致性拦截。
 
@@ -172,6 +195,8 @@ Work专属schema、提示片段、题包同源派生、公开/私有投影和版
 
 
 材料使用建议不是出题准入：作者可选一个或多个相容组合，`material_scope_selection`保留主组合的方向、主体、场景及交付，`additional_combinations`保存其余组合。历史单组合保持可读。已用方向/场景仅作参考，参考表缺失、重复或模型未返回选择不阻断题包接收；完整实际选择保存在尝试JSON。参考索引冲突不替代/覆盖其他题目历史。模型正文只包含可见脱敏文书，与作答、评分和材料DOCX范围一致。
+
+> **暂时废弃提示（2026-12-22）**：材料整理（`prepare` / `require_prepared`）已在所有环境默认关闭，新建题脱敏后直进步骤 4。历史整理结果仍可能匹配到新题，是否向作者提供建议由项目策略单独控制。
 
 项目允许提供整理建议且有匹配的材料整理结果时，作者另收到 `material-scope.json`（由`visiblePreparationContext`投影总摘要、可见文书与全可见候选组合，不透传`question_support`）：提示词要求浏览总摘要和全部可见文书标题，相关逐份摘要按线索读取；整理结果仅作索引，案件判断仍以完整可见附件正文为准。整理缺失不阻断出题。
 

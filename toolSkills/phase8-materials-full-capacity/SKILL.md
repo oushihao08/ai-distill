@@ -1,11 +1,13 @@
 ---
 name: phase8-materials-full-capacity
-description: 定时推进高经第八期八个固定来源目录的材料入库、aliases 脱敏和材料整理；逐轮按 Agent/API 两条队列的运行层与等待层真实容量持续补位。仅用于本批 132 个逻辑包。
+description: 定时推进高经第八期八个固定来源目录的材料入库和 aliases 脱敏（材料整理 prepare 当前已暂时废弃）；逐轮按 Agent/API 两条队列的运行层与等待层真实容量持续补位。仅用于本批 132 个逻辑包。
 ---
 
 # 第八期材料满载执行
 
-适用范围：`/Users/jack/Documents/codes/lvgou/ai-distill` 的八个固定来源目录和 `执行观察/phase8-three-roots-materials-20261105/逐包状态表.csv` 中 132 个逻辑包。每个非重复包依次完成 MinerU 原子提取入库、`aliases` Agent 整包脱敏、材料整理。不同来源目录同号 case 独立；同一来源目录的同号子目录合成一包。不得扩大范围或处理出题、作答、评分。
+> **暂时废弃说明（2026-12-22）**：Agent/API 材料整理（`prepare` / `require_prepared`）已在所有环境默认关闭，完成 `aliases` 整包脱敏即可直接加载建题与导出 DOCX/PDF，不再派发 `prepare`。
+
+适用范围：`/Users/jack/Documents/codes/lvgou/ai-distill` 的八个固定来源目录和 `执行观察/phase8-three-roots-materials-20261105/逐包状态表.csv` 中 132 个逻辑包。每个非重复包依次完成 MinerU 原子提取入库、`aliases` Agent 整包脱敏（材料整理已暂时废弃）。不同来源目录同号 case 独立；同一来源目录的同号子目录合成一包。不得扩大范围或处理出题、作答、评分。
 
 ## 每轮执行
 

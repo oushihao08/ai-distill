@@ -224,3 +224,19 @@ test('历史导入保存为text或scanned类别的DOCX原件可在新revision与
   expect(job.package_id).toBe('pkg-1');
  }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('validates restrained source_batch, material_grade and package_profile and keeps default list query compact',async()=>{
+ expect(validateLibraryPackageInput({name:'批量案卷',description:'第一批',tags:['wx'],source_batch:' wx-20261222 ',material_grade:'L4',package_profile:{domain:'民间借贷',procedure_stage:'民初一审',evidence_shape:'全卷扫描PDF',complexity_traits:['多当事人'],source_quality:'good',grade_note:'含抵押与担保交叉'}})).toEqual({
+  name:'批量案卷',description:'第一批',tags:['wx'],source_batch:'wx-20261222',material_grade:'L4',
+  package_profile:{domain:'民间借贷',procedure_stage:'民初一审',evidence_shape:'全卷扫描PDF',complexity_traits:['多当事人'],source_quality:'good',grade_note:'含抵押与担保交叉'},
+ });
+ expect(()=>validateLibraryPackageInput({name:'坏等级',material_grade:'S+'})).toThrow('材料分级无效');
+ expect(()=>validateLibraryPackageInput({name:'冗余字段',package_profile:{unknown_dim:'bad'}})).toThrow('材料画像含不支持字段');
+ const calls:{sql:string;values:unknown[]}[]=[];
+ const pool={query:async(sql:string,values:unknown[])=>{calls.push({sql,values});return{rows:[],rowCount:0};}} as any;
+ await readLibraryPackages(pool,{source_batch:'wx-20261222',material_grade:'ungraded',domain:'民间借贷'});
+ expect(calls[0]?.values.slice(9)).toEqual(['wx-20261222','民间借贷']);
+ expect(calls[0]?.sql).toContain('p.source_batch=$10::text');
+ expect(calls[0]?.sql).toContain('p.material_grade IS NULL');
+ expect(calls[0]?.sql).toContain("p.package_profile->>'domain'=$11::text");
+});

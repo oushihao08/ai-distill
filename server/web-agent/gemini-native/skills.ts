@@ -10,7 +10,6 @@ import {egoSync} from './ego';
 
 export const profiles = [
   {project:'ALE专家出题',skill:'legal',path:'skills/legal',name:'da-ale-expert-legal-authoring'},
-  {project:'豆包高经济价值',skill:'skill',path:'skill',name:'da-company-legal-task'}
 ];
 const sha=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
 const fingerprint=(files:RuleFile[])=>sha(JSON.stringify(files.map(f=>[f.path,f.sha256,f.size_bytes]).sort()));

@@ -14,7 +14,6 @@ import {hash} from './execution-shared';
 import {Hono} from 'hono';
 import {attachPreparationContext} from './questions';
 import {runAuthoring} from '../authoring/executor';
-import {sampleDraft} from '../lifecycle/flow.fixture';
 import {saveMaterialScopeSelection} from '../authoring/jobs';
 
 const id='11111111-1111-4111-8111-111111111111',projectId='22222222-2222-4222-8222-222222222222';
@@ -135,7 +134,13 @@ test('出题Agent收到摘要和范围文件，同时保留全部材料附件并
   analysisResult.combinations[0]!.notes='核定范围用于后续修订；核验条款与适用条件一致，不要求新增表格。';
   analysisResult.combinations[0]!.deliverables=['供客户决定办理路径的意见及可审签修订稿'];
   const scope={preparation_id:id,result:analysisResult,used_combinations:[]};
-  const draft=sampleDraft();
+  const draft={
+   task_name:'借款核算',task_type:'合成分析',
+   header:{industry_l1:'法律',industry_l2:'法律服务',task_form:'single_round',occupation_l1:'专业人员',occupation_l2:'律师'},
+   question:'仅依据附件核算还款金额。',rubric:[{id:'r',criterion:'核清金额',max_score:1}],
+   answer_approach:'对照附件',reference_answer:'100元',
+   answer_requirements:{input_mode:'text',output_mode:'text',tools:[]},
+  };
   const out=await runAuthoring({root:join(root,'execution'),workspace_path:workspace,project_name:'测试项目',question:'完成法律工作',materials:[{id:'attachment-1',sha256:'a'.repeat(64),text:'完整材料正文'}],project_context:{source_digest:'rules',files:[{path:'skill/SKILL.md',text:'遵守项目Skill'}]},material_scope:scope,model:'fixture',reasoning_effort:'low',execute:async(call:any)=>{
    const scopeFile=JSON.parse(await readFile(join(call.directory,'input','material-scope.json'),'utf8'));
    expect(scopeFile.result.package_summary).toBe(result.package_summary);
@@ -502,6 +507,14 @@ test('仅数据库标记文件逐图判断并把决定写入整理结果',async(
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
+async function runPreparationValidator(directory:string,expectedExitCode:number){
+ // 独立进程的 stdout 管道在部分 Bun 测试环境会丢失输出，使用各自的私有临时目录回读。
+ const report=Bun.file(join(directory,'validation-result-'+expectedExitCode+'.json'));
+ const run=Bun.spawnSync([process.execPath,'--no-env-file','validate-preparation.mjs'],{cwd:directory,stdout:report,stderr:'pipe'});
+ expect(run.exitCode,run.stderr.toString()).toBe(expectedExitCode);
+ return report.json();
+}
+
 test('超百份材料分段整理通过hidden_documents汇总隐藏泄题文书，本地校验器与API修正回路生效',async()=>{
  const root=await mkdtemp(join(tmpdir(),'preparation-over100-'));
  try{
@@ -530,16 +543,12 @@ test('超百份材料分段整理通过hidden_documents汇总隐藏泄题文书�
     const badPayload={documents:manifest.units.slice(0,-1).map((u:any)=>({id:u.id,summary:'证据摘要',document_type:'证据',tags:['合同'],notes:'',visibility:'visible',visibility_reason:'',hidden_texts:[]}))};
     await writeFile(join(task.directory,'output','preparation.json'),JSON.stringify(badPayload));
     if(agentCalls===1){
-     const failedRun=Bun.spawnSync([process.execPath,'validate-preparation.mjs'],{cwd:task.directory});
-     expect(failedRun.exitCode).toBe(2);
-     expect(JSON.parse(failedRun.stdout.toString())).toMatchObject({valid:false,reason_code:'coverage_incomplete'});
+     expect(await runPreparationValidator(task.directory,2)).toMatchObject({valid:false,reason_code:'coverage_incomplete'});
     }
     const goodPayload={documents:manifest.units.map((u:any)=>({id:u.id,summary:`${u.title}记载事实`,document_type:'证据',tags:['合同'],notes:'',visibility:'visible',visibility_reason:'',hidden_texts:[]}))};
     await writeFile(join(task.directory,'output','preparation.json'),JSON.stringify(goodPayload));
     if(agentCalls===1){
-     const okRun=Bun.spawnSync([process.execPath,'validate-preparation.mjs'],{cwd:task.directory});
-     expect(okRun.exitCode).toBe(0);
-     expect(JSON.parse(okRun.stdout.toString())).toMatchObject({valid:true,mode:'chunk'});
+     expect(await runPreparationValidator(task.directory,0)).toMatchObject({valid:true,mode:'chunk'});
     }
     return{result:task.validate({preparation_file:'output/preparation.json'})} as any;
    }
@@ -553,9 +562,7 @@ test('超百份材料分段整理通过hidden_documents汇总隐藏泄题文书�
     question_support:{dimensions:{task_actor:2,factual_basis:2,professional_judgment:2,deliverable_viability:2,information_boundary:2},reason:'104份合同与履行证据完整支撑诉前核算',allowed_task_types:['诉前核算'],unsupported_conclusions:['法院最终酌减比例']},
    };
    await writeFile(join(task.directory,'output','preparation.json'),JSON.stringify(overviewPayload));
-   const ovRun=Bun.spawnSync([process.execPath,'validate-preparation.mjs'],{cwd:task.directory});
-   expect(ovRun.exitCode).toBe(0);
-   expect(JSON.parse(ovRun.stdout.toString())).toMatchObject({valid:true,mode:'overview',hidden_count:1});
+   expect(await runPreparationValidator(task.directory,0)).toMatchObject({valid:true,mode:'overview',hidden_count:1});
    return{result:task.validate({preparation_file:'output/preparation.json'})} as any;
   });
   expect(agentCalls).toBe(4); // 40 + 40 + 25 + 1 overview

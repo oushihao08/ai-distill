@@ -2,8 +2,10 @@
  * 职责：跨项目共用的参数化出题前（before:4）多模态材料哈希锁、第 4 步出题锁定材料复现器与判分底座多副本同源校验器。
  * 主要公开入口：
  * - `assertProjectSkillAssetCopiesSynced()`：核验 `scripts/<lib>.py` 与 `skill/assets/<lib>.py` 及 `skills/<domain>/assets/<lib>.py` 逐字节一致。
- * - `runCagedPreAuthoringLock()`：统一支持 `raw_passthrough`（原件二进制直通）、`prepared_docx`（按整理标题拆分的确定性 DOCX）、`prepared_pdf_hybrid`（流式矢量+扫描凭证合册混合 PDF）、`image_pdf`（去留白图像 PDF）与确定性合册 `附件N.docx` 五种模式哈希锁定。
- * - `materializeLockedBeforeGateInputs()`：供 `server/authoring/jobs.ts` 在第 4 步出题沙盒挂载阶段按前置锁快照逐项复现二进制文件并严格校验 SHA-256（统一复用 `deterministic-pdf-cache-v2` 缓存，消除跨阶段缓存漂移）。
+ * - `CagedInputMode` / `resolveEffectiveInputMode()`：统一声明式五种非原件材料模式（`db_text` 数据库纯文本直读、`combined_docx` 合册 `附件N.docx`、`prepared_docx` 分件 `001-<标题>.docx`、`prepared_pdf_hybrid` 合册混合 PDF、`image_pdf` 去留白图像 PDF），原件期次自动走 `raw_passthrough`。
+ * - `runCagedPreAuthoringLock()`：按项目 `defaultInputMode` + `allowedDirectionModes` 策略与可选 `authoring_direction` `[input_mode=...]` 指令锁定输入指纹。
+ * - `materializeLockedBeforeGateInputs()` / `materializeRegisteredBeforeGateInputs()`：供 `server/authoring/jobs.ts` 在第 4 步出题沙盒挂载阶段复现二进制锁定文件并严格校验 SHA-256（统一复用 `deterministic-pdf-cache-v2` 缓存）。
+ * - `resolveRegisteredBeforeGateTextMaterials()`：供 `server/authoring/jobs.ts` 在 `db_text` 模式下按同源投影清洗数据库文本并核验锁定 SHA-256（不渲染 `input/raw/`）。
  */
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -19,7 +21,83 @@ import {
   type CagedMaterialSourceDoc,
 } from './deterministic-materials';
 
+export type CagedInputMode =
+  | 'db_text'
+  | 'combined_docx'
+  | 'prepared_docx'
+  | 'prepared_pdf_hybrid'
+  | 'image_pdf';
+
+const ALL_CAGED_INPUT_MODES: ReadonlyArray<CagedInputMode> = [
+  'db_text',
+  'combined_docx',
+  'prepared_docx',
+  'prepared_pdf_hybrid',
+  'image_pdf',
+];
+
 const sha256Hex = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+
+function extractMaterialPlainText(mat: {
+  text?: string;
+  prepared_documents?: ReadonlyArray<CagedMaterialSourceDoc>;
+}): string {
+  if (typeof mat.text === 'string' && mat.text.trim()) return mat.text;
+  if (Array.isArray(mat.prepared_documents) && mat.prepared_documents.length > 0) {
+    return mat.prepared_documents
+      .map((d) => {
+        const title = typeof d.title === 'string' && d.title.trim() ? `## ${d.title.trim()}\n` : '';
+        const body = typeof d.text === 'string' ? d.text.trim() : '';
+        return body ? `${title}${body}` : '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  return '';
+}
+
+export function resolveEffectiveInputMode(
+  directionText: string,
+  config: Pick<
+    CagedPreAuthoringLockConfig,
+    | 'defaultInputMode'
+    | 'allowedDirectionModes'
+    | 'splitPreparedDocumentsByTitle'
+    | 'enablePreparedPdfHybridByDirection'
+    | 'enableImagePdfByDirection'
+  >,
+  hasPreparedDocs: boolean,
+): CagedInputMode {
+  const defaultMode: CagedInputMode =
+    config.defaultInputMode ??
+    (config.splitPreparedDocumentsByTitle ? 'prepared_docx' : 'combined_docx');
+  const allowedSet = new Set<CagedInputMode>(
+    config.allowedDirectionModes ??
+      (config.defaultInputMode
+        ? ALL_CAGED_INPUT_MODES
+        : ([
+            'combined_docx',
+            ...(config.splitPreparedDocumentsByTitle ? (['prepared_docx'] as const) : []),
+            ...(config.enablePreparedPdfHybridByDirection ? (['prepared_pdf_hybrid'] as const) : []),
+            ...(config.enableImagePdfByDirection ? (['image_pdf'] as const) : []),
+          ] as CagedInputMode[])),
+  );
+
+  let requested: CagedInputMode | null = null;
+  if (/\[input_mode=db_text\]/i.test(directionText)) requested = 'db_text';
+  else if (/\[input_mode=(?:combined_docx|redacted_docx)\]/i.test(directionText)) requested = 'combined_docx';
+  else if (/\[input_mode=prepared_docx\]/i.test(directionText)) requested = 'prepared_docx';
+  else if (/\[input_mode=image_pdf(?::combined)?\]|(?:扫描)?图像\s*PDF/i.test(directionText)) requested = 'image_pdf';
+  else if (/\[input_mode=prepared_pdf_hybrid(?:[:_]v3)?\]|合册混合\s*PDF/i.test(directionText)) {
+    requested = 'prepared_pdf_hybrid';
+  }
+
+  let effective: CagedInputMode = requested && allowedSet.has(requested) ? requested : defaultMode;
+  if ((effective === 'prepared_docx' || effective === 'prepared_pdf_hybrid') && !hasPreparedDocs) {
+    effective = 'combined_docx';
+  }
+  return effective;
+}
 
 export async function assertProjectSkillAssetCopiesSynced(params: {
   projectRoot: string;
@@ -66,11 +144,15 @@ export interface CagedPreAuthoringLockConfig {
   includeDocxSourceNames?: boolean;
   /** 是否在确定性合册 DOCX 模式顶层标记 `input_mode: 'redacted_docx'` */
   includeRedactedInputMode?: boolean;
-  /** 当存在提取、脱敏、整理的分册 `prepared_documents` 时，是否按整理标题拆分为独立 `001-<整理标题>.docx` 锁定 */
+  /** 统一声明式默认输入模式（优先于旧布尔字段；未指定时按旧字段向后兼容推导） */
+  defaultInputMode?: CagedInputMode;
+  /** 允许通过 `authoring_direction` 的 `[input_mode=...]` 动态切换的模式白名单（指定 `defaultInputMode` 时默认全部 5 种） */
+  allowedDirectionModes?: ReadonlyArray<CagedInputMode>;
+  /** @deprecated 向后兼容：请优先使用 `defaultInputMode` 与 `allowedDirectionModes` */
   splitPreparedDocumentsByTitle?: boolean;
-  /** 当出题方向显式声明合册混合 PDF 模式（`[input_mode=prepared_pdf_hybrid]` 或 `合册混合PDF`）时，是否合并编译并锁定 `案卷材料_第XX册.pdf` */
+  /** @deprecated 向后兼容：请优先使用 `allowedDirectionModes` */
   enablePreparedPdfHybridByDirection?: boolean;
-  /** 当出题方向显式声明去留白图像 PDF 模式（`[input_mode=image_pdf]` 或 `扫描图像PDF`/`图像PDF`）时，是否转换并锁定 `<文书名>.pdf` */
+  /** @deprecated 向后兼容：请优先使用 `allowedDirectionModes` */
   enableImagePdfByDirection?: boolean;
   emptyDocxErrorLabel?: string;
   /** 可选缓存目录覆盖（默认走统一 `deterministic-pdf-cache-v2`） */
@@ -140,13 +222,41 @@ export async function runCagedPreAuthoringLock(
   }
 
   const directionText = typeof ctx.authoring_direction === 'string' ? ctx.authoring_direction : '';
-  const forcesCombinedDocx = /\[input_mode=(?:combined_docx|redacted_docx)\]/i.test(directionText);
-  const wantsImagePdf =
-    !forcesCombinedDocx &&
-    Boolean(config.enableImagePdfByDirection) &&
-    /\[input_mode=image_pdf\]|(?:扫描)?图像\s*PDF/i.test(directionText);
+  const hasPreparedDocs = effectiveMaterials.some(
+    (m) => Array.isArray(m.prepared_documents) && m.prepared_documents.length > 0,
+  );
+  const effectiveMode = resolveEffectiveInputMode(directionText, config, hasPreparedDocs);
 
-  if (wantsImagePdf) {
+  if (effectiveMode === 'db_text') {
+    const lockedTextInputs = effectiveMaterials.map((mat, idx) => {
+      const plainText = extractMaterialPlainText(mat);
+      if (!plainText.trim()) {
+        throw new Error(`${config.projectLabel} 出题前检查未通过：第 ${idx + 1} 份数据库材料正文为空`);
+      }
+      const textSha = sha256Hex(plainText);
+      const byteCount = Buffer.byteLength(plainText, 'utf8');
+      return {
+        index: idx + 1,
+        authoring_attachment_name: `附件${idx + 1}.txt`,
+        [config.mountPathField]: `${cleanMount}/附件${idx + 1}.txt`,
+        material_id: mat.id,
+        format: 'txt',
+        source_sha256: mat.sha256,
+        sha256: textSha,
+        bytes: byteCount,
+        ...(config.includeDocxSourceNames ? { source_names: mat.source_names ?? [] } : {}),
+      };
+    });
+    return {
+      frozen_metadata: {
+        input_mode: 'db_text',
+        [config.lockedArrayKey]: lockedTextInputs,
+        locked_at: new Date().toISOString(),
+      },
+    };
+  }
+
+  if (effectiveMode === 'image_pdf') {
     const combinedImage = /\[input_mode=image_pdf:combined\]|合册(?:扫描)?图像\s*PDF/i.test(directionText);
     const imagePdfs = await buildDeterministicPreparedImagePdfs(effectiveMaterials, {
       emptyErrorLabel: config.emptyDocxErrorLabel ?? `构建 ${config.projectLabel} 图像 PDF 失败：材料正文为空`,
@@ -176,45 +286,37 @@ export async function runCagedPreAuthoringLock(
     }
   }
 
-  if (
-    !forcesCombinedDocx &&
-    config.splitPreparedDocumentsByTitle &&
-    effectiveMaterials.some((m) => Array.isArray(m.prepared_documents) && m.prepared_documents.length > 0)
-  ) {
-    const wantsPdfHybrid =
-      Boolean(config.enablePreparedPdfHybridByDirection) &&
-      /\[input_mode=prepared_pdf_hybrid(?:[:_]v3)?\]|合册混合\s*PDF/i.test(directionText);
-
-    if (wantsPdfHybrid) {
-      const hybridSelectionVersion = /\[input_mode=prepared_pdf_hybrid[:_]v3\]/i.test(directionText) ? 'v3' : 'v2';
-      const hybridVolumes = await buildDeterministicPreparedHybridPdfVolumes(effectiveMaterials, {
-        emptyErrorLabel: config.emptyDocxErrorLabel ?? `构建 ${config.projectLabel} 合册混合 PDF 失败：文书正文为空`,
-        selectionVersion: hybridSelectionVersion,
-        ...(config.cacheDir ? { cacheDir: config.cacheDir } : {}),
-      });
-      if (hybridVolumes.length > 0) {
-        const lockedHybridInputs = hybridVolumes.map((vol) => ({
-          index: vol.volume_index,
-          authoring_raw_path: `input/raw/${vol.name}`,
-          authoring_attachment_name: vol.name,
-          [config.mountPathField]: `${cleanMount}/${vol.name}`,
-          format: 'pdf',
-          sha256: vol.sha256,
-          bytes: vol.bytes.byteLength,
-          page_count: vol.page_count,
-        }));
-        return {
-          frozen_metadata: {
-            input_mode: 'prepared_pdf_hybrid',
-            ...(hybridSelectionVersion === 'v3' ? { selection_version: 'v3' } : {}),
-            volume_count: lockedHybridInputs.length,
-            [config.lockedArrayKey]: lockedHybridInputs,
-            locked_at: new Date().toISOString(),
-          },
-        };
-      }
+  if (effectiveMode === 'prepared_pdf_hybrid' && hasPreparedDocs) {
+    const hybridSelectionVersion = /\[input_mode=prepared_pdf_hybrid[:_]v3\]/i.test(directionText) ? 'v3' : 'v2';
+    const hybridVolumes = await buildDeterministicPreparedHybridPdfVolumes(effectiveMaterials, {
+      emptyErrorLabel: config.emptyDocxErrorLabel ?? `构建 ${config.projectLabel} 合册混合 PDF 失败：文书正文为空`,
+      selectionVersion: hybridSelectionVersion,
+      ...(config.cacheDir ? { cacheDir: config.cacheDir } : {}),
+    });
+    if (hybridVolumes.length > 0) {
+      const lockedHybridInputs = hybridVolumes.map((vol) => ({
+        index: vol.volume_index,
+        authoring_raw_path: `input/raw/${vol.name}`,
+        authoring_attachment_name: vol.name,
+        [config.mountPathField]: `${cleanMount}/${vol.name}`,
+        format: 'pdf',
+        sha256: vol.sha256,
+        bytes: vol.bytes.byteLength,
+        page_count: vol.page_count,
+      }));
+      return {
+        frozen_metadata: {
+          input_mode: 'prepared_pdf_hybrid',
+          ...(hybridSelectionVersion === 'v3' ? { selection_version: 'v3' } : {}),
+          volume_count: lockedHybridInputs.length,
+          [config.lockedArrayKey]: lockedHybridInputs,
+          locked_at: new Date().toISOString(),
+        },
+      };
     }
+  }
 
+  if (effectiveMode === 'prepared_docx' && hasPreparedDocs) {
     const preparedFiles = await buildDeterministicPreparedDocxFiles(
       effectiveMaterials,
       config.emptyDocxErrorLabel ?? `构建 ${config.projectLabel} 分册 DOCX 失败：文书正文为空`,
@@ -440,5 +542,83 @@ export async function materializeRegisteredBeforeGateInputs(
       }
     }
     return replay(inputs.attachments);
+  }
+}
+
+/**
+ * Worker 在 `db_text` 模式下按冻结步骤键查项目材料投影清洗数据库文本，并逐项校验与 `before:4` 前置锁相同的 SHA-256。
+ * 不渲染 `input/raw/` 二进制文件，作者直接读 `input/attachments/附件N.txt`。
+ */
+export function resolveRegisteredBeforeGateTextMaterials<
+  T extends { id?: string; sha256: string; text: string; source_names?: string[]; prepared_documents?: ReadonlyArray<CagedMaterialSourceDoc> },
+>(params: {
+  frozenGates: Record<string, unknown>;
+  registry: Pick<CustomStepRegistry, 'getByStepKey'>;
+  materials: ReadonlyArray<T>;
+}): T[] | undefined {
+  const entries = Object.entries(params.frozenGates).filter(
+    (entry): entry is [string, Record<string, unknown>] =>
+      entry[0] !== 'repair_evaluation' && !!entry[1] && typeof entry[1] === 'object',
+  );
+  const selected = entries.find(([, gate]) => gate.input_mode === 'db_text');
+  if (!selected) return undefined;
+  const [stepKey, gate] = selected;
+  const lockedItems = extractLockedItemsArray(gate);
+  if (!lockedItems?.length) {
+    throw Object.assign(new Error('missing frozen db_text material manifest'), {
+      reason_code: 'authoring_input_binding_changed',
+    });
+  }
+
+  const projection = params.registry.getByStepKey(stepKey)?.lockedMaterialProjection;
+  const frozenVersion = gate.material_projection;
+  const resolvedApply =
+    frozenVersion === undefined
+      ? projection?.apply
+      : typeof frozenVersion === 'string' && frozenVersion === projection?.version
+        ? projection.apply
+        : typeof frozenVersion === 'string'
+          ? projection?.legacyVersions?.[frozenVersion]
+          : undefined;
+  if (frozenVersion !== undefined && !resolvedApply) {
+    throw Object.assign(new Error('unknown frozen material projection'), {
+      reason_code: 'authoring_input_binding_changed',
+    });
+  }
+
+  const verify = (candidates: ReadonlyArray<T>): T[] => {
+    if (candidates.length !== lockedItems.length) {
+      throw Object.assign(new Error('db_text material count mismatch'), {
+        reason_code: 'authoring_input_binding_changed',
+      });
+    }
+    return candidates.map((mat, idx) => {
+      const plainText = extractMaterialPlainText(mat);
+      const calcSha = sha256Hex(plainText);
+      const item = lockedItems[idx];
+      if (!item || calcSha !== item.sha256) {
+        throw Object.assign(new Error('db_text material digest mismatch'), {
+          reason_code: 'authoring_input_binding_changed',
+        });
+      }
+      return { ...mat, text: plainText, sha256: calcSha };
+    });
+  };
+
+  if (!resolvedApply) return verify(params.materials);
+  const projected = resolvedApply(params.materials as any) as T[];
+  if (frozenVersion !== undefined || projected === params.materials) return verify(projected);
+  try {
+    return verify(projected);
+  } catch (error) {
+    if ((error as { reason_code?: string })?.reason_code !== 'authoring_input_binding_changed') throw error;
+    for (const legacyFn of Object.values(projection?.legacyVersions ?? {})) {
+      try {
+        return verify(legacyFn(params.materials as any) as T[]);
+      } catch (legacyErr) {
+        if ((legacyErr as { reason_code?: string })?.reason_code !== 'authoring_input_binding_changed') throw legacyErr;
+      }
+    }
+    return verify(params.materials);
   }
 }

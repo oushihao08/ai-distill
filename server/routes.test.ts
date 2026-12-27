@@ -9,9 +9,9 @@ import{join,relative}from'node:path';
 import{tmpdir}from'node:os';
 import{createApp}from'./app';
 import{Hono}from'hono';
-import{registerWorkflowExecutionRoutes}from'./workflow-execution-routes';
+import{registerWorkflowExecutionRoutes,type DispatchContext}from'./workflow-execution-routes';
 import{waitForAttempt}from'./attempts';
-import type{WorkflowStepOrdinal,StepDispatchTask,DispatchContext}from'./step-dispatch';
+import type{WorkflowStepOrdinal,StepDispatchTask}from'./step-dispatch';
 import type{WorkflowStepState}from'./project-folders';
 import {QueueCapacityError} from './execution-queue/store';
 import {localQueue} from './execution-queue/runtime';
@@ -48,6 +48,32 @@ test('batch preserves library snapshot readiness and reports capacity overflow s
  expect(response.status).toBe(202);const data=await response.json() as any;
  expect(data.results.map((row:any)=>row.status)).toEqual(['queued','capacity_exceeded']);
  expect(data.results[1].attempt_id).toBeUndefined();expect(data.results[1].reason).toContain('未派发');
+});
+test('本地作者模式在单题、批量路由一致，拒绝冲突、跨步骤及网页混用',async()=>{
+ const received: (DispatchContext|undefined)[]=[];
+ const app=setupExecutionRoutes({
+  projectExists:async()=>true,
+  selectWorkflows:async()=>[{id,project_id:id}],
+  readStepStates:async()=>[9,4].map(ordinal=>({workflow_id:id,ordinal,status:'waiting',enabled:true,active:false,workflow_kind:'question',library_source:true})),
+ },async(_id,_ordinal,context)=>{received.push(context);return{id};});
+ const single=`/api/workflows/${id}/author`;
+ const batch=`/api/projects/${id}/steps/4/run-batch`;
+ const post=(path:string,body:unknown)=>app.request(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ expect((await post(single,{authoring_mode:'goal'})).status).toBe(202);
+ expect((await post(batch,{authoring_settings:{provider:'agy',authoring_mode:'fork'}})).status).toBe(202);
+ expect((await post(single,{provider:'agy',authoring_settings:{authoring_mode:'goal'}})).status).toBe(202);
+ expect((await post(batch,{authoring_settings:[{authoring_mode:'goal'}]})).status).toBe(400);
+ expect((await post(single,{authoring_mode:null})).status).toBe(400);
+ expect((await post(batch,{authoring_settings:{authoring_mode:'invalid'}})).status).toBe(400);
+ expect((await post(batch,{authoring_mode:'goal',authoring_settings:{authoring_mode:'fork'}})).status).toBe(400);
+ expect((await post(batch,{web_settings:{provider:'gemini'},authoring_mode:'goal'})).status).toBe(400);
+ expect((await post(`/api/workflows/${id}/intake`,{authoring_mode:'goal'})).status).toBe(400);
+ expect((await post(`/api/projects/${id}/steps/9/run-batch`,{authoring_settings:{authoring_mode:'goal'}})).status).toBe(400);
+ expect(received).toEqual([
+  {authoring_settings:{authoring_mode:'goal'}},
+  {authoring_settings:{provider:'agy',authoring_mode:'fork'}},
+  {authoring_settings:{provider:'agy',authoring_mode:'goal'}},
+ ]);
 });
 test('batch author and publish never dispatch a currently archived question',async()=>{
  let calls=0;

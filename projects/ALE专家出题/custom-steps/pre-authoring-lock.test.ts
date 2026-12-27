@@ -6,9 +6,76 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CustomStepRegistry } from '../../../server/custom-steps/registry';
 import { buildDeterministicPreparedHybridPdfVolumes } from '../../../server/project-cage/deterministic-materials';
-import { materializeRegisteredBeforeGateInputs } from '../../../server/project-cage/pre-authoring-lock';
+import {
+  materializeRegisteredBeforeGateInputs,
+  resolveRegisteredBeforeGateTextMaterials,
+} from '../../../server/project-cage/pre-authoring-lock';
 import { registerAleExpertCustomSteps } from './index';
 import { runAleExpertPreAuthoringLock } from './pre-authoring-lock';
+
+test('ALE专家出题默认走 db_text 数据库直读（与豆包一致），支持邮箱脱敏投影校验与 [input_mode=...] 动态切换', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ale-db-text-lock-'));
+  const registry = new CustomStepRegistry();
+  registerAleExpertCustomSteps(registry);
+  const text = '卷宗正文，联系邮箱：raw_user@example.org，金额 10,000.00 元。';
+  const expectedMasked = '卷宗正文，联系邮箱：ra****@example.org，金额 10,000.00 元。';
+  const source = [{
+    id: 'att-1',
+    sha256: createHash('sha256').update(text).digest('hex'),
+    text,
+    prepared_documents: [{ id: '1', title: '一审卷宗', text }],
+  }];
+  try {
+    const { frozen_metadata: dbGate } = await runAleExpertPreAuthoringLock({
+      project_key: 'ALE专家出题',
+      workflow_id: 'w-db',
+      project_id: 'p-db',
+      materials: source,
+    });
+    expect(dbGate?.input_mode).toBe('db_text');
+    expect(dbGate?.material_projection).toBe('ale_expert_clean_materials_v2');
+    const locked = dbGate!.locked_input_materials as Array<{ authoring_attachment_name: string; sha256: string; format: string }>;
+    expect(locked[0]).toMatchObject({
+      authoring_attachment_name: '附件1.txt',
+      format: 'txt',
+      sha256: createHash('sha256').update(expectedMasked).digest('hex'),
+    });
+
+    const verified = resolveRegisteredBeforeGateTextMaterials({
+      frozenGates: { ale_expert_pre_authoring_lock: dbGate! },
+      registry,
+      materials: source,
+    });
+    expect(verified?.[0]?.text).toBe(expectedMasked);
+    expect(() =>
+      resolveRegisteredBeforeGateTextMaterials({
+        frozenGates: { ale_expert_pre_authoring_lock: dbGate! },
+        registry,
+        materials: [{ ...source[0]!, text: '已篡改内容' }],
+      }),
+    ).toThrow();
+
+    const { frozen_metadata: combinedGate } = await runAleExpertPreAuthoringLock({
+      project_key: 'ALE专家出题',
+      workflow_id: 'w-combined',
+      project_id: 'p-db',
+      materials: source,
+      authoring_direction: '[input_mode=combined_docx]',
+    });
+    expect(combinedGate?.input_mode).toBe('redacted_docx');
+
+    const { frozen_metadata: preparedGate } = await runAleExpertPreAuthoringLock({
+      project_key: 'ALE专家出题',
+      workflow_id: 'w-prepared',
+      project_id: 'p-db',
+      materials: source,
+      authoring_direction: '[input_mode=prepared_docx]',
+    });
+    expect(preparedGate?.input_mode).toBe('prepared_docx');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('混合 PDF 清港邮箱投影：冻结、Worker、历史锁与其他项目隔离，任何不匹配仍失败', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ale-email-lock-'));

@@ -20,7 +20,8 @@ test('checkpoint resumes by original SHA and content integrity across provider a
   const retry={...first,id:crypto.randomUUID(),previous_job_id:first.id,input_snapshot:{...first.input_snapshot,request_digest:'new-request'}};
   expect((await readExtractionCheckpoint(root,retry,file))?.document).toEqual(doc);
   expect((await stat(join(jobDirectory(root,first.id),'extraction',file.file_id+'.json'))).mode&0o777).toBe(0o600);
-  expect((await readExtractionCheckpoint(root,{...retry,config_digest:'changed-redaction-and-budget'},file))?.document).toEqual(doc);
+  const changedConfig={...retry,config_digest:'changed-redaction-and-budget'};
+  expect((await readExtractionCheckpoint(root,changedConfig,file))?.document).toEqual(doc);
   expect((await readExtractionCheckpoint(root,{...retry,config_snapshot:{pdf_provider:'mineru-cli'}},file))?.document).toEqual(doc);
   for(const changed of [{revision_id:crypto.randomUUID()},{input_snapshot:{...retry.input_snapshot,manifest_sha256:'new'}}])expect((await readExtractionCheckpoint(root,{...retry,...changed},file))?.document).toEqual(doc);
   expect(await readExtractionCheckpoint(root,retry,{...file,source_sha256:'changed'})).toBeUndefined();
@@ -38,7 +39,8 @@ test('legacy checkpoints with valid original and document SHA remain reusable',a
   await writeFile(path,JSON.stringify({identity:'legacy',sha256:hash(doc),document:doc,provider:'mineru-api'}));
   const retry={...first,id:crypto.randomUUID(),previous_job_id:first.id};
   expect((await readExtractionCheckpoint(root,retry,file))?.document).toEqual(doc);
-  expect((await readExtractionCheckpoint(root,{...retry,config_digest:'changed'},file))?.document).toEqual(doc);
+  const changedConfig={...retry,config_digest:'changed'};
+  expect((await readExtractionCheckpoint(root,changedConfig,file))?.document).toEqual(doc);
   await writeFile(path,JSON.stringify({identity:'another-old-engine',sha256:hash(doc),document:doc,provider:'mineru-api'}));
   expect((await readExtractionCheckpoint(root,retry,file))?.document).toEqual(doc);
  }finally{await rm(root,{recursive:true,force:true});}
@@ -56,16 +58,48 @@ test('unsafe paths and unwritable checkpoint storage degrade without publishing'
 
 function fakePool(){
  const published:unknown[][]=[];let commits=0;
+ const summaries:unknown[]=[];
  const query=async(input:string|{text:string;values?:any[]},params:any[]=[])=>{
   const {sql,values}=queryParts(input,params);
   if(sql.startsWith('SELECT id,revision_id'))return{rows:[{id:'job'}],rowCount:1};
   if(sql.startsWith('INSERT INTO ai_distill.library_blobs'))return{rows:[{id:crypto.randomUUID()}],rowCount:1};
   if(sql.startsWith('INSERT INTO ai_distill.library_documents'))published.push(values);
+  if(sql.startsWith("UPDATE ai_distill.library_jobs SET status='succeeded'"))summaries.push(JSON.parse(values[2]));
   if(sql==='COMMIT')commits++;
   return{rows:[{id:'job'}],rowCount:1};
  };
- return{pool:{query,connect:async()=>({query,release(){}})} as any,published,commits:()=>commits};
+ return{pool:{query,connect:async()=>({query,release(){}})} as any,published,summaries,commits:()=>commits};
 }
+
+test('retry ignores legacy reused checkpoint and records only the verified extraction job',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'library-source-retry-'));
+ const first=job(),db=fakePool(),sourceId=crypto.randomUUID();
+ try{
+  const bytes=Buffer.from('%PDF-fake');
+  const item={...file,size_bytes:bytes.length,storage_path:'input.pdf',original_name:'input.pdf'};
+  await writeFile(join(root,item.storage_path),bytes);
+  expect(await writeExtractionCheckpoint(root,first,item,doc,'reused')).toBe(false);
+  await writeExtractionCheckpoint(root,first,item,doc,'mineru-api');
+  const path=join(jobDirectory(root,first.id),'extraction',item.file_id+'.json');
+  await writeFile(path,JSON.stringify({sha256:hash(doc),document:doc,provider:'reused'}));
+  const retry={...first,id:crypto.randomUUID(),previous_job_id:first.id,input_snapshot:{files:[item]}};
+  expect(await readExtractionCheckpoint(root,retry,item)).toBeUndefined();
+  const text=JSON.stringify(doc);
+  const pool={
+   ...db.pool,
+   async query(input:string|{text:string;values?:any[]},params:unknown[]=[]){
+    const {sql,values}=queryParts(input,params);
+    if(sql.startsWith('SELECT d.document_blob_id'))return{rows:[{extraction_job_id:sourceId,document_blob_id:'verified'}]};
+    if(sql.startsWith('SELECT sha256,text_content'))return{rows:[{sha256:hash(text),text_content:text}]};
+    return db.pool.query(sql,values);
+   },
+  };
+  await executeExtraction(pool,root,retry,new AbortController().signal,{async extract(){throw new Error('unexpected OCR');}});
+  expect(db.summaries[0]).toMatchObject({
+   reused_files:1,reused_sources:[{file_id:item.file_id,job_id:sourceId}],checkpoint_file_ids:[],
+  });
+ }finally{await rm(root,{recursive:true,force:true});}
+});
 
 test('three-file retry calls completed provider once and publishes full package only',async()=>{
  const root=await mkdtemp(join(tmpdir(),'library-recovery-')),first=job(),db=fakePool(),calls=[0,0,0];let fail=true;
@@ -81,6 +115,7 @@ test('three-file retry calls completed provider once and publishes full package 
   fail=false;
   await executeExtraction(db.pool,root,{...original,id:crypto.randomUUID(),previous_job_id:original.id},new AbortController().signal,extractor);
   expect(calls).toEqual([1,2,1]);expect(db.published).toHaveLength(3);expect(db.commits()).toBe(1);
+  expect(db.summaries[0]).toMatchObject({reused_files:1,reused_sources:[],checkpoint_file_ids:[files[0]!.file_id]});
  }finally{await rm(root,{recursive:true,force:true});}
 });
 

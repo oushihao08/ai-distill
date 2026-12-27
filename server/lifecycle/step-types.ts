@@ -16,6 +16,8 @@ export interface AuthoringPlan {
  schema:Record<string,any>;
  validation_options:{requireHarborMetadata:boolean;contentContract?:'work_legal_v1';project_key?:string|null};
  delivery_fields:Record<string,unknown>;
+ /** 仅从作者输入中省略作答端配置，队列保留原快照用于版本核对。 */
+ omit_answer_capabilities?:boolean;
  /** 项目注册的诊断源文件；执行器把可执行脚本放入本次作者输入目录。 */
  project_check_entrypoint?: string;
  /** 可选项目级封包前零记忆预审与原位收敛钩子；仅当项目显式注册且未跳过时执行。 */

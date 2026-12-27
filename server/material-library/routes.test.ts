@@ -85,4 +85,14 @@ describe('材料库 HTTP 路由输入边界',()=>{
   const badFile=await app().request(`/api/material-library/revisions/${id}/documents?extraction_job_id=${id}&file_id=bad`);
   expect(badFile.status).toBe(400);
  });
+
+ test('原子导入在访问数据库前校验可选标签、分级与画像JSON格式',async()=>{
+  const base=()=>{const form=new FormData();form.set('name','测试卷');form.set('request_key','11111111-1111-4111-8111-111111111111');form.append('files',new File(['正文'],'a.txt',{type:'text/plain'}));return form;};
+  const badTags=base();badTags.set('tags','[bad');
+  const r1=await app().request('/api/material-library/imports',{method:'POST',body:badTags});
+  expect(r1.status).toBe(400);expect(await r1.text()).toContain('标签须为有效JSON数组');
+  const badProfile=base();badProfile.set('package_profile','{bad');
+  const r2=await app().request('/api/material-library/imports',{method:'POST',body:badProfile});
+  expect(r2.status).toBe(400);expect(await r2.text()).toContain('材料画像须为有效JSON');
+ });
 });

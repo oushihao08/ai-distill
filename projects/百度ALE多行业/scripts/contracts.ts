@@ -602,18 +602,26 @@ export function renderOutputContractMd(pkg: BaiduAlePackageV1): string {
 }
 
 export function buildRubricChecklistXlsx(pkg: BaiduAlePackageV1): Uint8Array {
-  const rows: (string | number)[][] = pkg.rubrics.map((r, idx) => [
-    r.id?.trim() || `R${String(idx + 1).padStart(2, '0')}`,
-    r.is_core ? '是（核心项）' : '否',
-    Number(r.weight),
-    r.desc.trim(),
-    r.tolerance?.trim() || '不涉及',
-    r.source_anchor?.trim() || '',
-  ]);
+  const rows: Record<string, unknown>[] = pkg.rubrics.map((r, idx) => ({
+    编号: r.id?.trim() || `R${String(idx + 1).padStart(2, '0')}`,
+    是否核心项: r.is_core ? '是（核心项）' : '否',
+    '权重(%)': Number(r.weight),
+    '考点描述（自足二元标准）': r.desc.trim(),
+    容差说明: r.tolerance?.trim() || '不涉及',
+    依据与核验坐标: r.source_anchor?.trim() || '',
+  }));
   const sheet: WorkbookSheet = {
     name: '考点清单核对表',
     columns: ['编号', '是否核心项', '权重(%)', '考点描述（自足二元标准）', '容差说明', '依据与核验坐标'],
     rows,
+    columnWidths: {
+      编号: 10,
+      是否核心项: 14,
+      '权重(%)': 12,
+      '考点描述（自足二元标准）': 64,
+      容差说明: 24,
+      依据与核验坐标: 36,
+    },
   };
   return buildXlsx([sheet]);
 }

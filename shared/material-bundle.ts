@@ -1,6 +1,6 @@
 /**
  * 文件职责：定义一等公民【材料包组合】（MaterialBundle）的共享契约、参考组合模板、开放蓝图结构、化名冲突纯函数覆盖及出题端单向可见投影。
- * 关键入口：`MATERIAL_BUNDLE_TEMPLATES`、`validateMaterialBundleBlueprint()`、`validateBundleAliasOverrides()`、`applyBundleAliasOverridesToMember()`、`buildAuthoringMaterialBundleContext()`。
+ * 关键入口：`MATERIAL_BUNDLE_TEMPLATES`、`validateMaterialBundleBlueprint()`、`applyBundleAliasOverridesToMember()`、`buildAuthoringMaterialBundleContext()`。
  * 边界：不写死组合生成的 LLM 提示词，保留开放 `blueprint` 供 CLI/桌面端 Agent 自由探索组合逻辑；`applyBundleAliasOverridesToMember()` 同步重算块结构、页文本、分册标题与 `hidden_texts`，严禁向出题输入暴露 `before` 旧名。
  */
 
@@ -89,7 +89,14 @@ export interface MaterialBundleBlueprint {
   [extraKey: string]: unknown;
 }
 
-/** 仅针对多包拼合偶发重名/重尾号时的快照级字面微调规则（只改组合题私有快照，绝不改底层单包）。 */
+/** 将材料设计标注映射到建题接口支持的档位。 */
+export function bundleQuestionLevel(level: unknown) {
+  if (level === 'L4+' || level === 'L4-C+') return 'L4';
+  if (level === 'L2' || level === 'L3' || level === 'L4' || level === 'L5') return level;
+  return undefined;
+}
+
+/** 仅供历史组合读取的快照级字面微调规则（只改组合题私有快照，绝不改底层单包）。 */
 export interface BundleAliasOverride {
   member_position: number;
   before: string;
@@ -100,13 +107,13 @@ export interface BundleAliasOverride {
 export interface MaterialBundleMemberInput {
   package_id: string;
   revision_id: string;
-  redaction_id?: string | null;
-  preparation_id?: string | null;
+  extraction_job_id: string;
   member_label?: string;
   member_role?: string;
 }
 
 export interface MaterialBundleMemberSummary {
+  extraction_job_id?: string | null;
   position: number;
   package_id: string;
   package_name: string;
@@ -119,6 +126,11 @@ export interface MaterialBundleMemberSummary {
 }
 
 export interface MaterialBundleSummary {
+  source_revision_id: string | null;
+  source_extraction_job_id: string | null;
+  execution_target: 'local' | 'server' | null;
+  bundle_redaction_id: string | null;
+  redaction_status: string | null;
   id: string;
   name: string;
   description: string;
@@ -139,6 +151,7 @@ export interface MaterialBundleSummary {
 }
 
 export interface LoadedMaterialBundle {
+  selected_redaction_id?: string | null;
   id: string;
   project_id: string;
   bundle_id: string;
@@ -189,38 +202,6 @@ export function validateMaterialBundleBlueprint(raw: unknown): MaterialBundleBlu
     throw new Error('组合蓝图 blueprint 体积不能超过 64 KiB');
   }
   return structuredClone(raw) as MaterialBundleBlueprint;
-}
-
-export function validateBundleAliasOverrides(raw: unknown, memberCount: number): BundleAliasOverride[] {
-  if (raw === undefined || raw === null) return [];
-  if (!Array.isArray(raw)) throw new Error('alias_overrides 须为数组');
-  if (raw.length > 200) throw new Error('alias_overrides 最多支持 200 条微调规则');
-  const byMember = new Map<number, { befores: Set<string>; afters: Set<string> }>();
-  return raw.map((item, idx) => {
-    if (!plainObject(item)) throw new Error(`alias_overrides 第 ${idx + 1} 项须为对象`);
-    const allowed = ['member_position', 'before', 'after', 'reason'];
-    if (Object.keys(item).some((k) => !allowed.includes(k))) {
-      throw new Error(`alias_overrides 第 ${idx + 1} 项包含未知字段`);
-    }
-    const pos = Number(item.member_position);
-    if (!Number.isSafeInteger(pos) || pos < 1 || pos > memberCount) {
-      throw new Error(`alias_overrides 第 ${idx + 1} 项 member_position 须在 1..${memberCount} 之间`);
-    }
-    const before = typeof item.before === 'string' ? item.before.trim() : '';
-    const after = typeof item.after === 'string' ? item.after.trim() : '';
-    if (!before || !after || before.length > 200 || after.length > 200 || /[\r\n\t]/.test(before) || /[\r\n\t]/.test(after)) {
-      throw new Error(`alias_overrides 第 ${idx + 1} 项 before/after 须为非空单行字符串`);
-    }
-    if (before === after) throw new Error(`alias_overrides 第 ${idx + 1} 项 before 与 after 不能相同`);
-    const reason = typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim().slice(0, 500) : undefined;
-    const state = byMember.get(pos) ?? { befores: new Set<string>(), afters: new Set<string>() };
-    if (state.befores.has(before)) throw new Error(`成员 ${pos} 的旧名称 "${before}" 重复定义`);
-    if (state.afters.has(after)) throw new Error(`成员 ${pos} 的目标名称 "${after}" 重复碰撞`);
-    state.befores.add(before);
-    state.afters.add(after);
-    byMember.set(pos, state);
-    return { member_position: pos, before, after, ...(reason ? { reason } : {}) };
-  });
 }
 
 /** 单遍最长优先同时替换，防止 A->B 与 B->C 串行二次污染。 */
@@ -396,7 +377,3 @@ export function buildAuthoringMaterialBundleContext(manifestBundle: {
     })),
   };
 }
-
-/** 检查公开题面/任务名是否泄露了内部生产术语（仅对材料包组合题目启用硬拦截）。 */
-export const INTERNAL_BUNDLE_JARGON_PATTERN =
-  /材料包组合|组合材料包|拼接材料包|合包出题|成员材料包|跨包联动|material[_-]bundle|bundle_id/iu;

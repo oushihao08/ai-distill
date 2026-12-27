@@ -12,6 +12,20 @@ export type LibraryExecutionTarget = 'local' | 'server';
 export type LibraryRedactionMode = 'model' | 'declared_redacted';
 export type QuestionMaterialMode = 'redacted' | 'original';
 export type PdfExtractionProviderId = 'glm-ocr' | 'mineru-api' | 'mineru-cli';
+export const LIBRARY_MATERIAL_GRADES = ['L1', 'L2', 'L3', 'L4', 'L4+', 'L4-C+', 'L5'] as const;
+export type LibraryMaterialGrade = (typeof LIBRARY_MATERIAL_GRADES)[number];
+export const LIBRARY_SOURCE_QUALITIES = ['unreviewed', 'good', 'partial', 'poor'] as const;
+export type LibrarySourceQuality = (typeof LIBRARY_SOURCE_QUALITIES)[number];
+
+/** 克制的多维筛选画像：仅保留选材、分级和组合检索必需维度。 */
+export interface LibraryPackageProfile {
+  domain?: string;
+  procedure_stage?: string;
+  evidence_shape?: string;
+  complexity_traits?: string[];
+  source_quality?: LibrarySourceQuality;
+  grade_note?: string;
+}
 
 /** 永久使用账不依赖题目；页面在本期材料行内展示，历史事件按原时间保留。 */
 export interface MaterialUseRecord {
@@ -24,10 +38,14 @@ export interface MaterialUseEvent {
 }
 
 export interface MaterialLibraryPackageSummary {
+  bundle_id?: string | null;
   id: string;
   name: string;
   description: string;
   tags: string[];
+  source_batch?: string | null;
+  material_grade?: LibraryMaterialGrade | null;
+  package_profile?: LibraryPackageProfile;
   current_revision_id: string | null;
   file_count: number;
   revision_state: LibraryRevisionState | null;

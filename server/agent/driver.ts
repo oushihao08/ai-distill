@@ -64,6 +64,7 @@ async function executeCliDriverTask<T>(
 ):Promise<Omit<AgentResult<T>,'result'>&{result:T}>{
  let unregister:(()=>void)|undefined;
  const result=await runner({
+  authoring_session:task.authoring_session,
   directory:task.directory,
   execution_profile:task.execution_profile,
   working_directory:task.working_directory,
@@ -88,6 +89,7 @@ async function executeCliDriverTask<T>(
   timeout_ms:task.timeout_ms,
   signal:task.signal,
   call_id:task.call_id,
+  privilege_tier:task.privilege_tier,
   developer_instructions:task.developer_instructions,
   isolate_context:isIsolatedTask(task),
   onKillCleanup:task.onKillCleanup,

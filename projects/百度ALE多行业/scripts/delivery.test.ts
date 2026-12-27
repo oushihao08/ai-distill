@@ -17,6 +17,7 @@ import { runBaiduAleBlindEval } from './blind-eval';
 import {
   BAIDU_ALE_PACKAGE_TAG,
   BAIDU_ALE_TASK_TREE,
+  buildRubricChecklistXlsx,
   runSubprocessCmd,
   sha256Hex,
   type BaiduAlePackageV1,
@@ -745,6 +746,50 @@ describe('百度一言 ID 10566（百度ALE多行业）项目笼确定性门禁�
       expect(failReport.gates.neg_in_20_to_90).toBe(false);
     } finally {
       await rm(rootDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  test('buildRubricChecklistXlsx 写出按列名映射的非空考点行与权重总和 100', async () => {
+    const rubrics = makeValidRubrics(15);
+    const pkg = {
+      schema_version: 'baidu_ale_package_v1',
+      rubrics,
+    } as BaiduAlePackageV1;
+    const bytes = buildRubricChecklistXlsx(pkg);
+    const workDir = await mkdtemp(join(tmpdir(), 'baidu-ale-checklist-'));
+    try {
+      const xlsxPath = join(workDir, '考点清单核对表.xlsx');
+      await writeFile(xlsxPath, bytes);
+      const res = await runSubprocessCmd('python3', [
+        '-B',
+        '-c',
+        [
+          'import json, sys, openpyxl',
+          'wb = openpyxl.load_workbook(sys.argv[1], data_only=False)',
+          'ws = wb["考点清单核对表"]',
+          'rows = [[ws.cell(r, c).value for c in range(1, ws.max_column + 1)] for r in range(1, ws.max_row + 1)]',
+          'print(json.dumps(rows, ensure_ascii=False))',
+        ].join('\n'),
+        xlsxPath,
+      ]);
+      expect(res.status).toBe(0);
+      const rows = JSON.parse(res.stdout) as unknown[][];
+      expect(rows.length).toBe(rubrics.length + 1);
+      expect(rows[0]).toEqual(['编号', '是否核心项', '权重(%)', '考点描述（自足二元标准）', '容差说明', '依据与核验坐标']);
+      let weightSum = 0;
+      for (let i = 0; i < rubrics.length; i++) {
+        const row = rows[i + 1]!;
+        const r = rubrics[i]!;
+        expect(row[0]).toBe(r.id);
+        expect(row[1]).toBe(r.is_core ? '是（核心项）' : '否');
+        expect(Number(row[2])).toBe(Number(r.weight));
+        expect(String(row[3] ?? '').trim()).toBe(r.desc.trim());
+        expect(String(row[3] ?? '').length).toBeGreaterThan(0);
+        weightSum += Number(row[2]);
+      }
+      expect(weightSum).toBe(100);
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

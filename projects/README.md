@@ -1,11 +1,13 @@
 <!-- 文件职责：说明各期出题项目的目录结构、文件用途与资料边界。 -->
 # 出题项目目录与文件说明
 
+跨项目只从基础包未脱敏原文选材，保存组合后再整包化名。加载时按期次固定原文或整包化名结果。完整规则、模板、各主项目 `allow_bundle` 矩阵与当前落地状态见[组合材料包总规则与运行情况说明](../server/material-library/BUNDLES.md)；组包用[分档组合材料手册](../toolSkills/material-bundle-composer/SKILL.md)和 [CLI](../cli/README.md#bundle-compose)，候选放在项目输入树之外。材料目标档位与订单交付等级分别记录。组合建题时 L4+ 与 L4-C+ 对应接口的 L4，材料标注原样保留。Work 法律全场景、ALE 专家出题执行一包一题，其他项目先核对本期规则。本地副本不能绕过加载授权或成员占用。
+
 <a id="gemini-native"></a>
 
 ## Gemini 原生 Skill 出题
 
-项目交接页统一放在 `~/.agents/skills/gemini-web-authoring/projects/<主项目>/交接.md`。每个主项目独立记录垂类、输入、返回结构、映射与恢复限制。当前 [ALE 专家法律](ALE专家出题/README.md#gemini-native) 和 [豆包高经济价值](豆包高经济价值/README.md#gemini-native) 接通步骤 4。其他项目仅有交接说明，新增接入须同时登记云端入口、实现项目收件和离线回放。交接页留在操作 Skill，避免改变作者目录指纹。
+项目交接页统一放在 `~/.agents/skills/gemini-web-authoring/projects/<主项目>/交接.md`。每个主项目独立记录垂类、输入、返回结构、映射与恢复限制。当前仅 [ALE 专家法律](ALE专家出题/README.md#gemini-native) 接通步骤 4 `gemini-web`；[豆包高经济价值（含返修）](豆包高经济价值/README.md#worker-authoring) 统一走系统 Worker 出题（`privilege_tier: highest` + `solution_anchors: true`）。其他项目仅有交接说明，新增接入须同时登记云端入口、实现项目收件和离线回放。交接页留在操作 Skill，避免改变作者目录指纹。
 
 步骤 4 的新期初始值为 `gpt-6.3-astra medium`。定制评测以项目运行组配置和订单要求为准。
 
@@ -61,6 +63,10 @@ projects/
 │   ├── materials/                      # 官方规范与批退红线全文转录稿（受保护哈希子树，禁放 README）
 │   ├── skill/                          # 非诉业务 6 组件出题 Skill（受保护哈希子树，禁放 README）
 │   └── scripts/                        # 确定性门禁、第 8 步归档（delivery.ts）与自动上传（upload-baidu.ts）
+├── LegalWorld/                         # LegalWorld - Litigation Bench（V1.0）中国法诉讼多时点持续工作流评测主项目
+│   ├── materials/                      # V1.0 官方需求无损提取稿（受保护哈希子树，禁放 README）
+│   ├── skill/                          # 三层正交架构多时点诉讼出题 Skill（受保护哈希子树，禁放 README）
+│   └── scripts/                        # 确定性契约校验、7 组件物化打包、草稿检查 CLI 与第 8 步归档（delivery.ts）
 ├── 法律垂类评测（材料-场景-交付物）参考.md # 跨项目可读的 37 项律师业务方向参考表副本
 └── Work法律全场景/                     # Work 主项目
     ├── materials/                      # 共享项目规范
@@ -146,4 +152,3 @@ projects/
 | **出题材料输入** | ① **数据库材料包**（`library_v1`：支持 `aliases` 脱敏或 `original` 提取原文）<br>② **指定本地路径直通**（`raw_passthrough`：免云端 OCR、免脱敏，原样保留 `.xlsx`/`.csv`/`.pdf`/`.docx`/`.md`/`.bam`/`.tar.gz`/`.gtf`/`.vcf`/`.h5ad`/`.nrrd`/`.dcm` 等二进制与文本原件） | • 数据库材料包：`project materials onboard --project <UUID> --package <UUID>`<br>• 本地路径直通：`POST /api/projects/:id/direct-raw-questions`（JSON `{"source_dir": "projects/阿里ALE/raw-materials/包01", "title": "...", "skill_path": "life_science", "auto_author": true}` 或 `{"file_paths": [...]}`）<br>• CLI：`project materials direct-question --project <UUID> --source-dir <目录> --title <标题> --request-key <UUID> [--skill-path <名>] [--auto-author]`<br>• 批次清单：`author.input.source_dir`（递归扫描时自动对同名子目录文件按 `subdir__filename` 消歧） |
 | **定制步骤与统一交付** | • 多槽位事务运行组（**1 Agent = 1 槽位**：`formal_5`=5 槽、`5+1`=6 槽、`3+1`=4 槽、`3models`=3 槽）<br>• 第 8 步统一交付回执 `delivery-package.json` | • 定制步骤：`projects/<主项目>/custom-steps/index.ts`（配合 `server/run-group/`），前端按 `ui_presets` 自动渲染按钮<br>• 统一交付：`projects/<主项目>/scripts/delivery.ts` 落盘压缩包并写 `delivery-package.json` → 前端详情页自动展示下载按钮，CLI 运行 `workflow delivery-package download --workflow <UUID> --out <新路径.zip>`，批次清单支持 `deliver.input.mode = "archive"` |
 | **底层纯工具单源同步（告别多写）** | • 跨项目唯一零业务规则母版：`server/project-cage/python/{office_lint.py, ooxml_verifier_core.py}` + TS `deterministic-materials.ts`<br>• 项目笼内仅维护买方专属尾文件 `scripts/*_tail.py`（约 200 行）与 `scripts/cage-tools.json` | • **严禁直接手改自动生成的 `scripts/*_lib.py` 或 `skill(s)/*/assets/*_lib.py` 副本**；只改 `scripts/*_tail.py` 或公共母版<br>• 出题派发前由 `ensureCageToolsSyncedForAuthoring()` 自动在计算指纹前原子同步全部垂类副本；手动同步/对账运行 `bun scripts/runtime/sync-cage-tools.ts [--project <名>] [--check]`；结项项目设 `"pinned": true` 即可永久冻结 |
-

@@ -20,7 +20,7 @@
 | `types.ts` | 项目材料模式、材料包／派生题目身份、材料、步骤、执行尝试与 API 返回类型，含跨项目成果库摘要 |
 | `material-library.ts` | 独立材料库、项目加载关系、材料任务状态和题目材料来源（兼容单包与 `bundle_id` 组合包）的 DTO；不替代旧材料类型 |
 | `material-load-policy.ts` | 项目级材料加载准入策略（`MaterialLoadPolicy`）契约、主项目默认规则（豆包要求 `prepared`，Work 禁组合，初牛/ALE 允许组合）及按实时处理模式推导有效准入阶段的纯函数 |
-| `material-bundle.ts` | 一等公民【材料包组合】（`MaterialBundle`）参考模板目录、开放蓝图校验、`applyBundleAliasOverridesToMember()` 结构与隐藏段落同步置换器及作者单向可见上下文投影 |
+| `material-bundle.ts` | 基础包原文提取身份、组合包独立版本与整包化名状态、期次固定结果、材料标注到建题档位的映射、作者可见蓝图及历史组合化名覆盖兼容 |
 | `material-markup.ts` | 材料文本去HTML/XML标签、多层实体及文字转义的精确编辑；保留标签内正文、法规名称与比较符号，不处理DOCX |
 | `material-preparation.ts` | CLI与服务端共用的精确编辑、分册范围和完整覆盖校验；不判断主体或法律内容，不访问数据库 |
 | `step-prompts.ts` | 脱敏与出题的系统提示词；出题另提供固定通用规则，作者任务单独冻结该规则与项目可配置提示词 |

@@ -1,10 +1,11 @@
 /** 职责：CLI 命令解析、参数白名单、HTTP 路由映射、批次回执核对与有界等待；入口 runCommand()，不直连数据库或运行模型。 */
 import {planLibraryBatch,runLibraryBatch} from './library-batch';
+import {bundleCreateRequest, composeMaterialBundles, inspectOriginalBundles} from './bundle-compose';
 
 import {prepareLibraryFiles} from '../server/materials/prepare-library-files';
 import {mkdir,readFile,rm} from 'node:fs/promises';
 import {basename,dirname,join,resolve} from 'node:path';
-import {getStepDefinition, STEP_REGISTRY} from '../shared/step-registry';
+import {getStepDefinition, isAuthoringMode, STEP_REGISTRY} from '../shared/step-registry';
 import {defaultSolutionAnchors} from '../shared/step-prompts';
 import {QUESTION_SEARCH_FIELDS,QUESTION_SEARCH_MAX_LENGTH,isQuestionSearchField} from '../shared/question-search';
 import {ApiClient, CliError} from './client';
@@ -39,35 +40,37 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   project update --project UUID [--name|--parent-name|--phase-name|--description|--workspace-path|--material-root|--skill-path ...]
   project phase-update --project UUID --phase-no N --phase-name 期名 --expected-name 当前全名 | project delete --project UUID --confirm-name 精确全名
   project settings show --project UUID | project settings apply --project UUID --file JSON | project prompt update --project UUID --ordinal 4 --file 提示词文件 [--expected-prompt-file 旧文本] | project sync --project UUID
-  设置文件 steps.author_question.solution_anchors 为 true / false，省略随主项目。仅本地出题，豆包高经济价值、ALE专家出题默认启用。show 仅回读配置，分组回读与成品取证见作者私有记录。
+  设置文件 steps.author_question.solution_anchors 为 true / false，省略随主项目。仅本地 Worker 出题，豆包高经济价值（含返修）、ALE专家出题默认启用。show 仅回读配置，分组回读与成品取证见作者私有记录。
   project-group list | project-group phases --group UUID | project-group rename|archive|restore --group UUID [--name 名称]
   rules list --project UUID | rules file --project UUID --path 路径 | rules update --project UUID --path materials/文件名 --file 本地文件 [--expected-sha256 SHA|null] | rules delete --project UUID --path materials/文件名 --expected-sha256 SHA
   project skill list --project UUID | project skill generate --project UUID --file JSON | project skill adopt --project UUID --attempt UUID | project skills --project UUID
 【全局材料库与期次加载】
-  library files prepare --manifest JSON --out 新目录 | library import --name 名称 --request-key UUID --manifest JSON [--pdf-provider glm-ocr|mineru-api|mineru-cli] [--preserve-images]
+  library files prepare --manifest JSON --out 新目录 | library import --name 名称 --request-key UUID --manifest JSON [--description 说明] [--tags 标签1,标签2] [--source-batch 批次] [--material-grade L1|L2|L3|L4|L4+|L4-C+|L5] [--profile-file JSON] [--pdf-provider glm-ocr|mineru-api|mineru-cli] [--preserve-images]
   library imports list [--page N] [--page-size N] | library revision create --package UUID --version N --request-key UUID --manifest JSON [--pdf-provider ...] [--preserve-images]
-  library package list [--q 词] [--page N] [--page-size N] [--ready-only] [--redaction-state all|ready|not_ready] [--preparation-state all|ready|not_ready] [--archived-only] [--project UUID]
+  library package list [--q 词] [--page N] [--page-size N] [--ready-only] [--redaction-state all|ready|not_ready] [--preparation-state all|ready|not_ready] [--source-batch 批次] [--material-grade L1|L2|L3|L4|L4+|L4-C+|L5|ungraded] [--domain 领域] [--archived-only] [--project UUID]
   library package show|usage --package UUID | library package revisions --package UUID [--page N] [--page-size N]
   library package update --package UUID --version N --file JSON | library package archive|restore --package UUID --version N | library package create（已停用410）
   library job start --revision UUID --kind intake|extract|redact --target local|server --request-key UUID [--pdf-provider ...] [--extraction-job UUID] [--previous-job UUID] [--template ID] [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON] [--execution-timeout 30m|0 | --no-timeout]
   library job show|cancel --job UUID | library job wait --job UUID [--timeout 1h]
-  library prepare start --revision UUID (--redaction UUID | --extraction-job UUID) --request-key UUID [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 30m|0 | --no-timeout] [--force]
-  library prepare resume --job UUID --request-key UUID [--execution-timeout 30m|0 | --no-timeout] | library prepare diagnose --job UUID
-  library prepare list --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N] [--page-size N] [--summary-only] | library prepare show --preparation UUID [--content]
+  library prepare start [暂时废弃] --revision UUID (--redaction UUID | --extraction-job UUID) --request-key UUID [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 30m|0 | --no-timeout] [--force]
+  library prepare resume [暂时废弃] --job UUID --request-key UUID [--execution-timeout 30m|0 | --no-timeout] | library prepare diagnose [暂时废弃] --job UUID
+  library prepare list [暂时废弃] --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N] [--page-size N] [--summary-only] | library prepare show [暂时废弃] --preparation UUID [--content]
   library batch preview --file 请求.json [--manifest-out 新清单.json]  # 返回冻结 manifest，用 dispatch start --file 提交并由 Worker 持久运行
-  library batch plan --kind intake|extract|redact|prepare (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json [--execution-timeout 30m|0 | --no-timeout]
+  library batch plan --kind intake|extract|redact|prepare[暂时废弃] (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json [--execution-timeout 30m|0 | --no-timeout]
   library documents show --revision UUID --extraction-job UUID [--file UUID] | library documents export --plan JSON --out 新目录 | library documents import --plan JSON --request-key UUID
   library redaction show --redaction UUID [--file UUID] [--metadata-only] | library redaction revalidate --redaction UUID | library file download --file UUID --out 新路径
   library name-revision source --redaction UUID --project UUID | library name-revision review --file JSON | library name-revision preview --redaction UUID --project UUID --review-call-id ID | library name-revision apply --redaction UUID --file JSON
-  library bundle templates | library bundle inspect --packages UUID,... [--project UUID] [--source-mode redacted|original]
+  library bundle templates | library bundle inspect --packages UUID,... [--project UUID] [--source-mode original]
+  library bundle compose --file 组包方案.json --out-dir 新目录 [--source-dir 本地原件根目录 | --project 期次UUID] [--source-mode original]  仅用未脱敏原文生成多档候选
   library bundle list [--q 词] [--page N] [--page-size N] [--archived-only] [--source-mode redacted|original] [--project UUID] | library bundle show --bundle UUID
   library bundle create --file JSON [--request-key UUID] | library bundle update --bundle UUID --version N --file JSON | library bundle archive|restore --bundle UUID --version N
+  library bundle delete --bundle UUID --version N  永久删除组合及整包结果，原 ID 和原版本可重试私有清理
   library template list | library template show --template ID | library processing show | library processing update --version N --file JSON
   project material candidates --project UUID [--q 词] [--page N] [--page-size N] [--source-mode any|redacted|original]
   project materials mode --project UUID | project materials summary --project UUID [--processing-mode aliases|original|mask]
-  project materials policy --project UUID | project materials policy-update --project UUID [--file JSON] [--required-stage extracted|redacted|prepared] [--allow-bundle true|false] [--min-pages N|none] | project materials policy-reset --project UUID
+  project materials policy --project UUID | project materials policy-update --project UUID [--file JSON] [--required-stage extracted|redacted|prepared[暂时废弃]] [--allow-bundle true|false] [--min-pages N|none] | project materials policy-reset --project UUID
   project materials list --project UUID [--include-removed] [--page N] [--page-size N] | project materials load --project UUID --package UUID [--redaction UUID | --revision UUID] [--reuse-workflow UUID --direction 方向] [--allow-short]
-  project materials onboard --project UUID (--package UUID | --packages UUID,... | --count N [--q 词] | --file 清单.json) [--title 名称] [--request-key UUID] [--redaction UUID | --revision UUID] [--level L2|L3|L4|L5] [--scenario 场景] [--role 角色] [--direction 方向] [--tags a,b] [--reuse-workflow UUID] [--require-prepared] [--load-only] [--allow-short] [--out 新回执.json]
+  project materials onboard --project UUID (--package UUID | --packages UUID,... | --count N [--q 词] | --file 清单.json) [--title 名称] [--request-key UUID] [--redaction UUID | --revision UUID] [--level L2|L3|L4|L5] [--scenario 场景] [--role 角色] [--direction 方向] [--tags a,b] [--reuse-workflow UUID] [--require-prepared[暂时废弃]] [--load-only] [--allow-short] [--out 新回执.json]
   project materials update --project UUID --link UUID --version N [--redaction UUID | --revision UUID] [--position N] | project materials remove|restore --project UUID --link UUID --version N
   project materials question --project UUID --link UUID --version N (--redaction UUID | --revision UUID) --title 名称 --request-key UUID [--role 角色] [--scenario 场景] [--level L2|L3|L4|L5] [--direction 方向] [--tags a,b]
   project materials bundles --project UUID [--include-removed] | project materials load-bundle --project UUID --bundle UUID | project materials remove-bundle|restore-bundle --project UUID --link UUID --version N
@@ -80,25 +83,30 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   question list --project UUID [--page N] [--limit N] [--q 词] [--field all|title|task_name|task_type|question|attachments|rubric|answer_approach|reference_answer] | question show --workflow UUID [--status] | question create --material-package UUID --redaction-attempt UUID --title 名称 [...] | question delete --project UUID --workflow UUID --confirm-title 精确名
   workflow ids --project UUID [--kind all|question|material_package] [--page N] [--page-size N] | workflow status --project UUID (--ids UUID,... | --all) | workflow attempts --workflow UUID --ordinal N [--offset N] | workflow delivery show (--workflow UUID | --project UUID (--ids UUID,... | --all) [--base-token BASE --table TABLE])
   workflow design update --workflow UUID [--direction 文本] [--scenario 文本] [--role 文本] | workflow opening revise --workflow UUID --file JSON | workflow material-scope sync --workflow UUID
+  注：入笼项目（ALE专家出题默认 db_text 直读数据库材料包；初牛/阿里ALE 默认 prepared_docx）可在 --direction 显式传 [input_mode=db_text|combined_docx|prepared_docx|prepared_pdf_hybrid|image_pdf] 按题切换载体。
   workflow authoring check-ale-draft --workspace 作者沙盒根目录（只读本地项目外壳诊断）
+  workflow authoring usage --workspace 作者沙盒根目录（只读本地 Token 明细与对账）
   workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID
-  workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)（豆包按需补标答附件，用含 reference_files 的完整同源题包新增尝试）
+  workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)（豆包旧题缺分件声明时，用含 reference_files 的完整同源题包新增尝试）
   workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
   workflow delivery-package meta --workflow UUID | workflow delivery-package download --workflow UUID --out 新路径
-  workflow public-input export --workflow UUID --out-dir 新目录（豆包送测只取题面与案卷）
+  workflow public-input export --workflow UUID --out-dir 新目录（豆包送测只取题面与案卷，私有标答按出题时的结构在步骤 8 生成文件）
   workflow deleted-sources --project UUID --ids UUID,... | workflow restore-deleted --project UUID --deleted-after ISO --expected-count N
   workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录] | workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录] | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
   custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] [--execution-timeout 2h|0 | --no-timeout] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
   workflow hooks show --workflow UUID | hook retry --hook UUID [--acknowledge-side-effects] | attempt resume-hooks --attempt UUID [--acknowledge-side-effects]
   material text --workflow UUID --material UUID --redacted-only | material download --material UUID --out 新路径
   models api-catalog
-  step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 1h|0 | --no-timeout]
+  step list | step dispatch STEP_KEY --project UUID (--ids UUID,... | --all) [--skill-path 路径或名称] [--authoring-mode standard|goal|fork] [--provider codex|agy --model 模型 --reasoning-effort 等级 | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 1h|0 | --no-timeout]
   attempt show --attempt UUID | attempt wait --ids UUID,... [--timeout 1h] [--full]
   batch create --project UUID (--ids UUID,... | --all) --size N --to STEP_KEY --out 新路径 | batch show --file 路径 | batch skip --file 路径 --ids UUID,... --reason 原因
   dispatch pipeline --project UUID (--all | --ids UUID,... | --packages UUID,... | --count N [--q 词] | --bundles UUID,... | --source-dirs 目录,...) [--from post-author|auto] [--skill-path 路径或名称] [--provider codex|agy --model 模型 --reasoning-effort 等级] [--preset 预设] [--feedback-max-question-mean N] [--skip-repair-evaluation] [--execution-timeout 2h|0 | --no-timeout] [--reset-failed] [--regrade-only] [--pilot-skip-optional] [--no-deliver] [--agent-limit N] [--delivery-limit N] [--dry-run] [--out 新清单.json] [--wait [--timeout 6h]]
-  step dispatch author_question | dispatch pipeline 在 ALE专家出题（含 B 组）默认隐藏整理建议，保留可见文书和明确交办。
+  step dispatch author_question | dispatch pipeline 在豆包高经济价值（含返修）及 ALE专家出题（含 B 组）隐藏整理建议，保留可见文书和明确交办。
+  step dispatch author_question | dispatch pipeline 豆包法律作者按业务填写 answer_requirements，隐藏本机作答配置。--provider codex --model gpt-6.3-astra --reasoning-effort high 仅覆盖本次出题。
+  step dispatch author_question | dispatch pipeline 所有项目的本地作者均以所选 Skill 目录为工作目录，--skill-path 可覆盖本次选择。
   --skill-path 选择出题 Skill，Codex / AGY 默认 highest 注入该目录全部 UTF-8 文本，二进制按路径与 SHA-256 引用。
-  ALE专家出题直出默认跳过预演；日常盲测选 --preset pilot_platform_2slots（gpt-6.1-sol / medium），正式双模选 --preset formal_platform_3slots。
+  step dispatch author_question --authoring-mode 仅指定本次本地作者模式，默认 standard。goal 优先冻结主项目 GOAL.md，缺省沿用 SKILL.md。
+  ALE专家出题预演默认关闭阶段一红黄牌深审，直接执行盲测（日常单模 --preset pilot_platform_2slots，正式双模 --preset formal_platform_3slots；仅显式选 stage1_review_only / formal_platform_redteam_5slots 或传 enable_stage1_review:true 时启用红黄牌）。
   dispatch preview (--file 清单.json | --url https://清单地址) | dispatch start (--file 清单.json | --url https://清单地址) [--wait [--timeout 6h]] | dispatch wait --batch UUID [--timeout 6h]
   dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
   system health | monitor sources | monitor show [--source ID] | queue show [--history] | queue diagnose | queue cancel --job UUID | queue adopt --file JSON | queue abandon-job --job UUID --acknowledge-unknown-result | queue abandon-import --job UUID --acknowledge-unknown-result | queue reconcile-failed --job UUID --event UUID --instance UUID
@@ -110,7 +118,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   gemini blind answer --workflow UUID --file 冻结材料.zip --out-dir 新目录（ALE 法律题，单独上传作答.txt）
   gemini blind grade --workflow UUID --input-dir 作答目录 --file 实际答卷.txt --out-dir 新目录（新会话只传阅卷.txt）
   web status | web doctor | web login --provider deepseek|gemini | web close
-  offline export --stage redact|prepare|author --out 目录 [--count N] [--web deepseek|gemini] [--project UUID] [--ids UUID,...] | offline import --out 目录 | offline status --out 目录
+  offline export --stage redact|prepare[暂时废弃]|author --out 目录 [--count N] [--web deepseek|gemini] [--project UUID] [--ids UUID,...] | offline import --out 目录 | offline status --out 目录
   remote material run|start --workflow UUID --mode intake|redact|intake-redact --request-key UUID | remote material status|sync (--operation UUID | --workflow UUID --request-key UUID)
 【成果、导出与飞书交付】
   result list [--page N] [--page-size N] [--q 词] [--field all|title|task_name|task_type|question|attachments|rubric|answer_approach|reference_answer] [--publication all|archived|pending] | result show --workflow UUID
@@ -224,13 +232,14 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'project materials bundle-question':['project','link','version','title','request-key','scenario','role','level','direction','tags'],
       'project materials direct-question':['project','source-dir','title','request-key','package-name','scenario','role','level','direction','tags','skill-path','auto-author'],
       'library bundle templates':[],'library bundle inspect':['packages','project','source-mode'],
+      'library bundle compose':['file','out-dir','source-dir','project','source-mode'],
       'library bundle list':['q','page','page-size','archived-only','source-mode','project'],'library bundle show':['bundle'],
       'library bundle create':['file','request-key'],'library bundle update':['bundle','version','file'],
-      'library bundle archive':['bundle','version'],'library bundle restore':['bundle','version'],
-      'library package list':['q','page','page-size','ready-only','redaction-state','preparation-state','archived-only','project'],'library package show':['package'],
+      'library bundle archive':['bundle','version'],'library bundle restore':['bundle','version'],'library bundle delete':['bundle','version'],
+      'library package list':['q','page','page-size','ready-only','redaction-state','preparation-state','source-batch','material-grade','domain','archived-only','project'],'library package show':['package'],
       'library package usage':['package'],'library package revisions':['package','page','page-size'],'library package create':['name','description','tags'],
       'library package update':['package','version','file'],'library package archive':['package','version'],'library package restore':['package','version'],
-      'library files prepare':['manifest','out'],'library import':['name','manifest','request-key','pdf-provider','preserve-images'],'library imports list':['page','page-size'],
+      'library files prepare':['manifest','out'],'library import':['name','manifest','request-key','description','tags','source-batch','material-grade','profile-file','pdf-provider','preserve-images'],'library imports list':['page','page-size'],
       'library batch preview':['file','manifest-out'],
       'library batch plan':['kind','project','project-query','q','redaction-state','preparation-state','extraction-state','out'],
       'library batch run':['file','execution-timeout','no-timeout'],
@@ -249,6 +258,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'workflow attempts':['workflow','ordinal','offset'],
       'workflow design update':['workflow','direction','scenario','role'],
       'workflow opening revise':['workflow','file'],'workflow material-scope sync':['workflow'],
+      'workflow authoring usage':['workspace'],
       'workflow authoring check-ale-draft':['workspace'],'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],'workflow authoring recover-draft':['workflow','attempt','inspect','file'],
       'workflow publish':['workflow','task-id','org','pilot-skip-optional'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
       'workflow delivery-package meta':['workflow'],'workflow delivery-package download':['workflow','out'],
@@ -272,7 +282,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'gemini task status':['workflow','attempt'],'gemini task resume':['workflow','attempt'],
       'gemini blind answer':['workflow','file','out-dir'],
       'gemini blind grade':['workflow','input-dir','file','out-dir'],
-      'result list':['page','page-size','q','field','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label','execution-timeout','no-timeout'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
+      'result list':['page','page-size','q','field','publication'],'result show':['workflow'],'step list':[],'step dispatch':['project','ids','all','skill-path','authoring-mode','provider','model','reasoning-effort','effort','web','web-thinking','web-model-label','execution-timeout','no-timeout'],'web status':[],'offline export':['stage','out','count','web','project','ids'],'offline import':['out'],'offline status':['out'],'web doctor':[],'web login':['provider'],'web close':[],
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
@@ -329,7 +339,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       try{return validateWebAgentSettings({provider:required('web'),...(thinking?{thinking:thinking==='on'}:{}),...(flags.has('web-model-label')?{model_label:required('web-model-label')}:{})});}
       catch(error){throw new CliError(error instanceof Error?error.message:'网页Agent设置无效');}
     };
-    /** 读取统一 API 模型配置（用于材料库 redact 与 prepare 的 API 执行通道）。 */
+    /** 读取统一 API 模型配置（仅用于材料库 redact；prepare 材料整理已暂时废弃）。 */
     const readApiSettings=async():Promise<Record<string,unknown>|undefined>=>{
       const inlineFlags=['api-provider','api-model','api-base-url','api-thinking'].filter(k=>flags.has(k));
       if(flags.has('api-settings-file')){
@@ -401,7 +411,15 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       form.set('redaction_modes',JSON.stringify(modes));
       if(flags.has('preserve-images'))form.set('image_review_files',JSON.stringify(imageReview));
-      if(!packageId){form.set('name',required('name'));return api.form('/api/material-library/imports','POST',form,signal);}
+      if(!packageId){
+        form.set('name',required('name'));
+        if(flags.has('description'))form.set('description',required('description'));
+        if(flags.has('tags'))form.set('tags',JSON.stringify(required('tags').split(',').map(tag=>tag.trim()).filter(Boolean)));
+        if(flags.has('source-batch'))form.set('source_batch',required('source-batch'));
+        if(flags.has('material-grade'))form.set('material_grade',required('material-grade'));
+        if(flags.has('profile-file'))form.set('package_profile',JSON.stringify(await readJsonFile(required('profile-file'),'材料画像')));
+        return api.form('/api/material-library/imports','POST',form,signal);
+      }
       return api.form(`/api/material-library/packages/${packageId}/revisions`,'POST',form,signal,versionHeader(required('version')));
     };
     const applySettings=async(projectId:string,settings:any)=>{
@@ -467,6 +485,16 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       case 'workflow opening revise': data=await post(`/api/workflows/${uuid('workflow')}/opening-revisions`,await readJsonFile(required('file'),'开头修订'));break;
       case 'workflow material-scope sync': data=await post(`/api/workflows/${uuid('workflow')}/material-scope`);break;
+      case 'workflow authoring usage': {
+        const workspace=required('workspace');
+        const {readAuthoringUsage}=await import('./authoring-usage');
+        try {
+          data=await readAuthoringUsage(workspace);
+        } catch {
+          throw new CliError('无法读取作者工作区 output/events.jsonl，请检查路径、权限与软链');
+        }
+        break;
+      }
       case 'workflow authoring check-ale-draft': {
         const workspace = required('workspace');
         const {checkAuthorDraft} = await import('../projects/ALE专家出题/scripts/check-author-draft');
@@ -897,35 +925,65 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         });break;
       }
       case 'library bundle templates': data=await get('/api/material-library/bundle-templates');break;
+      case 'library bundle compose': {
+        data=await composeMaterialBundles(api,{
+          file:required('file'),outDir:required('out-dir'),
+          sourceDir:flags.has('source-dir')?required('source-dir'):undefined,
+          project:flags.has('project')?uuid('project'):undefined,
+          sourceMode:flags.has('source-mode')?required('source-mode'):undefined,
+        },signal);
+        break;
+      }
       case 'library bundle inspect': {
         const packageIds=[...new Set(required('packages').split(',').map(v=>id(v.trim(),'packages')))];
-        const sourceMode=flags.has('source-mode')?required('source-mode'):undefined;
-        if(sourceMode!==undefined&&!['redacted','original'].includes(sourceMode))throw new CliError('--source-mode 须为 redacted 或 original');
-        data=await post('/api/material-library/bundles/inspect-candidates',{
-          package_ids:packageIds,
-          ...(flags.has('project')?{project_id:uuid('project')}:{}),
-          ...(sourceMode?{material_mode:sourceMode}:{}),
-        });break;
+        data=await inspectOriginalBundles(api,packageIds,{
+          project:flags.has('project')?uuid('project'):undefined,
+          sourceMode:flags.has('source-mode')?required('source-mode'):undefined,
+        },signal);
+        break;
       }
       case 'library bundle list': {
+        const mode=flags.has('source-mode')?required('source-mode'):undefined;
+        if(mode!==undefined&&!['original','redacted'].includes(mode))throw new CliError('--source-mode 须为 original 或 redacted');
         const query=queryString([
           ['q',flags.has('q')?required('q'):undefined],
           ['page',flags.has('page')?String(positiveInteger(required('page'),'页码')):undefined],
           ['page_size',flags.has('page-size')?String(positiveInteger(required('page-size'),'每页数量')):undefined],
           ['archived_only',flags.has('archived-only')?'true':undefined],
-          ['material_mode',flags.has('source-mode')?required('source-mode'):undefined],
+          ['material_mode',mode],
           ['usage_project_id',flags.has('project')?uuid('project'):undefined],
         ]);
         data=await get(`/api/material-library/bundles${query}`);break;
       }
       case 'library bundle show': data=await get(`/api/material-library/bundles/${uuid('bundle')}`);break;
       case 'library bundle create': {
-        const payload=await readJsonFile(required('file'),'材料包组合配置');
-        data=await post('/api/material-library/bundles',{...payload,...(flags.has('request-key')?{request_key:uuid('request-key')}:{})});break;
+        const payload=bundleCreateRequest(await readJsonFile(required('file'),'材料包组合配置'));
+        data=await post('/api/material-library/bundles',{...payload,...(flags.has('request-key')?{request_key:uuid('request-key')}:{})});
+        if(!data?.id||!data.source_revision_id||!data.source_extraction_job_id||data.material_mode!=='original'){
+          throw new CliError('未收到组合原文版本，请按原请求键核对创建结果',{kind:'invalid_response',outcome_unknown:true});
+        }
+        break;
       }
-      case 'library bundle update': data=await versioned(`/api/material-library/bundles/${uuid('bundle')}`,'PATCH',required('version'),await readJsonFile(required('file'),'材料包组合更新'));break;
+      case 'library bundle update': {
+        const payload=await readJsonFile(required('file'),'材料包组合更新');
+        if('alias_overrides' in payload)throw new CliError('组合材料包统一化名，不支持跨包化名覆盖');
+        data=await versioned(`/api/material-library/bundles/${uuid('bundle')}`,'PATCH',required('version'),payload);
+        break;
+      }
       case 'library bundle archive': data=await versioned(`/api/material-library/bundles/${uuid('bundle')}`,'DELETE',required('version'));break;
       case 'library bundle restore': data=await versioned(`/api/material-library/bundles/${uuid('bundle')}/restore`,'POST',required('version'));break;
+      case 'library bundle delete': {
+        const bundle=uuid('bundle').toLowerCase();
+        data=await versioned(`/api/material-library/bundles/${bundle}/permanent`,'DELETE',required('version'));
+        if(data?.id!==bundle||data.deleted!==true||!Number.isSafeInteger(data.deleted_redactions)||data.deleted_redactions<0||
+           !Array.isArray(data.cleanup_pending_job_ids)){
+          throw new CliError('组合包删除回执不完整，请按原 ID 核对结果',{kind:'invalid_response',outcome_unknown:true});
+        }
+        if(data.cleanup_pending_job_ids.length){
+          return {outcome:'partial',data,note:'组合包及其整包脱敏记录已删除，请在待清理任务所属执行端用相同 --bundle 和 --version 重放删除，直至 cleanup_pending_job_ids 为空。'};
+        }
+        break;
+      }
       case 'project materials direct-question': {
         const level=flags.has('level')?required('level'):undefined;
         if(level!==undefined&&!['L2','L3','L4','L5'].includes(level))throw new CliError('目标等级须为 L2 至 L5');
@@ -955,7 +1013,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'library batch plan': data=await planLibraryBatch(api,flags,required('out'),signal);break;
       case 'library batch run': {data=await runLibraryBatch(api,required('file'),signal,executionTimeout());return {outcome:data.items.some((item:any)=>item.state==='unknown'||item.state==='planned')?'partial':'complete',data};}
       case 'library package list': {
-        const query=queryString([['q',flags.has('q')?required('q'):undefined],['page',flags.has('page')?String(positiveInteger(required('page'),'页码')):undefined],['page_size',flags.has('page-size')?String(positiveInteger(required('page-size'),'每页数量')):undefined],['ready_only',flags.has('ready-only')?'true':undefined],['redaction_state',flags.has('redaction-state')?required('redaction-state'):undefined],['preparation_state',flags.has('preparation-state')?required('preparation-state'):undefined],['archived_only',flags.has('archived-only')?'true':undefined],['project_id',flags.has('project')?uuid('project'):undefined]]);
+        const query=queryString([['q',flags.has('q')?required('q'):undefined],['page',flags.has('page')?String(positiveInteger(required('page'),'页码')):undefined],['page_size',flags.has('page-size')?String(positiveInteger(required('page-size'),'每页数量')):undefined],['ready_only',flags.has('ready-only')?'true':undefined],['redaction_state',flags.has('redaction-state')?required('redaction-state'):undefined],['preparation_state',flags.has('preparation-state')?required('preparation-state'):undefined],['source_batch',flags.has('source-batch')?required('source-batch'):undefined],['material_grade',flags.has('material-grade')?required('material-grade'):undefined],['domain',flags.has('domain')?required('domain'):undefined],['archived_only',flags.has('archived-only')?'true':undefined],['project_id',flags.has('project')?uuid('project'):undefined]]);
         data=await get(`/api/material-library/packages${query}`);break;
       }
       case 'library package show': data=await get(`/api/material-library/packages/${uuid('package')}`);break;
@@ -999,6 +1057,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         const body={kind,request_key:uuid('request-key'),execution_target:target,...(provider?{pdf_provider:provider}:{}),...(flags.has('project')?{project_id:uuid('project')}:{}),...(flags.has('template')?{template_id:required('template')}:{}),...(flags.has('extraction-job')?{extraction_job_id:uuid('extraction-job')}:{}) ,...(flags.has('previous-job')?{previous_job_id:uuid('previous-job')}:{}) ,...(hasAgentModel?{agent_settings:{model:required('agent-model'),reasoning_effort:required('reasoning-effort')}}:{}),...(apiSettings?{api_settings:apiSettings}:{}),...(execTimeout===0?{no_timeout:true,execution_timeout_ms:0}:execTimeout!==undefined?{execution_timeout_ms:execTimeout}:{})};
         data=await post(`/api/material-library/revisions/${uuid('revision')}/jobs`,body);break;
       }
+      // 【暂时废弃】材料整理（prepare）功能当前暂时废弃，所有环境默认关闭 require_prepared=false，保留命令仅作历史记录兼容。
       case 'library prepare start': {
         if(flags.has('redaction')===flags.has('extraction-job'))throw new CliError('须且只能提供 --redaction 或 --extraction-job');
         if(flags.has('agent-model')!==flags.has('reasoning-effort'))throw new CliError('Agent模型和强度须同时提供');
@@ -1343,8 +1402,12 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         const modelFlag=flags.get('model');
         const effortFlag=flags.get('reasoning-effort')??flags.get('effort');
         const skillPathFlag=flags.has('skill-path')?required('skill-path'):undefined;
+        const authoringMode=flags.has('authoring-mode')?required('authoring-mode'):undefined;
+        if(authoringMode&&(web||step.ordinal!==4))throw new CliError('--authoring-mode 仅用于本地 author_question');
+        if(authoringMode&&!isAuthoringMode(authoringMode))throw new CliError('--authoring-mode 仅支持 standard、goal、fork');
         if((providerFlag||modelFlag||effortFlag||skillPathFlag)&&step.ordinal!==4)throw new CliError('--provider / --model / --reasoning-effort / --skill-path 仅用于 author_question');
-        const authoringSettings=(providerFlag||modelFlag||effortFlag||skillPathFlag)?{
+        const authoringSettings=(providerFlag||modelFlag||effortFlag||skillPathFlag||authoringMode)?{
+          ...(authoringMode?{authoring_mode:authoringMode}:{}),
           ...(providerFlag?{provider:providerFlag}:{}),
           ...(modelFlag?{model:modelFlag}:{}),
           ...(effortFlag?{reasoning_effort:effortFlag}:{}),

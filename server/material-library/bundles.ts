@@ -16,7 +16,6 @@ import { preparationUnits } from '../../shared/material-preparation-result';
 import {
   MATERIAL_BUNDLE_TEMPLATES,
   applyBundleAliasOverridesToMember,
-  validateBundleAliasOverrides,
   validateMaterialBundleBlueprint,
   type BundleAliasOverride,
   type LoadedMaterialBundle,
@@ -32,9 +31,10 @@ import {
   assertSelectionMeetsLoadPolicy,
   buildPolicyFromProjectRow,
   readProjectMaterialLoadPolicy,
-  redactionProcessingMode,
 } from './load-policy';
 import { findMatchingPreparation } from './preparation';
+import { readBundleVolumes } from './bundle-volumes';
+import { materializeBundleSource } from './bundle-source';
 import { redactionJobCurrentValidationSql } from './processing-policy';
 import { libraryQuestionReplay } from './questions';
 import { readLibraryBlob } from './storage';
@@ -73,23 +73,7 @@ export function listBundleTemplates() {
   return { items: MATERIAL_BUNDLE_TEMPLATES };
 }
 
-function extractSafeRedactedTokens(text: string): Map<string, number> {
-  const counts = new Map<string, number>();
-  // 捕获常见脱敏化名企业/机构后缀与星号遮盖单号（不接触未脱敏原文）
-  const patterns = [
-    /[\u4e00-\u9fa5]{2,12}(?:有限责任公司|股份有限公司|有限公司|集团|合伙企业|事务所|银行|医院|中心|公司)/gu,
-    /\*{2,}[0-9A-Za-z\u4e00-\u9fa5]{2,12}/gu,
-  ];
-  for (const re of patterns) {
-    for (const m of text.matchAll(re)) {
-      const term = m[0]?.trim();
-      if (term && term.length >= 3) counts.set(term, (counts.get(term) ?? 0) + 1);
-    }
-  }
-  return counts;
-}
-
-/** 轻量检视多个候选单包的体量、估算 Token、整理状态、占用情况及跨包化名/标题冲突（零未脱敏真名泄露，零大正文回传）。 */
+/** 只列基础包未脱敏原文的文件目录、提取身份和占用，期次模式仅用于后续加载。 */
 export async function inspectBundleCandidates(pool: Pool, rawBody: unknown) {
   if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
     throw badRequest('候选检视参数须为 JSON 对象');
@@ -98,7 +82,7 @@ export async function inspectBundleCandidates(pool: Pool, rawBody: unknown) {
   if (!Array.isArray(body.package_ids) || body.package_ids.length < 1 || body.package_ids.length > 20) {
     throw badRequest('package_ids 须包含 1 至 20 个材料包 UUID');
   }
-  const packageIds = [...new Set(body.package_ids.map((id) => String(id ?? '').trim()))];
+  const packageIds = [...new Set(body.package_ids.map((id) => String(id ?? '').trim().toLowerCase()))];
   if (packageIds.some((id) => !uuidPattern.test(id))) {
     throw badRequest('package_ids 包含无效 UUID');
   }
@@ -106,63 +90,63 @@ export async function inspectBundleCandidates(pool: Pool, rawBody: unknown) {
   if (projectId !== undefined && !uuidPattern.test(projectId)) {
     throw badRequest('project_id 须为有效 UUID');
   }
-  let targetMode: QuestionMaterialMode = 'redacted';
+  if (body.material_mode !== undefined && body.material_mode !== 'original') {
+    throw badRequest('组合分析只允许未脱敏的基础包原文');
+  }
   let projectGroupId: string | null = null;
   let effectivePolicy: Awaited<ReturnType<typeof readProjectMaterialLoadPolicy>> | undefined;
   if (projectId) {
     effectivePolicy = await readProjectMaterialLoadPolicy(pool, projectId);
-    targetMode = effectivePolicy.material_mode;
     const grp = (
       await pool.query('SELECT project_group_id FROM ai_distill.projects WHERE id = $1 AND deleted_at IS NULL', [
         projectId,
       ])
     ).rows[0];
     projectGroupId = grp?.project_group_id ?? null;
-  } else if (body.material_mode !== undefined) {
-    if (body.material_mode !== 'redacted' && body.material_mode !== 'original') {
-      throw badRequest('material_mode 仅支持 redacted 或 original');
-    }
-    targetMode = body.material_mode;
   }
 
-  const termHits = new Map<
-    string,
-    { kind: 'entity_or_masked_id' | 'document_title'; hits: Array<{ package_id: string; package_name: string; occurrences: number }> }
-  >();
-  const recordTerm = (
-    term: string,
-    kind: 'entity_or_masked_id' | 'document_title',
-    pkgId: string,
-    pkgName: string,
-    occurrences: number,
-  ) => {
-    const clean = term.trim();
-    if (!clean || clean.length < 2) return;
-    const entry = termHits.get(`${kind}:${clean}`) ?? { kind, hits: [] };
-    entry.hits.push({ package_id: pkgId, package_name: pkgName, occurrences });
-    termHits.set(`${kind}:${clean}`, entry);
-  };
-
+  // 一次取齐原文身份和目录，按请求顺序返回。无可用提取时保留待处理状态。
+  const packages = (await pool.query(
+    `SELECT p.id,p.name,p.description,p.tags,p.current_revision_id,
+            ext.id AS extraction_id,assessment.estimated_page_count,
+            u.status AS usage_status,owner.phase_name,owner.name AS project_name,
+            (SELECT jsonb_agg(jsonb_build_object('id',f.id,'original_name',f.original_name,
+                      'redaction_mode',f.redaction_mode,'size_bytes',b.size_bytes,
+                      'declared_elsewhere',ai_distill.has_redacted_declaration(f.blob_id)) ORDER BY f.position)
+             FROM ai_distill.library_files f JOIN ai_distill.library_blobs b ON b.id=f.blob_id
+             WHERE f.revision_id=p.current_revision_id) AS files
+       FROM ai_distill.library_packages p
+       LEFT JOIN ai_distill.project_material_uses u ON u.package_id=p.id AND u.project_group_id=$2
+       LEFT JOIN ai_distill.projects owner ON owner.id=u.owner_phase_id
+       LEFT JOIN LATERAL (
+         SELECT j.id FROM ai_distill.library_jobs j
+         JOIN ai_distill.library_revisions v ON v.id=j.revision_id AND v.state='ready'
+         WHERE j.package_id=p.id AND j.revision_id=p.current_revision_id AND j.kind='extract' AND j.status='succeeded'
+           AND ai_distill.is_document_extraction(j.id)
+           AND (SELECT count(*) FROM ai_distill.library_documents d
+                WHERE d.revision_id=v.id AND d.extraction_job_id=j.id)=v.file_count
+         ORDER BY j.finished_at DESC,j.id DESC LIMIT 1
+       ) ext ON true
+       LEFT JOIN LATERAL (
+         SELECT estimated_page_count FROM ai_distill.library_load_eligibility
+         WHERE revision_id=p.current_revision_id AND extraction_job_id=ext.id
+         ORDER BY measured_at DESC NULLS LAST LIMIT 1
+       ) assessment ON true
+       WHERE p.id=ANY($1::uuid[]) AND p.bundle_id IS NULL AND p.deleted_at IS NULL`,
+    [packageIds, projectGroupId],
+  )).rows;
+  const byId = new Map(packages.map(row => [row.id, row]));
+  const titles = new Map<string, {package_id: string; package_name: string; occurrences: number}[]>();
   const candidates = [];
   for (const pkgId of packageIds) {
-    const pkg = (
-      await pool.query(
-        'SELECT id, name, description, tags, current_revision_id, deleted_at FROM ai_distill.library_packages WHERE id = $1',
-        [pkgId],
-      )
-    ).rows[0];
-    if (!pkg || pkg.deleted_at) throw notFound(`材料包不存在或已归档：${pkgId}`);
+    const pkg = byId.get(pkgId);
+    if (!pkg) throw notFound(`基础材料包不存在或已归档：${pkgId}`);
     const revId = pkg.current_revision_id as string | null;
     if (!revId) throw conflict(`材料包尚无就绪文件版本：${pkg.name}`);
-
-    const files = (
-      await pool.query(
-        `SELECT f.id, f.original_name, b.size_bytes
-         FROM ai_distill.library_files f JOIN ai_distill.library_blobs b ON b.id = f.blob_id
-         WHERE f.revision_id = $1 ORDER BY f.position`,
-        [revId],
-      )
-    ).rows;
+    const files: Array<{id:string; original_name:string; redaction_mode:string; size_bytes:number; declared_elsewhere:boolean}> = pkg.files ?? [];
+    if (files.some(file => file.redaction_mode !== 'model' || file.declared_elsewhere)) {
+      throw conflict(`成员 ${pkgId} 含已声明脱敏的文件，不能参与原文组包`);
+    }
     const extCounts: Record<string, number> = {};
     let totalSourceBytes = 0;
     for (const f of files) {
@@ -171,133 +155,13 @@ export async function inspectBundleCandidates(pool: Pool, rawBody: unknown) {
       totalSourceBytes += Number(f.size_bytes ?? 0);
     }
 
-    let useRow: any;
-    if (projectGroupId) {
-      useRow = (
-        await pool.query(
-          `SELECT u.status, p.phase_name, p.name AS project_name
-           FROM ai_distill.project_material_uses u
-           JOIN ai_distill.projects p ON p.id = u.owner_phase_id
-           WHERE u.project_group_id = $1 AND u.package_id = $2 LIMIT 1`,
-          [projectGroupId, pkgId],
-        )
-      ).rows[0];
-    }
-
-    let resolvedRedactionId: string | null = null;
-    let extractionJobId: string | null = null;
-    let totalChars = 0;
-    let docSummaries: Array<Record<string, unknown>> = [];
-    let currentStage: 'not_ready' | 'extracted' | 'redacted' | 'prepared' = 'not_ready';
-    let packageSummary: string | null = null;
-
-    if (targetMode === 'redacted') {
-      const red = (
-        await pool.query(
-          `SELECT r.id, r.extraction_job_id, m.text_content AS markdown, i.text_content AS index_text
-           FROM ai_distill.library_redactions r
-           JOIN ai_distill.library_jobs j ON j.id = r.redaction_job_id AND j.kind = 'redact' AND j.status = 'succeeded'
-           JOIN ai_distill.library_blobs m ON m.id = r.markdown_blob_id
-           JOIN ai_distill.library_blobs i ON i.id = r.index_blob_id
-           WHERE r.package_id = $1 AND r.revision_id = $2
-             AND r.validation_report->>'usable_for_question' = 'true'
-             AND ${redactionJobCurrentValidationSql('j')}
-           ORDER BY r.created_at DESC, r.id DESC LIMIT 1`,
-          [pkgId, revId],
-        )
-      ).rows[0];
-      if (red) {
-        resolvedRedactionId = String(red.id);
-        extractionJobId = String(red.extraction_job_id);
-        currentStage = 'redacted';
-        const mdText = String(red.markdown ?? '');
-        totalChars = mdText.length;
-        for (const [term, count] of extractSafeRedactedTokens(mdText)) {
-          recordTerm(term, 'entity_or_masked_id', pkgId, pkg.name, count);
-        }
-        try {
-          const parsedIdx = JSON.parse(String(red.index_text ?? '{}'));
-          const units = preparationUnits(parsedIdx);
-          docSummaries = units.map((u) => {
-            const uText = u.pages.map((p) => documentBlocksToText(p.blocks)).join('\n\n');
-            recordTerm(u.title, 'document_title', pkgId, pkg.name, 1);
-            return { id: u.id, title: u.title, char_count: uText.length };
-          });
-        } catch {
-          docSummaries = [];
-        }
-      }
-    } else {
-      const ext = (
-        await pool.query(
-          `SELECT j.id AS extraction_job_id
-           FROM ai_distill.library_jobs j
-           WHERE j.package_id = $1 AND j.revision_id = $2 AND j.kind = 'extract' AND j.status = 'succeeded'
-           ORDER BY j.finished_at DESC NULLS LAST, j.id DESC LIMIT 1`,
-          [pkgId, revId],
-        )
-      ).rows[0];
-      if (ext) {
-        extractionJobId = String(ext.extraction_job_id);
-        currentStage = 'extracted';
-        const docs = (
-          await pool.query(
-            `SELECT f.id, f.original_name, b.text_content
-             FROM ai_distill.library_documents d
-             JOIN ai_distill.library_files f ON f.id = d.file_id
-             JOIN ai_distill.library_blobs b ON b.id = d.document_blob_id
-             WHERE d.revision_id = $1 AND d.extraction_job_id = $2 ORDER BY f.position`,
-            [revId, extractionJobId],
-          )
-        ).rows;
-        for (const d of docs) {
-          try {
-            const parsed = JSON.parse(String(d.text_content ?? '{}'));
-            const txt = Array.isArray(parsed.pages) ? parsed.pages.map((p: any) => String(p.text ?? '')).join('\n\n') : '';
-            totalChars += txt.length;
-            docSummaries.push({ id: String(d.id), title: String(d.original_name), char_count: txt.length });
-            recordTerm(String(d.original_name), 'document_title', pkgId, pkg.name, 1);
-          } catch {}
-        }
-      }
-    }
-
-    if (extractionJobId && projectId) {
-      const prep = await findMatchingPreparation(
-        pool,
-        {
-          package_id: pkgId,
-          revision_id: revId,
-          redaction_id: resolvedRedactionId,
-          extraction_job_id: extractionJobId,
-        },
-        projectId,
-      );
-      if (prep) {
-        currentStage = 'prepared';
-        packageSummary = prep.result.package_summary;
-        const byId = new Map(docSummaries.map((d) => [String(d.id), d]));
-        docSummaries = prep.result.documents.map((d) => ({
-          ...(byId.get(d.id) ?? {}),
-          id: d.id,
-          title: d.title,
-          document_type: d.document_type,
-          tags: d.tags,
-          summary: d.summary,
-          visibility: d.visibility,
-        }));
-      }
-    }
-
-    const elig = (
-      await pool
-        .query(
-          `SELECT estimated_page_count FROM ai_distill.library_load_eligibility
-           WHERE revision_id = $1 ORDER BY measured_at DESC NULLS LAST LIMIT 1`,
-          [revId],
-        )
-        .catch(() => ({ rows: [] }))
-    ).rows[0];
+    const docSummaries = files.map(file => {
+      const title = String(file.original_name);
+      const hits = titles.get(title) ?? [];
+      hits.push({package_id: pkgId, package_name: pkg.name, occurrences: 1});
+      titles.set(title, hits);
+      return {id: file.id, file_id: file.id, title};
+    });
 
     candidates.push({
       package_id: pkgId,
@@ -307,39 +171,30 @@ export async function inspectBundleCandidates(pool: Pool, rawBody: unknown) {
       file_count: files.length,
       file_extensions: extCounts,
       total_source_bytes: totalSourceBytes,
-      estimated_docx_pages: elig?.estimated_page_count != null ? Number(elig.estimated_page_count) : null,
-      total_chars: totalChars,
-      estimated_tokens: Math.ceil(totalChars / 2.2),
-      used_in_project_group: Boolean(useRow),
-      ...(useRow ? { used_phase_name: useRow.phase_name ?? useRow.project_name, usage_status: useRow.status } : {}),
+      estimated_docx_pages: pkg.estimated_page_count ?? null,
+      used_in_project_group: Boolean(pkg.usage_status),
+      ...(pkg.usage_status ? { used_phase_name: pkg.phase_name ?? pkg.project_name, usage_status: pkg.usage_status } : {}),
       resolved_source: {
         revision_id: revId,
-        redaction_id: resolvedRedactionId,
-        extraction_job_id: extractionJobId,
-        current_stage: currentStage,
+        redaction_id: null,
+        extraction_job_id: pkg.extraction_id ?? null,
+        current_stage: pkg.extraction_id ? 'extracted' : 'not_ready',
       },
-      ...(packageSummary ? { package_summary: packageSummary } : {}),
       documents: docSummaries,
     });
   }
 
-  const crossPackageCollisions = [...termHits.entries()]
-    .filter(([, entry]) => new Set(entry.hits.map((h) => h.package_id)).size >= 2)
-    .map(([key, entry]) => ({
-      term: key.slice(key.indexOf(':') + 1),
-      kind: entry.kind,
-      hit_packages: entry.hits,
-    }));
+  const crossPackageCollisions = [...titles.entries()]
+    .filter(([, hits]) => hits.length > 1)
+    .map(([term, hit_packages]) => ({term, kind: 'document_title', hit_packages}));
 
   return {
-    material_mode: targetMode,
+    material_mode: 'original',
     ...(effectivePolicy ? { project_load_policy: effectivePolicy } : {}),
     totals: {
       candidate_count: candidates.length,
       total_files: candidates.reduce((s, c) => s + c.file_count, 0),
       total_estimated_pages: candidates.reduce((s, c) => s + (c.estimated_docx_pages ?? 0), 0),
-      total_chars: candidates.reduce((s, c) => s + c.total_chars, 0),
-      total_estimated_tokens: candidates.reduce((s, c) => s + c.estimated_tokens, 0),
     },
     candidates,
     cross_package_collisions: crossPackageCollisions,
@@ -356,6 +211,7 @@ function computeBundleDigest(input: {
     position: number;
     package_id: string;
     revision_id: string;
+    extraction_job_id?: string;
     redaction_id: string | null;
     preparation_id: string | null;
     member_label: string;
@@ -378,7 +234,7 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
     'material_mode',
     'template_key',
     'blueprint',
-    'alias_overrides',
+    'original_first',
     'members',
   ];
   if (Object.keys(body).some((k) => !allowed.includes(k))) {
@@ -389,16 +245,17 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
     throw badRequest('request_key 须为有效 UUID');
   }
   const name = typeof body.name === 'string' ? body.name.trim() : '';
-  if (!name || name.length > 200) throw badRequest('组合名称须为 1 至 200 字');
+  if (!name || name.length > 180) throw badRequest('组合名称须为 1 至 180 字');
   const description = typeof body.description === 'string' ? body.description.trim() : '';
   if (description.length > 4000) throw badRequest('组合说明最多 4000 字');
   const tags = Array.isArray(body.tags) ? body.tags.map((t) => String(t ?? '').trim()).filter(Boolean) : [];
   if (tags.length > 50 || new Set(tags).size !== tags.length) throw badRequest('组合标签格式无效或存在重复');
-  const materialMode: QuestionMaterialMode = body.material_mode === 'original' ? 'original' : 'redacted';
-  if (body.material_mode !== undefined && body.material_mode !== 'redacted' && body.material_mode !== 'original') {
-    throw badRequest('material_mode 仅支持 redacted 或 original');
+  if ((body.original_first !== undefined && body.original_first !== true) ||
+      (body.material_mode !== undefined && body.material_mode !== 'original')) {
+    throw badRequest('只能使用基础材料包原文组包，保存后再整包脱敏');
   }
-  const processingMode: NewMaterialProcessingMode = materialMode === 'original' ? 'original' : 'aliases';
+  const materialMode = 'original';
+  const processingMode = 'original';
   const templateKey = typeof body.template_key === 'string' && body.template_key.trim() ? body.template_key.trim() : 'custom';
   if (templateKey.length > 80) throw badRequest('template_key 最多 80 字符');
 
@@ -407,15 +264,11 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
   }
 
   let blueprint: MaterialBundleBlueprint;
-  let aliasOverrides: BundleAliasOverride[];
+  const aliasOverrides: BundleAliasOverride[] = [];
   try {
     blueprint = validateMaterialBundleBlueprint(body.blueprint);
-    aliasOverrides = validateBundleAliasOverrides(body.alias_overrides, body.members.length);
   } catch (err) {
-    throw badRequest(err instanceof Error ? err.message : '组合蓝图或化名微调格式无效');
-  }
-  if (materialMode === 'original' && aliasOverrides.length > 0) {
-    throw badRequest('原文模式（original）组合包不支持 alias_overrides 化名覆盖');
+    throw badRequest(err instanceof Error ? err.message : '组合蓝图格式无效');
   }
 
   const rawMembers = body.members.map((item, idx) => {
@@ -423,30 +276,15 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
       throw badRequest(`第 ${idx + 1} 个成员配置须为对象`);
     }
     const m = item as Record<string, unknown>;
-    const package_id = typeof m.package_id === 'string' ? m.package_id.trim() : '';
-    const revision_id = typeof m.revision_id === 'string' ? m.revision_id.trim() : '';
-    const redaction_id =
-      m.redaction_id === undefined || m.redaction_id === null || m.redaction_id === ''
-        ? null
-        : String(m.redaction_id).trim();
-    const preparation_id =
-      m.preparation_id === undefined || m.preparation_id === null || m.preparation_id === ''
-        ? null
-        : String(m.preparation_id).trim();
-    if (!uuidPattern.test(package_id) || !uuidPattern.test(revision_id)) {
-      throw badRequest(`第 ${idx + 1} 个成员的 package_id 或 revision_id 无效`);
+    if (Object.keys(m).some(key => !['package_id','revision_id','extraction_job_id','member_label','member_role','redaction_id','preparation_id'].includes(key)) ||
+        m.redaction_id != null || m.preparation_id != null) {
+      throw badRequest(`第 ${idx + 1} 个成员仅允许基础包原文及其提取任务`);
     }
-    if (redaction_id !== null && !uuidPattern.test(redaction_id)) {
-      throw badRequest(`第 ${idx + 1} 个成员的 redaction_id 无效`);
-    }
-    if (preparation_id !== null && !uuidPattern.test(preparation_id)) {
-      throw badRequest(`第 ${idx + 1} 个成员的 preparation_id 无效`);
-    }
-    if (materialMode === 'redacted' && !redaction_id) {
-      throw badRequest(`脱敏组合第 ${idx + 1} 个成员必须指定可用 redaction_id`);
-    }
-    if (materialMode === 'original' && redaction_id) {
-      throw badRequest(`原文组合第 ${idx + 1} 个成员不能传 redaction_id`);
+    const package_id = String(m.package_id ?? '').trim().toLowerCase();
+    const revision_id = String(m.revision_id ?? '').trim().toLowerCase();
+    const extraction_job_id = String(m.extraction_job_id ?? '').trim().toLowerCase();
+    if (![package_id,revision_id,extraction_job_id].every(id => uuidPattern.test(id))) {
+      throw badRequest(`第 ${idx + 1} 个成员须指定有效的 package_id、revision_id 与 extraction_job_id`);
     }
     const member_label = typeof m.member_label === 'string' ? m.member_label.trim().slice(0, 200) : '';
     const member_role = typeof m.member_role === 'string' ? m.member_role.trim().slice(0, 1000) : '';
@@ -454,8 +292,9 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
       position: idx + 1,
       package_id,
       revision_id,
-      redaction_id,
-      preparation_id,
+      extraction_job_id,
+      redaction_id: null,
+      preparation_id: null,
       member_label,
       member_role,
     };
@@ -491,50 +330,28 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
   }
 
   // 事务外预先确保各成员页数评估就绪，避免持锁期间渲染阻塞
-  const extractionJobsByPos = new Map<number, string>();
-  for (const m of rawMembers) {
-    if (materialMode === 'redacted') {
-      const red = (
-        await pool.query(
-          `SELECT r.extraction_job_id, r.validation_report->>'usable_for_question' AS usable,
-                  j.config_snapshot->'redaction_template'->>'workflow' AS redaction_template_workflow,
-                  r.validation_report->>'redaction_template_id' AS redaction_template_id
-           FROM ai_distill.library_redactions r
-           JOIN ai_distill.library_jobs j ON j.id = r.redaction_job_id AND j.kind = 'redact' AND j.status = 'succeeded'
-           WHERE r.id = $1 AND r.package_id = $2 AND r.revision_id = $3 AND ${redactionJobCurrentValidationSql('j')}`,
-          [m.redaction_id, m.package_id, m.revision_id],
-        )
-      ).rows[0];
-      if (!red || red.usable !== 'true') {
-        throw conflict(`第 ${m.position} 个成员包的脱敏结果不可用或不属于该版本`);
-      }
-      if (
-        (red.redaction_template_workflow || red.redaction_template_id) &&
-        redactionProcessingMode(red) !== 'aliases'
-      ) {
-        throw conflict(`第 ${m.position} 个成员包的脱敏结果属于已退役遮挡模式，请使用 Agent 化名版本`);
-      }
-      extractionJobsByPos.set(m.position, String(red.extraction_job_id));
-    } else {
-      const ext = (
-        await pool.query(
-          `SELECT e.id AS extraction_job_id
-           FROM ai_distill.library_revisions r
-           JOIN ai_distill.library_jobs e ON e.revision_id = r.id AND e.kind = 'extract' AND e.status = 'succeeded'
-           WHERE r.id = $1 AND r.package_id = $2 AND r.state = 'ready'
-             AND (SELECT count(*) FROM ai_distill.library_documents d WHERE d.revision_id = r.id AND d.extraction_job_id = e.id) = r.file_count
-           ORDER BY e.finished_at DESC, e.id DESC LIMIT 1`,
-          [m.revision_id, m.package_id],
-        )
-      ).rows[0];
-      if (!ext) throw conflict(`第 ${m.position} 个成员包没有完整成功的提取版本`);
-      extractionJobsByPos.set(m.position, String(ext.extraction_job_id));
-    }
-    await ensureLibraryLoadEligibility(pool, m.revision_id, extractionJobsByPos.get(m.position)!);
-  }
+  const assessments = await Promise.all(rawMembers.map(async member => {
+    const eligible = await pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM ai_distill.library_files f WHERE f.revision_id=v.id
+           AND (f.redaction_mode <> 'model' OR ai_distill.has_redacted_declaration(f.blob_id))
+       ) AS declared_redacted
+       FROM ai_distill.library_packages p
+       JOIN ai_distill.library_revisions v ON v.id=p.current_revision_id AND v.package_id=p.id AND v.state='ready'
+       JOIN ai_distill.library_jobs j ON j.package_id=p.id AND j.revision_id=v.id AND j.kind='extract' AND j.status='succeeded'
+       WHERE p.id=$1 AND p.bundle_id IS NULL AND p.deleted_at IS NULL AND v.id=$2 AND j.id=$3
+         AND ai_distill.is_document_extraction(j.id)`,
+      [member.package_id, member.revision_id, member.extraction_job_id],
+    );
+    if (!eligible.rowCount) throw conflict(`成员 ${member.position} 原文或提取身份无效，请重新检视`);
+    if (eligible.rows[0]?.declared_redacted) throw conflict(`成员 ${member.position} 存在同一文件已声明脱敏的记录，请先核实来源`);
+    return ensureLibraryLoadEligibility(pool, member.revision_id, member.extraction_job_id);
+  }));
+  const totalPages = assessments.reduce((sum, assessment) => sum + assessment.estimated_page_count, 0);
 
   const createdId = await withTx(pool, async (db) => {
     if (requestKey) {
+      await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [requestKey]);
       const replay = (
         await db.query('SELECT id, request_digest FROM ai_distill.library_bundles WHERE request_key = $1', [requestKey])
       ).rows[0];
@@ -548,7 +365,7 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
     const sortedPkgIds = [...rawMembers.map((m) => m.package_id)].sort();
     const lockedPkgs = (
       await db.query(
-        'SELECT id, name, deleted_at FROM ai_distill.library_packages WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE',
+        'SELECT id, name, deleted_at FROM ai_distill.library_packages WHERE id = ANY($1::uuid[]) AND bundle_id IS NULL ORDER BY id ASC FOR UPDATE',
         [sortedPkgIds],
       )
     ).rows;
@@ -558,28 +375,13 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
 
     // 校验各成员材料原件集合签名互不重复，杜绝同源副本包自相冲突
     const signatures = new Set<string>();
-    const memberPages = new Map<number, number | null>();
     for (const m of rawMembers) {
       const sig = await readPackageSignature(db, m.package_id, m.revision_id);
       if (signatures.has(sig)) {
         throw conflict('组合内存在原件完全相同的重复副本材料包，请剔除重复包');
       }
       signatures.add(sig);
-      const elig = (
-        await db
-          .query(
-            `SELECT estimated_page_count FROM ai_distill.library_load_eligibility
-             WHERE revision_id = $1 ORDER BY measured_at DESC NULLS LAST LIMIT 1`,
-            [m.revision_id],
-          )
-          .catch(() => ({ rows: [] }))
-      ).rows[0];
-      memberPages.set(m.position, elig?.estimated_page_count != null ? Number(elig.estimated_page_count) : null);
     }
-
-    const totalPages = [...memberPages.values()].every((v) => typeof v === 'number')
-      ? [...memberPages.values()].reduce((acc, v) => (acc ?? 0) + (v ?? 0), 0)
-      : null;
 
     const bundleDigest = computeBundleDigest({
       material_mode: materialMode,
@@ -594,8 +396,8 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
     await db.query(
       `INSERT INTO ai_distill.library_bundles(
          id, request_key, request_digest, name, description, tags, material_mode, processing_mode,
-         template_key, blueprint, alias_overrides, member_count, estimated_page_count, bundle_digest
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14)`,
+         template_key, blueprint, member_count, estimated_page_count, bundle_digest
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13)`,
       [
         bundleId,
         requestKey ?? null,
@@ -607,7 +409,6 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
         processingMode,
         templateKey,
         JSON.stringify(blueprint),
-        JSON.stringify(aliasOverrides),
         rawMembers.length,
         totalPages,
         bundleDigest,
@@ -618,8 +419,8 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
       await db.query(
         `INSERT INTO ai_distill.library_bundle_members(
            bundle_id, position, package_id, revision_id, redaction_id, preparation_id,
-           member_label, member_role, estimated_page_count
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+           member_label, member_role, estimated_page_count, extraction_job_id
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
           bundleId,
           m.position,
@@ -629,19 +430,41 @@ export async function createLibraryBundle(pool: Pool, rawBody: unknown): Promise
           m.preparation_id,
           m.member_label,
           m.member_role,
-          memberPages.get(m.position) ?? null,
+          assessments[m.position - 1]!.estimated_page_count,
+          m.extraction_job_id,
         ],
       );
     }
+    await materializeBundleSource(db, bundleId, rawMembers);
     return { id: bundleId, reused: false };
   });
 
   return { ...(await readLibraryBundle(pool, createdId.id)), reused: createdId.reused };
 }
 
+// 新版组合恒以原文创建。列表按可供加载的版本筛选，期次在加载时固定一个整包结果。
+const usableBundleRedaction = `SELECT red.id FROM ai_distill.library_redactions red
+  JOIN ai_distill.library_jobs j ON j.id=red.redaction_job_id AND j.kind='redact' AND j.status='succeeded'
+  WHERE red.package_id=lb.id AND red.revision_id=rev.id
+    AND red.extraction_job_id=(rev.source_info->>'extraction_job_id')::uuid
+    AND red.validation_report->>'usable_for_question'='true'
+    AND red.validation_report->>'material_processing_mode'='aliases'
+    AND ${redactionJobCurrentValidationSql('j')}`;
+
+const bundleSourceJoin = `LEFT JOIN ai_distill.library_packages own ON own.bundle_id=lb.id
+  LEFT JOIN ai_distill.library_revisions rev ON rev.id=own.current_revision_id
+  LEFT JOIN LATERAL (${usableBundleRedaction} ORDER BY red.created_at DESC,red.id DESC LIMIT 1) ready ON true`;
+
+const bundleFields = `lb.*, rev.id AS source_revision_id, rev.source_info->>'extraction_job_id' AS source_extraction_job_id,
+  (SELECT j.execution_target FROM ai_distill.library_jobs j
+    WHERE j.id=(rev.source_info->>'extraction_job_id')::uuid) AS execution_target,
+  ready.id AS bundle_redaction_id,
+  (SELECT job.status FROM ai_distill.library_jobs job WHERE job.revision_id=rev.id AND job.kind='redact'
+    ORDER BY job.created_at DESC, job.id DESC LIMIT 1) AS redaction_status`;
+
 export async function readLibraryBundle(db: Db, bundleId: string): Promise<MaterialBundleSummary> {
   const row = (
-    await db.query('SELECT * FROM ai_distill.library_bundles WHERE id = $1', [bundleId])
+    await db.query(`SELECT ${bundleFields} FROM ai_distill.library_bundles lb ${bundleSourceJoin} WHERE lb.id=$1`, [bundleId])
   ).rows[0];
   if (!row) throw notFound('材料包组合不存在');
   const memberRows = (
@@ -659,6 +482,11 @@ export async function readLibraryBundle(db: Db, bundleId: string): Promise<Mater
 function mapBundleRow(row: any, memberRows: any[]): MaterialBundleSummary {
   return {
     id: String(row.id),
+    source_revision_id: row.source_revision_id ?? null,
+    source_extraction_job_id: row.source_extraction_job_id ?? null,
+    execution_target: row.execution_target ?? null,
+    bundle_redaction_id: row.bundle_redaction_id ?? null,
+    redaction_status: row.redaction_status ?? null,
     name: String(row.name),
     description: String(row.description ?? ''),
     tags: Array.isArray(row.tags) ? row.tags : [],
@@ -679,6 +507,7 @@ function mapBundleRow(row: any, memberRows: any[]): MaterialBundleSummary {
       package_id: String(m.package_id),
       package_name: String(m.package_name ?? ''),
       revision_id: String(m.revision_id),
+      extraction_job_id: m.extraction_job_id ?? null,
       redaction_id: m.redaction_id ? String(m.redaction_id) : null,
       preparation_id: m.preparation_id ? String(m.preparation_id) : null,
       member_label: String(m.member_label ?? ''),
@@ -703,19 +532,14 @@ export async function readLibraryBundles(
   const mode = options.material_mode === 'original' || options.material_mode === 'redacted' ? options.material_mode : '';
   const archivedOnly = options.archived_only === true;
 
-  const totalRes = await pool.query(
-    `SELECT count(*)::int AS total_count FROM ai_distill.library_bundles lb
-     WHERE ($1::boolean AND lb.deleted_at IS NOT NULL OR NOT $1::boolean AND lb.deleted_at IS NULL)
-       AND ($2::text = '' OR lb.name ILIKE '%' || $2 || '%' OR lb.description ILIKE '%' || $2 || '%')
-       AND ($3::text = '' OR lb.material_mode = $3)`,
-    [archivedOnly, q, mode],
-  );
+  const filtered = `FROM ai_distill.library_bundles lb ${bundleSourceJoin}
+    WHERE ${options.usage_project_id ? 'lb.original_first AND rev.id IS NOT NULL AND' : ''} ($1::boolean AND lb.deleted_at IS NOT NULL OR NOT $1::boolean AND lb.deleted_at IS NULL)
+      AND ($2::text='' OR lb.name ILIKE '%'||$2||'%' OR lb.description ILIKE '%'||$2||'%')
+      AND ($3::text='' OR lb.material_mode=$3 OR ($3='redacted' AND ready.id IS NOT NULL))`;
+  const totalRes = await pool.query(`SELECT count(*)::int AS total_count ${filtered}`, [archivedOnly,q,mode]);
   const rows = (
     await pool.query(
-      `SELECT * FROM ai_distill.library_bundles lb
-       WHERE ($1::boolean AND lb.deleted_at IS NOT NULL OR NOT $1::boolean AND lb.deleted_at IS NULL)
-         AND ($2::text = '' OR lb.name ILIKE '%' || $2 || '%' OR lb.description ILIKE '%' || $2 || '%')
-         AND ($3::text = '' OR lb.material_mode = $3)
+      `SELECT ${bundleFields} ${filtered}
        ORDER BY lb.created_at DESC, lb.id DESC LIMIT $4 OFFSET $5`,
       [archivedOnly, q, mode, pageSize, (page - 1) * pageSize],
     )
@@ -789,7 +613,7 @@ export async function updateLibraryBundle(
   if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) throw badRequest('组合版本无效');
   if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) throw badRequest('更新参数须为 JSON 对象');
   const body = rawBody as Record<string, unknown>;
-  const allowed = ['name', 'description', 'tags', 'template_key', 'blueprint', 'alias_overrides'];
+  const allowed = ['name', 'description', 'tags', 'template_key', 'blueprint'];
   if (Object.keys(body).some((k) => !allowed.includes(k))) throw badRequest('更新参数包含不支持的字段');
 
   await withTx(pool, async (db) => {
@@ -801,7 +625,7 @@ export async function updateLibraryBundle(
 
     const members = (
       await db.query(
-        'SELECT position, package_id, revision_id, redaction_id, preparation_id, member_label, member_role FROM ai_distill.library_bundle_members WHERE bundle_id = $1 ORDER BY position ASC',
+        'SELECT position, package_id, revision_id, extraction_job_id, redaction_id, preparation_id, member_label, member_role FROM ai_distill.library_bundle_members WHERE bundle_id = $1 ORDER BY position ASC',
         [bundleId],
       )
     ).rows;
@@ -821,17 +645,11 @@ export async function updateLibraryBundle(
     const templateKey =
       body.template_key !== undefined ? String(body.template_key).trim() || 'custom' : String(current.template_key);
     let blueprint: MaterialBundleBlueprint = current.blueprint ?? {};
-    let aliasOverrides: BundleAliasOverride[] = current.alias_overrides ?? [];
+    const aliasOverrides: BundleAliasOverride[] = current.alias_overrides ?? [];
     try {
       if (body.blueprint !== undefined) blueprint = validateMaterialBundleBlueprint(body.blueprint);
-      if (body.alias_overrides !== undefined) {
-        aliasOverrides = validateBundleAliasOverrides(body.alias_overrides, members.length);
-      }
     } catch (err) {
-      throw badRequest(err instanceof Error ? err.message : '蓝图或化名覆盖格式无效');
-    }
-    if (current.material_mode === 'original' && aliasOverrides.length > 0) {
-      throw badRequest('原文组合包不支持 alias_overrides');
+      throw badRequest(err instanceof Error ? err.message : '组合蓝图格式无效');
     }
 
     const nextDigest = computeBundleDigest({
@@ -844,6 +662,7 @@ export async function updateLibraryBundle(
         position: Number(m.position),
         package_id: String(m.package_id),
         revision_id: String(m.revision_id),
+        ...(m.extraction_job_id ? {extraction_job_id: String(m.extraction_job_id)} : {}),
         redaction_id: m.redaction_id ? String(m.redaction_id) : null,
         preparation_id: m.preparation_id ? String(m.preparation_id) : null,
         member_label: String(m.member_label ?? ''),
@@ -854,7 +673,7 @@ export async function updateLibraryBundle(
     const updated = await db.query(
       `UPDATE ai_distill.library_bundles
        SET name = $3, description = $4, tags = $5, template_key = $6, blueprint = $7::jsonb,
-           alias_overrides = $8::jsonb, bundle_digest = $9, lock_version = lock_version + 1, updated_at = now()
+           bundle_digest = $8, lock_version = lock_version + 1, updated_at = now()
        WHERE id = $1 AND lock_version = $2`,
       [
         bundleId,
@@ -864,11 +683,15 @@ export async function updateLibraryBundle(
         tags,
         templateKey,
         JSON.stringify(blueprint),
-        JSON.stringify(aliasOverrides),
         nextDigest,
       ],
     );
     if (!updated.rowCount) throw conflict('材料包组合版本冲突');
+    if (current.original_first) {
+      if (name.length > 180) throw badRequest('组合名称最多 180 字');
+      await db.query(`UPDATE ai_distill.library_packages SET name=$2, description=$3, tags=$4,
+          lock_version=lock_version+1, updated_at=now() WHERE bundle_id=$1`, [bundleId,name,description,tags]);
+    }
   });
 
   return readLibraryBundle(pool, bundleId);
@@ -885,6 +708,9 @@ export async function archiveLibraryBundle(pool: Pool, bundleId: string, expecte
       [bundleId],
     );
     if (activeLinks.rowCount) throw conflict('该材料包组合仍被期次加载使用中，请先从相关期次移除后再归档');
+    await db.query('UPDATE ai_distill.library_packages SET deleted_at=now() WHERE bundle_id=$1', [bundleId]);
+    const active = await db.query("SELECT 1 FROM ai_distill.library_jobs WHERE package_id=$1 AND status IN ('queued','running') LIMIT 1", [bundleId]);
+    if (active.rowCount) throw conflict('组合仍有活动任务，结束后才能归档');
     const res = await db.query(
       'UPDATE ai_distill.library_bundles SET deleted_at = COALESCE(deleted_at, now()), lock_version = lock_version + 1, updated_at = now() WHERE id = $1 RETURNING id, deleted_at, lock_version',
       [bundleId],
@@ -899,12 +725,20 @@ export async function restoreLibraryBundle(pool: Pool, bundleId: string, expecte
     const row = (await db.query('SELECT id, lock_version FROM ai_distill.library_bundles WHERE id = $1 FOR UPDATE', [bundleId])).rows[0];
     if (!row) throw notFound('材料包组合不存在');
     if (Number(row.lock_version) !== expectedVersion) throw conflict('材料包组合版本已变化');
+    await db.query('UPDATE ai_distill.library_packages SET deleted_at=NULL WHERE bundle_id=$1', [bundleId]);
     const res = await db.query(
       'UPDATE ai_distill.library_bundles SET deleted_at = NULL, lock_version = lock_version + 1, updated_at = now() WHERE id = $1 RETURNING id, deleted_at, lock_version',
       [bundleId],
     );
     return res.rows[0];
   });
+}
+
+/** 组包蓝图来自原文，只有枚举档位可自动带入化名题。 */
+function redactedBundleBlueprint(blueprint: MaterialBundleBlueprint | undefined): MaterialBundleBlueprint {
+  const level = blueprint?.target_level;
+  return typeof level === 'string' && ['L3', 'L4', 'L4+', 'L4-C+', 'L5'].includes(level)
+    ? { target_level: level } : {};
 }
 
 /** 读取期次已加载的【材料包组合】列表（含成员永久使用账状态与准入评估）。 */
@@ -923,13 +757,31 @@ export async function readLoadedLibraryBundles(
     await pool.query(
       `SELECT plb.id, plb.project_id, plb.bundle_id, plb.position, plb.lock_version, plb.removed_at,
               plb.created_at, plb.updated_at,
-              lb.name AS bundle_name, lb.description, lb.material_mode, lb.processing_mode,
-              lb.template_key, lb.blueprint, lb.member_count, lb.estimated_page_count
+              lb.name AS bundle_name, lb.description, plb.selected_redaction_id,
+              CASE WHEN plb.selected_redaction_id IS NOT NULL THEN 'redacted' ELSE lb.material_mode END AS material_mode,
+              CASE WHEN plb.selected_redaction_id IS NOT NULL THEN 'aliases' ELSE lb.processing_mode END AS processing_mode,
+              lb.template_key, lb.blueprint, lb.member_count, lb.estimated_page_count, lb.original_first,
+              rev.id AS source_revision_id,
+              EXISTS (${usableBundleRedaction} AND red.id=plb.selected_redaction_id) AS selected_usable,
+              CASE WHEN $3 AND lb.original_first THEN EXISTS (
+                SELECT 1 FROM ai_distill.library_preparations prep
+                JOIN ai_distill.library_jobs pj ON pj.id=prep.job_id AND pj.status='succeeded'
+                WHERE prep.package_id=lb.id AND prep.revision_id=rev.id
+                  AND prep.extraction_job_id=(rev.source_info->>'extraction_job_id')::uuid
+                  AND prep.redaction_id IS NOT DISTINCT FROM plb.selected_redaction_id
+                  AND prep.result->>'format'='material-preparation-v2'
+                  AND CASE WHEN $4 THEN pj.input_snapshot->>'full_dossier'='true' OR NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(prep.result->'documents') doc WHERE doc->>'visibility'='hidden'
+                  ) ELSE prep.project_id=plb.project_id OR prep.project_id IS NULL END
+              ) ELSE true END AS prepared
        FROM ai_distill.project_library_bundles plb
        JOIN ai_distill.library_bundles lb ON lb.id = plb.bundle_id
+       LEFT JOIN ai_distill.library_packages own ON own.bundle_id=lb.id AND own.deleted_at IS NULL
+       LEFT JOIN ai_distill.library_revisions rev ON rev.id=own.current_revision_id AND rev.state='ready'
        WHERE plb.project_id = $1 AND ($2::boolean OR plb.removed_at IS NULL) AND lb.deleted_at IS NULL
        ORDER BY plb.position ASC, plb.id ASC`,
-      [projectId, options.includeRemoved === true],
+      [projectId, options.includeRemoved === true, policy.require_prepared,
+        policy.project_key === '豆包高经济价值' || policy.project_key === '豆包高经济价值-返修'],
     )
   ).rows;
   if (!rows.length) return [];
@@ -938,7 +790,7 @@ export async function readLoadedLibraryBundles(
   const mRows = (
     await pool.query(
       `SELECT plbu.project_bundle_id, bm.position, bm.package_id, lp.name AS package_name,
-              bm.revision_id, bm.redaction_id, bm.preparation_id, bm.member_label, bm.member_role,
+              bm.revision_id, bm.extraction_job_id, bm.redaction_id, bm.preparation_id, bm.member_label, bm.member_role,
               bm.estimated_page_count, plbu.material_use_id, u.status AS usage_status
        FROM ai_distill.project_library_bundle_uses plbu
        JOIN ai_distill.library_bundle_members bm ON bm.bundle_id = plbu.bundle_id AND bm.package_id = plbu.package_id
@@ -963,6 +815,7 @@ export async function readLoadedLibraryBundles(
       package_id: String(m.package_id),
       package_name: String(m.package_name ?? ''),
       revision_id: String(m.revision_id),
+      extraction_job_id: m.extraction_job_id ?? null,
       redaction_id: m.redaction_id ? String(m.redaction_id) : null,
       preparation_id: m.preparation_id ? String(m.preparation_id) : null,
       member_label: String(m.member_label ?? ''),
@@ -980,17 +833,34 @@ export async function readLoadedLibraryBundles(
     } else if (row.processing_mode !== policy.processing_mode) {
       policyUsable = false;
       blockReason = 'mode_mismatch';
+    } else if (row.original_first && !row.source_revision_id) {
+      policyUsable = false;
+      blockReason = 'version_invalid';
+    } else if (row.selected_redaction_id && !row.selected_usable) {
+      policyUsable = false;
+      blockReason = 'redaction_required';
+    } else if (row.prepared === false) {
+      policyUsable = false;
+      blockReason = 'preparation_required';
+    } else if (policy.min_estimated_pages !== null && row.estimated_page_count != null &&
+               row.estimated_page_count < policy.min_estimated_pages) {
+      policyUsable = false;
+      blockReason = 'below_min_pages';
     }
     return {
       id: String(row.id),
       project_id: String(row.project_id),
       bundle_id: String(row.bundle_id),
+      selected_redaction_id: row.selected_redaction_id ?? null,
       bundle_name: String(row.bundle_name),
       description: String(row.description ?? ''),
       material_mode: row.material_mode === 'original' ? 'original' : 'redacted',
       processing_mode: row.processing_mode === 'original' ? 'original' : 'aliases',
       template_key: String(row.template_key ?? 'custom'),
-      blueprint: (row.blueprint && typeof row.blueprint === 'object' ? row.blueprint : {}) as MaterialBundleBlueprint,
+      // 建题对话框会预填场景和角色。原文组包时录入的自由文本没有经过整包化名。
+      blueprint: row.original_first && row.selected_redaction_id
+        ? redactedBundleBlueprint(row.blueprint)
+        : (row.blueprint && typeof row.blueprint === 'object' ? row.blueprint : {}) as MaterialBundleBlueprint,
       member_count: Number(row.member_count),
       estimated_page_count: row.estimated_page_count != null ? Number(row.estimated_page_count) : null,
       position: Number(row.position),
@@ -1004,6 +874,43 @@ export async function readLoadedLibraryBundles(
       updated_at: new Date(row.updated_at).toISOString(),
     };
   });
+}
+
+/** 未传选版时加载最新可用整包，已加载时只能复核原选版，失效不得换版。 */
+async function resolveBundleSelection(
+  db: Pick<PoolClient,'query'>,
+  projectId: string,
+  bundle: {id:string; estimated_page_count:number|null},
+  policy: ReturnType<typeof buildPolicyFromProjectRow>,
+  pinned?: string | null,
+) {
+  if (pinned !== undefined && (policy.material_mode === 'redacted') !== Boolean(pinned)) {
+    throw conflict('本期材料设置与加载时的组合版本不一致');
+  }
+  const row = (await db.query(
+    `SELECT rev.id, rev.source_info,
+       (${usableBundleRedaction} AND ($2::uuid IS NULL OR red.id=$2)
+         ORDER BY red.created_at DESC,red.id DESC LIMIT 1) AS redaction_id
+     FROM ai_distill.library_bundles lb
+     JOIN ai_distill.library_packages p ON p.bundle_id=lb.id AND p.deleted_at IS NULL
+     JOIN ai_distill.library_revisions rev ON rev.id=p.current_revision_id AND rev.state='ready'
+     WHERE lb.id=$1`,
+    [bundle.id, pinned ?? null],
+  )).rows[0];
+  if (!row?.source_info?.extraction_job_id) throw conflict('组合材料包原文版本不完整');
+  const selection = {
+    package_id: bundle.id,
+    revision_id: String(row.id),
+    extraction_job_id: String(row.source_info.extraction_job_id),
+    redaction_id: policy.material_mode === 'redacted' ? row.redaction_id as string | null : null,
+    redaction_processing_mode: policy.material_mode === 'redacted' ? 'aliases' : null,
+    estimated_page_count: bundle.estimated_page_count,
+  };
+  if (policy.material_mode === 'redacted' && !selection.redaction_id) {
+    throw conflict('缺少可用的整包化名结果，请先对组合材料包脱敏');
+  }
+  await assertSelectionMeetsLoadPolicy(db, projectId, policy, selection);
+  return {...selection, files: row.source_info.files as Array<{file_id:string;source_file_id:string;member_position:number}>};
 }
 
 /** 将全局【材料包组合】加载进期次，按确定性锁序为全部成员包锁定 `project_material_uses` 永久占用。 */
@@ -1057,7 +964,7 @@ export async function loadLibraryBundle(pool: Pool, projectId: string, bundleId:
         `当前项目（${policy.project_key ?? project.name}）准入规则禁止加载【材料包组合】；如需启用请先修改项目加载准入策略`,
       );
     }
-    if (bundle.processing_mode !== policy.processing_mode) {
+    if (!bundle.original_first && bundle.processing_mode !== policy.processing_mode) {
       throw conflict(
         `组合包处理模式（${bundle.processing_mode}）与本期步骤4设置（${policy.processing_mode}）不一致`,
       );
@@ -1071,6 +978,7 @@ export async function loadLibraryBundle(pool: Pool, projectId: string, bundleId:
       )
     ).rows[0];
     if (existingLink) {
+      if (bundle.original_first) await resolveBundleSelection(db, projectId, bundle, policy, existingLink.selected_redaction_id);
       return { ...existingLink, lock_version: Number(existingLink.lock_version), reused: true };
     }
 
@@ -1084,60 +992,13 @@ export async function loadLibraryBundle(pool: Pool, projectId: string, bundleId:
       throw conflict('本期曾加载并移除过该材料包组合，请直接恢复原组合引用');
     }
 
-    // 校验每个成员满足本期准入策略（单包最小页数对组合包按组合总页数校核，成员级允许短包合并！）
-    if (
-      policy.min_estimated_pages !== null &&
-      typeof bundle.estimated_page_count === 'number' &&
-      bundle.estimated_page_count < policy.min_estimated_pages
-    ) {
-      throw conflict(
-        `本期准入要求估算不少于 ${policy.min_estimated_pages} 页，该材料包组合总计仅约 ${bundle.estimated_page_count} 页`,
-      );
-    }
-    for (const m of members) {
-      let extractionJobId: string;
-      if (bundle.material_mode === 'redacted') {
-        const red = (
-          await db.query(
-            `SELECT r.extraction_job_id, r.validation_report->>'usable_for_question' AS usable
-             FROM ai_distill.library_redactions r
-             JOIN ai_distill.library_jobs j ON j.id = r.redaction_job_id AND j.kind = 'redact' AND j.status = 'succeeded'
-             WHERE r.id = $1 AND r.package_id = $2 AND r.revision_id = $3 AND ${redactionJobCurrentValidationSql('j')}`,
-            [m.redaction_id, m.package_id, m.revision_id],
-          )
-        ).rows[0];
-        if (!red || red.usable !== 'true') throw conflict(`成员包（位置 ${m.position}）脱敏结果已失效`);
-        extractionJobId = String(red.extraction_job_id);
-      } else {
-        const ext = (
-          await db.query(
-            `SELECT j.id AS extraction_job_id FROM ai_distill.library_jobs j
-             WHERE j.package_id = $1 AND j.revision_id = $2 AND j.kind = 'extract' AND j.status = 'succeeded'
-             ORDER BY j.finished_at DESC NULLS LAST, j.id DESC LIMIT 1`,
-            [m.package_id, m.revision_id],
-          )
-        ).rows[0];
-        if (!ext) throw conflict(`成员包（位置 ${m.position}）缺少成功提取结果`);
-        extractionJobId = String(ext.extraction_job_id);
-      }
-      await assertSelectionMeetsLoadPolicy(
-        db,
-        projectId,
-        policy,
-        {
-          package_id: String(m.package_id),
-          revision_id: String(m.revision_id),
-          redaction_id: m.redaction_id ? String(m.redaction_id) : null,
-          extraction_job_id: extractionJobId,
-          redaction_processing_mode: bundle.material_mode === 'redacted' ? 'aliases' : null,
-        },
-        { allow_short: true },
-      );
-    }
+    if (!bundle.original_first) throw conflict('历史组合仅保留既有引用，请从基础包原文重新组包后加载');
+    const selection = await resolveBundleSelection(db, projectId, bundle, policy);
 
     // 按 package_id ASC 顺序逐个登记/核验主项目永久占用
     const membersSortedByPkg = [...members].sort((a, b) => String(a.package_id).localeCompare(String(b.package_id)));
     const useIdByPkg = new Map<string, string>();
+    const signatures = new Map<string, string>();
     for (const m of membersSortedByPkg) {
       const pkgId = String(m.package_id);
       if (project.project_group_id) {
@@ -1148,11 +1009,15 @@ export async function loadLibraryBundle(pool: Pool, projectId: string, bundleId:
             blocked_reason: `组合内的成员包已在${historical.phase_name || '历史期次'}使用，已登记原期占用，不能跨期重复使用`,
           };
         }
-        const use = await claimMaterialUse(db, project, pkgId, signature, {
-          reason: `通过材料包组合「${bundle.name}」加载占用`,
-        });
-        useIdByPkg.set(pkgId, String(use.id));
+        signatures.set(pkgId, signature);
       }
+    }
+    // 历史补登可能提前返回并提交，核验全部完成后才新增本期占用。
+    for (const [pkgId, signature] of signatures) {
+      const use = await claimMaterialUse(db, project, pkgId, signature, {
+        reason: `通过材料包组合「${bundle.name}」加载占用`,
+      });
+      useIdByPkg.set(pkgId, String(use.id));
     }
 
     const nextPos = Number(
@@ -1166,9 +1031,9 @@ export async function loadLibraryBundle(pool: Pool, projectId: string, bundleId:
     const linkId = randomUUID();
     const inserted = (
       await db.query(
-        `INSERT INTO ai_distill.project_library_bundles(id, project_id, bundle_id, position)
-         VALUES ($1, $2, $3, $4) RETURNING *`,
-        [linkId, projectId, bundleId, nextPos],
+        `INSERT INTO ai_distill.project_library_bundles(id, project_id, bundle_id, position, selected_redaction_id)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+        [linkId, projectId, bundleId, nextPos, selection.redaction_id],
       )
     ).rows[0];
 
@@ -1266,6 +1131,7 @@ export async function restoreLoadedLibraryBundle(pool: Pool, projectId: string, 
       ])
     ).rows[0];
     if (Number(link.lock_version) !== expectedVersion) throw conflict('组合引用版本已变化，请刷新后重试');
+    if (bundle.original_first) await resolveBundleSelection(db, projectId, bundle, policy, link.selected_redaction_id);
 
     const uses = (
       await db.query(
@@ -1448,7 +1314,7 @@ async function readAndVerifyBundleSources(
   ).rows[0]?.config;
   const policy = buildPolicyFromProjectRow(project, step4Config);
   if (!policy.allow_bundle) throw conflict('当前项目准入规则禁止使用材料包组合建题');
-  if (bundle.processing_mode !== policy.processing_mode) {
+  if (!bundle.original_first && bundle.processing_mode !== policy.processing_mode) {
     throw conflict('材料包组合处理模式与本期步骤4设置不一致');
   }
 
@@ -1463,6 +1329,17 @@ async function readAndVerifyBundleSources(
   }
   if (Number(link.lock_version) !== input.expected_link_version) {
     throw conflict('材料包组合加载版本已更新，请刷新后重试');
+  }
+
+  const selection = bundle.original_first
+    ? await resolveBundleSelection(db, projectId, bundle, policy, link.selected_redaction_id)
+    : null;
+  if (selection) {
+    bundle.material_mode = policy.material_mode;
+    bundle.processing_mode = policy.processing_mode;
+    bundle.bundle_redaction_id = selection.redaction_id;
+    bundle.source_revision_id = selection.revision_id;
+    bundle.source_extraction_job_id = selection.extraction_job_id;
   }
 
   // 一包一题策略复核（跨单包与组合包成员统一互查）
@@ -1506,6 +1383,7 @@ async function readAndVerifyBundleSources(
 
   const overrides: BundleAliasOverride[] = Array.isArray(bundle.alias_overrides) ? bundle.alias_overrides : [];
   const frozenMembers: FrozenBundleMember[] = [];
+  const volumes = selection ? await readBundleVolumes(db, selection, projectId) : undefined;
 
   for (const m of memberRows) {
     const pos = Number(m.position);
@@ -1514,14 +1392,17 @@ async function readAndVerifyBundleSources(
     const redId = m.redaction_id ? String(m.redaction_id) : null;
     const pkgName = pkgNameById.get(pkgId) ?? '';
 
-    if (bundle.material_mode === 'original') {
+    if (selection || bundle.material_mode === 'original') {
+      const volume = volumes?.get(pos);
+      if (selection && !volume) throw conflict('整包索引与成员数量不一致');
       const ext = (
         await db.query(
           `SELECT e.id, r.file_count FROM ai_distill.library_revisions r
            JOIN ai_distill.library_jobs e ON e.revision_id = r.id AND e.kind = 'extract' AND e.status = 'succeeded'
            WHERE r.id = $1 AND r.package_id = $2 AND r.state = 'ready'
+             AND ($3::uuid IS NULL OR e.id=$3)
            ORDER BY e.finished_at DESC, e.id DESC LIMIT 1`,
-          [revId, pkgId],
+          [revId, pkgId, m.extraction_job_id ?? null],
         )
       ).rows[0];
       if (!ext) throw conflict(`成员包「${pkgName}」缺少成功提取结果`);
@@ -1554,13 +1435,13 @@ async function readAndVerifyBundleSources(
         indexMaterials.push({ material_id: f.id, markdown: txt, document: doc });
       }
       assertLibraryExtractionUsable(usableChecks);
-      const md = mdParts.join('\n\n---\n\n');
-      const prep = await findMatchingPreparation(
+      const md = selection?.redaction_id ? volume!.markdown : mdParts.join('\n\n---\n\n');
+      const prep = selection ? undefined : await findMatchingPreparation(
         db,
         { package_id: pkgId, revision_id: revId, redaction_id: null, extraction_job_id: String(ext.id) },
         projectId,
       );
-      if (policy.require_prepared && !prep) {
+      if (policy.require_prepared && !prep && !volume?.material_scope) {
         throw conflict(`本期准入要求完成材料整理，成员包「${pkgName}」尚未整理`);
       }
       frozenMembers.push({
@@ -1575,7 +1456,8 @@ async function readAndVerifyBundleSources(
         estimated_page_count: m.estimated_page_count != null ? Number(m.estimated_page_count) : null,
         markdown: md,
         markdown_sha256: hash(md),
-        parsed_index: { format: 'source-index-v1', materials: indexMaterials },
+        parsed_index: selection?.redaction_id ? volume!.parsed_index : { format: 'source-index-v1', materials: indexMaterials },
+        ...(volume?.material_scope ? {material_scope: volume.material_scope} : {}),
         ...(prep ? { material_scope: { preparation_id: prep.id, result: prep.result } } : {}),
         files,
       });
@@ -1717,6 +1599,8 @@ export async function createLibraryBundleQuestion(
     throw conflict('原文来源组合建题须复制原件；仅脱敏组合支持不复制原件');
   }
   const copyOriginals = input.copy_originals ?? (materialMode === 'original');
+  const wholeRedaction = materialMode === 'redacted' && preloaded.bundle.original_first;
+  const bundleName = wholeRedaction ? '组合材料' : String(preloaded.bundle.name);
 
   const questionId = randomUUID();
   const overviewMarkdownArtifactId = randomUUID();
@@ -1877,6 +1761,9 @@ export async function createLibraryBundleQuestion(
         }
       }
 
+      const visibleTitles = member.material_scope
+        ? member.material_scope.result.documents.filter(doc => doc.visibility !== 'hidden').map(doc => doc.title)
+        : docTitles;
       const memberArtId = randomUUID();
       const memberRelPath = `${questionId}/member_${member.position}_${materialMode === 'original' ? 'source' : 'redacted'}.md`;
       await writeFile(join(resolve(storageRoot), memberRelPath), member.markdown, { mode: 0o600, flag: 'wx' });
@@ -1890,11 +1777,12 @@ export async function createLibraryBundleQuestion(
         package_id: member.package_id,
         revision_id: member.revision_id,
         redaction_id: member.redaction_id,
-        member_label: member.member_label || `第${member.position}组独立业务材料`,
-        member_role: member.member_role,
+        member_label: wholeRedaction || !member.member_label ? `第${member.position}组独立业务材料` : member.member_label,
+        member_role: wholeRedaction ? '' : member.member_role,
         estimated_page_count: member.estimated_page_count,
-        source_names: member.files.map((f) => f.original_name),
-        document_titles: docTitles,
+        source_names: wholeRedaction || member.material_scope
+          ? visibleTitles : member.files.map((f) => f.original_name),
+        document_titles: visibleTitles,
         ...(member.material_scope ? { material_scope: member.material_scope } : {}),
       });
     }
@@ -1931,7 +1819,12 @@ export async function createLibraryBundleQuestion(
         material_processing_mode: processingMode,
         material_mode: materialMode,
         bundle_id: bundleId,
-        bundle_name: String(preloaded.bundle.name),
+        bundle_name: bundleName,
+        ...(preloaded.bundle.original_first ? {
+          bundle_redaction_id: preloaded.bundle.bundle_redaction_id,
+          bundle_revision_id: preloaded.bundle.source_revision_id,
+          bundle_extraction_job_id: preloaded.bundle.source_extraction_job_id,
+        } : {}),
         package_id: null,
         revision_id: null,
         redaction_id: null,
@@ -1939,11 +1832,12 @@ export async function createLibraryBundleQuestion(
       },
       bundle: {
         id: bundleId,
-        name: String(preloaded.bundle.name),
-        template_key: String(preloaded.bundle.template_key ?? 'custom'),
+        name: bundleName,
+        template_key: wholeRedaction && !MATERIAL_BUNDLE_TEMPLATES.some(t => t.key === preloaded.bundle.template_key)
+          ? 'custom' : String(preloaded.bundle.template_key ?? 'custom'),
         estimated_page_count:
           preloaded.bundle.estimated_page_count != null ? Number(preloaded.bundle.estimated_page_count) : null,
-        blueprint: preloaded.bundle.blueprint ?? {},
+        blueprint: wholeRedaction ? redactedBundleBlueprint(preloaded.bundle.blueprint) : preloaded.bundle.blueprint ?? {},
         members: memberMarkdownEntries.map((m) => ({
           position: m.position,
           package_id: m.package_id,
@@ -1999,7 +1893,7 @@ export async function createLibraryBundleQuestion(
       sha256: m.sha256,
     }));
 
-    return await withTx(
+    const result = await withTx(
       pool,
       async (db) => {
         const verified = await readAndVerifyBundleSources(db, projectId, bundleLinkId, bundleId, input, true);
@@ -2155,6 +2049,8 @@ export async function createLibraryBundleQuestion(
         commitAttempted = true;
       },
     );
+    if (result.reused) await rm(directory, { recursive: true, force: true });
+    return result;
   } catch (err) {
     if (!commitAttempted) {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);

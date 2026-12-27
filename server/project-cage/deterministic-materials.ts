@@ -776,6 +776,8 @@ export async function resolveCagedInputMaterials(
   options: {
     allowedPathPrefixes: ReadonlyArray<string>;
     allowUnhashedDocxFallback?: boolean;
+    allowUnhashedTextFallback?: boolean;
+    defaultFallbackMode?: 'db_text' | 'docx';
     splitPreparedDocumentsByTitle?: boolean;
     emptyErrorLabel?: string;
     cacheDir?: string;
@@ -985,18 +987,47 @@ export async function resolveCagedInputMaterials(
       }
     }
 
-    // 2. 匹配文本摘要（model_sha256 / sha256）
-    const textIdx = attachments.findIndex(
-      (att, idx) =>
-        !matchedCombinedByIndex.has(idx) &&
-        ((typeof att?.model_sha256 === 'string' &&
-          att.model_sha256 === decl.sha256 &&
-          typeof att?.model_text === 'string') ||
-          (typeof att?.sha256 === 'string' && att.sha256 === decl.sha256 && typeof att?.text === 'string')),
-    );
+    // 2. 匹配文本摘要（model_sha256 / sha256 / 正文实算哈希）及未带哈希的 附件N.txt 直读回退
+    let textIdx = attachments.findIndex((att, idx) => {
+      if (matchedCombinedByIndex.has(idx)) return false;
+      if (decl.sha256) {
+        if (typeof att?.model_sha256 === 'string' && att.model_sha256 === decl.sha256 && typeof att?.model_text === 'string') {
+          return true;
+        }
+        if (typeof att?.sha256 === 'string' && att.sha256 === decl.sha256 && typeof att?.text === 'string') {
+          return true;
+        }
+        const candidateText = typeof att?.model_text === 'string' ? att.model_text : att?.text;
+        if (typeof candidateText === 'string' && candidateText.trim() && sha256HexBytes(candidateText) === decl.sha256) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (textIdx < 0 && !expectsDocx && targetName.toLowerCase().endsWith('.txt') && options.allowUnhashedTextFallback && !decl.sha256) {
+      const m = /^附件(\d+)\.txt$/i.exec(targetName);
+      if (m) {
+        const candIdx = Number(m[1]) - 1;
+        const att = attachments[candIdx];
+        const candidateText = typeof att?.model_text === 'string' ? att.model_text : att?.text;
+        if (att && !matchedCombinedByIndex.has(candIdx) && typeof candidateText === 'string' && candidateText.trim()) {
+          textIdx = candIdx;
+        }
+      } else if (attachments.length === 1 && !matchedCombinedByIndex.has(0)) {
+        const candidateText = typeof attachments[0]?.model_text === 'string' ? attachments[0].model_text : attachments[0]?.text;
+        if (typeof candidateText === 'string' && candidateText.trim()) {
+          textIdx = 0;
+        }
+      }
+    }
     if (textIdx >= 0) {
       const att = attachments[textIdx]!;
-      const exactText = att.model_sha256 === decl.sha256 ? att.model_text! : att.text!;
+      const exactText =
+        (decl.sha256 && att.model_sha256 === decl.sha256 && typeof att.model_text === 'string')
+          ? att.model_text
+          : (decl.sha256 && att.sha256 === decl.sha256 && typeof att.text === 'string')
+            ? att.text
+            : (typeof att.model_text === 'string' ? att.model_text : att.text!);
       if (expectsDocx) {
         const bytes = await buildDeterministicMaterialDocx(
           {
@@ -1046,6 +1077,28 @@ export async function resolveCagedInputMaterials(
     }
     if (matchedCombinedByIndex.has(idx)) continue;
     if (matchedHybridPdfVolumes.size > 0 || matchedImagePdfIndices.size > 0) continue;
+
+    if (options.defaultFallbackMode === 'db_text') {
+      const plainText =
+        typeof att.model_text === 'string' && att.model_text.trim()
+          ? att.model_text
+          : typeof att.text === 'string' && att.text.trim()
+            ? att.text
+            : Array.isArray(att.prepared_documents) && att.prepared_documents.length > 0
+              ? att.prepared_documents
+                  .map((d) => {
+                    const t = typeof d.title === 'string' && d.title.trim() ? `## ${d.title.trim()}\n` : '';
+                    const b = typeof d.text === 'string' ? d.text.trim() : '';
+                    return b ? `${t}${b}` : '';
+                  })
+                  .filter(Boolean)
+                  .join('\n\n')
+              : '';
+      if (plainText.trim()) {
+        materials.push({ name: `附件${idx + 1}.txt`, text: plainText, sha256: sha256HexBytes(plainText) });
+        continue;
+      }
+    }
 
     if (options.splitPreparedDocumentsByTitle) {
       const preparedForAtt = (await getPreparedItems()).filter((item) => item.attachment_index === idx);

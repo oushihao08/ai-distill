@@ -1,6 +1,8 @@
 <!-- 文件职责：说明 Antigravity CLI (agy) 执行客户端、模型目录映射及隔离边界。 -->
 # Antigravity CLI 执行与设置
 
+本地出题选 `goal` 时使用 `/goal`，核对成功终态和原生完成标记。`fork` 使用 ACP `session/fork`，逐轮核对 `end_turn`。见[原生作者会话](../authoring/README.md#原生作者会话)。
+
 本目录实现本机 Antigravity CLI（`agy`）适配与模型档位映射。业务执行统一经[独立 Agent 模块](../agent/README.md)及其驱动注册表（`server/agent/driver.ts`）进入，不直接调用 `runAgy()`。
 
 ## 文件职责
@@ -20,7 +22,7 @@
 
 2. **普通出题（`execution_profile=fresh_authoring`）**
    - 分片的结构字段以本次 `delivery.json` 的 Schema 为准。仅在提供 `material_scope_selection` 时填写整理组合选择。
-   - 在项目 `working_directory` 下运行：`agy --model <model> --effort <effort> --input-format stream-json --output-format stream-json --disable-slash-commands --dangerously-skip-permissions --print=`。
+   - 在 `working_directory` 下运行（本地 Worker 传本次选中的 Skill 目录）：`agy --model <model> --effort <effort> --input-format stream-json --output-format stream-json --disable-slash-commands --dangerously-skip-permissions --print=`。
    - 不启用 `--sandbox` 或 `--settings '{}'`，完整保留工作区 `AGENTS.md`、任务提示词指定的项目 `SKILL.md`、文件读写、Shell/计算、网络检索及已配置 MCP 工具；通过 `--disable-slash-commands` 与边界指令屏蔽非交互模式下的斜杠命令/无关宿主全局 Skill 扩展。
    - 长文本落盘采用 `_part_rubric.json` + 纯文本 `_part_approach.txt` / `_part_ref_*.txt`（兼容 `_part_question.txt` 及旧 `_part_*.json`），由脚本或 `assembleAgyChunkedOutput()` 无损合并为 `output/result.json`（校验普通文件、非外部软链、$\le 32\text{ MiB}$），聊天末条回复保存至 `output/completion.txt`。
 

@@ -5,6 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
+import { bundleQuestionLevel } from '../shared/material-bundle';
 import { ApiClient, CliError } from './client';
 import { readPhaseProcessingInfo, resolvePackageSourceForProject } from './project-onboard';
 import {
@@ -91,8 +92,8 @@ const ALE_EXPERT_FALLBACK_STEPS: DiscoveredCustomStep[] = [
     lane: 'agent',
     allow_explicit_pilot_skip: true,
     ui_presets: [
-      { value: 'pilot_platform_2slots', default_parallel_slots: 2 },
-      { value: 'formal_platform_3slots', default_parallel_slots: 3 },
+      { value: 'pilot_platform_2slots', default_parallel_slots: 1 },
+      { value: 'formal_platform_3slots', default_parallel_slots: 2 },
       { value: 'stage1_review_only', default_parallel_slots: 1 },
       { value: 'formal_platform_redteam_5slots', default_parallel_slots: 5 },
     ],
@@ -1025,8 +1026,11 @@ export async function runDispatchPipeline(
       }
       const prefix = `q${String(index + 1).padStart(padWidth, '0')}`;
       const authorTaskId = `${prefix}-author`;
-      const bundleTitle = clampTitle(String(detail.name ?? '').trim() || `组合包_${bundleId.slice(0, 8)}`);
-      const inferredLevel = level ?? inferPackageLevel(bundleTitle);
+      const bundleTitle = detail.source_revision_id
+        ? `业务任务_${bundleId.slice(0, 8)}`
+        : clampTitle(String(detail.name ?? '').trim() || `组合包_${bundleId.slice(0, 8)}`);
+      const inferredLevel = level ?? bundleQuestionLevel(detail.blueprint?.target_level)
+        ?? (detail.source_revision_id ? undefined : inferPackageLevel(bundleTitle));
       tasks.push({
         id: authorTaskId,
         type: 'author',

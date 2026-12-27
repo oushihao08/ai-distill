@@ -72,30 +72,13 @@ test('拒绝 ALE 替换附件、评分表错位、项目串用和多入口',asyn
   await expect(readGeminiPackage(mismatch,ale,[material])).rejects.toThrow('SHA-256');
   const rubric = zip({...original,'03_rubric/rubric_8col.json':'[]'});
   await expect(readGeminiPackage(rubric,ale,[material])).rejects.toThrow('评分表');
-  await expect(readGeminiPackage(mismatch,doubao,[material])).rejects.toThrow('项目不符');
+  await expect(readGeminiPackage(mismatch,doubao,[material])).rejects.toThrow('未登记该项目的 Gemini 收件格式');
   await expect(readGeminiPackage(zip({...original,'result.json':'{}'}),ale,[material])).rejects.toThrow('多个题包入口');
 });
 
-test('豆包按清单或输入原件核验，保留题面与标答源，多个文件绑定同一材料',async()=>{
-  const draft = {question:'题面',reference_answer:'标答',reference_files:[{name:'附件.docx',pdf:false,paragraphs:[1]}]};
-  const result = {'result.json':JSON.stringify(draft)};
-  const withManifest = zip({...result,'input_material_manifest.json':JSON.stringify(manifest)});
-  expect(await readGeminiPackage(withManifest,doubao,[material])).toEqual({...draft,attachment_ids:[material.id]});
-  const copies = zip({...result,'input/卷宗.txt':'input','input/补充.txt':'more'});
-  const more = {...material,name:'补充.txt',sha256:sha256Hex('more')};
-  expect((await readGeminiPackage(copies,doubao,[material,more])).attachment_ids).toEqual([material.id]);
-  await expect(readGeminiPackage(copies,doubao,[material])).rejects.toThrow('SHA-256');
-  await expect(readGeminiPackage(withManifest,doubao,[{...material,sha256:more.sha256}])).rejects.toThrow('SHA-256');
-  await expect(readGeminiPackage(withManifest,doubao,[{...material,id:'other'}])).rejects.toThrow('材料 ID');
-  await expect(readGeminiPackage(zip(result),doubao,[material])).rejects.toThrow('SHA-256');
-});
-
-test('拒绝错误材料 ID、越界标答段号、越界文件名和重名',async()=>{
-  const input = {'input/卷宗.txt':'input'};
-  const other = zip({...input,'result.json':JSON.stringify({attachment_ids:['other']})});
-  await expect(readGeminiPackage(other,doubao,[material])).rejects.toThrow('附件');
-  const invalid = {reference_answer:'标答',reference_files:[{name:'附件.docx',pdf:false,paragraphs:[2]}]};
-  await expect(readGeminiPackage(zip({...input,'result.json':JSON.stringify(invalid)}),doubao,[material])).rejects.toThrow('段号');
-  await expect(readGeminiPackage(zip({'../result.json':'{}'}),doubao,[material])).rejects.toThrow('unsafe ZIP path');
-  await expect(readGeminiPackage(zip({'result.json':'{}','RESULT.json':'{}'}),doubao,[material])).rejects.toThrow('duplicate ZIP path');
+test('豆包高经济价值已切换回系统 Worker 出题，拒绝 Gemini 原生 ZIP 收件并保留不安全 ZIP 拦截',async()=>{
+  const result = {'result.json':JSON.stringify({question:'题面',reference_answer:'标答'})};
+  await expect(readGeminiPackage(zip({...result,'input_material_manifest.json':JSON.stringify(manifest)}),doubao,[material])).rejects.toThrow('未登记该项目的 Gemini 收件格式');
+  await expect(readGeminiPackage(zip({'../result.json':'{}'}),ale,[material])).rejects.toThrow('unsafe ZIP path');
+  await expect(readGeminiPackage(zip({'result.json':'{}','RESULT.json':'{}'}),ale,[material])).rejects.toThrow('duplicate ZIP path');
 });

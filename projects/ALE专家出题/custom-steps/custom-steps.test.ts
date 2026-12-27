@@ -389,16 +389,63 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
     expect(() =>
       resolveAleExpertEvalPolicy({ model_1: 'gpt-6-astra', model_2: 'gpt-6-astra' }),
     ).toThrow('异构模型');
-    expect(() =>
+    expect(
       resolveAleExpertEvalPolicy({
         slots: [{ sub_run_key: 'only_blind', role: 'stage2_blind_eval', model: 'gpt-6-astra' }],
-      }),
-    ).toThrow('阶段一深审槽位');
+      }).enable_stage1_review,
+    ).toBe(false);
     expect(() =>
       resolveAleExpertEvalPolicy({
         slots: [{ sub_run_key: 'only_stage1', role: 'stage1_review', model: 'gpt-5.6-sol' }],
       }),
     ).toThrow('阶段二盲测槽位');
+
+    // 默认 formal_platform_3slots / pilot_platform_2slots 关闭红黄牌，直接单波入队盲测
+    const defaultFormalDirect = resolveAleExpertEvalPolicy({ preset: 'formal_platform_3slots' });
+    expect(defaultFormalDirect.enable_stage1_review).toBe(false);
+    expect(defaultFormalDirect.slots.map((s) => s.role)).toEqual(['stage2_blind_eval', 'stage2_blind_eval']);
+    const directFormalPlan = planAleExpertEvalSubRuns({
+      workflow_id: '00000000-0000-4000-8000-000000000010',
+      project_id: '00000000-0000-4000-8000-000000000020',
+      step_key: 'ale_expert_platform_eval',
+      source_digest: 'digest-eval-direct',
+      sub_runs: [],
+      options: { preset: 'formal_platform_3slots' },
+    });
+    expect(directFormalPlan.action).toBe('enqueue');
+    if (directFormalPlan.action !== 'enqueue') throw new Error('expected direct blind enqueue');
+    expect(directFormalPlan.next_sub_runs.map((s) => s.sub_run_key)).toEqual([
+      'stage2_blind_model_1',
+      'stage2_blind_model_2',
+    ]);
+    const directPass = planAleExpertEvalSubRuns({
+      workflow_id: '00000000-0000-4000-8000-000000000010',
+      project_id: '00000000-0000-4000-8000-000000000020',
+      step_key: 'ale_expert_platform_eval',
+      source_digest: 'digest-eval-direct',
+      options: { preset: 'formal_platform_3slots' },
+      sub_runs: [
+        {
+          id: 'b1',
+          sub_run_key: 'stage2_blind_model_1',
+          status: 'succeeded',
+          config: directFormalPlan.next_sub_runs[0]!.config,
+          result: { role: 'stage2_blind_eval', solver_model: 'gemini-4-neon', score_100: 42, exec_status: 'completed', collected_artifacts_count: 1 },
+        },
+        {
+          id: 'b2',
+          sub_run_key: 'stage2_blind_model_2',
+          status: 'succeeded',
+          config: directFormalPlan.next_sub_runs[1]!.config,
+          result: { role: 'stage2_blind_eval', solver_model: 'gemini-4-hydrogen', score_100: 38, exec_status: 'completed', collected_artifacts_count: 1 },
+        },
+      ],
+    });
+    expect(directPass.action).toBe('succeeded');
+    expect((directPass.summary as any).stage1_review_enabled).toBe(false);
+    expect((directPass.summary as any).stage1_verdict).toBe('Skipped');
+    expect((directPass.summary as any).reference_score_100).toBeNull();
+    expect((directPass.summary as any).platform_settleable).toBe(true);
 
     const tmp = await mkdtemp(join(tmpdir(), 'ale-exp-eval-'));
     tempDirs.push(tmp);
@@ -430,7 +477,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
       step_key: 'ale_expert_platform_eval',
       source_digest: 'digest-eval-1',
       sub_runs: [],
-      options: { preset: 'formal_platform_3slots' },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true },
     });
     expect(initialPlan.action).toBe('enqueue');
     if (initialPlan.action !== 'enqueue') throw new Error('expected enqueue');
@@ -578,7 +625,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
           },
         },
       ],
-      options: { preset: 'formal_platform_3slots' },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true },
     });
     expect(blockedByStage1.action).toBe('failed');
     expect((blockedByStage1.summary as any).stage2_skipped_due_to_stage1).toBe(true);
@@ -591,7 +638,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
       step_key: 'ale_expert_platform_eval',
       source_digest: 'digest-eval-1',
       sub_runs: recordedRuns,
-      options: { preset: 'formal_platform_3slots' },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true },
     });
     expect(wave2Plan.action).toBe('enqueue');
     if (wave2Plan.action !== 'enqueue') throw new Error('expected wave2 enqueue');
@@ -624,12 +671,22 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
     expect(stage1PromptObserved).toContain('对抗性反例自构压测');
     expect(stage1PromptObserved).toContain('签约时序、条款闸门与证据时点');
 
-    // 日常单模独立于显式双模。Worker 取深审 config 重新规划时不得将 high 传给默认盲答。
+    // 默认单模独立于显式双模，且默认关闭阶段一红黄牌直接盲答。
     const pilot = resolveAleExpertEvalPolicy();
     expect(pilot.preset).toBe('pilot_platform_2slots');
-    expect(pilot.slots.map(s => s.role)).toEqual(['stage1_review', 'stage2_blind_eval']);
+    expect(pilot.enable_stage1_review).toBe(false);
+    expect(pilot.slots.map(s => s.role)).toEqual(['stage2_blind_eval']);
     const binding = { project_key: 'ALE专家出题', workflow_id: 'pilot', source_digest: 'pilot-source' };
-    const initial = planAleExpertEvalSubRuns({ ...binding, sub_runs: [] });
+    const initialDirect = planAleExpertEvalSubRuns({ ...binding, sub_runs: [] });
+    if (initialDirect.action !== 'enqueue') throw new Error('expected direct pilot blind answer');
+    expect(initialDirect.next_sub_runs).toHaveLength(1);
+    expect(initialDirect.next_sub_runs[0]!.config).toMatchObject({
+      provider: 'codex', model: 'gpt-6.1-sol', reasoning_effort: 'medium', enable_stage1_review: false,
+    });
+    // 显式开启红黄牌时，Worker 取深审 config 重新规划不得将 high 传给默认盲答。
+    const pilotWithS1 = resolveAleExpertEvalPolicy({ enable_stage1_review: true });
+    expect(pilotWithS1.slots.map(s => s.role)).toEqual(['stage1_review', 'stage2_blind_eval']);
+    const initial = planAleExpertEvalSubRuns({ ...binding, options: { enable_stage1_review: true }, sub_runs: [] });
     if (initial.action !== 'enqueue') throw new Error('expected pilot review');
     const reviewConfig = initial.next_sub_runs[0]!.config!;
     expect(reviewConfig.reasoning_effort).toBe('high');
@@ -641,7 +698,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
     expect(blind.next_sub_runs[0]!.config).toMatchObject({
       provider: 'codex', model: 'gpt-6.1-sol', reasoning_effort: 'medium',
     });
-    expect(resolveAleExpertEvalPolicy({ preset: 'pilot_platform_2slots', model_1: 'gpt-6-sol', reasoning_effort: 'high' }).slots[1])
+    expect(resolveAleExpertEvalPolicy({ preset: 'pilot_platform_2slots', model_1: 'gpt-6-sol', reasoning_effort: 'high' }).slots[0])
       .toMatchObject({ model: 'gpt-6-sol', reasoning_effort: 'high' });
     const formal = resolveAleExpertEvalPolicy({ preset: 'formal_platform_3slots' });
     expect(resolveAleExpertEvalPolicy().max_mean_score).toBe(80);
@@ -679,7 +736,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
       step_key: 'ale_expert_platform_eval',
       source_digest: 'digest-eval-1',
       sub_runs: recordedRuns,
-      options: { preset: 'formal_platform_3slots' },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true },
     });
     expect(finalDecision.action).toBe('succeeded');
     expect((finalDecision.summary as any).stage1_verdict).toBe('Accept');
@@ -702,7 +759,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
       step_key: 'ale_expert_platform_eval',
       source_digest: 'digest-eval-1',
       sub_runs: highMeanRuns,
-      options: { preset: 'formal_platform_3slots', max_mean_score: 50 },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true, max_mean_score: 50 },
     });
     expect(tooEasyDecision.action).toBe('failed');
     if (tooEasyDecision.action === 'failed') {
@@ -719,6 +776,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
       sub_runs: recordedRuns,
       options: {
         preset: 'formal_platform_3slots',
+        enable_stage1_review: true,
         audit_consensus_zero: true,
         buyer_checklist: ['检查2023民诉法第216条'],
       },
@@ -760,7 +818,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
           result: s25Out,
         },
       ],
-      options: { preset: 'formal_platform_3slots', audit_consensus_zero: true },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true, audit_consensus_zero: true },
     });
     expect(s25PassDecision.action).toBe('succeeded');
     expect((s25PassDecision.summary as any).stage2_5_verdict).toBe('Accept');
@@ -785,7 +843,7 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
           },
         },
       ],
-      options: { preset: 'formal_platform_3slots', audit_consensus_zero: true },
+      options: { preset: 'formal_platform_3slots', enable_stage1_review: true, audit_consensus_zero: true },
     });
     expect(s25FailDecision.action).toBe('failed');
     if (s25FailDecision.action === 'failed') {
@@ -1511,5 +1569,47 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
     expect((passedPlan.summary as any).mean_score_100).toBeUndefined();
     expect((passedPlan.summary as any).settlement_band).toBeUndefined();
     expect((passedPlan.summary as any).section_2_6_manual_review_flag).toBe(false);
+  });
+
+  test('db_text 数据库纯文本模式直出 输入材料/附件1.txt 并通过 ale_expert_package_gate 6/6', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'ale-exp-db-text-'));
+    tempDirs.push(tmp);
+    const { pkg, draft, attachments } = await buildSampleDraftAndAttachment();
+    const rawText = attachments[0]!.text!;
+    const txtSha = sha256Hex(rawText);
+    const dbPkg: AleExpertPackageV1 = {
+      ...pkg,
+      input_material_manifest: [
+        {
+          ...pkg.input_material_manifest[0]!,
+          seq: 1,
+          filename: '附件1.txt',
+          summary: '数据库脱敏纯文本案卷',
+          purpose: '完整案件依据',
+          source_and_redaction_note: '全局材料库脱敏文本直读',
+          sha256: txtSha,
+        },
+      ],
+    };
+    const dbDraft = {
+      ...draft,
+      answer_approach: `<<<${ALE_EXPERT_PACKAGE_TAG}\n${JSON.stringify(dbPkg)}\n${ALE_EXPERT_PACKAGE_TAG}>>>`,
+    };
+    const wfDir = join(tmp, 'wf-db-text');
+    const res = await executeAleExpertPackageGate({
+      workflow_id: '00000000-0000-4000-8000-000000000301',
+      project_id: '00000000-0000-4000-8000-000000000302',
+      project_key: 'ALE专家出题',
+      step_key: 'ale_expert_package_gate',
+      sub_run_key: 'default',
+      source_digest: 'digest-db-text',
+      project_workflow_dir: wfDir,
+      question_draft: dbDraft,
+      attachments: [{ id: attachments[0]!.id, sha256: txtSha, text: rawText }],
+    });
+    expect(res.passed).toBe(true);
+    expect(existsSync(join(String(res.staged_task_dir), '输入材料', '附件1.txt'))).toBe(true);
+    expect(existsSync(join(String(res.staged_task_dir), '输入材料', '附件1.docx'))).toBe(false);
+    expect(await readFile(join(String(res.staged_task_dir), '输入材料', '附件1.txt'), 'utf8')).toBe(rawText);
   });
 });

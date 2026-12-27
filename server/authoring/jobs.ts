@@ -1,5 +1,5 @@
 /**
- * 职责：出题队列：冻结步骤设置、当前有效Skill与题目冻结来源附件（脱敏或提取原文），执行出题并保存结果。
+ * 职责：出题队列：冻结步骤设置、可选项目目标、当前有效 Skill 与题目来源附件，执行出题并保存结果。
  * 关键方法与用途：`enqueueAuthoring()` 创建冻结输入任务；`runNextAuthoring()` 消费任务并提交当前版本结果。
  * 使用场景：`app.ts` 负责用户派发，`worker.ts` 负责后台消费和结果提交；新输入不向 Codex 暴露原始附件路径。
  */
@@ -8,7 +8,7 @@ import {emitProjectLifecycle as emitLifecycle} from '../lifecycle';
 import {projectStepPolicies,resolveStepProjectKey} from '../lifecycle/steps';
 import {customStepRegistry,invalidateDownstreamCustomSteps,readLatestCustomRepairEvaluation,runBeforeAnchorGates} from '../custom-steps';
 import {ensureCageToolsSyncedForAuthoring} from '../project-cage/cage-tools-sync';
-import {materializeRegisteredBeforeGateInputs} from '../project-cage/pre-authoring-lock';
+import {materializeRegisteredBeforeGateInputs,resolveRegisteredBeforeGateTextMaterials} from '../project-cage/pre-authoring-lock';
 import {startAttemptHeartbeat} from '../attempt-heartbeat';
 import { readCurrentAuthoringResult } from './current-result';
 import {assertWorkflowNotArchived} from '../workflow-archive-guard';
@@ -22,10 +22,11 @@ import {classifyLogError,enterLogContext,logEvent,withLogContext} from '../loggi
 import {mergeCodexDefaults,readProjectAgentDefaults} from '../agent/config';
 import {HTTPException} from 'hono/http-exception';
 import {createHash} from 'node:crypto';
-import {mkdir,realpath,rm,writeFile} from 'node:fs/promises';
+import {lstat,mkdir,realpath,rm,writeFile} from 'node:fs/promises';
 import {dirname,join,relative,resolve} from 'node:path';
 import {validateStepConfigForExecution} from '../project-folders';
 import {validateWebAgentSettings,type WebAgentSettings} from '../../shared/web-agent';
+import {CODEX_GOAL_MAX_CHARS,isAuthoringMode,type AuthoringMode} from '../../shared/step-registry';
 import {geminiAuthoringExecutor} from '../web-agent/gemini-native/bridge';
 import {boundProject} from '../web-agent/gemini-native/skills';
 import {webAuthoringExecutor} from '../web-executors/authoring';
@@ -80,9 +81,36 @@ import {renderPublicQuestionPackage,runAuthoring,FRESH_AUTHORING_CONTRACT,type A
 import type {AnswerToolPolicy} from '../../shared/types';
 
 const hash=(value:Uint8Array|string)=>createHash('sha256').update(value).digest('hex');
+
+/** 只在 Goal 派发时读取主项目目标。缺省沿用冻结 Skill 入口，损坏的目标不可静默回退。 */
+async function freezeProjectGoal(root:string,skillPath:string,provider:string){
+ const file=await lstat(join(root,'GOAL.md')).catch((error:NodeJS.ErrnoException)=>{
+  if(error.code!=='ENOENT')throw error;
+  return undefined;
+ });
+ if(file&&!file.isFile())throw new HTTPException(409,{message:'GOAL.md 必须是普通文件，不支持目录或符号链接'});
+ if(!file&&provider!=='codex')return;
+ const name=file?'GOAL.md':'SKILL.md';
+ const bytes=await readRuleFile(file?root:skillPath,name);
+ let text:string;
+ try{
+  text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+ }catch{
+  throw new HTTPException(409,{message:`${name} 须为有效 UTF-8 文本`});
+ }
+ if(!text.trim()||text.includes('\0'))throw new HTTPException(409,{message:`${name} 须为非空目标文本`});
+ if(provider==='codex'&&Array.from(text).length>CODEX_GOAL_MAX_CHARS){
+  throw new HTTPException(409,{message:`Codex Goal 的 ${name} 超过 ${CODEX_GOAL_MAX_CHARS} 字符，请精简主项目 GOAL.md`});
+ }
+ if(file)return {text,sha256:hash(bytes)};
+}
 const stableDesignContext=(context:NonNullable<FrozenInput['design_context']>)=>({...('scenario'in context?{scenario:context.scenario}:{}),...('role_perspective'in context?{role_perspective:context.role_perspective}:{}),...('target_level'in context?{target_level:context.target_level}:{}),...('question_tags'in context?{question_tags:context.question_tags}:{})});
 const workflowSql="SELECT w.*,p.name AS project_name,p.local_skill_path,p.material_root,p.workspace_path,p.parent_name,p.material_backend,EXISTS(SELECT 1 FROM ai_distill.question_library_sources qls WHERE qls.workflow_id=w.id) AS has_library_snapshot,s1.status AS ingestion_status,s9.status AS redaction_status\n FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL\n LEFT JOIN ai_distill.steps s1 ON s1.workflow_id=w.id AND s1.ordinal=1 LEFT JOIN ai_distill.steps s9 ON s9.workflow_id=w.id AND s9.ordinal=9\n WHERE w.id=$1 AND w.deleted_at IS NULL FOR UPDATE OF w";
-interface FrozenInput {content_contract?:'work_legal_v1';hooks?:FrozenStageHooks;custom_before_gates?:Record<string,Record<string,unknown>>;scoring_policy?:ScoringPolicy;system_authoring_prompt?:string;project_name?:string;answer_capabilities?:AnswerToolPolicy;authoring_contract?:string;title:string;authoring_direction?:string;material_scope?:MaterialScopeContext;material_bundle?:AuthoringMaterialBundleContext;batch_context?:Record<string,unknown>;design_context?:{scenario?:string;role_perspective?:string;target_level?:string;question_tags?:string[]};question_id?:string;source_files?:{name:string;path:string}[];project_prompt?:ProjectPromptSnapshot;rule_version_id?:string;rule_attempt_id?:string;rule_source_digest?:string;rule_snapshot_path?:string;rule_files?:{path:string;sha256:string;size_bytes:number}[];redaction_attempt_id?:string;material_origin?:QuestionMaterialOrigin;materials:{id:string;sha256:string}[];model_materials?:{id:string;sha256:string}[];digest:string}
+interface FrozenInput {
+ authoring_mode?: AuthoringMode;
+ authoring_goal?: {text:string;sha256:string};
+ content_contract?:'work_legal_v1';hooks?:FrozenStageHooks;custom_before_gates?:Record<string,Record<string,unknown>>;scoring_policy?:ScoringPolicy;system_authoring_prompt?:string;project_name?:string;answer_capabilities?:AnswerToolPolicy;authoring_contract?:string;title:string;authoring_direction?:string;material_scope?:MaterialScopeContext;material_bundle?:AuthoringMaterialBundleContext;batch_context?:Record<string,unknown>;design_context?:{scenario?:string;role_perspective?:string;target_level?:string;question_tags?:string[]};question_id?:string;source_files?:{name:string;path:string}[];project_prompt?:ProjectPromptSnapshot;rule_version_id?:string;rule_attempt_id?:string;rule_source_digest?:string;rule_snapshot_path?:string;rule_files?:{path:string;sha256:string;size_bytes:number}[];redaction_attempt_id?:string;material_origin?:QuestionMaterialOrigin;materials:{id:string;sha256:string}[];model_materials?:{id:string;sha256:string}[];digest:string
+}
 const materialIdentity=(input:Pick<FrozenInput,'redaction_attempt_id'|'material_origin'>)=>input.material_origin?.kind==='library_v1'?{material_origin:{kind:input.material_origin.kind,material_mode:input.material_origin.material_mode,...(input.material_origin.material_processing_mode?{material_processing_mode:input.material_origin.material_processing_mode}:{}),...(input.material_origin.bundle_id?{bundle_id:input.material_origin.bundle_id}:{}),package_id:input.material_origin.package_id,revision_id:input.material_origin.revision_id,redaction_id:input.material_origin.redaction_id,snapshot_digest:input.material_origin.snapshot_digest}}:{redaction_attempt_id:input.material_origin?.kind==='legacy'?input.material_origin.redaction_attempt_id:input.redaction_attempt_id};
 const designContext=(workflow:any)=>{const context={...(workflow.scenario?{scenario:String(workflow.scenario)}:{}),...(workflow.role_perspective?{role_perspective:String(workflow.role_perspective)}:{}),...(workflow.target_level?{target_level:String(workflow.target_level)}:{}),...(Array.isArray(workflow.question_tags)&&workflow.question_tags.length?{question_tags:workflow.question_tags.map(String)}:{})};return Object.keys(context).length?context:undefined;};
 const sourceFiles=(workflow:any):{name:string;path:string}[]=>Array.isArray(workflow.source_manifest)?workflow.source_manifest.filter((file:any)=>typeof file?.name==='string'&&typeof file?.path==='string').map((file:any)=>({name:file.name,path:file.path})):[];
@@ -114,6 +142,8 @@ const inputDigestSuffix=(input:Omit<FrozenInput,'digest'>)=>({
  ...(input.scoring_policy?{scoring_policy:JSON.parse(canonicalJson(input.scoring_policy))}:{}),
  ...(input.hooks?{hooks:JSON.parse(canonicalJson(input.hooks))}:{}),
  ...(input.custom_before_gates?{custom_before_gates:JSON.parse(canonicalJson(input.custom_before_gates))}:{}),
+ ...(input.authoring_mode?{authoring_mode:input.authoring_mode}:{}),
+ ...(input.authoring_goal?{authoring_goal_sha256:input.authoring_goal.sha256}:{}),
 });
 export const inputDigest = (input: Omit<FrozenInput, 'digest'>) => hash(JSON.stringify(input.rule_version_id ? {
     ...inputDigestPrefix(input),
@@ -265,6 +295,7 @@ export interface AuthoringDispatchOptions {
  timeout_ms?: number | null;
  skip_repair_evaluation?: boolean;
  skill_path?: string;
+ authoring_mode?: AuthoringMode;
 }
 /** options.web：仅本次派发改用网页Agent出题；options.provider/model/reasoning_effort：显式覆盖出题执行后端，避免读取数据库默认配置。 */
 export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDispatchOptions,batch?:{attempt:string;project:string;skip_existing_success?:boolean;source?:{package_id?:string|null;revision_id?:string|null;redaction_id?:string|null;preparation_id?:string;bundle_id?:string}}){
@@ -326,6 +357,13 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
    if(options?.timeout_ms!==undefined)mergedConfig.timeout_ms=options.timeout_ms;
   }
   const config=validateStepConfigForExecution(4,mergedConfig);
+  const mode=options?.authoring_mode;
+  if(mode!==undefined){
+   if(!isAuthoringMode(mode)||!['codex','agy'].includes(config.provider)){
+    throw new HTTPException(400,{message:'authoring_mode 仅支持本地 Codex / AGY 的 standard、goal、fork'});
+   }
+  }
+  const projectGoal=mode==='goal'?await freezeProjectGoal(source.hooks_root,source.project_prompt.skill_path,config.provider):undefined;
   // 旧任务消费时不再查当前默认值。网页作者没有可持久读写的本机工作区。
   const useAnchors=config.provider!=='web' && (config.solution_anchors??defaultSolutionAnchors(source.workflow.parent_name,source.workflow.project_name));
   if(useAnchors || config.solution_anchors!==undefined)config.solution_anchors=useAnchors;
@@ -335,6 +373,9 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   const scoringPolicy:ScoringPolicy|undefined=stepWorkflow?.contract==='model_report_v1'?{contract:stepWorkflow.contract,rules_text:stepWorkflow.rules_text,reference_answer:stepWorkflow.reference_answer}:stepWorkflow?.content_contract==='work_legal_v1'?{contract:'model_report_v1',rules_text:'',reference_answer:'none'}:undefined;
   if(batch&&config.provider==='web')throw new HTTPException(409,{message:'本批使用 Agent 槽，请指定 Agent 出题模型'});
   if(config.provider==='web'&&!localQueueEnabled())throw new HTTPException(409,{message:'网页Agent出题需要本机独立队列（EXECUTION_QUEUE_MODE=local）'});
+  if(config.provider==='web'&&config.web.mode==='offline'&&config.web.task!=='author-'+id.toLowerCase()){
+   throw new HTTPException(409,{message:'离线出题任务键必须绑定本题工作流'});
+  }
   const hooks=await freezeStageHooks(source.hooks_root,config.workflow);
   const loggingConfig=(config.provider==='web'?{model:`web:${config.web.provider}`,provider:'web'}:{model:config.model,reasoning_effort:config.reasoning_effort,provider:config.provider}) as {model?:string;reasoning_effort?:string;provider?:string};
   const projectKey=resolveStepProjectKey({parent_name:source.workflow.parent_name,project_name:source.workflow.project_name});
@@ -360,6 +401,9 @@ export async function enqueueAuthoring(pool:Pool,id:string,options?:AuthoringDis
   const customBeforeGates=baseBeforeGates||latestRepairEvaluation?{...(baseBeforeGates??{}),...(latestRepairEvaluation?{repair_evaluation:latestRepairEvaluation as unknown as Record<string,unknown>}:{})}:undefined;
   const materialBundle='material_bundle'in source?source.material_bundle:undefined;
   const frozen:Omit<FrozenInput,'digest'>={...(config.workflow?.content_contract?{content_contract:config.workflow.content_contract}:{}),...(hooks?{hooks}:{}),...(customBeforeGates?{custom_before_gates:customBeforeGates}:{}),...(scoringPolicy?{scoring_policy:scoringPolicy}:{}),system_authoring_prompt:systemPrompt,project_name:source.workflow.project_name,answer_capabilities:answerCapabilities,authoring_contract:FRESH_AUTHORING_CONTRACT,title:source.workflow.title,...(designContext(source.workflow)?{design_context:designContext(source.workflow)}:{}),...(source.workflow.authoring_direction?{authoring_direction:source.workflow.authoring_direction}:{}),...(materialScope?{material_scope:materialScope}:{}),...(materialBundle?{material_bundle:materialBundle}:{}),question_id:questionId(source.workflow),source_files:'source_files'in source?source.source_files:sourceFiles(source.workflow),project_prompt:source.project_prompt,...materialIdentity({material_origin:source.origin}),materials:source.materials,...('model_materials'in source&&source.model_materials?{model_materials:source.model_materials}:{})};
+  // 不为默认模式新增摘要字段，保留旧任务的身份与复用语义。
+  if(mode&&mode!=='standard')frozen.authoring_mode=mode;
+  if(projectGoal)frozen.authoring_goal=projectGoal;
   const input:FrozenInput={...frozen,digest:inputDigest(frozen)};
   await supersedeForeignPending(db,{kind:'step',id,ordinal:4});
   const previous=(await db.query("SELECT id FROM ai_distill.step_attempts WHERE workflow_id=$1 AND ordinal=4 AND input->>'digest'=$2 AND config=$3::jsonb AND status IN ('waiting','running') ORDER BY attempt DESC LIMIT 1",[id,input.digest,JSON.stringify(config)])).rows[0];
@@ -425,6 +469,9 @@ async function readRules(job:any):Promise<AuthoringRule[]>{
 async function readProjectContext(job:any):Promise<AuthoringRule[]>{
  if(!job.input?.project_prompt)return readRules(job);
  const files=await readProjectPrompt(job.input.project_prompt);
+ if(job.input.authoring_mode&&files.some(file=>hash(file.bytes)!==file.sha256)){
+  throw new HTTPException(409,{message:'本次出题绑定的 Skill 内容已变更，请按当前版本重新派发'});
+ }
  return files.map(file=>({path:file.path,bytes:file.bytes}));
 }
 /**
@@ -478,7 +525,7 @@ async function stillCurrent(pool:Pool,job:any):Promise<CurrentAuthoringBinding>{
  const db=await pool.connect();try{await db.query('BEGIN');const current=await currentBindings(db,job);await db.query('COMMIT');forgetLocalRegistrations(db);return current;}catch(error){await db.query('ROLLBACK');await releaseRolledBackRegistrations(db);if(error instanceof HTTPException&&[404,409].includes(error.status))return false;throw error;}finally{db.release();}
 }
 /**
- * 领取当前版本出题尝试，在项目工作目录执行并将完整草稿存入数据库；作答输入单独筛选题面与附件。
+ * 领取当前版本出题尝试，在本次选定的 Skill 目录启动本地作者并保存草稿；作答输入单独筛选题面与附件。
  * 调用前核对冻结输入；返回后直接保存，仅按最新未取消任务身份写回，不复核材料/Skill指纹。
  */
 export async function runNextAuthoring(pool: Pool, root: string, author: Authorer = runAuthoring, signal?: AbortSignal, workflowIds?: string[]) {
@@ -528,17 +575,19 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
     let output: string | undefined, packageBytes: Buffer | undefined, failurePhase = 'input_validation';
     try {
         resumeStepFailure();
-        if (!job.input)
+        const goal=job.input?.authoring_goal;
+        if (!job.input || (goal!==undefined && (job.input.authoring_mode!=='goal' || typeof goal?.text!=='string' || hash(goal.text)!==goal.sha256)))
             throw Object.assign(new Error('invalid snapshot'), { reason_code: 'authoring_input_digest_invalid' });
         if (job.input.authoring_contract !== FRESH_AUTHORING_CONTRACT)
             throw Object.assign(new Error('出题任务契约已更新，请重新派发'), { reason_code: 'authoring_contract_changed' });
         const binding = await stillCurrent(pool, job);
         if (!binding)
             throw Object.assign(new Error('stale input'), { reason_code: 'authoring_input_binding_changed' });
-        const materials = await readMaterials(pool, root, job, binding.loaded_materials);
+        let materials = await readMaterials(pool, root, job, binding.loaded_materials);
         const beforeGateObjs = job.input.custom_before_gates
             ? Object.entries(job.input.custom_before_gates).filter(([k]) => k !== 'repair_evaluation').map(([, v]) => v)
             : [];
+        const expectsDbText = beforeGateObjs.some((g: any) => g?.input_mode === 'db_text');
         const expectsRawPassthrough = beforeGateObjs.some((g: any) => g?.input_mode === 'raw_passthrough');
         const expectsBinaryPdfOnly = beforeGateObjs.some(
             (g: any) => g?.input_mode === 'prepared_pdf_hybrid' || g?.input_mode === 'image_pdf',
@@ -546,6 +595,29 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
         const expectsMaterializedGateInputs = beforeGateObjs.some(
             (g: any) => g?.input_mode === 'prepared_docx' || g?.input_mode === 'prepared_pdf_hybrid' || g?.input_mode === 'image_pdf',
         );
+        if (expectsDbText && job.input.custom_before_gates) {
+            const lm = binding.loaded_materials;
+            const sourceAtts = lm ? (job.input.model_materials && lm.model_attachments?.length ? lm.model_attachments : lm.attachments) : [];
+            const fbDocx = lm && lm.attachments.length === 1 && !lm.attachments[0]?.prepared_documents
+                ? await readCurrentRedactionForDocx(pool, job.workflow_id, root).catch(() => undefined)
+                : undefined;
+            const fbDocs = fbDocx && 'prepared_documents' in fbDocx && Array.isArray(fbDocx.prepared_documents)
+                ? fbDocx.prepared_documents
+                : undefined;
+            const enriched = materials.map((mat) => {
+                const srcAtt = sourceAtts.find((a) => a.id === mat.id);
+                const docs = srcAtt?.prepared_documents ?? fbDocs;
+                return { ...mat, ...(docs ? { prepared_documents: docs } : {}) };
+            });
+            const verifiedTextMaterials = resolveRegisteredBeforeGateTextMaterials({
+                frozenGates: job.input.custom_before_gates,
+                registry: customStepRegistry,
+                materials: enriched,
+            });
+            if (verifiedTextMaterials) {
+                materials = verifiedTextMaterials.map(({ prepared_documents: _docs, ...rest }) => rest);
+            }
+        }
         const rawMeta = job.input.material_origin?.kind === 'library_v1' && job.input.material_origin.material_mode === 'original'
             ? await readRawPassthroughMeta(pool, job.workflow_id, { allowUnorganizedOriginalFallback: expectsRawPassthrough, storageRoot: root })
             : undefined;
@@ -608,6 +680,9 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
                     ...(job.input.material_scope?{material_scope:job.input.material_scope}:{}),
                     ...(job.input.material_bundle?{material_bundle:job.input.material_bundle}:{}),
                     workspace_path: resolveProjectPath(job.input.project_prompt.workspace_path),
+                    skill_path: resolveProjectPath(job.input.project_prompt.skill_path),
+                    authoring_mode: job.input.authoring_mode ?? 'standard',
+                    ...(goal ? {goal_text: goal.text} : {}),
                     root: join(directory, 'private'),
                     project_name: job.input.project_name,
                     answer_capabilities: job.input.answer_capabilities,

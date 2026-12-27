@@ -23,7 +23,7 @@ OCR 抽查脚本的若干汇总会写入仓库内 `docs/evidence/`；其中审�
 
 归档完成后用 `bun run ai-distill workflow delivery-package meta --workflow <UUID> --json` 查询，再用 `bun run ai-distill workflow delivery-package download --workflow <UUID> --out <新文件.zip> --json` 下载。
 
-默认出题只写完整文本标答。按当期要求需交附件时，须在归档和自动同步前[补入同源分件](../../../toolSkills/doubao-answer-review/references/标答制作与交付.md#入选后按需补分件)。缺省 `reference_files` 时只写 `交付缺口.md` 提示本版没有标答 ZIP，且仅清理指定身份摘要形状的 `交付成果.json`。显式空数组、格式错误或转换失败会停止归档。同目录材料 DOCX 独立保留。成功生成标答包时，只清理内容与新旧固定模板完全一致的附件说明。
+出题时保存完整正文与分件声明。旧题缺少所需声明时，在归档和自动同步前[补入同源分件](../../../toolSkills/doubao-answer-review/references/标答制作与交付.md#出题时声明分件)。`reference_files` 缺省或为空数组时只写 `交付缺口.md` 提示本版没有标答 ZIP，且仅清理指定身份摘要形状的 `交付成果.json`。声明格式错误或转换失败会停止归档。同目录材料 DOCX 独立保留。成功生成标答包时，只清理内容与新旧固定模板完全一致的附件说明。
 
 ## 按期次提交飞书
 

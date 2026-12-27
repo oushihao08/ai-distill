@@ -160,6 +160,7 @@ export interface AgentTelemetry {
 }
 
 export interface CliClientOptions<T> {
+ authoring_session?:import('./authoring-session').AuthoringSession;
  binary?:string;
  directory:string;
  execution_profile?:'fresh_authoring'|'project_delivery';
@@ -921,6 +922,10 @@ export async function prepareCliWorkspace<T>(
     :undefined;
    await writeFile(join(sourceOutput,'request.json'),JSON.stringify({
     ...extra,
+    ...(options.authoring_session?{
+     authoring_mode:options.authoring_session.mode,
+     objective_sha256:createHash('sha256').update(options.authoring_session.objective).digest('hex'),
+    }:{}),
     stdin:options.prompt,
     cwd:directory,
     workspace_mode:workspaceMode,

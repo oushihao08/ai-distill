@@ -15,7 +15,7 @@ import { applyBundleAliasOverridesToMember } from '../../shared/material-bundle'
 import { resolveCagedInputMaterials } from '../project-cage/deterministic-materials';
 import { readQuestionMaterials } from '../question-materials';
 import { installLibraryBlob } from './storage';
-import { createLibraryBundle, createLibraryBundleQuestion, loadLibraryBundle } from './bundles';
+import { createLibraryBundle, createLibraryBundleQuestion, inspectBundleCandidates, loadLibraryBundle } from './bundles';
 
 const sha = (v: string | Uint8Array) => createHash('sha256').update(v).digest('hex');
 
@@ -139,8 +139,9 @@ test('loadLibraryBundle blocks allow_bundle=false projects, enforces ASC lock or
             {
               id: bundleId,
               name: '双包组合',
-              material_mode: 'redacted',
-              processing_mode: 'aliases',
+              original_first: true,
+              material_mode: 'original',
+              processing_mode: 'original',
               member_count: 2,
               estimated_page_count: 32,
               deleted_at: null,
@@ -153,8 +154,8 @@ test('loadLibraryBundle blocks allow_bundle=false projects, enforces ASC lock or
         // 故意按逆序返回 package_id（pkgB 在前，pkgA 在后），验证服务端仍按 UUID 升序加锁与认领！
         return {
           rows: [
-            { bundle_id: bundleId, position: 1, package_id: pkgB, revision_id: revB, redaction_id: redB },
-            { bundle_id: bundleId, position: 2, package_id: pkgA, revision_id: revA, redaction_id: redA },
+            { bundle_id: bundleId, position: 1, package_id: pkgB, revision_id: revB, extraction_job_id: 'ext-b', redaction_id: null },
+            { bundle_id: bundleId, position: 2, package_id: pkgA, revision_id: revA, extraction_job_id: 'ext-a', redaction_id: null },
           ],
           rowCount: 2,
         };
@@ -196,8 +197,8 @@ test('loadLibraryBundle blocks allow_bundle=false projects, enforces ASC lock or
       if (sql.includes('FROM ai_distill.project_library_bundles')) {
         return { rows: [], rowCount: 0 };
       }
-      if (sql.includes('FROM ai_distill.library_redactions r')) {
-        return { rows: [{ extraction_job_id: 'ext-1', usable: 'true' }], rowCount: 1 };
+      if (sql.includes('SELECT rev.id, rev.source_info')) {
+        return { rows: [{id:revA,source_info:{extraction_job_id:'ext-ab'},redaction_id:redB}], rowCount:1 };
       }
       if (sql.includes('SELECT b.sha256,b.size_bytes FROM ai_distill.library_files')) {
         const isA = values[0] === pkgA;
@@ -249,7 +250,7 @@ test('loadLibraryBundle blocks allow_bundle=false projects, enforces ASC lock or
   expect(lockQueries[2]).toContain('FROM ai_distill.project_groups');
 });
 
-test('creates version=4 bundle question and projects K independent deterministic DOCX volumes for Project Cage', async () => {
+test.each([false, true])('creates version=4 question and independent DOCX volumes (original_first=%j)', async (whole) => {
   const root = await mkdtemp(join(tmpdir(), 'bundle-question-cage-'));
   try {
     const blobA = await installLibraryBlob(root, new TextEncoder().encode('原件A'), 'text/plain', 'local');
@@ -284,8 +285,39 @@ test('creates version=4 bundle question and projects K independent deterministic
     const savedArtifacts: any[] = [];
     let savedSourceRow: any = null;
     const bundleDigest = 'e'.repeat(64);
+    const files = [
+      { member_position: 1, file_id: 'whole-a', source_file_id: 'file-a' },
+      { member_position: 2, file_id: 'whole-b', source_file_id: 'file-b' },
+    ];
+    const docs = [
+      { id: 'receipt', title: '收款回单', text: '甲公司收款', segments: [{file_id: 'whole-a'}] },
+      { id: 'review', title: '复核结果', text: '审批结论', segments: [{file_id: 'whole-a'}] },
+      { id: 'invoice', title: '第二卷发票', text: '乙公司开票', segments: [{file_id: 'whole-b'}] },
+    ];
+    const combined = docs.map(doc => doc.text).join('\n\n');
+    const index = JSON.stringify({
+      format: 'redacted-index-v2', redacted_sha256: sha(combined),
+      materials: files.map(file => ({material_id: file.file_id})), prepared_documents: docs,
+    });
 
     const query = async (sql: string, values: any[] = []) => {
+      if (whole && sql.includes('SELECT rev.id, rev.source_info')) {
+        expect(values).toEqual([bundleId, 'whole-redaction']);
+        return {rows: [{id: 'whole-revision', source_info: {files, extraction_job_id: 'whole-extract'}, redaction_id: 'whole-redaction'}]};
+      }
+      if (whole && sql.includes('SELECT i.text_content AS index_text')) {
+        expect(values).toEqual(['whole-redaction', bundleId, 'whole-revision', 'whole-extract']);
+        return {rows: [{index_text: index, index_sha: sha(index), markdown: combined, markdown_sha: sha(combined)}]};
+      }
+      if (whole && sql.includes('SELECT e.id, r.file_count')) return {rows: [{id: values[2], file_count: 1}]};
+      if (whole && sql.includes('FROM ai_distill.library_preparations p')) {
+        return {rows: [{id: 'whole-prep', name: '初牛', result: {
+          format: 'material-preparation-v2',
+          documents: docs.map((doc, i) => ({
+            id: doc.id, title: doc.title, visibility: i === 1 ? 'hidden' : 'visible', block_ids: [`u${i+1}p1b1`],
+          })),
+        }}]};
+      }
       if (sql.includes('SELECT bundle_id FROM ai_distill.project_library_bundles')) {
         return { rows: [{ bundle_id: bundleId }], rowCount: 1 };
       }
@@ -309,6 +341,10 @@ test('creates version=4 bundle question and projects K independent deterministic
               member_count: 2,
               estimated_page_count: 28,
               bundle_digest: bundleDigest,
+              ...(whole ? {
+                original_first: true, material_mode: 'original', processing_mode: 'original', alias_overrides: [],
+                template_key: 'private-key', blueprint: {unifying_role: '原名角色', target_level: 'L4+', notes: '原文备注'},
+              } : {}),
               deleted_at: null,
             },
           ],
@@ -318,8 +354,8 @@ test('creates version=4 bundle question and projects K independent deterministic
       if (sql.includes('FROM ai_distill.library_bundle_members WHERE bundle_id = $1')) {
         return {
           rows: [
-            { position: 1, package_id: pkgA, revision_id: revA, redaction_id: redA, member_label: '甲项目卷', member_role: '核减逾期利息', estimated_page_count: 14 },
-            { position: 2, package_id: pkgB, revision_id: revB, redaction_id: redB, member_label: '乙合同卷', member_role: '核查违约金上限', estimated_page_count: 14 },
+            { position: 1, package_id: pkgA, revision_id: revA, extraction_job_id: 'ext-a', redaction_id: whole ? null : redA, member_label: '甲项目卷', member_role: '核减逾期利息', estimated_page_count: 14 },
+            { position: 2, package_id: pkgB, revision_id: revB, extraction_job_id: 'ext-b', redaction_id: whole ? null : redB, member_label: '乙合同卷', member_role: '核查违约金上限', estimated_page_count: 14 },
           ],
           rowCount: 2,
         };
@@ -337,7 +373,7 @@ test('creates version=4 bundle question and projects K independent deterministic
         return { rows: [{ config: { material_processing_mode: 'aliases' } }], rowCount: 1 };
       }
       if (sql.includes('FROM ai_distill.project_library_bundles WHERE id = $1')) {
-        return { rows: [{ id: bundleLinkId, project_id: projChuniu, bundle_id: bundleId, lock_version: 1, removed_at: null }], rowCount: 1 };
+        return { rows: [{ id: bundleLinkId, project_id: projChuniu, bundle_id: bundleId, selected_redaction_id: whole ? 'whole-redaction' : null, lock_version: 1, removed_at: null }], rowCount: 1 };
       }
       if (sql.includes('FROM ai_distill.project_library_bundle_uses')) {
         return { rows: [{ package_id: pkgA, material_use_id: 'u1' }, { package_id: pkgB, material_use_id: 'u2' }], rowCount: 2 };
@@ -364,7 +400,7 @@ test('creates version=4 bundle question and projects K independent deterministic
           rowCount: 1,
         };
       }
-      if (sql.includes("to_regclass('ai_distill.library_preparations')")) return { rows: [{ available: false }], rowCount: 1 };
+      if (sql.includes("to_regclass('ai_distill.library_preparations')")) return { rows: [{ available: whole }], rowCount: 1 };
       if (sql.startsWith('INSERT INTO ai_distill.artifacts')) {
         savedArtifacts.push({
           id: values[0],
@@ -430,11 +466,25 @@ test('creates version=4 bundle question and projects K independent deterministic
     expect(qm.origin).toMatchObject({ kind: 'library_v1', bundle_id: bundleId, package_id: null });
     expect(qm.attachments).toHaveLength(2);
     expect(qm.model_attachments).toHaveLength(2);
-    expect(qm.model_attachments![0]!.content).toContain('甲项目应收款本金 120 万元');
-    expect(qm.model_attachments![1]!.content).toContain('质保金 **99号');
-    expect(qm.model_attachments![1]!.content).not.toContain('**38号');
-    expect(qm.material_bundle?.attachments).toHaveLength(2);
-    expect(JSON.stringify(qm.material_bundle)).not.toContain('**38号');
+    if (whole) {
+      expect(qm.material_bundle).toEqual({
+        bundle_name: '组合材料', template_key: 'custom', blueprint: {target_level: 'L4+'},
+        member_count: 2, estimated_total_pages: 28,
+        attachments: [1, 2].map(position => ({
+          attachment_name: `附件${position}`, member_position: position, member_label: `第${position}组独立业务材料`,
+          member_role: '', estimated_pages: 14, document_titles: [position === 1 ? '收款回单' : '第二卷发票'],
+        })),
+      });
+      expect(qm.model_attachments!.map(a => a.source_names)).toEqual([['收款回单'], ['第二卷发票']]);
+      expect(qm.model_attachments!.map(a => a.prepared_documents!.map(doc => doc.text))).toEqual([['甲公司收款'], ['乙公司开票']]);
+      expect(qm.attachments[0]!.content).toBe('甲公司收款\n\n审批结论');
+    } else {
+      expect(qm.model_attachments![0]!.content).toContain('甲项目应收款本金 120 万元');
+      expect(qm.model_attachments![1]!.content).toContain('质保金 **99号');
+      expect(qm.model_attachments![1]!.content).not.toContain('**38号');
+      expect(qm.material_bundle?.attachments).toHaveLength(2);
+      expect(qm.material_bundle?.blueprint.unifying_role).toBe('集团风控总监');
+    }
 
     // 验证 Project Cage（初牛/ALE）直接从两个成员附件生成 2 份字节级不同且各自独立的 DOCX 文件！
     const caged = await resolveCagedInputMaterials(
@@ -456,6 +506,21 @@ test('creates version=4 bundle question and projects K independent deterministic
   }
 });
 
+test('inspect and create reject a prior redacted declaration even when the new file defaults to model', async () => {
+  const files = [{ id: redA, original_name: '新文件.docx', redaction_mode: 'model', declared_elsewhere: true }];
+  const pool = {
+    query: async () => ({rows: [{id:pkgA, current_revision_id:revA, files, declared_redacted:true}], rowCount:1}),
+  } as unknown as Pool;
+  await expect(inspectBundleCandidates(pool, {package_ids:[pkgA]})).rejects.toThrow('已声明脱敏');
+  await expect(createLibraryBundle(pool, {
+    name: '历史同源声明冲突',
+    members: [
+      {package_id:pkgA,revision_id:revA,extraction_job_id:crypto.randomUUID()},
+      {package_id:pkgB,revision_id:revB,extraction_job_id:crypto.randomUUID()},
+    ],
+  })).rejects.toThrow('同一文件已声明脱敏');
+});
+
 test('createLibraryBundle rejects <2 members or duplicate package_id', async () => {
   const dummyPool = { query: async () => ({ rows: [], rowCount: 0 }), connect: async () => ({ query: async () => ({ rows: [], rowCount: 0 }), release() {} }) } as unknown as Pool;
   await expect(
@@ -465,67 +530,45 @@ test('createLibraryBundle rejects <2 members or duplicate package_id', async () 
     }),
   ).rejects.toThrow('2 至 12');
 
-  await expect(
-    createLibraryBundle(dummyPool, {
-      name: '重复包组合',
-      members: [
-        { package_id: pkgA, revision_id: revA, redaction_id: redA },
-        { package_id: pkgA, revision_id: revA, redaction_id: redA },
-      ],
-    }),
-  ).rejects.toThrow('重复的成员 package_id');
+  const first = { package_id: pkgA, revision_id: revA, extraction_job_id: 'eeeeeeee-1111-4111-8111-111111111111' };
+  const second = { package_id: pkgB, revision_id: revB, extraction_job_id: 'eeeeeeee-2222-4222-8222-222222222222' };
+  await expect(createLibraryBundle(dummyPool, { name: '重复包组合', members: [first, first] }))
+    .rejects.toThrow('重复的成员 package_id');
+  await expect(createLibraryBundle(dummyPool, { name: '旧模式', material_mode: 'redacted', members: [first, second] }))
+    .rejects.toThrow('只能使用基础材料包原文');
+  for (const extra of [{redaction_id: redA}, {preparation_id: redB}]) {
+    await expect(createLibraryBundle(dummyPool, { name: '混入处理结果', members: [{...first,...extra}, second] }))
+      .rejects.toThrow('仅允许基础包原文');
+  }
 
-  const eligibilitySqls: string[] = [];
-  const strictSqlPool = {
-    query: async (sql: string) => {
-      if (sql.includes('evaluated_at')) throw Object.assign(new Error('column "evaluated_at" does not exist'), { code: '42703' });
-      if (sql.includes('FROM ai_distill.library_redactions r')) {
-        return { rows: [{ extraction_job_id: 'eeeeeeee-1111-4111-8111-111111111111', usable: 'true' }], rowCount: 1 };
-      }
-      if (sql.includes('FROM ai_distill.library_load_eligibility')) {
-        eligibilitySqls.push(sql);
-        return { rows: [{ estimated_page_count: 42, load_eligible: true }], rowCount: 1 };
-      }
-      if (sql.includes('FROM ai_distill.library_bundles WHERE id = $1')) {
-        return {
-          rows: [{ id: bundleId, name: 'AB组合', description: '', tags: [], material_mode: 'redacted', processing_mode: 'aliases', template_key: 'custom', blueprint: {}, alias_overrides: [], member_count: 2, estimated_page_count: 84, bundle_digest: 'f'.repeat(64), lock_version: 1, deleted_at: null, created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:00Z' }],
-          rowCount: 1,
-        };
-      }
-      return { rows: [], rowCount: 0 };
-    },
-    connect: async () => ({
-      query: async (sql: string, values: any[] = []) => {
-        if (sql.includes('evaluated_at')) throw Object.assign(new Error('column "evaluated_at" does not exist'), { code: '42703' });
-        if (sql.includes('FROM ai_distill.library_load_eligibility')) {
-          eligibilitySqls.push(sql);
-          return { rows: [{ estimated_page_count: 42 }], rowCount: 1 };
-        }
-        if (sql.includes('FROM ai_distill.library_packages WHERE id = ANY')) {
-          return { rows: [{ id: pkgA, name: 'A', deleted_at: null }, { id: pkgB, name: 'B', deleted_at: null }], rowCount: 2 };
-        }
-        if (sql.includes('SELECT b.sha256,b.size_bytes FROM ai_distill.library_files')) {
-          const ch = values[0] === pkgA ? 'a' : 'b';
-          return { rows: [{ sha256: ch.repeat(64), size_bytes: 10 }], rowCount: 1 };
-        }
-        if (sql.includes('FROM ai_distill.library_bundles WHERE id = $1')) {
-          return {
-            rows: [{ id: bundleId, name: 'AB组合', description: '', tags: [], material_mode: 'redacted', processing_mode: 'aliases', template_key: 'custom', blueprint: {}, alias_overrides: [], member_count: 2, estimated_page_count: 84, bundle_digest: 'f'.repeat(64), lock_version: 1, deleted_at: null, created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:00Z' }],
-            rowCount: 1,
-          };
-        }
-        return { rows: [], rowCount: 1 };
-      },
-      release() {},
-    }),
-  } as unknown as Pool;
+  const assessed: string[] = [];
+  const query = async (sql: string, values: any[] = []) => {
+    if (sql.includes('FROM ai_distill.library_load_eligibility')) {
+      assessed.push(values[1]);
+      return { rows: [{ estimated_page_count: 42, load_eligible: true }], rowCount: 1 };
+    }
+    if (sql.includes('FROM ai_distill.library_packages WHERE id = ANY')) {
+      return { rows: [{ id: pkgA, name: 'A' }, { id: pkgB, name: 'B' }], rowCount: 2 };
+    }
+    if (sql.includes('SELECT b.sha256,b.size_bytes FROM ai_distill.library_files')) {
+      const ch = values[0] === pkgA ? 'a' : 'b';
+      return { rows: [{ sha256: ch.repeat(64), size_bytes: 10 }], rowCount: 1 };
+    }
+    if (sql.includes('SELECT m.position AS member_position')) {
+      return { rows: [first,second].map((member,i) => ({
+        member_position:i+1, position:1, file_count:1, source_file_id:member.package_id,
+        source_document_id:member.revision_id, original_name:'材料.txt', redaction_mode:'model',
+        sha256:(i?'b':'a').repeat(64),size_bytes:'10',storage_target:'local',page_count:1,issues:[],
+      })), rowCount:2 };
+    }
+    if (sql.includes('FROM ai_distill.library_bundles lb')) {
+      return { rows: [{id:bundleId, name:'AB组合', material_mode:'original', processing_mode:'original',
+        member_count:2, estimated_page_count:84, lock_version:1, created_at:new Date(), updated_at:new Date()}], rowCount:1 };
+    }
+    return {rows:[], rowCount:1};
+  };
+  const strictSqlPool = {query,connect:async()=>({query,release(){}})} as unknown as Pool;
 
-  await createLibraryBundle(strictSqlPool, {
-    name: 'AB组合',
-    members: [
-      { package_id: pkgA, revision_id: revA, redaction_id: redA },
-      { package_id: pkgB, revision_id: revB, redaction_id: redB },
-    ],
-  });
-  expect(eligibilitySqls.some((s) => s.includes('ORDER BY measured_at DESC'))).toBe(true);
+  await createLibraryBundle(strictSqlPool, { name: 'AB组合', original_first: true, members: [first, second] });
+  expect(assessed.sort()).toEqual([first.extraction_job_id, second.extraction_job_id]);
 });

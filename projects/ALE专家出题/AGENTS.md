@@ -30,7 +30,7 @@
 
 本项目后续日常盲测默认只用 **`gpt-6.1-sol / medium`**，单份材料实验先做一题。手动盲答用独立新会话，只给公开题面、输入附件及允许的起始文件，不给项目 Skill、标答、评分细则、目标分和历史结果。独立阅卷按冻结细则和实际交件判分，封分后再揭盲。记录实际模型、强度及是否复用答卷。加跑高档或双模须另有明确要求。
 
-工作流按需选 `pilot_platform_2slots`（深审后单模盲答）。普通直出跳过预演。单模仅作难度观察，正式双模预演显式选 `formal_platform_3slots`。
+工作流按需选 `pilot_platform_2slots`（默认关闭红黄牌深审，直接 1 槽单模盲答）。普通直出跳过预演。单模仅作难度观察，正式双模预演显式选 `formal_platform_3slots`（默认关闭红黄牌，直接 2 槽并发双异构盲测；仅显式传 `enable_stage1_review: true` 或选 `stage1_review_only` / `formal_platform_redteam_5slots` 时才跑红黄牌）。
 
 ## 2. `<30s` 零记忆满槽流水线 SOP 与恢复路径
 

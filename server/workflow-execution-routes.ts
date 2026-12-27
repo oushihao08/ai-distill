@@ -6,7 +6,7 @@
 import {Hono,type Context} from 'hono';
 import {HTTPException} from 'hono/http-exception';
 import type {Pool} from 'pg';
-import {STEP_REGISTRY} from '../shared/step-registry';
+import {isAuthoringMode,STEP_REGISTRY} from '../shared/step-registry';
 import {logEvent} from './logging';
 import {readBatchChunkSize,readProjectWorkflowStepRows,splitIntoBatches,workflowStepReadiness,type WorkflowStepState} from './project-folders';
 import {waitDuration,waitForAttempt} from './attempts';
@@ -47,12 +47,23 @@ function readWebSettings(value:unknown){
  if(value===undefined)return undefined;
  try{return validateWebAgentSettings(value);}catch(error){throw new HTTPException(400,{message:error instanceof Error?error.message:'网页Agent设置无效'});}
 }
-/** 解析可选的出题执行参数（支持顶层或嵌套 authoring_settings）；非法格式返回400。 */
-function readAuthoringSettings(value:unknown):AuthoringDispatchOptions|undefined{
+/** 单题与批次共用模式解析；非出题步骤也检查，避免误派后静默忽略模式。 */
+function readAuthoringSettings(value:unknown,ordinal:WorkflowStepOrdinal):AuthoringDispatchOptions|undefined{
  if(!value||typeof value!=='object'||Array.isArray(value))return undefined;
  const obj=value as Record<string,unknown>;
  const nested=(obj.authoring_settings&&typeof obj.authoring_settings==='object'&&!Array.isArray(obj.authoring_settings))?obj.authoring_settings as Record<string,unknown>:undefined;
- const src=nested??obj;
+ if(ordinal===4&&obj.authoring_settings!=null&&!nested)throw new HTTPException(400,{message:'authoring_settings 须为 JSON 对象'});
+ if(obj.authoring_mode!==undefined&&nested?.authoring_mode!==undefined&&obj.authoring_mode!==nested.authoring_mode){
+  throw new HTTPException(400,{message:'顶层 authoring_mode 与 authoring_settings.authoring_mode 不一致'});
+ }
+ const mode=obj.authoring_mode!==undefined?obj.authoring_mode:nested?.authoring_mode;
+ if(mode!==undefined){
+  if(ordinal!==4||obj.web_settings!==undefined)throw new HTTPException(400,{message:'authoring_mode 仅用于本地出题步骤'});
+  if(!isAuthoringMode(mode))throw new HTTPException(400,{message:'authoring_mode 仅支持 standard、goal、fork'});
+ }
+ if(ordinal!==4)return undefined;
+ // 单独把模式放进 authoring_settings 时，也要保留顶层指定的本地模型。
+ const src=mode&&nested?{...obj,...nested}:nested??obj;
  const provider=typeof src.provider==='string'?src.provider.trim():undefined;
  const model=typeof src.model==='string'?src.model.trim():undefined;
  const effort=typeof src.reasoning_effort==='string'?src.reasoning_effort.trim():typeof src.effort==='string'?src.effort.trim():undefined;
@@ -66,8 +77,9 @@ function readAuthoringSettings(value:unknown):AuthoringDispatchOptions|undefined
  const nestedSkill=nested&&typeof nested.skill_path==='string'&&nested.skill_path.trim()?nested.skill_path.trim():undefined;
  if(topSkill&&nestedSkill&&topSkill!==nestedSkill)throw new HTTPException(400,{message:'顶层 skill_path 与 authoring_settings.skill_path 不一致'});
  const skillPath=nestedSkill??topSkill;
- if(!provider&&!model&&!effort&&!prompt&&timeout===undefined&&skipRepairEvaluation===undefined&&!skillPath)return undefined;
+ if(!provider&&!model&&!effort&&!prompt&&timeout===undefined&&skipRepairEvaluation===undefined&&!skillPath&&!mode)return undefined;
  return{
+  ...(mode?{authoring_mode:mode}:{}),
   ...(provider?{provider:provider.toLowerCase()==='antigravity'?'agy':provider.toLowerCase()}:{}),
   ...(model?{model}:{}),
   ...(effort?{reasoning_effort:effort}:{}),
@@ -111,16 +123,19 @@ export function registerWorkflowExecutionRoutes(app:Hono,{pool,dispatch,storageR
   const waitMs=waitDuration(c.req.query('wait_ms'));
   const id=uuid(c.req.param('id')??'');
   let context:DispatchContext|undefined;
+  if((ordinal===1||ordinal===2)&&c.req.raw.body){
+   readAuthoringSettings(await c.req.json().catch(()=>null),ordinal);
+  }
   if(ordinal===4){
    const raw=await c.req.text();
    if(raw.trim()){
     let body:unknown;try{body=JSON.parse(raw);}catch{throw new HTTPException(400,{message:'出题参数须为有效JSON'});}
     if(!body||typeof body!=='object'||Array.isArray(body))throw new HTTPException(400,{message:'出题参数须为JSON对象'});
     const b=body as Record<string,unknown>;
-    const allowedKeys=['web_settings','authoring_settings','provider','model','reasoning_effort','effort','prompt','timeout_ms','execution_timeout_ms','no_timeout','skip_repair_evaluation','skill_path'];
+    const allowedKeys=['web_settings','authoring_settings','provider','model','reasoning_effort','effort','prompt','timeout_ms','execution_timeout_ms','no_timeout','skip_repair_evaluation','skill_path','authoring_mode'];
     if(Object.keys(b).some(key=>!allowedKeys.includes(key)))throw new HTTPException(400,{message:`出题参数只允许 ${allowedKeys.join(', ')}`});
     const web=readWebSettings(b.web_settings);
-    const authoring=readAuthoringSettings(b);
+    const authoring=readAuthoringSettings(b,ordinal);
     if(web||authoring)context={...(web?{web_settings:web}:{}),...(authoring?{authoring_settings:authoring}:{})};
    }
   }
@@ -204,7 +219,7 @@ export function registerWorkflowExecutionRoutes(app:Hono,{pool,dispatch,storageR
   try{body=await c.req.json();}catch{throw new HTTPException(400,{message:'批量执行参数须为有效JSON'});}
   const batchWeb=readWebSettings((body as {web_settings?:unknown}|null)?.web_settings);
   if(batchWeb&&ordinal!==4)throw new HTTPException(400,{message:'web_settings仅用于出题步骤'});
-  const batchAuthoring=ordinal===4?readAuthoringSettings(body):undefined;
+  const batchAuthoring=readAuthoringSettings(body,ordinal as WorkflowStepOrdinal);
   const batchTimeout=ordinal===9?readDispatchTimeoutMs(body):undefined;
   const rawIds=(body as {workflow_ids?:unknown}|null)?.workflow_ids;
   if(rawIds!==undefined&&!Array.isArray(rawIds))throw new HTTPException(400,{message:'workflow_ids须为记录数组'});

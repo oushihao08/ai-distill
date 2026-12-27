@@ -53,7 +53,7 @@ export async function enqueueAtomicLibraryImport(pool:Pool,root:string,requestKe
   await db.query('BEGIN');await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`atomic-library-import:${requestKey}`]);
   const prior=(await db.query("SELECT id,status,package_id,revision_id,input_snapshot->>'request_digest' AS request_digest FROM ai_distill.library_jobs WHERE request_key=$1 AND input_snapshot ? 'atomic_import'",[requestKey])).rows[0];
   if(prior){if(prior.request_digest!==requestDigest)throw new HTTPException(409,{message:'相同导入请求标识对应不同文件或参数'});await db.query('COMMIT');return{id:prior.id,status:prior.status,package_id:prior.package_id,revision_id:prior.revision_id,reused:true};}
-  if(target){const pkg=(await db.query('SELECT lock_version FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NULL',[target.package_id])).rows[0];if(Number(pkg?.lock_version)!==target.lock_version)throw new HTTPException(409,{message:'材料包不存在或版本已变化'});}
+  if(target){const pkg=(await db.query('SELECT lock_version FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL AND deleted_at IS NULL',[target.package_id])).rows[0];if(Number(pkg?.lock_version)!==target.lock_version)throw new HTTPException(409,{message:'材料包不存在或版本已变化'});}
   const settings=(await readLibraryProcessingSettings(db,root)).processing_settings as any;
   const executor=chooseLibraryExecutor('extract',files.map(f=>({format:f.format as any,redaction_mode:f.redaction_mode})),settings.redaction,'local');
   const providerReady=explicitProvider
@@ -87,11 +87,11 @@ export async function publishAtomicLibraryImport(db:PoolClient,root:string,job:a
  const packageId=stage.package_id,revisionId=stage.revision_id,files=job.input_snapshot.files as any[];
  let parent:string|null=null;
  if(stage.expected_version!==null){
-  const pkg=(await db.query('SELECT current_revision_id,lock_version FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[packageId])).rows[0];
+  const pkg=(await db.query('SELECT current_revision_id,lock_version FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL AND deleted_at IS NULL FOR UPDATE',[packageId])).rows[0];
   if(Number(pkg?.lock_version)!==stage.expected_version)throw new HTTPException(409,{message:'提取期间材料包版本已改变，本次未入库'});parent=pkg.current_revision_id;
  }else{
   const p=stage.package_input;
-  await db.query('INSERT INTO ai_distill.library_packages(id,name,description,tags,processing_settings) VALUES($1,$2,$3,$4,$5::jsonb)',[packageId,p.name,p.description,p.tags,JSON.stringify(job.config_snapshot.settings)]);
+  await db.query('INSERT INTO ai_distill.library_packages(id,name,description,tags,source_batch,material_grade,package_profile,processing_settings) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb)',[packageId,p.name,p.description,p.tags,p.source_batch??null,p.material_grade??null,JSON.stringify(p.package_profile??{}),JSON.stringify(job.config_snapshot.settings)]);
  }
  await db.query(`INSERT INTO ai_distill.library_revisions(id,package_id,parent_revision_id,state,manifest_sha256,file_count,source_info,request_key,request_digest)
   VALUES($1,$2,$3,'pending',$4,$5,$6::jsonb,$7,$8)`,[revisionId,packageId,parent,job.input_snapshot.manifest_sha256,files.length,JSON.stringify({kind:'atomic_import',job_id:job.id}),job.request_key,job.input_snapshot.request_digest]);

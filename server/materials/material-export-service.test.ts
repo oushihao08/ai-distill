@@ -8,11 +8,15 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { STEP_REGISTRY } from '@shared/step-registry';
+import { canonicalJson } from '@shared/workflow-config';
+import { buildDeterministicPreparedHybridPdfVolumes } from '../project-cage/deterministic-materials';
+import { exportCurrentMaterialDocx, readCurrentRedactionForDocx } from './redacted-docx-export';
 import {
   exportCurrentMaterialPdf,
   readWorkflowExportedMaterialFile,
@@ -208,6 +212,88 @@ async function createPreDeliveryWorkflowFixture() {
 }
 
 describe('U1: 交付前/交付期通用零空白材料 PDF 渲染与导出服务', () => {
+  test('原文组合按卷隐藏文书，作者、DOCX 与混合 PDF 共用可见投影', async () => {
+    const f = await createPreDeliveryWorkflowFixture();
+    const members = [1, 2].map(position => {
+      const title = `凭证${position}`;
+      const text = `收款${position}万元`;
+      const blocks = [{id: 'b1', kind: 'paragraph' as const, text}];
+      const structure = [...blocks, {id: 'b2', kind: 'paragraph' as const, text: '原卷隐藏意见'}];
+      const markdown = documentBlocksToText(structure);
+      return {
+        file: {material_id: `file-${position}`, member_position: position, markdown,
+          document: {version: 1, pages: [{page: 1, text: markdown, structure}]}},
+        artifact: {id: `member-${position}`, kind: 'source_markdown', content: markdown, sha256: sha256Hex(markdown), attempt_id: null},
+        expected: {id: `m${position}_receipt`, title, text,
+          document: {format: 'redacted-structure-v1' as const, pages: [{page: 1, blocks}]}},
+      };
+    });
+    const index = JSON.stringify({format: 'source-index-v1', materials: members.map(m => m.file)});
+    const artifacts = [...members.map(m => m.artifact), {
+      id: 'index', kind: 'source_index', content: index, sha256: sha256Hex(index), attempt_id: null,
+    }];
+    const manifest = {
+      version: 4, origin: {bundle_id: 'bundle', material_mode: 'original'},
+      files: members.map(m => ({material_id: m.file.material_id})),
+      material_markdown: {artifact_id: 'overview'}, material_index: {artifact_id: 'index', sha256: sha256Hex(index)},
+      bundle: {name: '双卷', members: members.map(({file}) => ({position: file.member_position, document_titles: ['隐藏意见']}))},
+      member_markdowns: members.map(({file, artifact, expected}) => ({
+        position: file.member_position, artifact_id: artifact.id, sha256: artifact.sha256, source_names: ['隐藏意见'],
+        material_scope: {result: {format: 'material-preparation-v2', documents: [
+          {id: 'receipt', title: expected.title, visibility: 'visible', block_ids: ['u1p1b1']},
+          {id: 'hidden', title: '隐藏意见', visibility: 'hidden', block_ids: ['u1p1b2']},
+        ]}},
+      })),
+    };
+    const originals = await Promise.all(members.map(async ({file}) => {
+      const name = file.material_id + '.txt';
+      await writeFile(join(f.storageRoot, name), file.markdown);
+      return {id: file.material_id, original_name: name, storage_path: name,
+        sha256: sha256Hex(file.markdown), size_bytes: Buffer.byteLength(file.markdown)};
+    }));
+    const query = async (sql: string, values?: unknown[]) => {
+      if (sql.startsWith('SELECT p.material_backend')) return {rows: [{material_backend: 'library_v1'}]};
+      if (sql.startsWith('SELECT project_id,package_id')) return {rows: [{
+        bundle_id: 'bundle', material_mode: 'original', snapshot_manifest: manifest, snapshot_digest: sha256Hex(canonicalJson(manifest)),
+        markdown_artifact_id: 'overview', index_artifact_id: 'index',
+      }]};
+      if (sql.includes('id=ANY') && sql.startsWith('SELECT')) return {rows: structuredClone(artifacts)};
+      if (sql.startsWith('SELECT id,original_name')) return {rows: originals};
+      return f.pool.query(sql, values);
+    };
+    const pool = {query, connect: async () => ({query, release() {}})} as unknown as Pool;
+    const projection = await readCurrentRedactionForDocx(pool, workflowId, f.storageRoot);
+    const expected = members.map(m => m.expected);
+    expect(projection.prepared_documents).toEqual(expected);
+    expect(projection.question_materials?.material_bundle?.attachments.map(a => a.document_titles)).toEqual([['凭证1'], ['凭证2']]);
+    expect(projection.question_materials?.model_attachments?.map(a => a.source_names)).toEqual([['凭证1'], ['凭证2']]);
+    const [docx, hybrid] = await Promise.all([
+      exportCurrentMaterialDocx(pool, workflowId, f.storageRoot, f.projectExportsRoot, 'original'),
+      exportCurrentMaterialPdf(pool, workflowId, f.storageRoot, f.projectExportsRoot, {mode: 'hybrid', hybridCacheDir: f.hybridCacheDir}),
+    ]);
+    expect(docx.files.map(file => file.filename)).toEqual(['001-凭证1.docx', '002-凭证2.docx']);
+    const paragraphs = docx.files.map(file => {
+      const extracted = spawnSync('python3', ['-c', [
+        'import io, sys, zipfile, xml.etree.ElementTree as ET',
+        'with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:',
+        '    document = ET.fromstring(archive.read("word/document.xml"))',
+        '    sys.stdout.write("".join(document.itertext()))',
+      ].join('\n')], {input: file.bytes, encoding: 'utf8'});
+      expect(extracted.status).toBe(0);
+      return extracted.stdout;
+    });
+    expect(paragraphs).toEqual(expected.map(doc => doc.text));
+    const visibleOnly = await buildDeterministicPreparedHybridPdfVolumes(
+      [{id: workflowId, prepared_documents: expected}], {cacheDir: f.hybridCacheDir},
+    );
+    expect(hybrid.files.map(file => sha256Hex(file.bytes))).toEqual(visibleOnly.map(file => file.sha256));
+    manifest.member_markdowns[0]!.material_scope.result.documents[0]!.visibility = 'hidden';
+    await Promise.all([
+      expect(exportCurrentMaterialDocx(pool, workflowId, f.storageRoot, f.projectExportsRoot, 'original')).rejects.toThrow('无可见正文'),
+      expect(exportCurrentMaterialPdf(pool, workflowId, f.storageRoot, f.projectExportsRoot, {mode: 'hybrid', hybridCacheDir: f.hybridCacheDir})).rejects.toThrow('无可见正文'),
+    ]);
+  }, 30_000);
+
   test('交付前（未出题/未归档）支持导出分件/合册图像 PDF、安全单文件读取与二次缓存复用，且不修改步骤状态', async () => {
     const f = await createPreDeliveryWorkflowFixture();
     let convertCount = 0;

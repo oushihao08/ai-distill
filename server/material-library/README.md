@@ -2,6 +2,14 @@
 
 # 独立材料库
 
+> **权威总规则**：全仓组合材料包的 7 条红线、人机协作分工、自由建模原则、各主项目 `allow_bundle` 矩阵、省 Token 自动化分工与当前运行状态统一见 **[组合材料包总规则与运行情况说明](BUNDLES.md)**；五维材料等级评价与高经济价值组合体量参考（`170` 有效页以上，不卡死窄区间）见 **[材料等级评价标准](GRADING.md)**。
+
+[CLI 组包](../../cli/README.md#bundle-compose) 的检视、分析、保存都用基础包原文。每个成员绑定包、版本和成功提取 ID，拒绝组合嵌套、已声明脱敏或同 SHA-256 及大小的文件、直通导览及其复用链、来源断链。创建时共享不可变原件和提取文本，生成独立原文版本。基础列表排除派生包，组合列表提供自己的整包化名和处理状态。化名期次加载时固定可用的整包结果，之后按卷投影到题目。旧组合仅兼容既有引用，新加载仅接受已冻结独立原文版本的组合。
+
+`DELETE /api/material-library/bundles/:id` 归档，`DELETE /api/material-library/bundles/:id/permanent` 按 If-Match 永久删除。有活动任务、在用期次或题目冻结时拒绝。永久删除只清理本组合的派生包、整理、化名、未共享文本和私有任务数据，基础包、原件、成员化名和永久占用保留。非本机或私有文件未清完的任务列入 `cleanup_pending_job_ids`，在原执行端重放同 ID、同版本的永久删除，按事务内登记的回执补清。硬盘路径异常或历史共享键须查明归属。需迁移 068、069 并同步 API 与 Worker。
+
+基础包元数据额外支持克制的结构化分级筛选（需迁移 `070_library_package_classification.sql`）：`source_batch`（来源批次）、`material_grade`（`L1`..`L5`/`L4+`/`L4-C+`）与 `package_profile`（至多含 `domain`、`procedure_stage`、`evidence_shape`、`complexity_traits`、`source_quality`、`grade_note` 6 项字段），均在 `/api/material-library/imports`、`/api/material-library/packages` 列表筛选及 `PATCH /api/material-library/packages/:id` 中透传校验。五维语义评价标准与高经济价值组合体量参考（`170` 有效页以上，不卡死窄区间）详见 **[`GRADING.md`](GRADING.md)**。
+
 ## 适用范围与绑定规则
 
 - **当前执行绑定**：以项目、题目、任务、材料包、`revision` 和附件 ID 为准。已派发任务不因正文/配置/提示词/整理结果的内容摘要或环境指纹变化而被拒绝；保留任务取消、最新任务归属、材料集合完整性、结构格式和路径边界检查。摘要字段用于历史记录、内容寻址及缓存。
@@ -20,7 +28,7 @@
 | --- | --- | --- |
 | 原子提取入库 | 提取任务`succeeded`，回读正式`package_id`、`revision_id`及完整文件集合 | 入库不可跳过；运行或回执未知只对账。终态失败且无正式版本时，可核对原件后以新请求键重传；失败不发布半包 |
 | aliases整包脱敏 | 同版脱敏任务`succeeded`并取得`redaction_id` | 可选择原文来源跳过脱敏；选择aliases来源时必须先有可用脱敏结果。失败不能冒充成功 |
-| Agent材料整理 | 以成功`redaction_id`或`extraction_job_id`提交prepare，任务`succeeded`且结果匹配来源 | 可跳过，不阻止加载或建题；失败或来源不匹配时建题仍使用完整来源材料 |
+| Agent材料整理（**暂时废弃**） | **2026-12-22 起全环境默认关闭 `require_prepared=false`**，历史接口保留只读兼容 | 无需执行，脱敏后直接加载建题与导出 DOCX/PDF |
 | 加载期次 | 按期次来源模式选择同版提取结果或脱敏结果，先快速评估该版完整提取正文合并DOCX是否超过10页，再保存加载关系和`lock_version` | 估算10页及以下的版本禁止加载任何期次；不要求整理结果；已有加载及题目冻结来源不因后续处理自动变化 |
 
 默认aliases流程可依次执行提取、脱敏、整理、加载；原文模式直接从提取结果加载，也可在加载前整理原文。整理也可以在加载后显式执行，但已冻结题目不会因此自动更新。
@@ -45,7 +53,7 @@
 
 本门槛适用于新建加载关系、已加载关系切换版本，以及移除后恢复，覆盖所有项目期次。以所选revision的**完整成功提取任务**为来源，在内存中复用材料DOCX的文书合并和包装清理；按当前11磅正文、约42个中文全宽字/行和46行/页估算连续排版，表格按最宽单元格及行高计入。**估算1–10页标记`load_eligible=false`，11页及以上标记`true`；当前允许加载10页及以下材料包，但在材料包（全局库、本期已加载列表）与由其创建的题目（项目题目列表、达标列表、题目详情、成果库）上返回`load_estimated_docx_pages`和`load_eligible=false`以作醒目标识。**评估不生成DOCX/PDF、不启动LibreOffice，避免加载请求长时间等待。它不等于真实Word分页，不用原件PDF页数、OCR页码或文件数替代。脱敏与整理可跳过，且不改变这个包版本的基础页数门槛；整理的可见性筛选也不用于评估。
 
-结果按`revision_id + extraction_job_id + 评估算法版本`记录于`library_load_eligibility`，保存`source_digest`、`estimated_page_count`、`load_eligible`和评估时间。列表、已加载材料及题目接口返回`load_estimated_docx_pages`和`load_eligible`；`null`表示尚未评估或算法版本变化。首次加载前快速计算并持久化，写事务复核评估记录存在；来源结构缺失或评估失败时保持未知并拒绝加载。新revision和新成功提取任务须分别判定。页数靠近10页时可能受字体、表格和Word实际换行影响，结果仅为快速规则评估，**不是OCR准确度、材料实质质量或题目可用性的验收**；已加载的历史关系及题目保留原状态。
+结果按`revision_id + extraction_job_id + 评估算法版本`记录于`library_load_eligibility`，保存`source_digest`、`estimated_page_count`、`load_eligible`和评估时间。列表、已加载材料及题目接口返回`load_estimated_docx_pages`和`load_eligible`；`null`表示尚未评估或算法版本变化。首次加载前快速计算并持久化，写事务复核评估记录存在；来源结构缺失或评估失败时保持未知并拒绝加载。新revision和新成功提取任务须分别判定。页数靠近10页时可能受字体、表格和Word实际换行影响，结果仅为快速规则评估，**不是OCR准确度、材料实质质量或题目可用性的验收**（五维语义难度分级与高经济价值 `170` 有效页以上组合体量参考详见 [`GRADING.md`](GRADING.md)，两者严禁混淆）；已加载的历史关系及题目保留原状态。
 
 提取发布（含MinerU桌面结果和GLM-OCR结构结果导入）通过`storeExtractedDocument()`显式启用共用英文整段过滤：完整纯英文句及至少八词、含小写字母的纯英文OCR截断段清空；全大写标题、数字、网址、邮箱、编号、单位及中英混排保留，不按任意无中文字段删除；表格逐单元格、列表逐项处理，ID、页序及合并关系保留。删除沿用原始OCR副本和精确坐标审计；结构与正文投影同步发布。历史结果不回写，已有成功任务不自动重跑。Agent计划编译的默认扫描噪声规则不因此扩大。
 
@@ -94,6 +102,7 @@ HTTP入口为`GET /api/material-library/redactions/:id/name-revision-source?proj
 | `original-preview.ts` | PDF/TXT等原件直接查看，DOCX由隔离LibreOffice生成只读PDF副本；串行转换、60秒时限、按源摘要和渲染版本缓存 |
 | `load-eligibility.ts` | 按完整提取结构快速估算合并DOCX页数并记录版本级加载资格；不生成DOCX/PDF，所有期次加载写入口复核 |
 | `load-policy.ts` | 项目级材料加载准入策略（`GET/PUT/DELETE /api/projects/:id/material-load-policy`）读取、持久化覆盖与加载/换版/恢复/建题硬拦截（支持 `extracted`/`redacted`/`prepared` 有效门槛、`allow_bundle` 开关与可选最小页数） |
+| `bundle-source.ts`、`bundle-volumes.ts`、`bundle-delete.ts` | 组合原文封版、整包结果分卷、永久删除及私有副本清理 |
 | `bundles.ts` | 一等公民【材料包组合】（`library_bundles`）候选冲突轻量检视、全局创建/更新/归档、期次加载锁账（按 `package_id ASC` 锁定全部成员包永久占用）及 `version: 4` 多成员独立附件（`附件1..K`）建题快照 |
 | `projects.ts`、`questions.ts` | 项目加载与选版/移除（接入 `load-policy.ts` 准入校验与 `policy_usable` 评估）；按期次所选模式从脱敏结果或 MinerU 提取版本建立完整题目私有快照 |
 | `direct-raw-question.ts` | `POST /api/projects/:id/direct-raw-questions` 期次内原件包免云端提取、免脱敏直接建题（同时支持 `multipart/form-data` 上传字节流与 `application/json` 指定本地 `source_dir` 目录或 `file_paths` 文件列表，递归扫描时拦截符号链接并对子目录同名文件自动按 `subdir__filename` 消歧；可选 `auto_author` + `skill_path` 一键派发出题）：原子安装原件对象、登记本地导览正文、校验主项目永久占用并冻结 `origin.raw_passthrough=true` 的 `original` 题目快照，不影响同期次 `aliases` 配置 |
@@ -301,7 +310,7 @@ Agent自检、宿主发布及显式复核共用同一编译器。成功表示原
 
 ## 材料整理与使用范围
 
-候选工作分析复用组合的 `core_work`、`deliverables`、`notes`：分别记录待处理工作、成果接收人与用途、实际依赖及适用核验。材料整理页在“候选工作分析与任务组合”直接展示工作、成果用途及说明；旧记录无说明时显示缺失提示。整理结果随建题冻结。ALE专家出题（含 B 组）步骤 4 只沿用可见范围和文书结构，默认不向作者传入 `material-scope.json`。旧整理结果不自动补分析；新提示词须由运行进程加载后用于新整理调用，已保存结果及完整检查点仍按既有复用规则处理。
+候选工作分析复用组合的 `core_work`、`deliverables`、`notes`：分别记录待处理工作、成果接收人与用途、实际依赖及适用核验。材料整理页在“候选工作分析与任务组合”直接展示工作、成果用途及说明；旧记录无说明时显示缺失提示。整理结果随建题冻结。豆包高经济价值（含返修）与 ALE专家出题（含 B 组）步骤 4 只沿用可见范围和文书结构，不向作者传入 `material-scope.json`。旧整理结果不自动补分析；新提示词须由运行进程加载后用于新整理调用，已保存结果及完整检查点仍按既有复用规则处理。
 
 `preparation.ts`复用`library_jobs(kind=prepare)`读取成功提取或脱敏结构，一次返回逐份描述、可见性、总摘要、组合及整包出题支持度。逐份描述可附 `hidden_texts`：Agent 指出完整独立段落的广告、水印、无关页眉页脚及仅用于原件分页的页码行，编译器要求原文精确命中并附理由；未命中则保留。病例编号、检查编号和正文引用页码仍作为材料内容保留。整理投影和图文导出只在显示副本隐藏，原始提取和旧题快照不变。默认走本机Agent；单次请求显式传`api_settings`时改走API槽位，`api_settings`与`agent_settings`互斥，来源绑定、输出schema、编译和发布共用原路径。API配置不保存密钥，执行时从服务进程环境读取；失败不自动切回Agent或重复调用。整理不作默认选择、不裁剪材料，也不增加步骤编号或前置审批；原文整理绑定成功提取任务，脱敏整理绑定成功脱敏结果；缺失、失败或摘要不完整时，建题仍可使用完整材料。prepare不参与提取/脱敏的revision互斥，默认不自动派发。
 

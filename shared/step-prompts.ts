@@ -3,10 +3,10 @@
  */
 import {DEFAULT_REDACTION_PROMPT} from './step-registry';
 
-/** 期次设置与派发共用主项目缺省值。精确匹配，避免给 ALE、豆包医疗或返修带入底稿。 */
+/** 期次设置与派发共用主项目缺省值。精确匹配豆包高经济价值（含返修）、ALE专家出题与 LegalWorld，避免给普通 ALE 或豆包医疗带入底稿。 */
 export function defaultSolutionAnchors(parentName?:string|null, projectName?:string|null):boolean {
  const key=parentName?.trim() || projectName?.split(' - ')[0]?.trim();
- return key==='豆包高经济价值'||key==='ALE专家出题';
+ return key==='豆包高经济价值'||key==='豆包高经济价值-返修'||key==='ALE专家出题'||key==='LegalWorld';
 }
 
 /** 仅步骤 4 本地作者启用时随输入冻结。立意笔记保留，解题版本与下游去向分开存放。 */

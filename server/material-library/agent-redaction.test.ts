@@ -17,9 +17,28 @@ test('persisted template is reread on each request instead of cached markdown/de
   expect((await readLibraryProcessingSettings(pool,root)).processing_settings).toMatchObject({redaction_templates:[{redaction:{prompt:'数据库更新后的模板'}}]});
  }finally{await rm(root,{recursive:true,force:true});}
 });
+async function verifyGeneratedPlan(directory:string){
+ // 使用每个测试的私有目录回读，避免 Bun 子进程退出后 stdout 管道返回空串。
+ const report=Bun.file(join(directory,'validation-result.json'));
+ const validator=Bun.spawn([process.execPath,'--no-env-file','validate-plan.mjs'],{cwd:directory,stdout:report,stderr:'pipe'});
+ expect(await validator.exited).toBe(0);
+ expect(await report.json()).toMatchObject({valid:true});
+}
 test('one Agent call receives ID/text input and stores a private reusable text result',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'agent-preparation-'));let calls=0;
- try{const out=await prepareAgentLibraryMaterials({...options(directory),execute:async task=>{calls++;expect(task.prompt).toContain('本次数据库冻结提示词');expect(task.prompt).toContain('valid:false');expect(task.prompt).not.toContain('先将主体表写output/subject-map.json');expect(task.timeout_ms).toBeGreaterThan(600000);expect(task.schema?.properties).toHaveProperty('plan_file');await mkdir(join(directory,'output'),{recursive:true});await writeFile(join(directory,'output','material-plan.json'),JSON.stringify(textPlan('周文远向北京市东城区人民法院申请100元')));const validator=Bun.spawn([process.execPath,'validate-plan.mjs'],{cwd:directory,stdout:'pipe',stderr:'pipe'});expect(await validator.exited).toBe(0);expect(JSON.parse(await new Response(validator.stdout).text()).valid).toBe(true);return{result:{plan_file:'output/material-plan.json'},session_id:'fixture',usage:null,diagnostic_path:'private',duration_ms:1,provider:'fixture',model:'fixture'} as any;}});
+ try{
+  const out=await prepareAgentLibraryMaterials({...options(directory),execute:async task=>{
+   calls++;
+   expect(task.prompt).toContain('本次数据库冻结提示词');
+   expect(task.prompt).toContain('valid:false');
+   expect(task.prompt).not.toContain('先将主体表写output/subject-map.json');
+   expect(task.timeout_ms).toBeGreaterThan(600000);
+   expect(task.schema?.properties).toHaveProperty('plan_file');
+   await mkdir(join(directory,'output'),{recursive:true});
+   await writeFile(join(directory,'output','material-plan.json'),JSON.stringify(textPlan('周文远向北京市东城区人民法院申请100元')));
+   await verifyGeneratedPlan(directory);
+   return{result:{plan_file:'output/material-plan.json'},session_id:'fixture',usage:null,diagnostic_path:'private',duration_ms:1,provider:'fixture',model:'fixture'} as any;
+  }});
   expect(calls).toBe(1);expect(out.prepared.documents[0]!.text).toBe('周文远向北京市东城区人民法院申请100元');
   const map=join(directory,'semantic-plan.private.json');expect(JSON.parse(await readFile(map,'utf8')).texts[0].text).toContain('周文远');expect((await stat(map)).mode&0o777).toBe(0o600);expect(JSON.parse(await readFile(join(directory,'source.json'),'utf8'))).toEqual({texts:[{id:'f1p1/b#text',text:options(directory).files[0]!.pages[0]!.text}]});
  }finally{await rm(directory,{recursive:true,force:true});}
@@ -31,8 +50,7 @@ test('host and generated validator both accept source text without residual veto
   const out=await prepareAgentLibraryMaterials({...options(directory),files:[{...options(directory).files[0]!,pages:[{page:1,text:source,structure:[{id:'b',kind:'paragraph' as const,text:source}]}]}],execute:async()=>{
    await mkdir(join(directory,'output'),{recursive:true});
    await writeFile(join(directory,'output','material-plan.json'),JSON.stringify({...textPlan(source,'申请书:副本'),unresolved:[{target_id:'all',kind:'identity',blocking:true,reason:'保留语义疑点'}]}));
-   const validator=Bun.spawn([process.execPath,'validate-plan.mjs'],{cwd:directory,stdout:'pipe',stderr:'pipe'});
-   expect(await validator.exited).toBe(0);expect(JSON.parse(await new Response(validator.stdout).text()).valid).toBe(true);
+   await verifyGeneratedPlan(directory);
    return{result:{plan_file:'output/material-plan.json'},session_id:'fixture',usage:null,model:'fixture'} as any;
   }});
   expect(out.prepared.documents[0]!.text).toBe(source);

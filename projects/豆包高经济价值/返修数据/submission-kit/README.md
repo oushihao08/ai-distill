@@ -1,0 +1,183 @@
+# 飞书多维表返修提交流程套件（`submission-kit` v2.2）
+
+> 沉淀自多期 C/B 端全量返修实测复盘（第六、七期已提交部分：C 端 `71/71` 题、B 端 `142/142` 题均闭环），支持混表 `search_jump` 相邻行快通道、多表 `doneStatus` 解耦、`fastMode` 高速一体化批跑（`fill_and_mark` + `accountManifestPaths` 单空间多账号连跑）、单批零心智盲审及跨期通用「3 字段」极速浏览器终验。
+
+## v2.2 高速批跑与加固增量（`2026-12-23`）
+
+- **`fastMode: true`**：取消每列强制 `2.15–2.90s` 人工等待（失焦缓冲 `120–160ms`），文本块扩至 `6000`（保留 `safeChunks` 非 `\n` 切分），附件上传 `12` 个/批、`350ms` 轮询；**逐格 `sq(actual) === sq(expected)` 核对与精确文件名集合核对零删减**。
+- **`mode: "fill_and_mark"`**：同一抽屉内填完 6 文本 + 附件并读回通过后当场变更 `题目是否完成`（按 `doneStatusByTable` 映射：B7=`返修完成`，B6=`已完成`），每账号结束仍执行整页重载 `selfCheckTable(..., true)` 校验落盘后写入 `verified_accounts`。
+- **`accountManifestPaths` 单空间连跑**：提交与盲审脚本均支持单 TaskSpace 顺序切换多个账号并按 `qid` 升序排列（最大化命中 B6 `FAST-NAV`）；`statePath` 按题/按账号实时落盘支持断点续跑。
+- **三处时序与身份加固**：B6（`search_jump`）重载等待提至 `5.5s` 且 `Cmd+F` 命中 `0/0` 自动等 `4s` 重试 1 次；`FAST-NAV` 与 `drawer_scan` 切行补 `waitDrawerFieldsReady()`；写前新增 `getDrawerQid() === it.qid` 硬断言。
+- **实测耗时**：B7（6 题含附件）`~3m 19s/人`，B6（5–6 题）`~2m 18s–2m 47s/人`（`FAST-NAV` 重载全核 `~21s`），11 人 62 题单批零心智 `flash` 盲审 `~5m 50s`。
+
+## 一、核心设计原则
+
+1. **先全员只读摸底，再一次预检冻结**：用 `feishu_roster_scan.mjs` 一次性摸清线上 `已完成` / `申诉` / `NO_ROWS` / 缺失记录与 B7 真实 `BGJ7xpert*` 题号，传入 `preflight_export.ts --live-roster` 自动剔除保护行并绑定题号。
+2. **单账号一次闭环**：同一名律师名下所有子表（如 C6+C7 或 B6+B7）在同一已核验登录会话内顺序完成：`预检导出 → 填表+刷新自查 → 45s 零心智盲审 → 按表配置 doneStatus 改状态+复核 → 回账`。
+3. **开跑前一次全量预检**：先把 `\t` 扩容、超 `58k` 字无损拆附件、非法文件名清洗、`task_type` 泛化校验和 B6/B7 账号租户映射全部拦在开跑前，并支持 `--concurrency` 并发导出合并 PDF。
+4. **双层独立核查 + 拟人底线**：每列与状态变更严格 `2.15–2.90s`（底线 `>= 2.0s`）；盲审子 Agent 仅审查并执行只读脚本 [feishu_blind_audit.mjs](feishu_blind_audit.mjs)（`Model: "flash"`，实测 ~45–73s/账号），零先验结论污染。
+5. **最高红线**：严禁删行删列、严禁动保护列与保护行（`已完成` / `申诉`）、严禁改共享筛选器、抽屉内严禁按 `Escape`、绝不关闭用户原有 `(user)` 标签页。
+
+## 二、文件清单
+
+| 文件 | 职责 | 副作用边界 |
+| --- | --- | --- |
+| [feishu_roster_scan.mjs](feishu_roster_scan.mjs) | 严格只读全员在线状态摸底（`drawer_scan` / `search_jump`），增量落盘支持续扫 | 零写入飞书；仅写 `cfg.outPath`；`finally` 必关自身空间 |
+| [preflight_export.ts](preflight_export.ts) | 全量预检 + `--live-roster` 实扫联动 + 有界并发 `hybrid` 合并 PDF (`--concurrency`) + `reference_files` 渲染 + 超长文本无损导出 `完整标准答案文本.docx` + 生成单账号中性 manifest (`account_<slug>.json`) | 只写 `--out-dir`；绝不改 PG/SQLite/原件 |
+| [feishu_submit.mjs](feishu_submit.mjs) | 单账号多表统一执行器（`fill_and_selfcheck` / `mark_done`），支持可配置 `doneStatus`（空值 fail-fast）、`search_jump` 相邻行抽屉翻页快通道与 DOM/Canvas 轮询（`0/0` 快速失败）、切账号容错重试、断点续传 `statePath` | 仅改 8 白名单字段 + 批准后的 `题目是否完成` |
+| [feishu_blind_audit.mjs](feishu_blind_audit.mjs) | 严格只读盲审引擎（供零心智 `feishu-blind-auditor` 审阅直跑），同步内置相邻行快通道与 `cfg.expectedCompletion` 校验 | 零写入；`finally` 必关自身 TaskSpace |
+| [feishu_fast_verify.mjs](feishu_fast_verify.mjs) | 跨期通用只读「3 字段」极速终验引擎：配置驱动，统一支持混表免切号连扫（`shared_tables`）与隔离表按人「切一次扫多表」（`isolated_accounts`），仅抓 `{ qid, feishuAcct, title, done }` | 零写入；仅写 `cfg.outPath`；`finally` 必关自身空间 |
+| [sync_account_ledger.py](sync_account_ledger.py) | 单账号幂等回账（支持 `--done-status`）并自动触发 `sync_repair_ledger.py --rebuild --verify` | 仅更新台账 JSON 并重建双端 Excel/CSV/MD |
+
+## 三、标准 5 步闭环命令
+
+### 0. 全员只读摸底（B6 / B7 各跑 1 次）
+
+写 `.active_scan.json`（或通过 `FEISHU_SCAN_CONFIG` 指定路径），支持 `locate_mode: "drawer_scan"`（B7）或 `"search_jump"`（B6 混表 + 账号 `target_qids`）：
+
+```json
+{
+  "profile_id": "Profile 3",
+  "spaceName": "roster-scan-b6",
+  "table_id": "B6",
+  "target_url": "https://bytedance.larkoffice.com/base/XQQrby4nNaD8IusCyjOcV920nWb?table=tblTQmffBokxPSBt&view=vewerxGufK",
+  "locate_mode": "search_jump",
+  "resume": true,
+  "outPath": "<输出目录>/roster_b6.json",
+  "accounts": [
+    { "real": "刘中兵", "login": "EGW-九盈-刘中兵", "title": "豆包账号", "target_qids": ["BGJ6xpert3385", "BGJ6xpert3400"] }
+  ]
+}
+```
+
+```sh
+ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/feishu_roster_scan.mjs
+```
+
+### 1. 开跑前全量预检与导出（仅跑 1 次）
+
+```sh
+# 先干跑预检（0 文件写入，联动实扫结果检查保护行排除、B7 题号绑定、异常账号阻断与超长题）
+bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
+  --track B --live-roster <roster_b7.json>[,<roster_b6.json>] --dry-run
+
+# 正式导出单账号中性 manifest 与附件（--concurrency 默认 4 并发导出合并 PDF）
+bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
+  --track B --live-roster <roster_b7.json>[,<roster_b6.json>] \
+  --concurrency 4 --out-dir <导出目录> [--accounts 刘中兵,赵华容]
+```
+
+### 2. 填表 + 刷新自查（配置 `.active_submit.json`）
+
+```json
+{
+  "accountManifestPath": "<导出目录>/account_刘中兵.json",
+  "mode": "fill_and_selfcheck",
+  "spaceName": "b-submit-lzb",
+  "createSpace": true,
+  "finishSpace": true,
+  "resume": true,
+  "statePath": "<导出目录>/state_刘中兵.json",
+  "logPath": "<导出目录>/log_刘中兵_fill.txt",
+  "chunkSize": 3200
+}
+```
+
+```sh
+ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/feishu_submit.mjs
+```
+
+### 3. 零心智独立盲审（`Model: "flash"`，~45–73 秒）
+
+写 `.active_audit.json`：
+
+```json
+{
+  "accountManifestPath": "<导出目录>/account_刘中兵.json",
+  "spaceName": "audit-b-lzb",
+  "expectedCompletion": "待返修",
+  "outPath": "<导出目录>/audit_刘中兵.json"
+}
+```
+
+派发全新 `feishu-blind-auditor`（`Model: "flash"`），prompt **严禁含任何“已填好/已通过”暗示**，仅指示：
+1. 阅读 `feishu_blind_audit.mjs` 确认严格只读、校验全 6 文本/附件/保护列/`题目是否完成` 并关闭自身空间；
+2. 执行 `ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/feishu_blind_audit.mjs`；
+3. 读取 `outPath` 输出逐表逐题 PASS/FAIL 与非 manifest 保护行清单。
+
+### 4. 按表目标状态改完成 + 刷新核实 + 回账
+
+将 `.active_submit.json` 改为 `"mode": "mark_done"`（保留相同 `statePath`）。**B7 默认 `done_status: "返修完成"`；B6 因无 `返修完成` 选项，manifest 中 `done_status: ""`，必须显式设置 `"doneStatus"`（如 `"已完成"`）才会执行，防止误写。** 重跑 `feishu_submit.mjs`，确认 `ALL PASS` 后执行：
+
+```sh
+python3 projects/豆包高经济价值/返修数据/submission-kit/sync_account_ledger.py \
+  --manifest <导出目录>/account_刘中兵.json \
+  --auditor-id <盲审子Agent_conversationId> \
+  --done-status <返修完成|已完成>
+```
+
+## 四、B6 / B7 与 C 端关键差异备忘
+
+- **浏览器 Profile 硬隔离**：C 端 → `Profile 1 (jack)`；B 端 → `Profile 3 (jac)`。操作期间避免在同 Profile 手动切飞书账号（共享 Cookie 会串号）。
+- **`题目是否完成` 下拉选项差异（实测）**：
+  - **B7**：`未完成 / 已完成 / 待返修 / 返修完成 / 修改中`（支持 `返修完成`）。
+  - **B6**：`未完成 / 已完成 / 待返修 / 废弃 / 放弃返修`（**无 `返修完成`**；`preflight_export.ts` 将 B6 `done_status` 留空，须确认后显式传 `doneStatus`）。
+- **B6（`1219质检结果`，2,224 行全机构混表）**：已设为 `locate_mode: "search_jump"`：
+  - 同前缀相邻行（`1 <= |delta| <= 5`）直接走**抽屉顶部翻页快通道**（跳过关抽屉、`Cmd+F` 与 Canvas 扫描，从 `~6.5s` 降至 `~0.6s`）；
+  - 其余行走 `Cmd+F` → 第 1 次 `Enter` 轮询计数（`0/0` 快速失败）→ 第 2 次 `Enter` 轮询 Canvas 蓝框坐标 → `Escape` 关查找框 → 右键「查看详情」，零修改共享筛选器。
+- **B7（`第一次质检结果`）**：与 C 端一致按登录账号自动隔离，使用 `drawer_scan`。传入 `--live-roster <b7_live_roster.json>` 即可自动排除 `已完成` 保护行并 1 对 1 自动绑定全部 `BGJ7xpert*` 题号。
+- **特殊登录映射（`preflight_export.ts` 已内置，新期次先只读采集 `optionList` 核准）**：`杨梦然 → 然也`、`黄途 → 途途show`、`唐桂英 → 九盈-唐桂英`、`李娜 → 85后李律师在重庆`、`梁丽婷 → EGW-九盈-梁丽婷(豆包账号)`、`唐龙 → EGW-九盈-唐龙(用户845197的组织)`、`唐纯长 → EGW-九盈-唐纯长(飞书用户1782RB的组织)`。
+
+## 五、跨期通用「3 字段」浏览器极速终验（`feishu_fast_verify.mjs`）
+
+> 适用于**任意期次、任意端别**的交付前全量快验、合表终验或随时状态抽复核。实测 2–4 分钟覆盖百余题。
+
+### 1. 核验口径与定位边界
+
+- **每行仅核 3 项核心信息**（全部来自实时浏览器页面 + 实时本机 HTTP API，不读历史缓存）：
+  1. **账号归属 + `题目ID`**（防串号、漏行、重号）；
+  2. **`任务名称`** 与本机 `GET /api/workflows/<workflow_id>` 实时拉取的 `task_name` 经 `sq()` 归一逐字比对（证伪错行或未覆盖新题）；
+  3. **`题目是否完成`** 与该表约定目标状态逐行匹配（返修题、原通过保护行、申诉行分口径校验）。
+- **边界**：本流程**不替代**首次提交时的全字段/附件零心智盲审（`feishu_blind_audit.mjs`）；用于提交闭环后的快速全局复核与实时状态确认。
+
+### 2. 抽象配置模板与启动命令
+
+写 `.active_fast_verify.json`（或通过 `FEISHU_FAST_VERIFY_CONFIG` 指定路径）：
+
+```json
+{
+  "profile_id": "<Profile 1 或 Profile 3>",
+  "spaceName": "fast-verify",
+  "outPath": "<输出目录>/live_verify.json",
+  "resume": true,
+  "shared_tables": [
+    {
+      "table_id": "<任意混表ID>",
+      "target_url": "https://bytedance.larkoffice.com/base/...",
+      "target_qids": ["QID_1", "QID_2"]
+    }
+  ],
+  "isolated_accounts": [
+    {
+      "real": "<真实姓名>",
+      "login": "<飞书显示名>",
+      "title": "<租户名，如 豆包账号>",
+      "tables": [
+        { "table_id": "<任意子表ID>", "target_url": "https://bytedance.larkoffice.com/base/..." }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/feishu_fast_verify.mjs
+```
+
+### 3. 通用 5 条避坑经验（跨期适用）
+
+1. **混表免切号连扫**：全机构未隔离的混表直接配置到 `shared_tables`，单次打开按 `qid` 升序排列，最大化命中 `FAST-NAV` 相邻翻页快通道，彻底省掉逐人切号耗时。
+2. **隔离表「切一次扫多表」**：同一账号跨多张子表时归入同一个 `isolated_accounts` 条目，切换一次账号后顺序扫完其全部子表，避免重复切号。
+3. **不同 Profile 串行执行，禁抢 OS hover 焦点**：同时开两个 Chromium Profile 窗口跑切号会互相抢焦点导致 `切换账号` 悬浮子菜单 `empty items timeout`。单窗口顺序跑，切号仅用 `mouse.move` 抖动 + 合成 `mouseenter`/`mouseover`，**禁止点击「切换账号」**（点击可能收起菜单）；遇偶发超时由外层 3 次重载重试兜底。
+4. **新期次开工前先读 `optionList` 核清显示名/租户**：微信/个人昵称账号（如显示名与台账真实姓名不同）或同名多租户账号（个人租户往往空表/无权限），须先只读拉取一次 React `optionList` 确认精确 `name | title`。
+5. **比对基准实时拉取 + 增量断点续扫**：先用并发脚本从本机 `GET /api/workflows/<id>` 实时拉取 `expected_titles.json`；严格从台账证据的固定结构位（如 `已提交=...(Profile X/.../<QID>)`）提取目标题号，避免备注中引用其他题号导致正则误匹配；`outPath` 逐行/逐账号增量落盘，中断重跑自动续扫。

@@ -206,6 +206,9 @@ export async function exportCurrentMaterialPdf(
   const questionDir = dirname(resultDir);
   const archivePath = relative(exportRootReal, questionDir).split(sep).join('/');
 
+  if (redaction.preparation_applied && !redaction.prepared_documents?.length) {
+    throw new HTTPException(409, { message: '材料整理结果没有可见文书，不能生成混合 PDF' });
+  }
   const preparedDocs =
     Array.isArray(redaction.prepared_documents) && redaction.prepared_documents.length > 0
       ? redaction.prepared_documents

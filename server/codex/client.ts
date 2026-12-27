@@ -29,6 +29,7 @@ import {
  type CollectedArtifactFile,
 } from '../agent/cli-runtime';
 import {findFirstRolloutJsonl,parseNativeCodexSessionRollout} from './trajectory';
+import {runCodexAuthoringSession} from './authoring-session';
 
 export type CodexOptions<T>=CliClientOptions<T>;
 
@@ -162,6 +163,10 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
  if(options.signal?.aborted)throw new Error('Codex执行已取消');
  const workspaceMode=options.workspace_mode??'default';
  const fresh=options.execution_profile==='fresh_authoring'&&workspaceMode==='default';
+ const session=options.authoring_session;
+ if(session&&(!fresh||options.privilege_tier==='high'||options.settle_mode==='observe')){
+  throw new Error('Codex 原生作者会话仅支持 highest 普通出题');
+ }
  const projectDelivery=options.execution_profile==='project_delivery';
  const outputFormat=options.output_format??'json';
  const observeMode=options.settle_mode==='observe';
@@ -199,7 +204,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
  let cleanupModelInstructions=false;
 
  try{
-  if(!fresh&&options.codex_options?.session_mode==='isolated_home'){
+  if(session||(!fresh&&options.codex_options?.session_mode==='isolated_home')){
    if(ws.stagingRoot){
     isolatedCodexHome=join(ws.stagingRoot,'codex_home');
     await mkdir(isolatedCodexHome,{recursive:true,mode:0o700});
@@ -297,7 +302,13 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   }
 
   const useEphemeral=!isolatedCodexHome;
-  const args=[
+  if(session&&!modelInstructionsPath)throw new Error('原生作者会话缺少完整 Skill');
+  const args=session?[
+   'app-server','--stdio','--enable','goals',
+   '-c','features.memories=false','-c','features.skip_host_skill_discovery=true',
+   '-c','model_instructions_file='+JSON.stringify(modelInstructionsPath),
+   '-c','model_reasoning_effort='+JSON.stringify(options.reasoning_effort),
+  ]:[
    'exec',
    ...(fresh?['--dangerously-bypass-approvals-and-sandbox']:['--ignore-user-config','--ignore-rules']),
    ...(useEphemeral?['--ephemeral']:[]),
@@ -399,9 +410,16 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    await ws.writeRequestSnapshot({
     argv:sanitizedArgv,
     configuration_home:effectiveCredHome??process.env.CODEX_HOME??join(homedir(),'.codex'),
-    idle_timeout_ms:idleTimeout??null,
+    idle_timeout_ms:session?null:idleTimeout??null,
    });
-   invocation=await withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>executeCliProcess(CODEX_SPEC,binary,args,{
+   if(session){
+    await runCodexAuthoringSession({
+     binary,args,cwd:ws.directory,outputDir:ws.output,env:childEnv,
+     signal:options.signal,onProcess:options.onProcess,onKillCleanup:options.onKillCleanup,
+     model,effort:reasoning_effort,...session,context:options.prompt,onEvent:onStdout,
+    });
+    invocation={code:0,stdout:'',stderr:''};
+   }else invocation=await withLogContext({call_id,provider:'codex',model,reasoning_effort},()=>executeCliProcess(CODEX_SPEC,binary,args,{
     directory:ws.directory,
     stdinText:effectiveStdin,
     env:childEnv,
@@ -419,7 +437,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    await ws.eventsFile.close();
    persisted=await ws.persistOutput();
 
-   if(isolatedCodexHome){
+   if(isolatedCodexHome&&!session){
     const rolloutPath=await findFirstRolloutJsonl(join(isolatedCodexHome,'sessions'));
     if(rolloutPath){
      const rawSession=await readFile(rolloutPath,'utf8');
@@ -497,7 +515,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    }
 
    const duration_ms=Date.now()-started;
-   const finalUsage=completed?.usage??(sawTurnUsage?{
+   const finalUsage=(session?undefined:completed?.usage)??(sawTurnUsage?{
     input_tokens:sumInTok,
     cached_input_tokens:sumCachedTok,
     output_tokens:sumOutTok,

@@ -7,7 +7,7 @@
 | `work.ts` | Work 的身份匹配、建题/出题/转换/渲染/交付投影注册，以及原准备/五件套入口 | `../steps.ts`、`../project-delivery.ts` |
 | `work-contract.ts` | Work schema、字段类型、同源投影与交付结构要求；原路径保留转出兼容 | Work 注册与既有项目交付代码 |
 | `doubao.ts` | `豆包高经济价值` 与 `豆包高经济价值-医疗`：保留归档前脚本路径；归档后同步对应期次飞书，检查最终回执。目标仍由飞书模块按主项目分别冻结 | `../project-delivery.ts`、`../publication.ts` |
-| `doubao-projection.ts` | 豆包题包与飞书共用的普通数字考点展示。法律主项目及返修默认交文本标答，按需补入的 `reference_files` 与正文绑定同一题目版本 | `../steps.ts`、[豆包人工修订](../../authoring/README.md#豆包法律的私有标答)、`../../publishing/feishu-verification.ts` |
+| `doubao-projection.ts` | 豆包题包与飞书共用的普通数字考点展示。法律主项目及返修 Step 4 Schema 启用轻量 `reference_files`（DOCX 段号索引 + 无样式 XLSX `sheets`，纯文本填 `[]`），与正文绑定同一题目版本，旧题无该字段保持兼容 | `../steps.ts`、[豆包人工修订](../../authoring/README.md#豆包法律的私有标答)、`../../publishing/feishu-verification.ts` |
 | `skill-dependency.ts` | Skill Dependency 的逐题 Skill、平台 Metadata/Rubric、依赖检查及核验声明；扩展字段参与版本摘要，沿用通用保存且不增加保存准入 | `../steps.ts` |
 | `ale-expert.ts` | `ALE专家出题` 身份识别、一包一题建题限制、步骤 4 隔离整理建议、软件实操与桥接提示词（法律方向按业务分件、从公开依据推导判据，项数按指南下限与实际覆盖确定）及统一归档下载声明 | `../steps.ts` |
 
@@ -38,7 +38,7 @@ Work 必需交付失败时不写本地归档成功。豆包飞书要求先有本
 
 ## 注册规则与维护清单
 
-豆包沿用通用出题执行队列，通过 `registerDoubaoProjections()` 定制阅读稿考点编号及新题能力 schema；能力 schema 是同步纯策略，不访问数据库或发请求。需要新增项目事件时，在项目独立文件中导出注册函数，由 `lifecycle/index` 装配到公共 `LifecycleRegistry`；订阅填写 `project_key`，不用每期复制代码。
+豆包沿用通用出题执行队列，通过 `registerDoubaoProjections()` 为豆包高经济价值及返修关闭历史整理建议，定制阅读稿考点编号及新题能力 schema；能力 schema 是同步纯策略，不访问数据库或发请求。需要新增项目事件时，在项目独立文件中导出注册函数，由 `lifecycle/index` 装配到公共 `LifecycleRegistry`；订阅填写 `project_key`，不用每期复制代码。
 
 修改时核对：匹配条件、输入白名单、返回值、执行顺序、失败时机及历史输入摘要。纯策略不能访问数据库或发网络请求，必须同步返回；外部动作须逐个 `await` 并复用原检查点/回执。不把专业准入偷偷放进出题返回后的策略。类型上的 `work_legal_v1` 仍是历史数据协议，不是公共步骤中的项目分支。
 

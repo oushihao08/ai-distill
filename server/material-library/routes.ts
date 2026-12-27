@@ -1,5 +1,5 @@
 /**
- * 文件职责：装配独立材料库元数据、处理默认值、文件集合上传、受控预览和逻辑归档 HTTP 路由。
+ * 文件职责：装配独立材料库元数据、处理默认值、文件集合上传、受控预览、归档与组合删除重放 HTTP 路由。
  * 关键入口：`registerMaterialLibraryRoutes()` 由本地 API app 注册；输入校验与事务由 service 层负责。
  * 使用场景：材料库页面调用 `/api/material-library`，该路由不创建项目工作流或旧材料记录。
  */
@@ -23,6 +23,7 @@ import {importMineruExtraction} from './mineru-import';
 import {importGlmExtraction} from './glm-import';
 import {readNameRevisionSource,previewNameRevision,applyNameRevision} from './name-revisions';
 import {reviewNameMappings} from './name-mapping-review';
+import {deleteLibraryBundle} from './bundle-delete';
 import {archiveLibraryBundle,createLibraryBundle,inspectBundleCandidates,listBundleTemplates,readLibraryBundle,readLibraryBundles,restoreLibraryBundle,updateLibraryBundle} from './bundles';
 import type {AgentResult,AgentTask} from '../agent';
 
@@ -94,7 +95,7 @@ export function registerMaterialLibraryRoutes(app:Hono,pool:Pool,storageRoot:str
  app.get(`${prefix}/project-options`,async c=>c.json({items:(await pool.query('SELECT id,name FROM ai_distill.projects WHERE deleted_at IS NULL ORDER BY name,id')).rows}));
  app.get(`${prefix}/packages`,async c=>{
   const page=Number(c.req.query('page')??1),page_size=Number(c.req.query('page_size')??30);
-  return c.json(await readLibraryPackages(pool,{q:c.req.query('q'),page,page_size,ready_only:c.req.query('ready_only')==='true',project_ids:c.req.queries('project_id'),redaction_state:c.req.query('redaction_state'),preparation_state:c.req.query('preparation_state'),archived_only:c.req.query('archived_only')==='true'}));
+  return c.json(await readLibraryPackages(pool,{q:c.req.query('q'),page,page_size,ready_only:c.req.query('ready_only')==='true',project_ids:c.req.queries('project_id'),redaction_state:c.req.query('redaction_state'),preparation_state:c.req.query('preparation_state'),archived_only:c.req.query('archived_only')==='true',source_batch:c.req.query('source_batch'),material_grade:c.req.query('material_grade'),domain:c.req.query('domain')}));
  });
  app.get(`${prefix}/bundle-templates`,async c=>c.json(listBundleTemplates()));
  app.post(`${prefix}/bundles/inspect-candidates`,async c=>c.json(await inspectBundleCandidates(pool,await jsonBody(c))));
@@ -109,6 +110,10 @@ export function registerMaterialLibraryRoutes(app:Hono,pool:Pool,storageRoot:str
  });
  app.get(`${prefix}/bundles/:id`,async c=>c.json(await readLibraryBundle(pool,uuid(c.req.param('id')))));
  app.patch(`${prefix}/bundles/:id`,async c=>c.json(await updateLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')),await jsonBody(c))));
+ app.delete(`${prefix}/bundles/:id/permanent`,async c=>{
+  c.header('Cache-Control','no-store');
+  return c.json(await deleteLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')),storageRoot));
+ });
  app.delete(`${prefix}/bundles/:id`,async c=>c.json(await archiveLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')))));
  app.post(`${prefix}/bundles/:id/restore`,async c=>c.json(await restoreLibraryBundle(pool,uuid(c.req.param('id')),versionHeader(c.req.header('If-Match')))));
  app.post(`${prefix}/packages`,async()=>{throw new HTTPException(410,{message:'不再先建立空材料包，请使用 /api/material-library/imports 上传并提取，成功后自动入库'});});
@@ -132,7 +137,23 @@ export function registerMaterialLibraryRoutes(app:Hono,pool:Pool,storageRoot:str
   if(!Array.isArray(modes)||(modes.length&&modes.length!==uploads.length)||modes.some(mode=>!['model','declared_redacted'].includes(mode)))throw new HTTPException(400,{message:'脱敏声明无效'});
   const files=await Promise.all(uploads.map(async (file,index)=>({original_name:file.name,bytes:new Uint8Array(await file.arrayBuffer()),redaction_mode:(modes[index]??'model') as 'model'|'declared_redacted'})));
   const options=imageImportOptions(form,uploads.length);
-  const result=await enqueueAtomicLibraryImport(pool,storageRoot,key,{name,tags:[]},files,undefined,provider,options);return c.json(result,result.reused?200:202);
+  const metadata:Record<string,unknown>={name,tags:[]};
+  const descriptionField=form.get('description');
+  if(descriptionField!==null){if(typeof descriptionField!=='string')throw new HTTPException(400,{message:'材料包说明须为字符串'});metadata.description=descriptionField;}
+  const tagsField=form.get('tags');
+  if(tagsField!==null){
+   if(typeof tagsField!=='string')throw new HTTPException(400,{message:'材料包标签参数无效'});
+   const trimmedTags=tagsField.trim();
+   if(trimmedTags.startsWith('[')){try{metadata.tags=JSON.parse(trimmedTags);}catch{throw new HTTPException(400,{message:'材料包标签须为有效JSON数组'});}}
+   else if(trimmedTags){metadata.tags=trimmedTags.split(',').map(tag=>tag.trim()).filter(Boolean);}
+  }
+  const batchField=form.get('source_batch');
+  if(batchField!==null){if(typeof batchField!=='string')throw new HTTPException(400,{message:'材料批次须为字符串'});metadata.source_batch=batchField;}
+  const gradeField=form.get('material_grade');
+  if(gradeField!==null){if(typeof gradeField!=='string')throw new HTTPException(400,{message:'材料分级须为字符串'});metadata.material_grade=gradeField;}
+  const profileField=form.get('package_profile');
+  if(profileField!==null){if(typeof profileField!=='string')throw new HTTPException(400,{message:'材料画像须为有效JSON'});try{metadata.package_profile=JSON.parse(profileField);}catch{throw new HTTPException(400,{message:'材料画像须为有效JSON'});}}
+  const result=await enqueueAtomicLibraryImport(pool,storageRoot,key,metadata,files,undefined,provider,options);return c.json(result,result.reused?200:202);
  });
  app.get(`${prefix}/packages/:id`,async c=>c.json(await readLibraryPackage(pool,uuid(c.req.param('id')))));
  app.get(`${prefix}/packages/:id/usage`,async c=>c.json(await readLibraryPackageUsage(pool,uuid(c.req.param('id')))));

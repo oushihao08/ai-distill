@@ -41,7 +41,7 @@ function fixture(options:{fail?:string;active?:boolean;archived?:boolean;prior?:
 }
 test('成功事务同时新增库结果、材料快照与人工题包尝试，最后提交',async()=>{
  const f=fixture();const result=await applyNameRevision(f.pool,'/tmp','project','red',f.body,f.readMaterials,f.readReview);
- expect(result.reused).toBe(false);expect(result.workflows).toHaveLength(1);expect(result.workflows[0].invalidated_ordinals).toEqual([5,6,7,8]);
+ expect(result.reused).toBe(false);expect(result.workflows).toHaveLength(1);expect(result.workflows[0].invalidated_ordinals).toEqual([8]);
  const attempt=f.calls.find(c=>c.sql.startsWith('INSERT INTO ai_distill.step_attempts'))!;
  const input=JSON.parse(attempt.values[2]),q=JSON.parse(attempt.values[4]);expect(input.material_origin.redaction_id).toBe(result.redaction_id);expect(input.materials[0].id).not.toBe('old-md');expect(q.question).toBe('杨正申请');expect(q.reference_answer).toBe('杨正');expect(q.manual_revision.source_attempt_id).toBe('old-attempt');
  expect(q.attachment_ids).toEqual([input.materials[0].id]);expect(q.question_version).not.toBe('q1');

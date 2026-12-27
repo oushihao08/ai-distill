@@ -31,9 +31,8 @@ export async function runAlePreAuthoringLock(ctx: InlineBeforeGateContext): Prom
     syncedGraderLibFilename: 'ale_grader_lib.py',
     includeDocxSourceNames: true,
     includeRedactedInputMode: false,
-    splitPreparedDocumentsByTitle: true,
-    enablePreparedPdfHybridByDirection: true,
-    enableImagePdfByDirection: true,
+    defaultInputMode: 'prepared_docx',
+    allowedDirectionModes: ['db_text', 'combined_docx', 'prepared_docx', 'prepared_pdf_hybrid', 'image_pdf'],
     emptyDocxErrorLabel: '构建 ALE 输入 DOCX 失败：材料正文为空',
   });
 }

@@ -144,7 +144,7 @@ function normalizeAle(draft:Record<string,any>, archive:Archive, materials:Mater
 
 export async function readGeminiPackage(zipPath:string, project:string, materials:Material[]):Promise<Record<string,any>> {
   const ale = project === 'ALE专家出题';
-  if (!ale && project !== '豆包高经济价值') throw new Error('未登记该项目的 Gemini 收件格式');
+  if (!ale) throw new Error('未登记该项目的 Gemini 收件格式');
   const expected = new Map(materials.map(m => [m.name,m.sha256]));
   if (!materials.length || expected.size !== materials.length ||
       materials.some(m => !m.id || !isSafeRelativePath(m.name) || m.name.includes('/') || !/^[a-f0-9]{64}$/.test(m.sha256))) {

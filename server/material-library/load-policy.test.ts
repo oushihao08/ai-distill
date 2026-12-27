@@ -31,12 +31,12 @@ function mockPool(respond: (sql: string, values: unknown[]) => unknown) {
 
 test('derives accurate per-project defaults without confusing 豆包高经济价值 and 豆包高经济价值-医疗', () => {
   expect(defaultMaterialLoadPolicy('豆包高经济价值')).toEqual({
-    require_prepared: true,
+    require_prepared: false,
     allow_bundle: false,
     min_estimated_pages: null,
   });
   expect(defaultMaterialLoadPolicy('豆包高经济价值-返修')).toEqual({
-    require_prepared: true,
+    require_prepared: false,
     allow_bundle: false,
     min_estimated_pages: null,
   });
@@ -82,7 +82,7 @@ test('derives effective_required_stage from processing_mode without mode-switch 
     project_key: '豆包高经济价值',
     processing_mode: 'aliases',
   });
-  expect(doubao.effective_required_stage).toBe('prepared');
+  expect(doubao.effective_required_stage).toBe('redacted');
 
   expect(() => validateMaterialLoadPolicyInput({ required_stage: 'extracted' }, 'aliases')).toThrow('脱敏模式');
   expect(() => validateMaterialLoadPolicyInput({ required_stage: 'redacted' }, 'original')).toThrow('原文模式');
@@ -105,7 +105,7 @@ test('blocks loading unprepared package into 豆包高经济价值 and allows lo
             id: projectId,
             name: '豆包高经济价值 - 第八期',
             parent_name: '豆包高经济价值',
-            material_load_policy: null,
+            material_load_policy: { require_prepared: true },
             material_backend: 'library_v1',
             deleted_at: null,
           },

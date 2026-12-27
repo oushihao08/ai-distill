@@ -163,7 +163,7 @@ export async function deliver(value:unknown):Promise<void>{
  if(!(await lstat(parent)).isDirectory())throw new Error('成果目录无效');
  const target=join(parent,'交付缺口.md');
  const raw=value.question?.reference_files;
- if(raw!==undefined){
+ if(Array.isArray(raw)?raw.length>0:raw!==undefined){
   const legacyGap=await readExisting(target);
   await writeReferencePackage(parent,value);
   if(legacyGap&&isGeneratedNotice(legacyGap)&&(await readExisting(target))?.equals(legacyGap))await rm(target,{force:true});

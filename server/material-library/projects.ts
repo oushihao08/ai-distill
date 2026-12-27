@@ -57,7 +57,7 @@ async function preflightSelection(pool:Pool,packageId:string,redactionId:string|
 }
 
 async function lockPackageProject(db:PoolClient,projectId:string,packageId:string){
- const pkg=(await db.query('SELECT id,deleted_at FROM ai_distill.library_packages WHERE id=$1 FOR UPDATE',[packageId])).rows[0];
+ const pkg=(await db.query('SELECT id,deleted_at FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL FOR UPDATE',[packageId])).rows[0];
  if(!pkg||pkg.deleted_at)throw notFound('材料包不存在或已归档');
  // 按包→主项目→期次锁定，与历史导入/状态写入保持相同顺序。
  await db.query('SELECT g.id FROM ai_distill.project_groups g JOIN ai_distill.projects p ON p.project_group_id=g.id WHERE p.id=$1 FOR UPDATE OF g',[projectId]);

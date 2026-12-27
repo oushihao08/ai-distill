@@ -6,11 +6,17 @@ import type {LibraryRevision,LibraryPreparationSummary} from '../types/material-
 import {api} from '../api/client';
 import {dateLabel} from '../utils/format';
 import {defaultLibraryRedactionTemplateId} from '@shared/redaction-templates';
-const props=defineProps<{revisions:LibraryRevision[];busy:boolean;processingMode?:MaterialProcessingMode;projectId?:string;preparations:LibraryPreparationSummary[];preparationStatus:'loading'|'error'|'unavailable'|'ready'}>();
+const props=defineProps<{revisions:LibraryRevision[];busy:boolean;bundle?:boolean;processingMode?:MaterialProcessingMode;projectId?:string;preparations:LibraryPreparationSummary[];preparationStatus:'loading'|'error'|'unavailable'|'ready'}>();
 const emit=defineEmits<{run:[revision:LibraryRevision,kind:'intake'|'extract'|'redact',templateId?:string];refresh:[]}>();
 const templates=shallowRef<{id:string;name:string;workflow:string}[]>([]),templateId=shallowRef(''),templateError=shallowRef('');
 const selectedTemplate=computed(()=>props.processingMode==='mask'?undefined:templates.value.find(t=>t.id===templateId.value));
-onMounted(async()=>{try{templates.value=(await api<{items:typeof templates.value}>('/material-library/redaction-templates')).items;templateId.value=defaultLibraryRedactionTemplateId(templates.value);}catch(error){templateError.value=error instanceof Error?error.message:'读取模板失败';}});
+onMounted(async()=>{
+ if(props.bundle)return;
+ try{
+  templates.value=(await api<{items:typeof templates.value}>('/material-library/redaction-templates')).items;
+  templateId.value=defaultLibraryRedactionTemplateId(templates.value);
+ }catch(error){templateError.value=error instanceof Error?error.message:'读取模板失败';}
+});
 const revisionId=shallowRef(''),fileId=shallowRef('');
 type FileMode='source'|'redacted'|'compare'|'prepare';
 const fileMode=shallowRef<FileMode>('source'),redactionId=shallowRef('');
@@ -21,7 +27,7 @@ const fileSelection=computed({get:()=>file.value?.id??'',set:(id:string)=>{fileI
 const selectedRedaction=computed(()=>revision.value?.redactions.find(item=>item.id===redactionId.value)??revision.value?.redactions.find(item=>item.usable_for_question===true||item.usable_for_question==='true')??revision.value?.redactions[0]);
 const redactionSelection=computed({get:()=>selectedRedaction.value?.id??'',set:(id:string)=>{redactionId.value=id;}});
 const redactionItems=computed(()=>revision.value?.redactions.map((item,index)=>({title:`脱敏版本 ${revision.value!.redactions.length-index} · ${item.redaction_template_name??'原有处理'} · ${dateLabel(item.created_at)}`,value:item.id}))??[]);
-watch(()=>[revision.value?.id,file.value?.id],()=>{fileMode.value='source';});
+watch([()=>revision.value?.id,()=>file.value?.id],()=>{fileMode.value='source';});
 const extracted=computed(()=>revision.value?.jobs.some(item=>item.kind==='extract'&&item.status==='succeeded')??false);
 const usable=computed(()=>revision.value?.redactions.some(item=>item.usable_for_question===true||item.usable_for_question==='true')??false);
 const active=computed(()=>revision.value?.jobs.find(item=>item.kind!=='prepare'&&['queued','running'].includes(item.status)));
@@ -48,10 +54,13 @@ const processingStatuses=computed(()=>[
   <v-chip v-for="stage in processingStatuses" :key="stage.name" size="small" variant="tonal" :color="stage.color">{{ stage.name }}：{{ stage.label }}</v-chip>
   <v-chip v-if="revision?.load_eligible===false" size="small" color="warning" variant="tonal">合并材料 ≤10页（约 {{ revision.load_estimated_docx_pages }} 页）</v-chip>
   <template v-if="revision">
-   <v-btn v-if="revision.state==='pending'" :disabled="busy||!!active" @click="emit('run',revision,'intake')">入库</v-btn>
-   <v-btn v-else :disabled="busy||!!active" @click="emit('run',revision,'extract')">{{ extracted?'重新识别':'识别原文' }}</v-btn>
-   <v-btn v-if="props.processingMode!=='original'" color="primary" :disabled="busy||!!active||!extracted||!selectedTemplate" @click="emit('run',revision,'redact',templateId)">{{ usable?'重新脱敏':'脱敏' }}</v-btn>
-   <v-select v-if="props.processingMode!=='original'&&props.processingMode!=='mask'" v-model="templateId" label="脱敏模板" :items="templates.map(t=>({title:t.name,value:t.id}))" hide-details class="w-full sm:w-220px sm:flex-none"/>
+   <v-btn v-if="bundle" color="primary" :disabled="busy||!!active||!extracted" @click="emit('run',revision,'redact','aliases')">{{ usable?'重新整包脱敏':'整包脱敏' }}</v-btn>
+   <template v-else>
+    <v-btn v-if="revision.state==='pending'" :disabled="busy||!!active" @click="emit('run',revision,'intake')">入库</v-btn>
+    <v-btn v-else :disabled="busy||!!active" @click="emit('run',revision,'extract')">{{ extracted?'重新识别':'识别原文' }}</v-btn>
+    <v-btn v-if="props.processingMode!=='original'" color="primary" :disabled="busy||!!active||!extracted||!selectedTemplate" @click="emit('run',revision,'redact',templateId)">{{ usable?'重新脱敏':'脱敏' }}</v-btn>
+    <v-select v-if="props.processingMode!=='original'&&props.processingMode!=='mask'" v-model="templateId" label="脱敏模板" :items="templates.map(t=>({title:t.name,value:t.id}))" hide-details class="w-full sm:w-220px sm:flex-none"/>
+   </template>
    <span v-if="revisions.length===1" class="text-sm text-muted whitespace-nowrap">第 1 版 · {{ revision.file_count }} 份文件</span>
    <v-select v-else v-model="revisionSelection" label="文件版本" :items="revisions.map((item,index)=>({title:`第 ${revisions.length-index} 版 · ${dateLabel(item.created_at)}${item.state==='ready'?'':' (待入库)'}`,value:item.id}))" hide-details class="w-full sm:w-220px sm:flex-none"/>
    <v-select v-model="fileSelection" label="选择文件" :items="revision.files.map(item=>({title:`${item.original_name}${item.image_review_required?' · 需要核心图片':''}`,value:item.id}))" hide-details class="w-full sm:w-240px sm:flex-none"/>

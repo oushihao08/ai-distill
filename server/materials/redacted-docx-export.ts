@@ -234,10 +234,10 @@ export async function readCurrentRedactionForDocx(db:Pool|PoolClient,workflowId:
    }
    const sources=snapshotManifest.files.map((file:any)=>String(file.material_id));
    if(sources.some((id:string)=>!materialDocuments.has(id)))throw new HTTPException(409,{message:'材料库原文索引缺少附件结构'});
-   const projection=preparationDocxProjection(snapshotManifest,index);
+   const projection=preparationDocxProjection(snapshotManifest,index,source);
    const combinedSha=source.attachments.length<=1?(source.attachments[0]?.sha256??''):digest(source.attachments.map(a=>a.sha256).join('|'));
-   const combinedMd=source.attachments.map(a=>a.content).join('\n\n===\n\n');
-   return{question_materials:source,attempt_id:null,redacted_sha256:combinedSha,markdown:combinedMd,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'original' as const,...projection};
+   const combinedMd=(snapshotManifest.version===4&&projection.applied?source.model_attachments??[]:source.attachments).map(a=>a.content).join('\n\n===\n\n');
+   return{question_materials:source,attempt_id:null,redacted_sha256:combinedSha,markdown:combinedMd,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'original' as const,preparation_applied:projection.applied,...projection};
   }
   let index=source.parsed_index;
   if(!index){
@@ -259,13 +259,10 @@ export async function readCurrentRedactionForDocx(db:Pool|PoolClient,workflowId:
   }
   const sources=snapshotManifest.files.map((file:any)=>({material_id:String(file.material_id),source_sha256:String(file.source_sha256)}));
   if(sources.length!==index.materials.length||sources.some((item:any)=>!materialMarkdown.has(item.material_id)||!materialDocuments.has(item.material_id)))throw new HTTPException(409,{message:'材料库脱敏索引缺少附件或文档结构'});
-  const projection=preparationDocxProjection(snapshotManifest,index);
-  const bundleVisibleDocs=snapshotManifest?.version===4&&source.model_attachments?.length
-   ?projectPreparedDocuments(source.model_attachments.flatMap(att=>att.prepared_documents??[]))
-   :undefined;
-  const prepared_documents=projection.applied?projection.prepared_documents:(bundleVisibleDocs??projectPreparedDocuments(index.prepared_documents));
+  const projection=preparationDocxProjection(snapshotManifest,index,source);
+  const prepared_documents=projection.applied?projection.prepared_documents:projectPreparedDocuments(index.prepared_documents);
   const combinedSha=source.attachments.length<=1?source.attachments[0]!.sha256:digest(source.attachments.map(a=>a.sha256).join('|'));
-  const combinedMd=source.attachments.map(a=>a.content).join('\n\n===\n\n');
+  const combinedMd=(snapshotManifest.version===4&&projection.applied?source.model_attachments??[]:source.attachments).map(a=>a.content).join('\n\n===\n\n');
   return{question_materials:source,attempt_id:null,redacted_sha256:combinedSha,markdown:combinedMd,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'redacted' as const,preparation_applied:projection.applied,prepared_documents};
  }
  const step=(await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=9',[workflowId])).rows[0];
@@ -315,7 +312,18 @@ export function projectPreparedDocuments(value:unknown):ExportContext['prepared_
 }
 
 /** 整理快照存在时，DOCX严格按其文书边界和可见状态导出，空列表也不回退全文。 */
-export function preparationDocxProjection(manifest:any,index:any){
+export function preparationDocxProjection(manifest:any,index:any,source?:QuestionMaterials){
+ if(manifest?.version===4 && (index.format==='redacted-index-v2'||manifest.member_markdowns.some((entry:any)=>entry.material_scope))){
+  // v4 的整理按成员冻结。历史原文卷内文书 ID 可能重复，合并前加卷号。
+  const docs=source?.model_attachments?.flatMap((attachment,i)=>{
+   if(!attachment.prepared_documents?.length)throw new HTTPException(409,{message:'组合材料缺少可见文书'});
+   return index.format==='source-index-v1'
+    ?attachment.prepared_documents.map(doc=>({...doc,id:`m${i+1}_${doc.id}`}))
+    :attachment.prepared_documents;
+  });
+  if(!docs?.length)throw new HTTPException(409,{message:'组合材料缺少可见文书'});
+  return{applied:true as const,prepared_documents:projectPreparedDocuments(docs)};
+ }
  const result=manifest?.material_scope?.result;
  if(result?.format!=='material-preparation-v2')return{applied:false as const};
  const docs=visiblePreparedDocuments(result,preparationUnits(index));

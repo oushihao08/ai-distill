@@ -11,12 +11,15 @@ import type {PreparationUnit} from '../../shared/material-preparation-result';
 type Db=Pick<Pool|PoolClient,'query'>;
 type FileIdentity={id:string;sha256:string;size_bytes:number|string;image_review_required?:boolean};
 export type ReusedImageCandidate={id:string;page:number;position:number;sha256:string;blob_id:string;role?:string};
-export type ReusedExtraction={document:ReturnType<typeof ensurePages>;provider:string;source_job_id?:string;image_candidates?:ReusedImageCandidate[]};
+export type ReusedExtraction={document:ReturnType<typeof ensurePages>;provider:'reused';source_job_id:string;image_candidates?:ReusedImageCandidate[]};
 
-/** EXCEPT 比较完整集合，忽略名称、顺序和相同文件的重复份数；不是交集命中即判重。 */
+/** 基础包间按完整原件集合复用；组合包必须独立化名、整理，不借用或出借跨包成果。 */
 export function sameOriginalSetSql(revisionExpression:string,targetParameter='$1'){
  const files=(revision:string)=>`SELECT b.sha256,b.size_bytes FROM ai_distill.library_files f JOIN ai_distill.library_blobs b ON b.id=f.blob_id WHERE f.revision_id=${revision}`;
- return `NOT EXISTS((${files(revisionExpression)} EXCEPT ${files(targetParameter)}) UNION ALL (${files(targetParameter)} EXCEPT ${files(revisionExpression)}))`;
+ return `NOT EXISTS(SELECT 1 FROM ai_distill.library_revisions rev
+   JOIN ai_distill.library_packages pkg ON pkg.id=rev.package_id
+   WHERE rev.id IN (${revisionExpression},${targetParameter}) AND pkg.bundle_id IS NOT NULL)
+   AND NOT EXISTS((${files(revisionExpression)} EXCEPT ${files(targetParameter)}) UNION ALL (${files(targetParameter)} EXCEPT ${files(revisionExpression)}))`;
 }
 
 export async function revisionFileIdentities(db:Db,revisionId:string):Promise<FileIdentity[]>{
@@ -44,7 +47,7 @@ export function remapResultIds<T>(value:T,mapping:ReadonlyMap<string,string>):T{
  return value;
 }
 
-/** 单文件成功结果可跨包、跨版本、跨供应商复用，仍检查原件及正文对象摘要和结构。 */
+/** 单文件复用始终返回可回查的成功提取 ID，检查点续作也重新核实其来源链。 */
 export async function readReusableExtraction(db:Db,file:{source_sha256:string;size_bytes:number|string}):Promise<ReusedExtraction|undefined>{
  const candidates=(await db.query(`SELECT d.document_blob_id,d.source_sha256,d.extraction_job_id
   FROM ai_distill.library_blobs original
@@ -52,6 +55,7 @@ export async function readReusableExtraction(db:Db,file:{source_sha256:string;si
   JOIN ai_distill.library_documents d ON d.file_id=f.id AND d.revision_id=f.revision_id AND d.source_sha256=$1
   JOIN ai_distill.library_jobs j ON j.id=d.extraction_job_id AND j.status='succeeded'
   WHERE original.storage_kind='file' AND original.sha256=$1 AND original.size_bytes=$2
+    AND ai_distill.is_document_extraction(j.id)
   ORDER BY j.finished_at DESC,d.id LIMIT 5`,[file.source_sha256,Number(file.size_bytes)])).rows;
  for(const candidate of candidates){
   try{

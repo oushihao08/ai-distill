@@ -59,3 +59,5 @@ description: 创建和管理飞书多维表格、字段、记录和附件；执�
 豆包法律题默认只有文本标答。按当期要求需交附件时，先补齐同版分件再由步骤 8 生成归档 ZIP。正式归档同步自动复用同版文件，核对两列附件与回执。送测输入从 `workflow public-input export` 取得。独立的本地快照路径仅用于另行指定的草稿。
 
 豆包含专家实件的单题按[标答制作与交付](../doubao-answer-review/references/标答制作与交付.md)核验。先 `feishu local-pack`、`local-check`，核对冻结记录和原清单摘要后，显式授权的 V2 `local-sync` 加 `--manifest-sha256`。检查「输入附件」和「标准答案-附件」各自回读。已有行只核验，缺件或不同版停止。写入不明先按原回执、题目 ID、client_token 对账。
+
+需经浏览器（Ego Browser）按登录账号行级权限串行返修提交多维表、做零心智只读盲审与标记 `返修完成` 时，复用 [`projects/豆包高经济价值/返修数据/submission-kit/README.md`](../../projects/豆包高经济价值/返修数据/submission-kit/README.md)（全量预检导出、单账号闭环、`>=2.15s`/列拟人节奏、B6 混表蓝框定位与 `~45s` 只读盲审引擎）。

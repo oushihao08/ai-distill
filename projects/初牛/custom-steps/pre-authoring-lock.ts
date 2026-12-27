@@ -31,9 +31,8 @@ export async function runChuniuPreAuthoringLock(ctx: InlineBeforeGateContext): P
     syncedGraderLibFilename: 'chuniu_verifier_lib.py',
     includeDocxSourceNames: false,
     includeRedactedInputMode: true,
-    splitPreparedDocumentsByTitle: true,
-    enablePreparedPdfHybridByDirection: true,
-    enableImagePdfByDirection: true,
+    defaultInputMode: 'prepared_docx',
+    allowedDirectionModes: ['db_text', 'combined_docx', 'prepared_docx', 'prepared_pdf_hybrid', 'image_pdf'],
     emptyDocxErrorLabel: '构建初牛可见材料 DOCX 失败：材料正文为空',
   });
 }

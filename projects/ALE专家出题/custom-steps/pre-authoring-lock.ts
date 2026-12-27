@@ -50,12 +50,11 @@ export async function runAleExpertPreAuthoringLock(
     lockedArrayKey: 'locked_input_materials',
     includeDocxSourceNames: true,
     includeRedactedInputMode: true,
-    splitPreparedDocumentsByTitle: true,
-    enablePreparedPdfHybridByDirection: true,
-    enableImagePdfByDirection: true,
+    defaultInputMode: 'db_text',
+    allowedDirectionModes: ['db_text', 'combined_docx', 'prepared_docx', 'prepared_pdf_hybrid', 'image_pdf'],
     emptyDocxErrorLabel: 'ALE专家出题 出题前检查未通过：构建确定性输入材料 DOCX 正文为空',
   });
-  if (lock.frozen_metadata && ['prepared_docx', 'prepared_pdf_hybrid', 'image_pdf'].includes(String(lock.frozen_metadata.input_mode))) {
+  if (lock.frozen_metadata && ['db_text', 'prepared_docx', 'prepared_pdf_hybrid', 'image_pdf'].includes(String(lock.frozen_metadata.input_mode))) {
     lock.frozen_metadata.material_projection = aleExpertLockedMaterialProjection.version;
   }
   return lock;

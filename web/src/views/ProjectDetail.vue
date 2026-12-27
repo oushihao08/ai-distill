@@ -108,7 +108,7 @@ const deliveredQuestionCount=computed(()=>data.value?.steps.find(step=>step.ordi
 const questionCount=computed(()=>data.value?.steps.find(step=>step.ordinal===4)?.total??0);
 const deliveryProgressPercent=computed(()=>questionCount.value?Math.round(deliveredQuestionCount.value/questionCount.value*100):0);
 const isGroupedMaterialPhase=computed(()=>Boolean(data.value?.project.project_group_id)&&data.value?.project.material_mode==='material_packages');
-const isDoubaoProject=computed(()=>['315407cd-43db-49d1-8eb3-c2dff77af859','e23bfcec-5403-42df-ad92-ea071f6ab24a'].includes(data.value?.project.project_group_id??'')||['豆包高经济价值','豆包高经济价值-医疗'].includes(data.value?.project.parent_name??''));
+const isDoubaoProject=computed(()=>['315407cd-43db-49d1-8eb3-c2dff77af859','e23bfcec-5403-42df-ad92-ea071f6ab24a','95e1e1d7-a567-4d48-90a6-3191821d93d6'].includes(data.value?.project.project_group_id??'')||['豆包高经济价值','豆包高经济价值-医疗','豆包高经济价值-返修'].includes(data.value?.project.parent_name??''));
 // Any project may load a shared material package; the selected mode applies to
 // newly created library-backed questions, while existing legacy workflows keep their frozen source.
 const supportsOriginalMaterialMode=true;

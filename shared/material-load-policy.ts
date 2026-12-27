@@ -43,11 +43,15 @@ export interface MaterialLoadPolicyInput {
 const plainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-/** 按规范化主项目键返回默认准入策略；精确区分「豆包高经济价值」与「豆包高经济价值-医疗」。 */
+/**
+ * 按规范化主项目键返回默认准入策略；精确区分「豆包高经济价值」与「豆包高经济价值-医疗」。
+ * 【暂时废弃】材料整理（prepare / require_prepared）当前已暂时废弃，所有环境默认关闭（require_prepared: false）；
+ * 完成脱敏后直接加载建题与导出 DOCX/PDF，保留字段仅用于历史配置/快照兼容。
+ */
 export function defaultMaterialLoadPolicy(projectKey: string | null | undefined): Required<PersistedMaterialLoadPolicy> {
   const key = typeof projectKey === 'string' ? projectKey.trim() : '';
   if (key === '豆包高经济价值' || key === '豆包高经济价值-返修') {
-    return { require_prepared: true, allow_bundle: false, min_estimated_pages: null };
+    return { require_prepared: false, allow_bundle: false, min_estimated_pages: null };
   }
   if (key === '初牛' || key === 'ALE' || key === '阿里ALE') {
     return { require_prepared: false, allow_bundle: true, min_estimated_pages: null };
@@ -75,7 +79,8 @@ export function resolveEffectiveMaterialLoadPolicy(input: {
   );
   const requirePrepared =
     typeof stored?.require_prepared === 'boolean' ? stored.require_prepared : defaults.require_prepared;
-  const allowBundle = typeof stored?.allow_bundle === 'boolean' ? stored.allow_bundle : defaults.allow_bundle;
+  const singlePackageOnly = input.project_key === 'Work法律全场景' || input.project_key === 'ALE专家出题';
+  const allowBundle = !singlePackageOnly && (typeof stored?.allow_bundle === 'boolean' ? stored.allow_bundle : defaults.allow_bundle);
   const minPages =
     stored && 'min_estimated_pages' in stored
       ? typeof stored.min_estimated_pages === 'number' &&

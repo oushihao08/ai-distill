@@ -29,7 +29,7 @@ import {executeRedaction} from './redaction-runner';
 import {executePreparation} from './preparation';
 import {withTaskSignal} from '../task-signal';
 import {cleanupExtractionArtifacts,readExtractionCheckpoint,writeExtractionCheckpoint} from './extraction-checkpoint';
-import {readReusableExtraction,type ReusedExtraction,type ReusedImageCandidate} from './result-reuse';
+import {readReusableExtraction,type ReusedImageCandidate} from './result-reuse';
 
 
 async function sourceBytes(root:string,item:any){
@@ -107,7 +107,9 @@ export async function executeExtraction(pool:Pool,root:string,job:any,signal:Abo
  for(const [index,item] of files.entries()){
   if(signal.aborted)throw new Error('材料任务已取消');
   const bytes=await sourceBytes(root,item);
-  const cached:ReusedExtraction|undefined=await readExtractionCheckpoint(root,job,item)??await readReusableExtraction(pool,item);
+  const checkpoint=await readExtractionCheckpoint(root,job,item);
+  const reused=checkpoint?undefined:await readReusableExtraction(pool,item);
+  const cached=checkpoint??reused;
   let document=cached?.document,actualProvider=cached?.provider??'local';
   if(!document&&(item.format==='txt'||item.format==='md'))document=ensurePages(extractLocalDocument(bytes,item.format).pages,item.source_sha256);
   else if(!document){
@@ -129,7 +131,7 @@ export async function executeExtraction(pool:Pool,root:string,job:any,signal:Abo
   );
   let images:ImageCandidate[]|undefined;
   const wantsImages=shouldExtractImageCandidates(job.config_snapshot?.preserve_images,item.image_review_required,item.format);
-  let existingImages=wantsImages?cached?.image_candidates:undefined;
+  let existingImages=wantsImages?reused?.image_candidates:undefined;
   if(existingImages){
    for(const image of existingImages){
     const blob=(await pool.query("SELECT sha256,storage_path FROM ai_distill.library_blobs WHERE id=$1 AND storage_kind='file'",[image.blob_id])).rows[0];
@@ -149,7 +151,7 @@ export async function executeExtraction(pool:Pool,root:string,job:any,signal:Abo
    }else images=await extractImageCandidates(imageSource,item.format,signal);
    if(images.length>300||images.reduce((sum,image)=>sum+image.bytes.byteLength,0)>100*1024*1024)throw new Error('图片候选数量或总大小超过限制');
   }
-  results.push({item,document,issues,images,existingImages,reused:!!cached,reusedFrom:cached?.source_job_id??(cached?job.previous_job_id:undefined)});
+  results.push({item,document,issues,images,existingImages,reused:!!cached,reusedFrom:reused?.source_job_id});
   await safeProgressHeartbeat(pool,job,{phase:'extract',completed_files:index+1,total_files:files.length,reused_files:results.filter(result=>result.reused).length,issue_count:results.reduce((sum,result)=>sum+result.issues.length,0)},onLeaseRefreshed);
  }
  if(job.input_snapshot.atomic_import){
@@ -157,7 +159,15 @@ export async function executeExtraction(pool:Pool,root:string,job:any,signal:Abo
   if(emptyFileIds.length)logEvent('library_extract.unusable_files',{level:'warn',library_file_ids:emptyFileIds,empty_file_count:emptyFileIds.length});
   assertLibraryExtractionUsable(results.map(result=>({issues:result.issues,pages:result.document.pages,page_count:result.document.pages.length})));
  }
- const summaries=await finishLibraryJob(pool,job.id,job.lease_token,{file_count:results.length,reused_files:results.filter(result=>result.reused).length,reused_sources:results.filter(result=>result.reusedFrom).map(result=>({file_id:result.item.file_id,job_id:result.reusedFrom})),page_count:results.reduce((sum,result)=>sum+result.document.pages.length,0),issue_count:results.reduce((sum,result)=>sum+result.issues.length,0)},async db=>{
+ const summaries=await finishLibraryJob(pool,job.id,job.lease_token,{
+  file_count:results.length,
+  reused_files:results.filter(result=>result.reused).length,
+  reused_sources:results.filter(result=>result.reusedFrom).map(result=>({file_id:result.item.file_id,job_id:result.reusedFrom})),
+  // 原生提取的检查点归属 previous_job_id，不能把失败尝试记作成功提取来源。
+  checkpoint_file_ids:results.filter(result=>result.reused&&!result.reusedFrom).map(result=>result.item.file_id),
+  page_count:results.reduce((sum,result)=>sum+result.document.pages.length,0),
+  issue_count:results.reduce((sum,result)=>sum+result.issues.length,0),
+ },async db=>{
   await publishAtomicLibraryImport(db,root,job);
   const publishedChecks:Array<{issues:unknown;pages:Array<{text:string}>;page_count:number}>=[];
   for(const result of results){
@@ -204,7 +214,7 @@ export async function runClaimedJob(pool:Pool,root:string,job:any,signal:AbortSi
  const rawTaskTimeout=job.config_snapshot?.settings?.execution?.task_timeout_ms;
  const noTimeout=rawTaskTimeout===0||rawTaskTimeout===null;
  const externalExtraction=job.kind==='extract'&&job.input_snapshot?.files?.some((file:any)=>['pdf','docx','png','jpg','jpeg'].includes(String(file.original_name??'').split('.').at(-1)?.toLowerCase()??''));
- const externalFileCount=externalExtraction?job.input_snapshot.files.filter((file:any)=>['pdf','docx','png','jpg','jpeg'].includes(String(file.original_name??'').split('.').at(-1)?.toLowerCase())).length:0;
+ const externalFileCount=externalExtraction?job.input_snapshot.files.filter((file:any)=>['pdf','docx','png','jpg','jpeg'].includes(String(file.original_name??'').split('.').at(-1)?.toLowerCase()??'')).length:0;
  const deadline=noTimeout?null:(agentPlan||job.kind==='prepare'?new Date(job.deadline_at).getTime():Math.min(new Date(job.deadline_at).getTime(),Date.now()+(externalExtraction?libraryExternalExtractionTimeoutMs(externalFileCount):1800000)));
  const deadlineTimer=deadline!==null?setTimeout(()=>local.abort(stopReason(agentPlan?'agent_redaction_timeout':'deadline_exceeded')),Math.min(2147483647,Math.max(0,deadline-Date.now()))):undefined;
  if(deadline!==null&&deadline<=Date.now())local.abort(stopReason(agentPlan?'agent_redaction_timeout':'deadline_exceeded'));

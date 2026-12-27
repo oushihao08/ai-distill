@@ -1,5 +1,5 @@
 <!--
-职责：材料库列表与详情工作台；集中导入/更新文件，资料编辑、逻辑删除/恢复和全库处理设置分别维护。
+职责：材料库基础包与组合包切换。基础包在此导入、处理和归档，组合包交给 LibraryBundleList 独立管理。
 入口：/materials 与 /materials/:packageId。关键词、项目多选、脱敏及归档状态在服务端组合筛选；列表一次返回当前页的轻量项目/期次使用摘要，selectPackage读取文件版本，打开“使用与提交”弹窗时才读取完整事件，runJob只派发明确步骤。
 文件阅读、归档汇总和处理历史分别由子组件负责，技术编号不在主界面展开。
 -->
@@ -10,27 +10,36 @@ import {dateLabel} from '../utils/format';
 import LibraryPackageUseMarker from '../components/LibraryPackageUseMarker.vue';
 import MaterialBatchProcessDialog from '../components/MaterialBatchProcessDialog.vue';
 import MaterialPackageBatchTable from '../components/MaterialPackageBatchTable.vue';
-import type {MaterialProcessingMode,MaterialLibraryPackageSummary} from '@shared/material-library';
+import LibraryBundleList from '../components/LibraryBundleList.vue';
+import {LIBRARY_MATERIAL_GRADES,type MaterialProcessingMode,type MaterialLibraryPackageSummary} from '@shared/material-library';
 import type {LibraryRevision,LibraryUsage,LibraryPreparationSummary} from '../types/material-library';
 const route=useRoute(),router=useRouter();
 const contextProjectId=computed(()=>typeof route.query.projectId==='string'?route.query.projectId:'');
 const contextProcessingMode=shallowRef<MaterialProcessingMode>();
 const contextLoading=shallowRef(false),contextError=shallowRef('');
 const routePackageId=computed(()=>typeof route.params.packageId==='string'?route.params.packageId:typeof route.query.packageId==='string'?route.query.packageId:'');
+const bundleMode=computed(()=>route.query.view==='bundles'&&!routePackageId.value);
 const tableMode=shallowRef(route.query.view==='table'||(!routePackageId.value&&route.query.view!=='reader'));
+function changeSection(bundles:boolean){
+ const view=bundles?'bundles':tableMode.value?'table':'reader';
+ return router.replace({path:'/materials',query:{...route.query,packageId:undefined,bundle:undefined,view}});
+}
 const checkedIds=shallowRef<string[]>([]);
 const batchDialog=shallowRef(false);
 const activeBatchId=computed(()=>typeof route.query.batch==='string'?route.query.batch:'');
 const packages=shallowRef<MaterialLibraryPackageSummary[]>([]),total=shallowRef(0),page=shallowRef(1),search=shallowRef('');
-const projectIds=shallowRef<string[]>([]),redactionState=shallowRef('all'),preparationState=shallowRef('all'),packageState=shallowRef('active'),projectOptions=shallowRef<{id:string;name:string}[]>([]),filterError=shallowRef('');
+const projectIds=shallowRef<string[]>([]),redactionState=shallowRef('all'),preparationState=shallowRef('all'),packageState=shallowRef('active'),sourceBatch=shallowRef(''),materialGrade=shallowRef('all'),projectOptions=shallowRef<{id:string;name:string}[]>([]),filterError=shallowRef('');
+const gradeFilterItems=[{title:'全部分级',value:'all'},{title:'未分级',value:'ungraded'},...LIBRARY_MATERIAL_GRADES.map(value=>({title:value,value}))];
 const contextProjectName=computed(()=>projectOptions.value.find(project=>project.id===contextProjectId.value)?.name??contextProjectId.value);
 const batchFilterQuery=computed(()=>{
  const query=new URLSearchParams({q:String(search.value??'').trim(),redaction_state:redactionState.value,preparation_state:preparationState.value,archived_only:String(packageState.value==='archived')});
+ if(sourceBatch.value.trim())query.set('source_batch',sourceBatch.value.trim());
+ if(materialGrade.value!=='all')query.set('material_grade',materialGrade.value);
  projectIds.value.forEach(id=>query.append('project_id',id));
  return query.toString();
 });
-const hasFilters=computed(()=>!!search.value?.trim()||projectIds.value.length>0||redactionState.value!=='all'||preparationState.value!=='all'||packageState.value!=='active');
-function resetFilters(){search.value='';projectIds.value=[];redactionState.value='all';preparationState.value='all';packageState.value='active';}
+const hasFilters=computed(()=>!!search.value?.trim()||projectIds.value.length>0||redactionState.value!=='all'||preparationState.value!=='all'||packageState.value!=='active'||!!sourceBatch.value.trim()||materialGrade.value!=='all');
+function resetFilters(){search.value='';projectIds.value=[];redactionState.value='all';preparationState.value='all';packageState.value='active';sourceBatch.value='';materialGrade.value='all';}
 const loading=shallowRef(false),error=shallowRef(''),selected=shallowRef<MaterialLibraryPackageSummary>();
 const revisions=shallowRef<LibraryRevision[]>([]),usage=shallowRef<LibraryUsage>();
 const detailLoading=shallowRef(false),detailError=shallowRef(''),usageError=shallowRef(''),usageLoading=shallowRef(false);
@@ -43,8 +52,11 @@ const totalJobs=computed(()=>revisions.value.reduce((sum,item)=>sum+item.jobs.le
 const preparationRevision=computed(()=>revisions.value.find(r=>r.state==='ready')??revisions.value.find(r=>r.id===selected.value?.current_revision_id)??revisions.value[0]);
 let selectionRequest=0,usageRequest=0,listRequest=0,searchTimer:ReturnType<typeof setTimeout>|undefined;
 async function loadPackages(){
+ if(bundleMode.value)return;
  const request=++listRequest;loading.value=true;error.value='';
  const query=new URLSearchParams({page:String(page.value),page_size:'30',q:String(search.value??'').trim(),redaction_state:redactionState.value,preparation_state:preparationState.value,archived_only:String(packageState.value==='archived')});
+ if(sourceBatch.value.trim())query.set('source_batch',sourceBatch.value.trim());
+ if(materialGrade.value!=='all')query.set('material_grade',materialGrade.value);
  projectIds.value.forEach(id=>query.append('project_id',id));
  try{const result=await api<{items:MaterialLibraryPackageSummary[];total_count:number}>(`/material-library/packages?${query}`);if(request===listRequest){packages.value=result.items;total.value=result.total_count;if(!routePackageId.value&&!tableMode.value){const activeItems=result.items.filter(item=>!item.deleted_at),match=activeItems.find(item=>item.id===selected.value?.id)??(packageState.value==='active'?activeItems[0]:undefined);if(match){if(selected.value?.id!==match.id)void selectPackage(match);else selected.value=match;}else{selectionRequest++;usageRequest++;selected.value=undefined;revisions.value=[];usage.value=undefined;detailLoading.value=false;usageLoading.value=false;}}}}
  catch(cause){if(request===listRequest)error.value=cause instanceof Error?cause.message:'读取材料包失败';}
@@ -73,8 +85,12 @@ async function openPackageFromRoute(id:string){
  if(fromList){await selectPackage(fromList);return;}
  const request=++selectionRequest;detailLoading.value=true;detailError.value='';
  try{
-  const detail=await api<{id:string;name:string;description:string;tags:string[];current_revision_id:string|null;lock_version:number;created_at:string;updated_at:string;loaded_project_count:number;revisions:{id:string;state:'pending'|'ready';file_count:number}[]}>(`/material-library/packages/${id}`);
+  const detail=await api<{id:string;bundle_id:string|null;name:string;description:string;tags:string[];current_revision_id:string|null;lock_version:number;created_at:string;updated_at:string;loaded_project_count:number;revisions:{id:string;state:'pending'|'ready';file_count:number}[]}>(`/material-library/packages/${id}`);
   if(request!==selectionRequest||routePackageId.value!==id)return;
+  if(detail.bundle_id){
+   await router.replace({path:'/materials',query:{view:'bundles',bundle:detail.bundle_id}});
+   return;
+  }
   const current=detail.revisions.find(item=>item.id===detail.current_revision_id);
   await selectPackage({id:detail.id,name:detail.name,description:detail.description,tags:detail.tags,current_revision_id:detail.current_revision_id,file_count:current?.file_count??0,revision_state:current?.state??null,intake_status:'not_started',extraction_status:'not_started',redaction_status:'not_started',available_redaction_count:0,loaded_project_count:detail.loaded_project_count,lock_version:detail.lock_version,deleted_at:null,created_at:detail.created_at,updated_at:detail.updated_at});
  }catch(cause){if(request===selectionRequest)detailError.value=cause instanceof Error?cause.message:'打开材料详情失败';}
@@ -169,16 +185,42 @@ async function loadContextMode(){
 async function changePage(value:number){page.value=value;await loadPackages();}
 watch(contextProjectId,()=>{checkedIds.value=[];void loadContextMode();},{immediate:true});
 watch(detailDialog,value=>{if(value==='usage'&&selected.value&&!usage.value)void loadUsage(selected.value);});
-watch([search,redactionState,preparationState,packageState,()=>projectIds.value.join(',')],()=>{checkedIds.value=[];listRequest++;selectionRequest++;usageRequest++;detailLoading.value=false;usageLoading.value=false;if(searchTimer)clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page.value=1;void loadPackages();},250);});
-watch(routePackageId,(id,previous)=>{detailDialog.value=null;if(id){void openPackageFromRoute(id);return;}if(previous){selectionRequest++;usageRequest++;selected.value=undefined;revisions.value=[];usage.value=undefined;detailLoading.value=false;usageLoading.value=false;void loadPackages();}});
+watch([search,redactionState,preparationState,packageState,sourceBatch,materialGrade,()=>projectIds.value.join(',')],()=>{checkedIds.value=[];listRequest++;selectionRequest++;usageRequest++;detailLoading.value=false;usageLoading.value=false;if(searchTimer)clearTimeout(searchTimer);searchTimer=setTimeout(()=>{page.value=1;void loadPackages();},250);});
+watch([routePackageId,bundleMode],([id,bundles],[previous,wasBundles])=>{
+ detailDialog.value=null;
+ if(bundles){listRequest++;loading.value=false;}
+ if(id){
+  tableMode.value=route.query.view==='table';
+  if(wasBundles)void loadPackages();
+  void openPackageFromRoute(id);
+  return;
+ }
+ if(previous||wasBundles){
+  selectionRequest++;usageRequest++;selected.value=undefined;revisions.value=[];usage.value=undefined;
+  detailLoading.value=false;usageLoading.value=false;
+  if(!bundles)void loadPackages();
+ }
+});
 onMounted(async()=>{try{const packageId=routePackageId.value;if(activeBatchId.value)batchDialog.value=true;await Promise.all([loadPackages(),packageId?openPackageFromRoute(packageId):Promise.resolve()]);try{projectOptions.value=(await api<{items:{id:string;name:string}[]}>('/material-library/project-options')).items;}catch(cause){filterError.value=cause instanceof Error?cause.message:'读取项目选项失败';}}catch(cause){error.value=cause instanceof Error?cause.message:'打开材料库失败';}});
 onUnmounted(()=>{selectionRequest++;usageRequest++;listRequest++;if(searchTimer)clearTimeout(searchTimer);});
 </script>
 <template><Column :gap="12" class="min-w-0 lg:flex-1 min-h-0">
- <Row x="between" wrap :gap="16" y="center"><Column :gap="6"><h1 class="text-xl font-bold text-ink-heading">材料库</h1></Column><Row wrap :gap="8"><v-btn-toggle :model-value="tableMode" mandatory aria-label="材料库查看方式" @update:model-value="changeView($event)"><v-btn :value="true">批处理列表</v-btn><v-btn :value="false">材料阅读</v-btn></v-btn-toggle><v-btn variant="outlined" @click="processingDialog=true"><template #prepend><UiIcon name="settings"/></template>共用处理设置</v-btn><v-btn color="primary" @click="packageDialog=true"><template #prepend><UiIcon name="plus"/></template>导入材料文件夹</v-btn></Row></Row>
+ <Row x="between" wrap :gap="16" y="center">
+  <Row wrap :gap="16">
+   <h1 class="text-xl font-bold text-ink-heading">材料库</h1>
+   <v-btn-toggle :model-value="bundleMode" mandatory :disabled="busy" aria-label="材料包类型" @update:model-value="changeSection">
+    <v-btn :value="false">基础材料包</v-btn><v-btn :value="true">组合材料包</v-btn>
+   </v-btn-toggle>
+  </Row>
+  <Row v-if="!bundleMode" wrap :gap="8"><v-btn-toggle :model-value="tableMode" mandatory aria-label="基础材料包查看方式" @update:model-value="changeView($event)"><v-btn :value="true">批处理列表</v-btn><v-btn :value="false">材料阅读</v-btn></v-btn-toggle><v-btn variant="outlined" @click="processingDialog=true"><template #prepend><UiIcon name="settings"/></template>共用处理设置</v-btn><v-btn color="primary" @click="packageDialog=true"><template #prepend><UiIcon name="plus"/></template>导入材料文件夹</v-btn></Row>
+ </Row>
+ <LibraryBundleList v-if="bundleMode"/>
+ <template v-else>
  <v-alert v-if="actionError" type="error" closable @click:close="actionError=''">{{ actionError }}</v-alert><v-alert v-if="actionMessage" type="success" closable @click:close="actionMessage=''">{{ actionMessage }}</v-alert>
  <Row wrap y="center" :gap="12" class="surface-card p-12">
   <v-text-field v-model="search" label="搜索材料包" hide-details clearable :disabled="busy" class="w-full sm:w-200 flex-1 min-w-0"/>
+  <v-text-field v-model="sourceBatch" label="来源批次" hide-details clearable :disabled="busy" class="w-full sm:w-160 sm:max-w-200"/>
+  <v-select v-model="materialGrade" label="入库分级" :items="gradeFilterItems" hide-details :disabled="busy" class="w-full sm:w-140 sm:max-w-160"/>
   <v-autocomplete v-model="projectIds" variant="outlined" density="compact" :items="projectOptions" item-title="name" item-value="id" label="使用项目筛选（多选）" multiple chips closable-chips clearable hide-details :disabled="busy" class="w-full sm:w-280 flex-1 min-w-0" @update:model-value="projectIds=$event??[]"/>
   <v-select v-model="redactionState" label="脱敏状态" :items="[{title:'全部',value:'all'},{title:'已脱敏',value:'ready'},{title:'未脱敏',value:'not_ready'}]" hide-details :disabled="busy" class="w-full sm:w-160 sm:max-w-180"/>
   <v-select v-model="preparationState" label="是否整理" :items="[{title:'全部',value:'all'},{title:'已整理',value:'ready'},{title:'未整理',value:'not_ready'}]" hide-details :disabled="busy" class="w-full sm:w-160 sm:max-w-180"/>
@@ -201,7 +243,7 @@ onUnmounted(()=>{selectionRequest++;usageRequest++;listRequest++;if(searchTimer)
   </Column></aside>
   <section class="surface-card min-w-0 w-full flex-1 overflow-hidden lg:h-full min-h-0" aria-label="材料包详情">
    <template v-if="selected"><Column :gap="0" class="lg:h-full min-h-0">
-    <Row stack-on-mobile x="between" wrap y="center" :gap="12" class="p-12 border-b border-line"><Row wrap y="center" :gap="8" class="min-w-0 w-full lg:w-auto flex-1"><h2 class="text-base font-semibold break-words">{{ selected.name }}</h2><v-chip v-if="selected.load_eligible===false" size="small" color="warning" variant="tonal">合并材料 ≤10页（约 {{ selected.load_estimated_docx_pages }} 页）</v-chip></Row><Row wrap y="center" :gap="6"><v-btn size="small" variant="outlined" :disabled="!selected.current_revision_id||contextLoading||!!contextError" aria-haspopup="dialog" @click="detailDialog='preparation'">材料整理</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='usage'">使用与提交</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='history'">处理记录<template v-if="totalJobs">（{{ totalJobs }}）</template></v-btn><v-btn size="small" variant="text" :loading="detailLoading" :disabled="detailLoading||busy" @click="refreshAll"><template #prepend><UiIcon name="refresh"/></template>刷新</v-btn><v-menu location="bottom end"><template #activator="{props:menuProps}"><v-btn v-bind="menuProps" size="small" variant="tonal" :disabled="busy">管理材料</v-btn></template><v-list density="compact" min-width="180" aria-label="材料包管理操作"><v-list-item title="编辑信息" @click="metadataDialog=true"/><v-list-item title="更新文件" @click="folderInput?.click()"/><v-divider/><v-list-item title="删除材料包" base-color="error" @click="archiveDialog=true"/></v-list></v-menu></Row><input ref="folderInput" type="file" webkitdirectory multiple class="hidden" aria-label="选择更新后的材料文件夹" @change="selectFolder"/></Row>
+    <Row stack-on-mobile x="between" wrap y="center" :gap="12" class="p-12 border-b border-line"><Row wrap y="center" :gap="8" class="min-w-0 w-full lg:w-auto flex-1"><h2 class="text-base font-semibold break-words">{{ selected.name }}</h2><v-chip v-if="selected.material_grade" size="small" color="primary" variant="tonal">{{ selected.material_grade }}</v-chip><v-chip v-if="selected.source_batch" size="small" variant="tonal">{{ selected.source_batch }}</v-chip><v-chip v-if="selected.package_profile?.domain" size="small" variant="outlined">{{ selected.package_profile.domain }}</v-chip><v-chip v-if="selected.load_eligible===false" size="small" color="warning" variant="tonal">合并材料 ≤10页（约 {{ selected.load_estimated_docx_pages }} 页）</v-chip></Row><Row wrap y="center" :gap="6"><v-btn size="small" variant="outlined" :disabled="!selected.current_revision_id||contextLoading||!!contextError" aria-haspopup="dialog" @click="detailDialog='preparation'">材料整理</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='usage'">使用与提交</v-btn><v-btn size="small" variant="outlined" aria-haspopup="dialog" @click="detailDialog='history'">处理记录<template v-if="totalJobs">（{{ totalJobs }}）</template></v-btn><v-btn size="small" variant="text" :loading="detailLoading" :disabled="detailLoading||busy" @click="refreshAll"><template #prepend><UiIcon name="refresh"/></template>刷新</v-btn><v-menu location="bottom end"><template #activator="{props:menuProps}"><v-btn v-bind="menuProps" size="small" variant="tonal" :disabled="busy">管理材料</v-btn></template><v-list density="compact" min-width="180" aria-label="材料包管理操作"><v-list-item title="编辑信息" @click="metadataDialog=true"/><v-list-item title="更新文件" @click="folderInput?.click()"/><v-divider/><v-list-item title="删除材料包" base-color="error" @click="archiveDialog=true"/></v-list></v-menu></Row><input ref="folderInput" type="file" webkitdirectory multiple class="hidden" aria-label="选择更新后的材料文件夹" @change="selectFolder"/></Row>
     <Row v-if="selectedFiles.length" wrap x="between" :gap="12" class="px-20 py-12 bg-primary-soft"><p class="text-sm">已选择 {{ selectedFiles.length }} 份文件，将保存为新版本，保留历史文件。</p><Row :gap="8"><v-btn variant="text" :disabled="busy" @click="selectedFiles=[]">取消</v-btn><v-btn color="primary" :loading="busy" :disabled="busy" @click="uploadFiles">确认导入</v-btn></Row></Row>
     <Column :gap="0" class="min-h-0 flex-1 lg:overflow-y-auto">
      <v-alert v-if="detailError" type="error" class="ma-16">{{ detailError }}</v-alert>
@@ -229,4 +271,5 @@ onUnmounted(()=>{selectionRequest++;usageRequest++;listRequest++;if(searchTimer)
  <v-dialog v-model="metadataDialog" max-width="600"><LibraryPackageSettings v-if="metadataDialog&&selected" :package-id="selected.id" @close="metadataDialog=false" @saved="refreshAll"/></v-dialog>
  <v-dialog v-model="processingDialog" max-width="900"><LibraryProcessingSettings v-if="processingDialog" @close="processingDialog=false" @saved="actionMessage='共用处理设置已保存，之后派发的新任务使用此配置。'"/></v-dialog>
  <v-dialog v-model="archiveDialog" max-width="520"><v-card><v-card-title>删除这个材料包？</v-card-title><v-card-text><v-alert type="info" density="compact">这里执行可恢复的逻辑删除：材料包会从使用中列表隐藏，原件、处理记录、已加载项目关系、已创建题目的冻结附件和归档历史都会保留。可在“已归档”筛选中恢复；有入库、识别或脱敏任务正在运行时不能删除。</v-alert><p class="mt-12">材料包：{{ selected?.name }}</p></v-card-text><v-card-actions><v-spacer/><v-btn :disabled="busy" @click="archiveDialog=false">取消</v-btn><v-btn color="error" variant="flat" :loading="busy" :disabled="!selected" @click="archivePackage">删除材料包</v-btn></v-card-actions></v-card></v-dialog>
+ </template>
 </Column></template>

@@ -1,4 +1,7 @@
 /**
+ * 【暂时废弃】材料整理（prepare）功能当前已暂时废弃，所有环境默认关闭 `require_prepared=false`，
+ * 脱敏后直接加载建题与导出 DOCX/PDF；保留本模块仅用于历史整理结果只读兼容与回归测试。
+ *
  * 文件职责：可选材料整理任务的来源读取、入队/续作、Agent/API 执行、逐图判断、题目快照整理范围同步与 HTTP 路由装配。
  * 关键入口：`enqueuePreparation()`、`resumePreparation()`、`executePreparation()`、`findMatchingPreparation()`、`syncWorkflowMaterialScope()`、`refreshWorkflowMaterialScope()`、`registerPreparationRoutes()`；提示词与私有检查点由 `preparation-support.ts` 提供并在此重导出。
  * 边界：未执行或未采用整理不阻止加载与建题；worker 复用 `library_jobs` 租约与 Agent/API 槽位。
@@ -117,7 +120,8 @@ export async function enqueuePreparation(pool:Pool,root:string,revisionId:string
   else{
    const {processing_settings}=await readLibraryProcessingSettings(pool,root);
    const configured=processing_settings.redaction;
-   agent=isRegisteredAgentProvider(configured.provider)?validateAgentModelSettings(configured):await readAgentDefaults(pool);
+   agent=configured && typeof configured==='object' && 'provider' in configured && isRegisteredAgentProvider(configured.provider)
+    ?validateAgentModelSettings(configured):await readAgentDefaults(pool);
   }
  }
  if(web&&!localQueueEnabled())throw conflict('网页Agent通道需要启用本机独立队列（EXECUTION_QUEUE_MODE=local）');
@@ -136,6 +140,9 @@ export async function enqueuePreparation(pool:Pool,root:string,revisionId:string
  const id=batchJobId??randomUUID(),executor=api?'api':web?'web':'agent',db=await pool.connect();
  try{
   await db.query('BEGIN');const pkg=await db.query('SELECT id FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[source.package_id]);if(!pkg.rows.length)throw new HTTPException(404,{message:'材料包不存在或已归档'});
+  if(web?.mode==='offline' && (typeof source.redaction_id!=='string' || web.task!=='prepare-'+source.redaction_id.toLowerCase())){
+   throw conflict('离线整理任务键必须绑定本材料包化名版本');
+  }
   const previous=(await db.query('SELECT id,input_snapshot FROM ai_distill.library_jobs WHERE package_id=$1 AND request_key=$2',[source.package_id,body.request_key])).rows[0];
   if(previous){if(previous.input_snapshot?.request_digest!==requestDigest)throw conflict('同一请求键对应不同整理请求');await db.query('COMMIT');forgetLocalRegistrations(db);return{id:previous.id,reused:true};}
   // 复用相同成功结果或本机仍在途的整理；不把他机共享queued当成本机任务或永久占用。
@@ -415,7 +422,7 @@ export async function refreshWorkflowMaterialScope(pool:Pool,workflowId:string){
  }catch(error){await db.query('ROLLBACK');await releaseRolledBackRegistrations(db);throw error;}finally{db.release();}
 }
 
-/** HTTP只提供可选入口；能力未启用时列表为空，不影响原材料接口。 */
+/** 【暂时废弃】材料整理路由当前暂时废弃（所有环境默认关闭 require_prepared=false），保留仅用于历史整理记录只读兼容与回归测试。 */
 export function registerPreparationRoutes(app:import('hono').Hono,pool:Pool,root:string){
  app.post('/api/workflows/:id/material-scope',async c=>{
   const {uuid}=await import('../validation');return c.json(await refreshWorkflowMaterialScope(pool,uuid(c.req.param('id'))));

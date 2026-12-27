@@ -1,6 +1,8 @@
 <!-- 文件职责：说明独立 Agent 单次任务执行入口、运行配置和后端适配边界。 -->
 # 独立 Agent 执行模块
 
+`authoring-session.ts` 编排本题内的分支与交付，`session-rpc.ts` 管理专用 stdio 协议进程及取消。普通调用的会话策略仅适用于默认模式。见[原生作者会话](../authoring/README.md#原生作者会话)。
+
 `index.ts` 是业务执行器与设置 API 的公共入口。每次 `runAgent()` 接收一个任务指令、独立目录、输出 schema、模型、推理强度、截止时间和取消信号，返回业务结果、执行后端／模型、会话与用量、诊断引用和耗时。当前内置 `codex`（默认兜底，使用本机 Codex CLI）与 `agy`（使用本机 Antigravity CLI，见 [`../antigravity/README.md`](../antigravity/README.md)）双驱动，并支持通过 `registerAgentDriver()` 动态扩展其他 CLI 驱动。
 
 ## 文件职责
@@ -23,7 +25,7 @@
 为支撑多项目出题、盲作答、多槽标定（如 ALE、初牛）及定制审查统一复用本底座，无需各项目重复手写 `child_process.spawn`，`runAgent()` 在保持全部历史默认行为不变的前提下支持以下声明式可选参数：
 
 1. **上下文入口与文件范围（`workspace_mode`）**
-   - `'default'`（默认）：`fresh_authoring` 沿用项目 `working_directory`；其他任务复制到临时目录隔离执行。
+   - `'default'`（默认）：`fresh_authoring` 使用调用方的 `working_directory`，本地 Worker 传本次选中的 Skill 目录；其他任务复制到临时目录隔离执行。
    - `'cleanroom'`（独立干净项目文件夹）：在 `sandbox_parent_dir ?? os.tmpdir()` 下创建脱离宿主 Git 树的工作区，不串读上层 `AGENTS.md`、兄弟垂类 Skill 或历史观察记录；自动挂载指定的 `skill_dirs`、`mounts` 与多级/二进制 `input_files`，并在挂载存在时生成极简工作区导航 `AGENTS.md`。
    - `'direct'`：直接以已预置好的独立沙箱目录运行（支持外置 `output_directory`、`scratch_directory`，兼容容器卷挂载）。
 2. **指定垂类 Skill 绑定（`skill_dirs`）与附加文件挂载（`mounts`）**

@@ -15,12 +15,17 @@ const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex'
 /** 三条材料处理入口共用不可变文本对象写入；沿用调用方事务，同摘要/MIME复用前复核正文及UTF8字节数。 */
 export async function insertLibraryTextBlob(db:Pick<PoolClient,'query'>,content:string,contentType:string){
  const sha256=createHash('sha256').update(content).digest('hex'),size=Buffer.byteLength(content);
- const inserted=await db.query(`INSERT INTO ai_distill.library_blobs(id,sha256,size_bytes,content_type,storage_kind,text_content)
-  VALUES($1,$2,$3,$4,'database_text',$5) ON CONFLICT(sha256,content_type) WHERE storage_kind='database_text' DO NOTHING RETURNING id`,[randomUUID(),sha256,size,contentType,content]);
- if(inserted.rows[0]?.id)return{id:inserted.rows[0].id as string,sha256,size_bytes:size};
- const existing=(await db.query("SELECT id,text_content,size_bytes FROM ai_distill.library_blobs WHERE sha256=$1 AND content_type=$2 AND storage_kind='database_text'",[sha256,contentType])).rows[0];
- if(!existing||existing.text_content!==content||Number(existing.size_bytes)!==size)throw new HTTPException(409,{message:'材料文本对象摘要或大小冲突'});
- return{id:existing.id as string,sha256,size_bytes:size};
+ // 组合回收可能恰好发生在唯一键冲突与取回对象之间。锁到引用事务结束，若对象已回收则重新插入。
+ for(let attempt=0;attempt<2;attempt++){
+  const inserted=await db.query(`INSERT INTO ai_distill.library_blobs(id,sha256,size_bytes,content_type,storage_kind,text_content)
+   VALUES($1,$2,$3,$4,'database_text',$5) ON CONFLICT(sha256,content_type) WHERE storage_kind='database_text' DO NOTHING RETURNING id`,[randomUUID(),sha256,size,contentType,content]);
+  if(inserted.rows[0]?.id)return{id:inserted.rows[0].id as string,sha256,size_bytes:size};
+  const existing=(await db.query("SELECT id,text_content,size_bytes FROM ai_distill.library_blobs WHERE sha256=$1 AND content_type=$2 AND storage_kind='database_text' FOR KEY SHARE",[sha256,contentType])).rows[0];
+  if(!existing)continue;
+  if(existing.text_content!==content||Number(existing.size_bytes)!==size)throw new HTTPException(409,{message:'材料文本对象摘要或大小冲突'});
+  return{id:existing.id as string,sha256,size_bytes:size};
+ }
+ throw new HTTPException(409,{message:'材料文本对象正在回收，请重新提交'});
 }
 function inside(root:string,path:string){const rel=relative(root,path);return rel!==''&&rel!=='..'&&!rel.startsWith(`..${sep}`)&&!rel.startsWith(sep);}
 

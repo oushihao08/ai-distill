@@ -295,8 +295,10 @@ export async function assembleAndVerifyAleExpertTaskPackage(params: {
 
   const sanitizedAttachments = sanitizeAleExpertMaterialsInAttachments(params.attachments);
   const resolvedInputs = await resolveCagedInputMaterials(declaredInputs, sanitizedAttachments, {
-    allowedPathPrefixes: ['输入材料/', 'input/raw/'],
+    allowedPathPrefixes: ['输入材料/', 'input/raw/', 'input/attachments/'],
     allowUnhashedDocxFallback: true,
+    allowUnhashedTextFallback: true,
+    defaultFallbackMode: 'db_text',
     splitPreparedDocumentsByTitle: true,
     emptyErrorLabel: '构建 ALE专家出题 输入材料 DOCX 失败：材料正文为空',
     ...(params.cacheDir ? { cacheDir: params.cacheDir } : {}),

@@ -1,5 +1,9 @@
 # 服务端与 worker
 
+步骤 4 通过 `authoring_settings.authoring_mode` 选择本地原生会话。Goal 模式单独冻结主项目可选的 `GOAL.md`，Worker 使用派发时的目标。见[原生作者会话](authoring/README.md#原生作者会话)。
+
+本地作者从 [共用执行器](authoring/README.md#本地作者工具) 获取批读工具和本次尝试的私有底稿。用量查询读取本机事件，沿用既有步骤结果契约。
+
 <a id="gemini-native"></a>
 
 ## Gemini 原生 Skill 出题
@@ -10,9 +14,9 @@
 
 系统 Agent 与新期出题的初始值共用 [模型默认配置](../shared/agent-defaults.ts)，分别经 `/api/agent/config` 和 `/api/system/step-prompts` 保存。既有期次按步骤 4 设置读取。
 
-本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`ALE专家出题` 两个主项目默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。配置随本次派发冻结，网页出题跳过本地记事本。见[作者私有记录](authoring/README.md)。
+本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`豆包高经济价值-返修`、`ALE专家出题` 默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地 Worker 作者。配置随本次派发冻结，网页出题跳过本地记事本。见[作者私有记录](authoring/README.md)。
 
-步骤 4 的 Worker 按 [Agent 规则](agent/README.md)注入冻结 Skill 的全部文本。请求快照中的 `privileged_instructions_sha256` 记录驱动包装前的 UTF-8 载荷摘要。
+步骤 4 的 Worker 用派发时记录的 `project_prompt.skill_path` 启动本地作者，按 [Agent 规则](agent/README.md)注入所选 Skill 的全部文本。请求快照中的 `privileged_instructions_sha256` 记录驱动包装前的 UTF-8 载荷摘要。 豆包法律及返修的作答端工具配置留在任务快照，作者按业务声明作答需求，详见[出题契约](authoring/README.md)。
 
 Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和结果；local模式由每机SQLite持久化排队、独立worker消费。`app.ts` 负责装配接口，业务模块负责输入冻结、执行和结果提交；请求等待时间不决定后台任务生命周期。
 
@@ -79,6 +83,7 @@ Bun/Hono 提供本地 HTTP API，PostgreSQL 保存业务意图、执行归属和
 | `workflow-hook-jobs.ts` | 旧导入路径兼容，统一转到 lifecycle/scripts |
 | `workflow-hook-worker.ts` | 历史记录有效性SQL与旧消费者；本机队列仍可按明确ID消费历史hook，主worker不再新增独立旧hook轮询池 |
 | `workflow-hook-routes.ts` | 受限钩子记录读取、旧原尝试续跑与同步增强补执行；未知主调用不自动重新执行 |
+| `material-library/bundles.ts` | [组合材料包](material-library/README.md) 只接受基础包原文，封版后整包化名、分卷加载。永久删除回收组合私有数据，依赖迁移 068、069。 |
 | `remote-material-routes.ts` | 显式server执行端和token保护的旧材料组合操作及文件取回入口 |
 | `remote-material-operations.ts` | 持久编排旧工作流入库/提取/人工已脱敏声明，固定request key恢复；不同于library_jobs |
 
@@ -198,7 +203,7 @@ readActiveConcurrencyLimit的只读SQLite连接沿用槽位写连接的5秒busy_
 
 任务私有执行目录及运行时文件访问仍使用实际绝对路径；已有任务快照及摘要不批量重写。目录在另一台机器可定位不表示文件内容已经同步；材料/Skill须实际存在。新增持久化写入需用`projectPathReference()`，比较旧绑定用`comparableProjectPath()`，不能把相对配置直接传给依赖cwd的文件API。此说明不代表服务已重载或跨机业务验收。
 
-材料模型正文由shared/document-structure.ts的documentPagesToModelText统一生成：材料整理内联输入与question-materials.ts模型附件共用，后者供出题使用。历史结构指纹投影与原件/DOCX结构保持独立。
+材料模型正文由shared/document-structure.ts的documentPagesToModelText统一生成：材料整理内联输入与question-materials.ts模型附件共用，后者供出题使用。豆包高经济价值（含返修）与 ALE专家出题（含 B 组）在[出题冻结与执行](authoring/README.md#来源与设计输入)时隔离历史整理建议。历史结构指纹投影与原件/DOCX结构保持独立。
 
 连接持有告警补充 `query_count`、`db_elapsed_ms`、`max_query_ms` 与 `non_db_elapsed_ms`：SQL调用累计耗时包含同连接的驱动等待；非SQL持有时间为持有总时长减累计值的下界估算（截零），不能当作数据库服务器执行/锁等待的精确分解。日志不记录SQL正文或参数。
 

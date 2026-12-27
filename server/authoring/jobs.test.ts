@@ -1,16 +1,17 @@
-/** 验证出题队列拒绝过期材料版本并稳定核验输入指纹。
+/** 验证出题队列拒绝过期材料版本，冻结项目目标并稳定核验输入指纹。
  * 运行方式：由 Bun test 收集本文件用例；修改对应模块时针对该文件回归验证。
  */
 import {LocalQueue} from '../execution-queue/store';
 import {withLocalExecution,PendingLocalCommit,withLocalQueueRoot,localQueue} from '../execution-queue/runtime';
 import {test,expect,beforeAll,afterAll} from 'bun:test';
-import {mkdtemp,rm,mkdir,writeFile,realpath} from 'node:fs/promises';
+import {mkdtemp,rm,mkdir,writeFile,realpath,symlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import type {Pool} from 'pg';
 
 import {enqueueAuthoring,runNextAuthoring,inputDigest} from './jobs';
+import {runAuthoring} from './executor';
 import {scanProjectPrompt} from '../rule-files';
 import {canonicalJson} from '../../shared/workflow-config';
 import {AUTHORING_FIXED_PROMPT,defaultSolutionAnchors,SOLUTION_ANCHOR_PROMPT} from '../../shared/step-prompts';
@@ -105,6 +106,26 @@ test('上传材料原文件名从数据库传入作者并用于公开题包表�
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 
+test.each(['豆包高经济价值','豆包高经济价值-返修'])('%s 派发保留可见正文和锚点，跳过历史整理建议及组合查询',async parent=>{
+ const f=await projectFixture();
+ try{
+  f.state.parentName=parent;
+  f.state.library='redacted';
+  f.state.preparation=true;
+  f.state.text='可见证据正文\n隐藏裁判结果正文';
+  await enqueueAuthoring(f.pool,'workflow');
+  expect(f.saved.input).not.toHaveProperty('material_scope');
+  expect(f.saved.config.solution_anchors).toBe(true);
+  expect(f.calls.some(call=>call.sql.includes("s.result->'material_scope_selection'"))).toBe(false);
+  f.state.job=f.saved;
+  let received:any;
+  await runNextAuthoring(f.pool,join(f.root,'storage'),async options=>{received=options;return authored;});
+  expect(received.material_scope).toBeUndefined();
+  expect(received.materials[0].text).toContain('可见证据正文');
+  expect(received.materials[0].text).not.toContain('隐藏裁判结果正文');
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
 test('整理快照含隐藏文书时只把可见脱敏正文交给出题Agent并保存实际交付成果',async()=>{
  const f=await projectFixture();let received:any;try{
   f.state.library='redacted';f.state.preparation=true;f.state.text='可见证据正文\n隐藏裁判结果正文';
@@ -134,10 +155,14 @@ test.each([
   const {digest,...input}=f.saved.input;expect(inputDigest(input)).toBe(digest);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
-test('解题锚点缺省仅匹配两个主项目，未知、同名前缀和其他项目不继承',()=>{
+test('解题锚点缺省匹配豆包法律（含返修）、ALE专家出题与 LegalWorld，未知、同名前缀和其他项目不继承',()=>{
  expect(defaultSolutionAnchors(null,'ALE专家出题 - 第一期')).toBe(true);
  expect(defaultSolutionAnchors('豆包高经济价值')).toBe(true);
- for(const name of ['ALE','豆包高经济价值-医疗','豆包高经济价值-返修','其他',undefined]){
+ expect(defaultSolutionAnchors('豆包高经济价值-返修')).toBe(true);
+ expect(defaultSolutionAnchors(null,'豆包高经济价值-返修 - 第六期')).toBe(true);
+ expect(defaultSolutionAnchors('LegalWorld')).toBe(true);
+ expect(defaultSolutionAnchors(null,'LegalWorld - 第一期')).toBe(true);
+ for(const name of ['ALE','豆包高经济价值-医疗','其他',undefined]){
   expect(defaultSolutionAnchors(name)).toBe(false);
  }
 });
@@ -161,6 +186,86 @@ test.each([
   expect(active).toBe(enabled);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
+test.each([
+ {provider:'codex',mode:'goal'},
+ {provider:'codex',mode:'fork'},
+ {provider:'agy',mode:'goal'},
+ {provider:'agy',mode:'fork'},
+ {provider:'codex',mode:'standard'},
+] as const)('冻结并传递 $provider 单次作者模式 $mode 并核对默认指纹兼容性',async({provider,mode})=>{
+ const f=await projectFixture();
+ try{
+  await enqueueAuthoring(f.pool,'workflow',{provider,authoring_mode:mode});
+  f.state.job=f.saved;
+  const {authoring_mode,digest,...rest}=f.saved.input;
+  expect(authoring_mode).toBe(mode==='standard'?undefined:mode);
+  expect(digest).toBe(inputDigest({...rest,authoring_mode}));
+  expect(digest===inputDigest(rest)).toBe(mode==='standard');
+  let consumed:unknown;
+  await runNextAuthoring(f.pool,f.root,async options=>{consumed=options;return authored;});
+  expect(consumed).toMatchObject({provider,authoring_mode:mode});
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+test.each(['codex','agy'] as const)('%s 的项目目标单独冻结，保留完整 Skill，消费时不读新版目标',async provider=>{
+ const f=await projectFixture();
+ try{
+  f.state.parentName='豆包高经济价值-返修';
+  const path=join(f.root,'GOAL.md');
+  const text='# 本题目标\n按完整手册执行。\n';
+  const entry='---\nname: fixture\ndescription: author\n---\n'+'题'.repeat(4001);
+  await writeFile(join(f.skill,'SKILL.md'),entry);
+  const original=await scanProjectPrompt(f.root,f.skill);
+  await writeFile(path,text);
+  await enqueueAuthoring(f.pool,'workflow',{provider,authoring_mode:'goal'});
+  const input=f.saved.input;
+  expect(input.authoring_goal).toEqual({text,sha256:hash(text)});
+  expect(input.project_prompt).toEqual(original);
+  expect(input.digest).toBe(inputDigest(input));
+  expect(input.digest).not.toBe(inputDigest({...input,authoring_goal:undefined}));
+  await writeFile(path,'新版目标');
+  f.state.job=f.saved;
+  let consumed:Parameters<typeof runAuthoring>[0]|undefined;
+  await runNextAuthoring(f.pool,f.root,async options=>{consumed=options;return authored;});
+  expect(consumed?.goal_text).toBe(text);
+  expect(consumed?.project_context?.source_digest).toBe(original.source_digest);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+test('项目目标存在但损坏时拒绝 Goal，普通和分支模式不读取它',async()=>{
+ const f=await projectFixture();
+ try{
+  const path=join(f.root,'GOAL.md');
+  for(const contents of ['  ', '字'.repeat(4001),new Uint8Array([0xff])]){
+   await writeFile(path,contents);
+   await expect(enqueueAuthoring(f.pool,'workflow',{provider:'codex',authoring_mode:'goal'})).rejects.toThrow('GOAL.md');
+  }
+  await rm(path);
+  await symlink(join(f.skill,'SKILL.md'),path);
+  await expect(enqueueAuthoring(f.pool,'workflow',{provider:'agy',authoring_mode:'goal'})).rejects.toThrow('符号链接');
+  expect(f.saved).toBeUndefined();
+  for(const mode of ['standard','fork'] as const){
+   await enqueueAuthoring(f.pool,'workflow',{provider:'codex',authoring_mode:mode});
+   expect(f.saved.input.authoring_goal).toBeUndefined();
+  }
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+test('Codex Goal 入口原文按字符检查，超长在入队前拒绝，已绑定的旧 Skill 不能被后续改动替代',async()=>{
+ const f=await projectFixture();
+ try{
+  const entry=join(f.skill,'SKILL.md');
+  const text='---\nname: fixture\ndescription: author\n---\n'.padEnd(4000,'题');
+  await writeFile(entry,text+'字');
+  await expect(enqueueAuthoring(f.pool,'workflow',{authoring_mode:'goal'})).rejects.toThrow('4000');
+  expect(f.saved).toBeUndefined();
+  await writeFile(entry,text);
+  await enqueueAuthoring(f.pool,'workflow',{authoring_mode:'goal'});
+  f.state.job=f.saved;
+  await writeFile(entry,text.slice(0,-1)+'改');
+  let called=false;
+  await runNextAuthoring(f.pool,f.root,async()=>{called=true;return authored;});
+  expect(called).toBe(false);
+  expect(f.calls.some(c=>c.sql.startsWith("UPDATE ai_distill.step_attempts SET status='failed'"))).toBe(true);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
 test('active attempts are reused while terminal reauthoring creates a new attempt',async()=>{
  const f=await projectFixture();try{
   const first=await enqueueAuthoring(f.pool,'workflow');f.state.reuse=first.id;
@@ -182,6 +287,33 @@ test.each([
   if(reasonCode==='codex_timeout')expect(failed!.values[2]).not.toContain('已有草稿');
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
+test.each(['默认','专项'])('Worker 以派发选定的%s Skill 为作者 cwd，项目与题目私有目录独立',async choice=>{
+ const f=await projectFixture();
+ try{
+  const custom=join(f.root,'skills','special');
+  await mkdir(custom,{recursive:true});
+  await writeFile(join(custom,'SKILL.md'),'---\nname: special\ndescription: custom\n---\n专项规则');
+  const selected=await realpath(choice==='默认'?f.skill:custom);
+  await enqueueAuthoring(f.pool,'workflow',choice==='默认'?{}:{skill_path:'special'});
+  f.state.job=f.saved;
+  expect(f.saved.input.project_prompt.skill_path).toBe(selected);
+  expect(f.saved.input.project_prompt.workspace_path).toBe(await realpath(f.root));
+  let cwd:string|undefined;
+  let authorDir:string|undefined;
+  await runNextAuthoring(f.pool,join(f.root,'storage'),options=>runAuthoring({
+   ...options,
+   execute:async call=>{
+    cwd=call.working_directory;
+    authorDir=call.directory;
+    return {result:call.validate(authored.draft),session_id:'fixture',usage:null,duration_ms:1,diagnostic_path:'fixture',provider:'fixture',model:call.model};
+   },
+  }));
+  expect(cwd).toBe(selected);
+  expect(authorDir).toContain(join('private','authoring-'));
+  expect(await Bun.file(join(selected,'output','result.json')).exists()).toBe(false);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
 test('出题任务冻结项目级超时并传入作者执行器',async()=>{
  const f=await projectFixture();try{
   f.state.projectConfig.timeout_ms=3600000;await enqueueAuthoring(f.pool,'workflow');f.state.job=f.saved;
@@ -468,7 +600,12 @@ async function withLocalMode<T>(root:string,run:()=>Promise<T>){
 }
 test('网页出题派发冻结网页设置、登记web通道且不带Codex模型字段',async()=>{
  const f=await projectFixture();try{
-  await withLocalMode(f.root,()=>enqueueAuthoring(f.pool,'workflow',{web:{provider:'gemini',thinking:true}}));
+  const web={provider:'gemini',mode:'offline',task:'redact-123e4567-e89b-42d3-a456-426614174002'} as const;
+  await withLocalMode(f.root,async()=>{
+   await expect(enqueueAuthoring(f.pool,'workflow',{web})).rejects.toThrow('离线出题任务键');
+   expect(f.saved).toBeUndefined();
+   await enqueueAuthoring(f.pool,'workflow',{web:{provider:'gemini',thinking:true}});
+  });
   expect(f.saved.config.provider).toBe('web');expect(f.saved.config.web).toEqual({provider:'gemini',thinking:true});
   expect(f.saved.config).not.toHaveProperty('model');expect(f.saved.config).not.toHaveProperty('reasoning_effort');
   const dispatch=f.calls.find(c=>c.sql.startsWith('INSERT INTO ai_distill.execution_dispatches'));
@@ -479,6 +616,8 @@ test('网页出题派发冻结网页设置、登记web通道且不带Codex模型
 test('项目步骤配置本身为网页出题时同样走web通道；非法网页设置被拒绝',async()=>{
  const f=await projectFixture();try{
   f.state.projectConfig={provider:'web',web:{provider:'deepseek'}};
+  await expect(enqueueAuthoring(f.pool,'workflow',{authoring_mode:'goal'})).rejects.toThrow('仅支持本地');
+  expect(f.saved).toBeUndefined();
   await withLocalMode(f.root,()=>enqueueAuthoring(f.pool,'workflow'));
   expect(f.saved.config).toMatchObject({provider:'web',web:{provider:'deepseek'}});
   expect(f.calls.find(c=>c.sql.startsWith('INSERT INTO ai_distill.execution_dispatches'))?.values[3]).toBe('web');
@@ -510,6 +649,23 @@ test('前置关卡冻结输入锁定既保护原件哈希又显式允许补充en
   expect(receivedPrompt).toContain('逐字节原样保留');
   expect(receivedPrompt).toContain('environment_files');
   expect(receivedPrompt).not.toContain('唯一权威锁定路径');
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('db_text前置锁在出题执行时不生成raw_files并严格核验数据库文本SHA-256',async()=>{
+ const f=await projectFixture();let received:any;try{
+  await enqueueAuthoring(f.pool,'workflow');
+  const txtSha=hash(f.state.text);
+  const withDbText={...f.saved.input,custom_before_gates:{test_db_lock:{input_mode:'db_text',locked_input_materials:[{index:1,authoring_attachment_name:'附件1.txt',input_material_path:'输入材料/附件1.txt',format:'txt',source_sha256:txtSha,sha256:txtSha,bytes:Buffer.byteLength(f.state.text,'utf8')}]}}};
+  f.state.job={...f.saved,input:{...withDbText,digest:inputDigest(withDbText)}};
+  await runNextAuthoring(f.pool,join(f.root,'storage'),async options=>{received=options;return authored;});
+  expect(received.raw_files).toBeUndefined();
+  expect(received.materials[0]?.text).toBe(f.state.text);
+  expect(received.materials[0]?.sha256).toBe(txtSha);
+  const badDbText={...f.saved.input,custom_before_gates:{test_db_lock:{input_mode:'db_text',locked_input_materials:[{index:1,authoring_attachment_name:'附件1.txt',input_material_path:'输入材料/附件1.txt',format:'txt',source_sha256:txtSha,sha256:'0'.repeat(64),bytes:10}]}}};
+  f.state.job={...f.saved,id:'attempt-bad-db-text',input:{...badDbText,digest:inputDigest(badDbText)}};
+  await runNextAuthoring(f.pool,join(f.root,'storage'),async()=>{throw new Error('不应进入模型执行');});
+  expect(f.calls.some(c=>c.sql.startsWith("UPDATE ai_distill.step_attempts SET status='failed'")&&JSON.stringify(c.values).includes('authoring_input_binding_changed'))).toBe(true);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 

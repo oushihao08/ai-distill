@@ -1,4 +1,4 @@
-/** 验证出题分文件输入、指令顺序、标答保密及返修边界；使用注入执行器，不调用真实模型。 */
+/** 验证出题分文件输入、目标与手册分离、指令顺序、标答保密及返修边界；使用注入执行器，不调用真实模型。 */
 import {test,expect} from 'bun:test';
 import {mkdtemp,rm,mkdir,writeFile,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -6,6 +6,47 @@ import {tmpdir} from 'node:os';
 import {runAuthoring,renderPrivateQuestionPackage} from './executor';
 
 const draft={task_name:'合同金额核算',task_type:'金额计算',header:{industry_l1:'待确认',industry_l2:'待确认',task_form:'single_round' as const,occupation_l1:'待确认',occupation_l2:'待确认'},question:'合同金额是多少？',attachment_ids:['artifact-1'],rubric:[{id:'amount',criterion:'准确写明100元；错误得零分',max_score:1}],answer_approach:'核对合同金额条款',reference_answer:'内部标答：合同金额100元',answer_requirements:{input_mode:'text' as const,output_mode:'text' as const,tools:[]}};
+
+test('本地作者实跑批读和跨进程底稿，失败项保留且同名写入不覆盖', async()=>{
+ const root=await mkdtemp(join(tmpdir(),'author-work-'));
+ try{
+  const task=options(root,async call=>{
+   const input=join(call.directory,'input');
+   const run=(...args:string[])=>Bun.spawnSync(['python3','-B',...args],{cwd:input});
+   const read=run('author_work.py','2:2-','3','1','2:1');
+   expect(read.exitCode).toBe(1);
+   expect(read.stdout.toString()).toBe('[附件2 2-3/3]\n乙\n丙\n[附件1 1-1/1]\n合同金额100元\n[附件2 1-1/3]\n甲\n');
+   expect(read.stderr.toString()).toContain('附件序号越界');
+   const save=run('-c',`import author_work as w
+parts = w.batch(first=lambda: 9 * 3, second=lambda: 1 / 0)
+assert parts["first"]["value"] == 27 and not parts["second"]["ok"]
+w.save("v1", {"amount": parts["first"]["value"], "source": "2:2"})`);
+   expect(save.stderr.toString()).toBe('');
+   expect(save.exitCode).toBe(0);
+   expect(run('-c','import author_work as w; w.save("v1", 0)').exitCode).not.toBe(0);
+   expect(run('-c','import author_work as w; w.save("../x", 0)').exitCode).not.toBe(0);
+   expect(run('-c','import author_work as w; w.save("other", {1: 5, "1": 4})').exitCode).not.toBe(0);
+   const load=run('-c','import author_work as w; assert w.load("v1") == {"amount":27,"source":"2:2"}');
+   expect(load.exitCode).toBe(0);
+   return {result:draft,session_id:'fixture',usage:null,duration_ms:1};
+  });
+  task.materials.push({id:'artifact-2',sha256:'c'.repeat(64),text:'甲\n乙\n丙'});
+  const result=await runAuthoring(task);
+  expect(result.draft).toEqual(draft);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('网页作者不接收本地工具或调用提示', async()=>{
+ const root=await mkdtemp(join(tmpdir(),'author-web-local-'));
+ try{
+  const task=options(root,async call=>{
+   expect(await Bun.file(join(call.directory,'input','author_work.py')).exists()).toBe(false);
+   expect(call.prompt).not.toContain('author_work.py');
+   return {result:draft,session_id:'fixture',usage:null,duration_ms:1};
+  });
+  await runAuthoring({...task,provider:'web'});
+ }finally{await rm(root,{recursive:true,force:true});}
+});
 async function finish(call:any,result:any){
  if(call.execution_profile==='fresh_authoring'&&result?.result){
   const input=await Bun.file(join(call.directory,'input/input.json')).json();
@@ -16,6 +57,29 @@ async function finish(call:any,result:any){
  return result;
 }
 const options=(root:string,execute:(options:any)=>Promise<any>)=>({root,workspace_path:root,question:'合同金额是多少？',materials:[{id:'artifact-1',sha256:'a'.repeat(64),text:'合同金额100元'}],rules:{version_id:'rules-1',source_digest:'b'.repeat(64),files:[{path:'skill/SKILL.md',text:'根据材料和本期规则出题，不得编造规则。'}, {path:'skill/assets/template.docx',bytes:new Uint8Array([80,75,3,4])}]},model:'fixture-model',reasoning_effort:'medium',execute:async(call:any)=>finish(call,await execute(call))});
+test('本地出题把冻结入口原文作为独立目标，Codex 超限在调用前拒绝',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'author-native-'));
+ try{
+  const objective='# 目标\n\n使用给定材料。\n';
+  const task=options(root,async call=>{
+   expect(call.authoring_session).toEqual({mode:'goal',objective});
+   expect(await Bun.file(join(call.directory,'input','author_work.py')).exists()).toBe(true);
+   expect(call.prompt).toContain('author_work.py');
+   const delivery=await Bun.file(join(call.directory,'input/delivery.json')).json();
+   expect(delivery.schema).toBeDefined();
+   return {result:draft,session_id:'fixture',usage:null,duration_ms:1,diagnostic_path:'private',provider:'codex',model:'gpt-6.3-astra'};
+  });
+  const input={...task,provider:'codex',model:'gpt-6.3-astra',authoring_mode:'goal' as const};
+  const entry=task.rules.files[0]!;
+  entry.text=objective;
+  await runAuthoring(input);
+  entry.text='字'.repeat(4001);
+  await expect(runAuthoring(input)).rejects.toThrow('4000');
+  await runAuthoring({...input,root:join(root,'separate-goal'),goal_text:objective});
+  await expect(runAuthoring({...input,goal_text:' '})).rejects.toThrow('GOAL.md');
+  await expect(runAuthoring({...input,goal_text:'字'.repeat(4001)})).rejects.toThrow('4000');
+ }finally{await rm(root,{recursive:true,force:true});}
+});
 test('上传附件没有目录清单时，索引和真实渲染器使用附件原文件名',async()=>{
  const root=await mkdtemp(join(tmpdir(),'author-upload-name-'));
  try{
@@ -135,8 +199,8 @@ test('出题记事本仅挂载给开启的作者，按卡恢复、保护冻结�
    const delivery=await Bun.file(join(call.directory,'input/delivery.json')).json();
    expect(delivery.solution_anchors).toBe(true);
    expect(delivery.schema.required).toContain('reference_answer');
-   expect(delivery.schema.properties).not.toHaveProperty('reference_files');
-   expect(delivery.schema.required).not.toContain('reference_files');
+   expect(delivery.schema.properties).toHaveProperty('reference_files');
+   expect(delivery.schema.required).toContain('reference_files');
    const python=Bun.which('python3');
    if(!python)throw new Error('记事本需要 python3');
    expect(await Bun.file(tool).bytes()).toEqual(await Bun.file(new URL('./solution_anchors.py',import.meta.url)).bytes());
@@ -287,10 +351,10 @@ test('Work交付说明冻结附件映射名称，作者不依赖不存在的模�
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
-test('ALE专家出题及 B 组直调旧快照时隔离整理文件、提示路径和组合选择，保留附件与交办',async()=>{
+test('豆包法律及返修、ALE专家出题及 B 组直调旧快照时隔离整理文件、提示路径和组合选择，保留附件与交办',async()=>{
  const scope={preparation_id:'prep',result:{format:'material-preparation-v2' as const,package_summary:'摘要',documents:[],combinations:[],warnings:[]},used_combinations:[{direction:'方向',scene:'场景'}]};
- for(const project_name of ['ALE专家出题','ALE专家出题-B组对照 - 第一期']){
-  const root=await mkdtemp(join(tmpdir(),'author-ale-scope-'));
+ for(const project_name of ['豆包高经济价值 - 第九期','豆包高经济价值-返修 - 第六期二次返修','ALE专家出题','ALE专家出题-B组对照 - 第一期']){
+  const root=await mkdtemp(join(tmpdir(),'author-no-advice-'));
   try{
    const task=options(root,async call=>{
     const input=await Bun.file(join(call.directory,'input/input.json')).json();
@@ -324,4 +388,29 @@ test('内部设计选择元数据不进入公开或完整题包正文',async()=>
   expect(result.draft.material_scope_selection).toEqual(value.material_scope_selection);
   expect(result.package_text).not.toContain('内部方向标记');expect(renderPrivateQuestionPackage({question:'题'},result.draft)).not.toContain('内部工作标记');
  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('豆包法律主项目及返修隐藏作答端配置，保留工具名和必填的需求及标答附件',async()=>{
+ for(const project_key of ['豆包高经济价值','豆包高经济价值-返修']){
+  const root=await mkdtemp(join(tmpdir(),'author-doubao-ref-'));
+  try{
+   const task=options(root,async call=>{
+    const input=await Bun.file(join(call.directory,'input/input.json')).json();
+    const delivery=await Bun.file(join(call.directory,'input/delivery.json')).json();
+    expect(input).not.toHaveProperty('answer_capabilities');
+    expect(delivery).not.toHaveProperty('answer_capabilities');
+    expect(delivery).not.toHaveProperty('capability_scope');
+    expect(delivery.registered_tool_names).toContain('artifact_write');
+    expect(delivery.schema.required).toContain('answer_requirements');
+    expect(delivery.schema.properties.answer_requirements.properties.output_mode.enum).toEqual(['text','file']);
+    expect(delivery.schema.properties).toHaveProperty('reference_files');
+    expect(delivery.schema.required).toContain('reference_files');
+    expect(call.prompt).toContain('reference_files');
+    const withRefs={...draft,reference_files:[{name:'意见.docx',pdf:true,paragraphs:[1]}]};
+    return{result:call.validate(withRefs),session_id:'fixture',usage:null,duration_ms:1};
+   });
+   const res=await runAuthoring({...task,project_key,answer_capabilities:{server_tools:[],local_tools:[]}});
+   expect((res.draft as any).reference_files).toEqual([{name:'意见.docx',pdf:true,paragraphs:[1]}]);
+  }finally{await rm(root,{recursive:true,force:true});}
+ }
 });

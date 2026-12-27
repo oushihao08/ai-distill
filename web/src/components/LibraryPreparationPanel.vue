@@ -54,7 +54,8 @@ watch(selectedId,()=>{content.value=[];});
 onBeforeUnmount(()=>{generation++;});
 </script>
 <template><Column :gap="20">
- <Row wrap x="between" y="center" :gap="12"><p class="text-sm text-muted flex-1 min-w-0">整理材料摘要、文书清单与可支持的任务范围，可跳过此步骤。</p><Row :gap="8"><v-btn variant="text" :loading="busy" :disabled="busy" @click="load">刷新</v-btn><v-btn color="primary" :disabled="busy||!available" @click="start">{{ selected?'重新整理':'Agent整理' }}</v-btn></Row></Row>
+ <v-alert type="warning" variant="tonal">材料整理功能当前已暂时废弃（所有环境默认关闭），完成脱敏后即可直接加载建题与导出 DOCX/PDF，本面板仅保留历史整理记录查看。</v-alert>
+ <Row wrap x="between" y="center" :gap="12"><p class="text-sm text-muted flex-1 min-w-0">【暂时废弃】历史材料整理摘要、文书清单与任务范围仅作只读查阅。</p><Row :gap="8"><v-btn variant="text" :loading="busy" :disabled="busy" @click="load">刷新</v-btn><v-btn color="primary" :disabled="busy||!available" @click="start">{{ selected?'重新整理':'Agent整理' }}</v-btn></Row></Row>
  <v-alert v-if="!available" type="info" variant="tonal">当前服务尚未启用材料整理，可继续创建题目。</v-alert>
  <v-alert v-if="notice" type="info" variant="tonal" role="status">{{ notice }}</v-alert>
  <v-alert v-if="error" type="warning" variant="tonal" role="alert">{{ error }}。可继续使用完整材料。</v-alert>

@@ -1,8 +1,6 @@
 /**
- * 职责：ALE 专家出题可选本地预演。默认 pilot_platform_2slots，深审通过后由 gpt-6.1-sol / medium 单模盲答，不阻断归档。
- *       对齐官方指南三阶段审核与盲测链路：
- *       - 第一波默认单槽深度评测（`stage1_review` + 参考结果 `100/100`）；显式传入 `preset: "stage1_review_only"` 时仅跑 1 槽 Stage 1 深度评测（0 盲答，低成本交前自查）；显式传入 `preset: "formal_platform_redteam_5slots"` 时改为并发 3 路零清单红队；
- *       - 正式预设第二波仍由 neon 与 hydrogen 双模并发，独立裁判评分。单模摸底不产生双模结算资格。
+ * 职责：ALE 专家出题可选本地预演。默认关闭阶段一红黄牌深审与参考 100 分门禁，直接运行盲测（pilot_platform_2slots 单模 gpt-6.1-sol / medium；formal_platform_3slots 双模并发 agy:gemini-4-neon 与 agy:gemini-4-hydrogen），不阻断归档。
+ *       仅在显式传入 enable_stage1_review: true、或显式选用 stage1_review_only / formal_platform_redteam_5slots 时才运行阶段一红黄牌深审。
  *       保留在途盲测产物自动落盘 `blind-cache/<public_input_digest>/`，支持 `--regrade-only` 与数学必超均分早停。
  * 主要公开入口：`resolveAleExpertEvalPolicy()`、`planAleExpertEvalSubRuns()`、`executeAleExpertEvalSubRun()`、`buildAleExpertEvalRepairEvaluation()`。
  */
@@ -59,6 +57,7 @@ export interface AleExpertEvalPolicy {
   require_nonzero_blind: boolean;
   allow_manual_review_anomalies: boolean;
   allow_stage1_yellow_waiver: boolean;
+  enable_stage1_review: boolean;
   audit_consensus_zero: boolean;
   buyer_checklist?: string[];
   timeout_minutes: number;
@@ -115,6 +114,11 @@ export function resolveAleExpertEvalPolicy(options?: Record<string, unknown>): A
     ? options!.buyer_checklist.map((x) => String(x)).filter((s) => s.trim().length > 0)
     : undefined;
 
+  const enableStage1Review =
+    preset === 'stage1_review_only' || preset === 'formal_platform_redteam_5slots'
+      ? true
+      : options?.enable_stage1_review === true;
+
   let slots: AleExpertSubRunSlotSpec[];
   if (Array.isArray(options?.slots) && options.slots.length > 0) {
     slots = options.slots.map((raw: any, idx: number) => {
@@ -151,13 +155,17 @@ export function resolveAleExpertEvalPolicy(options?: Record<string, unknown>): A
     const m1 = parseProviderAndModel(requestedSolver || defaultSolver);
     const pilotEffort = frozenEffort || requestedEffort || (legacyReview ? 'high' : 'medium');
     slots = [
-      {
-        sub_run_key: 'stage1_review',
-        role: 'stage1_review',
-        provider: reviewerParsed.provider,
-        model: reviewerParsed.model,
-        reasoning_effort: defaultEffort,
-      },
+      ...(enableStage1Review
+        ? [
+            {
+              sub_run_key: 'stage1_review',
+              role: 'stage1_review' as const,
+              provider: reviewerParsed.provider,
+              model: reviewerParsed.model,
+              reasoning_effort: defaultEffort,
+            },
+          ]
+        : []),
       {
         sub_run_key: 'stage2_blind_model_1',
         role: 'stage2_blind_eval',
@@ -180,13 +188,17 @@ export function resolveAleExpertEvalPolicy(options?: Record<string, unknown>): A
       );
     }
     slots = [
-      {
-        sub_run_key: 'stage1_review',
-        role: 'stage1_review',
-        provider: reviewerParsed.provider,
-        model: reviewerParsed.model,
-        reasoning_effort: defaultEffort,
-      },
+      ...(enableStage1Review
+        ? [
+            {
+              sub_run_key: 'stage1_review',
+              role: 'stage1_review' as const,
+              provider: reviewerParsed.provider,
+              model: reviewerParsed.model,
+              reasoning_effort: defaultEffort,
+            },
+          ]
+        : []),
       {
         sub_run_key: 'stage2_blind_model_1',
         role: 'stage2_blind_eval',
@@ -274,9 +286,15 @@ export function resolveAleExpertEvalPolicy(options?: Record<string, unknown>): A
 
   const hasStage1Slot = slots.some((s) => s.role === 'stage1_review');
   const blindSlots = slots.filter((s) => s.role === 'stage2_blind_eval');
-  if (!hasStage1Slot || (preset !== 'stage1_review_only' && blindSlots.length === 0)) {
+  if (slots.length === 0) {
+    throw new Error('ALE专家出题 评测槽位配置无效：槽位列表不能为空');
+  }
+  if (preset === 'stage1_review_only' && !hasStage1Slot) {
+    throw new Error('ALE专家出题 评测槽位配置无效：stage1_review_only 必须包含至少 1 个阶段一深审槽位(stage1_review)');
+  }
+  if (preset !== 'stage1_review_only' && blindSlots.length === 0) {
     throw new Error(
-      'ALE专家出题 评测槽位配置无效：必须同时包含至少 1 个阶段一深审槽位(stage1_review)与至少 1 个阶段二盲测槽位(stage2_blind_eval)',
+      'ALE专家出题 评测槽位配置无效：必须包含至少 1 个阶段二盲测槽位(stage2_blind_eval)',
     );
   }
   const blindModels = blindSlots.map((s) => `${s.provider}:${s.model}`);
@@ -328,6 +346,7 @@ export function resolveAleExpertEvalPolicy(options?: Record<string, unknown>): A
     require_nonzero_blind: !allowManualReviewAnomalies && options?.require_nonzero_blind !== false,
     allow_manual_review_anomalies: allowManualReviewAnomalies,
     allow_stage1_yellow_waiver: allowStage1YellowWaiver,
+    enable_stage1_review: hasStage1Slot,
     audit_consensus_zero: auditConsensusZero,
     ...(buyerChecklist && buyerChecklist.length > 0 ? { buyer_checklist: buyerChecklist } : {}),
     timeout_minutes: timeoutMinutes,
@@ -463,6 +482,7 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
         force_fresh_blind: policy.force_fresh_blind,
         ...(policy.allow_manual_review_anomalies ? { allow_manual_review_anomalies: true } : {}),
         ...(policy.allow_stage1_yellow_waiver ? { allow_stage1_yellow_waiver: true } : {}),
+        enable_stage1_review: policy.enable_stage1_review,
         ...(allowBuyerChecklist && policy.buyer_checklist?.length
           ? { buyer_checklist: policy.buyer_checklist }
           : {}),
@@ -516,7 +536,7 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
     .filter((r): r is RecordedSubRun => Boolean(r && r.status === 'succeeded'));
   const missingBlindSpecs = blindSlotSpecs.filter((s) => !byKey.has(s.sub_run_key)).map(toPlannedSpec);
 
-  if (finishedStage1Runs.length === stage1SlotSpecs.length && missingBlindSpecs.length > 0) {
+  if (stage1SlotSpecs.length > 0 && finishedStage1Runs.length === stage1SlotSpecs.length && missingBlindSpecs.length > 0) {
     const { stage1Verdict, refScore100, redHits, yellowHits, stage1Defects } = aggregateStage1Runs(finishedStage1Runs);
 
     const stage1BlockReasons: string[] = [];
@@ -556,15 +576,23 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
     }
   }
 
-  // 3. 第二波：阶段一已通过（Accept + 0红0黄 + 100/100），单波原子齐发全部阶段二异构盲测槽位
+  // 3. 第二波：阶段一已通过（或已默认关闭阶段一红黄牌），单波原子齐发全部阶段二异构盲测槽位
   if (missingBlindSpecs.length > 0 && !coAbortedRun) {
+    if (stage1SlotSpecs.length === 0 && finishedSlots.length === 0) {
+      const epoch = String(ctx.options?.group_epoch ?? 'default');
+      evalAbortCoordinator.resetGroup(`${ctx.workflow_id}:${ctx.source_digest}:${epoch}`);
+    }
     return {
       action: 'enqueue',
       next_sub_runs: missingBlindSpecs,
-      progress_label: `阶段一已通过，单波入队 ${missingBlindSpecs.length} 槽阶段二盲测（已完成 ${finishedSlots.length}/${policy.slots.length}）`,
+      progress_label:
+        stage1SlotSpecs.length === 0
+          ? `已默认关闭阶段一红黄牌，单波入队 ${missingBlindSpecs.length} 槽盲测`
+          : `阶段一已通过，单波入队 ${missingBlindSpecs.length} 槽阶段二盲测（已完成 ${finishedSlots.length}/${policy.slots.length}）`,
       summary: {
         preset: policy.preset,
         phase: 'stage2_blind_eval',
+        stage1_review_enabled: stage1SlotSpecs.length > 0,
         total_required: policy.slots.length,
         completed_count: finishedSlots.length,
       },
@@ -717,26 +745,34 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
   // 5. 全员屏障收齐，统一执行阶段一、阶段二与阶段 2.5 平台规则裁决
   const failures: string[] = [];
 
+  const stage1Enabled = stage1SlotSpecs.length > 0;
   const stage1Runs = finishedSlots.filter(
     (r) => r.result?.role === 'stage1_review' || r.sub_run_key === 'stage1_review' || r.sub_run_key.startsWith('stage1_'),
   );
-  const { stage1Verdict, refScore100, redHits, yellowHits, stage1Defects } = aggregateStage1Runs(stage1Runs);
+  const aggregatedStage1 = aggregateStage1Runs(stage1Runs);
+  const stage1Verdict = stage1Enabled ? aggregatedStage1.stage1Verdict : 'Skipped';
+  const refScore100 = stage1Enabled ? aggregatedStage1.refScore100 : null;
+  const redHits = stage1Enabled ? aggregatedStage1.redHits : [];
+  const yellowHits = stage1Enabled ? aggregatedStage1.yellowHits : [];
+  const stage1Defects = stage1Enabled ? aggregatedStage1.stage1Defects : [];
 
-  if (stage1Runs.length === 0) {
-    failures.push('缺少阶段一红黄牌深度审核与参考结果满分核验记录');
-  } else {
-    if (redHits.length > 0) {
-      failures.push(`阶段一命中红牌（${redHits.length} 项）：${redHits.join('；')}`);
-    }
-    if (!policy.allow_stage1_yellow_waiver) {
-      if (yellowHits.length > 0) {
-        failures.push(`阶段一命中黄牌（${yellowHits.length} 项）：${yellowHits.join('；')}`);
+  if (stage1Enabled) {
+    if (stage1Runs.length === 0) {
+      failures.push('缺少阶段一红黄牌深度审核与参考结果满分核验记录');
+    } else {
+      if (redHits.length > 0) {
+        failures.push(`阶段一命中红牌（${redHits.length} 项）：${redHits.join('；')}`);
       }
-      if (Math.round(refScore100 * 10) !== 1000) {
-        failures.push(`阶段一参考结果独立盲评得分为 ${refScore100.toFixed(1)}/100（必须精确等于 100/100）`);
-      }
-      if (stage1Verdict !== 'Accept' && failures.length === 0) {
-        failures.push(`阶段一深度审核结论为 Revise：${stage1Defects.join('；') || '请核查审核报告'}`);
+      if (!policy.allow_stage1_yellow_waiver) {
+        if (yellowHits.length > 0) {
+          failures.push(`阶段一命中黄牌（${yellowHits.length} 项）：${yellowHits.join('；')}`);
+        }
+        if (Math.round((refScore100 ?? 0) * 10) !== 1000) {
+          failures.push(`阶段一参考结果独立盲评得分为 ${(refScore100 ?? 0).toFixed(1)}/100（必须精确等于 100/100）`);
+        }
+        if (stage1Verdict !== 'Accept' && failures.length === 0) {
+          failures.push(`阶段一深度审核结论为 Revise：${stage1Defects.join('；') || '请核查审核报告'}`);
+        }
       }
     }
   }
@@ -779,26 +815,30 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
   const stage25Settleable =
     stage25SlotSpecs.length === 0 ||
     (Boolean(stage25Run) && s25RedHits.length === 0 && s25YellowHits.length === 0 && s25Verdict === 'Accept');
+  const stage1Settleable =
+    !stage1Enabled ||
+    (stage1Verdict === 'Accept' &&
+      redHits.length === 0 &&
+      yellowHits.length === 0 &&
+      Math.round((refScore100 ?? 0) * 10) === 1000);
   const platformSettleable =
     blindScores.length >= 2 &&
-    stage1Verdict === 'Accept' &&
-    redHits.length === 0 &&
-    yellowHits.length === 0 &&
-    Math.round(refScore100 * 10) === 1000 &&
+    stage1Settleable &&
     allBlindCompleted &&
     stage25Settleable &&
     meanScore < 80.0 - 1e-6;
 
   const stage1HasYellowDeviation =
+    stage1Enabled &&
     stage1Runs.length > 0 &&
     redHits.length === 0 &&
-    (yellowHits.length > 0 || Math.round(refScore100 * 10) !== 1000 || stage1Verdict !== 'Accept');
+    (yellowHits.length > 0 || Math.round((refScore100 ?? 0) * 10) !== 1000 || stage1Verdict !== 'Accept');
   const stage1YellowWaived = policy.allow_stage1_yellow_waiver && stage1HasYellowDeviation;
 
   const manualReviewTriggers: string[] = [];
   if (stage1YellowWaived) {
     manualReviewTriggers.push(
-      `阶段一存在人工豁免黄牌（0红/${yellowHits.length}黄，参考=${refScore100.toFixed(1)}分，经用户显式授权豁免放行）`,
+      `阶段一存在人工豁免黄牌（0红/${yellowHits.length}黄，参考=${(refScore100 ?? 0).toFixed(1)}分，经用户显式授权豁免放行）`,
     );
   }
   if (allBlindCompleted && blindScores.length >= 2) {
@@ -831,6 +871,7 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
         : 'sampling_qualified',
     platform_settleable: platformSettleable,
     manual_review_triggers: manualReviewTriggers,
+    stage1_review_enabled: stage1Enabled,
     stage1_verdict: stage1Verdict,
     reference_score_100: refScore100,
     red_card_count: redHits.length,
@@ -868,8 +909,10 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
       progress_label: blindSlotSpecs.length === 1
         ? `单模摸底未达标（${reason}）`
         : isStage1Only
-          ? `阶段一未过（Stage1=${stage1Verdict}，红${redHits.length}/黄${yellowHits.length}/参考${refScore100.toFixed(1)}分）`
-          : `未达标（Stage1=${stage1Verdict}/${refScore100}分，均分=${meanScore}，Δ=${scoreDelta}${stage25SlotSpecs.length > 0 ? `，S2.5=${s25Verdict}` : ''}）`,
+          ? `阶段一未过（Stage1=${stage1Verdict}，红${redHits.length}/黄${yellowHits.length}/参考${(refScore100 ?? 0).toFixed(1)}分）`
+          : !stage1Enabled
+            ? `未达标（已关闭阶段一红黄牌，均分=${meanScore}，Δ=${scoreDelta}${stage25SlotSpecs.length > 0 ? `，S2.5=${s25Verdict}` : ''}）`
+            : `未达标（Stage1=${stage1Verdict}/${refScore100}分，均分=${meanScore}，Δ=${scoreDelta}${stage25SlotSpecs.length > 0 ? `，S2.5=${s25Verdict}` : ''}）`,
       summary,
       repair_evaluation: buildAleExpertEvalRepairEvaluation({ sub_runs: finishedSlots, reason, policy, binding: ctx }) ?? undefined,
     };
@@ -879,7 +922,9 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
     return {
       action: 'succeeded',
       cancel_waiting_sub_runs: true,
-      progress_label: `单模摸底完成（${blindScores[0]!.model}，${meanScore} 分）`,
+      progress_label: !stage1Enabled
+        ? `单模摸底完成（已关闭红黄牌，${blindScores[0]!.model}，${meanScore} 分）`
+        : `单模摸底完成（${blindScores[0]!.model}，${meanScore} 分）`,
       summary,
     };
   }
@@ -891,9 +936,11 @@ export function planAleExpertEvalSubRuns(ctx: SubRunPlanContext): SubRunDecision
       ? stage1YellowWaived
         ? `阶段一深度评测通过（0红/${yellowHits.length}黄豁免/${refScore100}分；未含阶段二盲测）`
         : `阶段一深度评测通过（Stage1 Accept 100/100；未含阶段二盲测）`
-      : stage1YellowWaived
-        ? `平台三阶段达标（Stage1 0红/${yellowHits.length}黄豁免放行/${refScore100}分，盲测均分 ${meanScore} 分 < ${policy.max_mean_score}，Δ=${scoreDelta}）`
-        : `平台三阶段达标（Stage1 Accept 100/100，盲测均分 ${meanScore} 分 < ${policy.max_mean_score}，Δ=${scoreDelta}${stage25SlotSpecs.length > 0 ? `，Stage2.5=${s25Verdict}` : ''}）`,
+      : !stage1Enabled
+        ? `双模型盲测达标（已关闭阶段一红黄牌，均分 ${meanScore} 分 < ${policy.max_mean_score}，Δ=${scoreDelta}${stage25SlotSpecs.length > 0 ? `，Stage2.5=${s25Verdict}` : ''}）`
+        : stage1YellowWaived
+          ? `平台三阶段达标（Stage1 0红/${yellowHits.length}黄豁免放行/${refScore100}分，盲测均分 ${meanScore} 分 < ${policy.max_mean_score}，Δ=${scoreDelta}）`
+          : `平台三阶段达标（Stage1 Accept 100/100，盲测均分 ${meanScore} 分 < ${policy.max_mean_score}，Δ=${scoreDelta}${stage25SlotSpecs.length > 0 ? `，Stage2.5=${s25Verdict}` : ''}）`,
     summary,
   };
 }

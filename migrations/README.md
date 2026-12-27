@@ -1,6 +1,8 @@
 <!-- 文件职责：说明迁移文件的历史顺序、登记方式、影响范围与执行边界。 -->
 # 数据库迁移
 
+`068_bundle_original_source.sql` 在 066 组合表上区分历史组合与新原文组合，增加成员提取身份、派生包、期次固定结果和来源约束。`069_bundle_delete.sql` 仅允许从组合删除入口回收独立派生数据和无引用的脱敏文本。`library_bundle_deletions` 保留删除版本、结果数量和待清理任务归属，可在提交中断后重放。升级时按顺序迁移后更新 API、Worker，历史数据保留。执行迁移需单独授权。
+
 `067_astra_agent_defaults.sql` 设置系统 Agent 及新期出题列的默认值为 `gpt-6.3-astra medium`，同时更新 021 已创建且仍为旧 Sol 的系统设置。已有期次通过设置接口独立维护。执行迁移需单独授权。
 
 SQL 文件演进 `ai_distill` schema 的表、约束、索引和步骤布局。此目录不是可随意重放的初始化样例。
@@ -88,3 +90,4 @@ SQL 文件演进 `ai_distill` schema 的表、约束、索引和步骤布局。�
 - `063_library_image_review.sql`：给材料库文件增加逐图价值判断标记，历史文件默认 `false`；与可选保图入库和材料整理配套，不回填或修改历史提取结果。需核实目标库已应用且新版 API/worker 同时加载后才启用新参数。
 - `064_web_agent_lane.sql`：为网页Agent（DeepSeek/Gemini）独立通道放宽`execution_dispatches.lane`，并允许材料库`prepare`任务使用`executor_kind='web'`（仍仅local目标）；`redact` 额外允许本机目标的 `web`，仅供离线作业台（人工网页操作后交回），自动网页脱敏由应用层拒绝。同时重建042列内联的`library_jobs_executor_kind_check`与`library_jobs_executor_target`，不回填历史任务。仅写入文件，未对任何库应用；需核实目标库后按完整文件名定向应用，且新版API/worker同时加载后才启用web派发。
 - `065_project_custom_steps.sql`：创建项目定制步骤独立表 `ai_distill.custom_step_runs`（支持单次步骤与单槽位多子运行 `sub_run_key`），扩充 `execution_dispatches.job_kind` 允许 `'custom_step'` 并挂载 `execution_owner_guard` 触发器；不改动基础 `steps` 或 `step_attempts`。属按需可选迁移，未应用时既有文字流程正常启动运行。
+- `070_library_package_classification.sql`：为全局基础材料包补充 `source_batch`（来源批次）、`material_grade`（入库分级）与克制的 `package_profile`（多维筛选画像 JSONB）字段与检索索引；不回填历史记录，须随新版 API/CLI/Web 一起使用。

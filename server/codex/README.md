@@ -1,6 +1,10 @@
 <!-- 文件职责：说明 Codex 执行客户端、模型能力和系统配置边界。 -->
 # Codex 执行与设置
 
+本地出题选 `goal` 或 `fork` 时，`authoring-session.ts` 经 App Server 使用 `thread/goal/set` 与 `thread/goal/get` 或 `thread/fork`，本次私有线程仅供本题使用。见[派发限制](../authoring/README.md#原生作者会话)。
+
+原生 Goal/Fork 的 `thread/tokenUsage/updated` 另映射为私有 `distill.usage_delta`，按线程累计差额记录到达时间及所属轮次。Fork 继承父线程计数基准。汇总只用 `turn.completed`。详见[用量对账](../authoring/README.md#本地作者工具)。
+
 本目录实现本机 Codex CLI 适配和底层模型／凭证设置存储。业务执行统一经[独立 Agent 模块](../agent/README.md)进入，不直接调用 `runCodex()`。
 
 客户端结果保存会话、用量、产物与耗时，目前不提供可靠的实际模型标识；Agent层据此将returned_model标为null。请求模型来自调用参数，旧model兼容含义及新字段契约统一见Agent模块，不从CLI请求参数反推实际模型。
@@ -18,7 +22,7 @@
 
 ## 数据流与依赖
 
-system-config.ts 解析步骤覆盖 → 项目默认 → 系统默认；models.ts 读取本机目录并校验档位；client.ts 检查登录；普通出题在已冻结的项目 cwd 执行并直接读取本次私有输出，其他任务仍复制到仓库外系统临时目录、启动受限子进程并回存产物；同时解析结构化结果／事件，区分缺失结果／非法 JSON／未完成轮次／业务校验原因，并处理超时取消。
+system-config.ts 解析步骤覆盖 → 项目默认 → 系统默认；models.ts 读取本机目录并校验档位；client.ts 检查登录；Worker 普通出题在派发时选定的 Skill 目录执行并直接读取本次私有输出，其他任务仍复制到仓库外系统临时目录、启动受限子进程并回存产物；同时解析结构化结果／事件，区分缺失结果／非法 JSON／未完成轮次／业务校验原因，并处理超时取消。
 
 ## 维护边界
 
@@ -32,7 +36,7 @@ Windows 默认从 PATH 启动 `codex.exe`，避免 npm 命令脚本的子进程�
 
 ### 普通出题：项目环境与文件交付
 
-仅 `execution_profile=fresh_authoring` 采用项目 cwd，加载用户配置与项目规则，使用 CLI 的完整访问参数；不传 ignore-user-config、ignore-rules、受限网络、输出 schema 或应用开发者指令覆盖。模型与档位仍由上层冻结，不硬编码覆盖所有项目。每次新会话，关闭记忆、宿主 Skill 自动发现及 Skill 搜索。业务出题 Skill 仍从本次任务明确指定的快照路径读取。用户配置及已配置 MCP 继续加载；不透传数据库／供应商密钥。
+`execution_profile=fresh_authoring` 使用上层指定的 cwd（本地 Worker 为所选 Skill 目录），加载用户配置与项目规则，使用 CLI 的完整访问参数；不传 ignore-user-config、ignore-rules、受限网络、输出 schema 或应用开发者指令覆盖。模型与档位仍由上层冻结，不硬编码覆盖所有项目。每次新会话，关闭记忆、宿主 Skill 自动发现及 Skill 搜索。业务出题 Skill 仍从本次任务明确指定的快照路径读取。用户配置及已配置 MCP 继续加载；不透传数据库／供应商密钥。
 
 维护普通出题时，以桌面端手动出题的可用能力为基线。调整调用参数、配置目录、环境传递或结果交付前，先核对是否会使作者失去文件读写、shell／计算、网络检索或已配置 MCP；功能边界应通过输入绑定与结果校验表达，不能用关闭作者工具代替。当前完整访问只证明 CLI 未被本客户端限制，不能证明每项桌面工具已初始化；需结合当前 `client.ts`、配置来源、启动诊断、调用参数和私有执行事件核对。历史计划不作为现行能力依据。
 

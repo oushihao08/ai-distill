@@ -23,6 +23,7 @@ import {resolveAgentDriver} from './driver';
 
 /** 单次任务的模型、上下文工作区、挂载范围、工具能力与输出契约由调用方声明传入。 */
 export interface AgentTask<T=unknown>{
+ authoring_session?:import('./authoring-session').AuthoringSession;
  task_type:string;
  directory:string;
  execution_profile?:'fresh_authoring'|'project_delivery';
@@ -97,6 +98,9 @@ export function configureAgentAdapter(adapter:AgentAdapter<any>|null){configured
 
 /** 显式传入 `system_prompt` 时优先采用；未传时普通出题保持空开发者指令，其余业务任务注入通用边界指令。 */
 export async function runAgent<T>(task:AgentTask<T>,adapter:AgentAdapter<T>=configuredAdapter as AgentAdapter<T>):Promise<AgentResult<T>>{
+ if(task.authoring_session&&(task.task_type!=='question_authoring'||task.execution_profile!=='fresh_authoring'||(task.workspace_mode??'default')!=='default')){
+  throw new Error('原生作者会话仅用于本地普通步骤 4');
+ }
  if(!task.task_type.trim()||!task.prompt.trim()||!task.directory.trim()||!task.model.trim()||!task.reasoning_effort.trim())throw new Error('Agent任务配置无效');
  if(task.execution_profile==='fresh_authoring'&&(task.task_type!=='question_authoring'||((task.workspace_mode??'default')==='default'&&!task.working_directory?.trim())))throw new Error('普通出题执行配置无效');
  if(task.execution_profile==='project_delivery'&&task.task_type!=='project_delivery')throw new Error('项目交付执行配置无效');

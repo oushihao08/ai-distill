@@ -5,6 +5,7 @@
  */
 import {redactionJobCurrentValidationSql} from './processing-policy';
 import {LIBRARY_LOAD_ASSESSMENT_VERSION} from './load-eligibility';
+import {LIBRARY_MATERIAL_GRADES,LIBRARY_SOURCE_QUALITIES,type LibraryMaterialGrade,type LibraryPackageProfile} from '../../shared/material-library';
 import {createHash,randomUUID} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
 import {HTTPException} from 'hono/http-exception';
@@ -19,15 +20,68 @@ const conflict=(message:string)=>new HTTPException(409,{message});
 const hash=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
 const object=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value);
 
+const PROFILE_KEYS=['domain','procedure_stage','evidence_shape','complexity_traits','source_quality','grade_note'] as const;
+function validateSourceBatch(value:unknown):string|null{
+ if(value===null)return null;
+ if(typeof value!=='string')throw new HTTPException(400,{message:'材料批次须为字符串'});
+ const trimmed=value.trim();
+ if(!trimmed)return null;
+ if(trimmed.length>120)throw new HTTPException(400,{message:'材料批次最多120字'});
+ return trimmed;
+}
+function validateMaterialGrade(value:unknown):LibraryMaterialGrade|null{
+ if(value===null)return null;
+ if(typeof value!=='string')throw new HTTPException(400,{message:'材料分级须为字符串'});
+ const trimmed=value.trim();
+ if(!trimmed)return null;
+ if(!(LIBRARY_MATERIAL_GRADES as readonly string[]).includes(trimmed))throw new HTTPException(400,{message:'材料分级无效'});
+ return trimmed as LibraryMaterialGrade;
+}
+function validatePackageProfile(value:unknown):LibraryPackageProfile{
+ if(value===undefined||value===null)return{};
+ if(!object(value)||Object.keys(value).some(key=>!(PROFILE_KEYS as readonly string[]).includes(key)))throw new HTTPException(400,{message:'材料画像含不支持字段'});
+ const out:LibraryPackageProfile={};
+ for(const key of ['domain','procedure_stage','evidence_shape'] as const){
+  if(value[key]!==undefined&&value[key]!==null){
+   if(typeof value[key]!=='string')throw new HTTPException(400,{message:`材料画像 ${key} 须为字符串`});
+   const trimmed=(value[key] as string).trim();
+   if(trimmed.length>60)throw new HTTPException(400,{message:`材料画像 ${key} 最多60字`});
+   if(trimmed)out[key]=trimmed;
+  }
+ }
+ if(value.complexity_traits!==undefined&&value.complexity_traits!==null){
+  if(!Array.isArray(value.complexity_traits)||value.complexity_traits.length>8||value.complexity_traits.some((t:unknown)=>typeof t!=='string'||!t.trim()||t.trim().length>40))throw new HTTPException(400,{message:'材料难点特征须为最多8项、每项1至40字'});
+  const cleaned=value.complexity_traits.map((t:string)=>t.trim());
+  if(new Set(cleaned).size!==cleaned.length)throw new HTTPException(400,{message:'材料难点特征不能重复'});
+  if(cleaned.length)out.complexity_traits=cleaned;
+ }
+ if(value.source_quality!==undefined&&value.source_quality!==null){
+  if(typeof value.source_quality!=='string'||!(LIBRARY_SOURCE_QUALITIES as readonly string[]).includes(value.source_quality))throw new HTTPException(400,{message:'材料可读成色状态无效'});
+  out.source_quality=value.source_quality as LibraryPackageProfile['source_quality'];
+ }
+ if(value.grade_note!==undefined&&value.grade_note!==null){
+  if(typeof value.grade_note!=='string')throw new HTTPException(400,{message:'材料分级备注须为字符串'});
+  const trimmed=value.grade_note.trim();
+  if(trimmed.length>500)throw new HTTPException(400,{message:'材料分级备注最多500字'});
+  if(trimmed)out.grade_note=trimmed;
+ }
+ return out;
+}
+
 export interface LibraryFileInput {original_name:string;bytes:Uint8Array;redaction_mode?:'model'|'declared_redacted'}
 export function validateLibraryPackageInput(value:unknown){
- if(!object(value)||Object.keys(value).some(key=>!['name','description','tags','processing_settings'].includes(key)))throw new HTTPException(400,{message:'材料包参数无效'});
+ if(!object(value)||Object.keys(value).some(key=>!['name','description','tags','source_batch','material_grade','package_profile','processing_settings'].includes(key)))throw new HTTPException(400,{message:'材料包参数无效'});
  if(typeof value.name!=='string'||!value.name.trim()||value.name.trim().length>180)throw new HTTPException(400,{message:'材料包名称须为1至180字'});
  const description=value.description??'';
  if(typeof description!=='string'||description.length>10000)throw new HTTPException(400,{message:'材料包说明最多10000字'});
  const tags=value.tags??[];
  if(!Array.isArray(tags)||tags.length>50||tags.some(tag=>typeof tag!=='string'||!tag.trim()||tag.trim().length>80)||new Set(tags.map((tag:string)=>tag.trim())).size!==tags.length)throw new HTTPException(400,{message:'材料包标签无效或重复'});
- return{name:value.name.trim(),description,tags:tags.map((tag:string)=>tag.trim())};
+ return{
+  name:value.name.trim(),description,tags:tags.map((tag:string)=>tag.trim()),
+  ...('source_batch'in value&&value.source_batch!==undefined?{source_batch:validateSourceBatch(value.source_batch)}:{}),
+  ...('material_grade'in value&&value.material_grade!==undefined?{material_grade:validateMaterialGrade(value.material_grade)}:{}),
+  ...('package_profile'in value&&value.package_profile!==undefined?{package_profile:validatePackageProfile(value.package_profile)}:{}),
+ };
 }
 
 export function buildLibraryManifest(files:Array<{original_name:string;position:number;sha256:string;size_bytes:number;redaction_mode:'model'|'declared_redacted'}>){
@@ -79,11 +133,11 @@ export async function buildDefaultProcessingSettings(pool:Pick<Pool,'query'>){
 export async function createLibraryPackage(pool:Pool,value:unknown){
  if(object(value)&&'processing_settings'in value)throw new HTTPException(400,{message:'请通过材料库共用处理设置配置模型和提示词'});
  const input=validateLibraryPackageInput(value),settings=await buildDefaultProcessingSettings(pool),id=randomUUID();
- await pool.query('INSERT INTO ai_distill.library_packages(id,name,description,tags,processing_settings) VALUES($1,$2,$3,$4,$5::jsonb)',[id,input.name,input.description,input.tags,JSON.stringify(settings)]);
+ await pool.query('INSERT INTO ai_distill.library_packages(id,name,description,tags,source_batch,material_grade,package_profile,processing_settings) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb)',[id,input.name,input.description,input.tags,input.source_batch??null,input.material_grade??null,JSON.stringify(input.package_profile??{}),JSON.stringify(settings)]);
  return{id,name:input.name,lock_version:1};
 }
 
-export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:number;page_size?:number;ready_only?:boolean;project_ids?:string[];redaction_state?:string;preparation_state?:string;archived_only?:boolean;usage_project_id?:string;source_mode?:'any'|'redacted'|'original'}={}){
+export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:number;page_size?:number;ready_only?:boolean;project_ids?:string[];redaction_state?:string;preparation_state?:string;archived_only?:boolean;usage_project_id?:string;source_mode?:'any'|'redacted'|'original';source_batch?:string;material_grade?:string;domain?:string}={}){
  const page=options.page??1,pageSize=options.page_size??30;
  if(!Number.isSafeInteger(page)||page<1||!Number.isSafeInteger(pageSize)||pageSize<1||pageSize>500)throw new HTTPException(400,{message:'材料包分页参数无效'});
  const q=options.q?.trim()??'';
@@ -124,10 +178,22 @@ export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:num
   LEFT JOIN ai_distill.projects owner_phase ON owner_phase.id=material_use.owner_phase_id`:'';
  const usageProjection=usageProjectId?'material_use.status AS usage_status,owner_phase.phase_name AS used_phase_name,':'NULL::text AS usage_status,NULL::text AS used_phase_name,';
  const sourceModeParam=usageProjectId?'$9::text':'$8::text';
+ const sourceBatch=options.source_batch?.trim();
+ if(sourceBatch&&sourceBatch.length>120)throw new HTTPException(400,{message:'材料批次筛选最多120字'});
+ const materialGrade=options.material_grade?.trim();
+ if(materialGrade&&materialGrade!=='ungraded'&&!(LIBRARY_MATERIAL_GRADES as readonly string[]).includes(materialGrade))throw new HTTPException(400,{message:'材料分级筛选无效'});
+ const domainFilter=options.domain?.trim();
+ if(domainFilter&&domainFilter.length>60)throw new HTTPException(400,{message:'领域筛选最多60字'});
  const params:unknown[]=[q,pageSize,(page-1)*pageSize,options.ready_only===true,state,projectIds,options.archived_only===true];
  if(usageProjectId)params.push(usageProjectId);
  params.push(sourceMode,LIBRARY_LOAD_ASSESSMENT_VERSION);
- const result=await pool.query(`WITH page AS MATERIALIZED (SELECT p.id,p.name,p.description,p.tags,p.current_revision_id,p.lock_version,p.deleted_at,p.created_at,p.updated_at,
+ const assessmentParamIndex=params.length;
+ let extraWhere='';
+ if(sourceBatch){params.push(sourceBatch);extraWhere+=` AND p.source_batch=$${params.length}::text`;}
+ if(materialGrade==='ungraded'){extraWhere+=' AND p.material_grade IS NULL';}
+ else if(materialGrade){params.push(materialGrade);extraWhere+=` AND p.material_grade=$${params.length}::text`;}
+ if(domainFilter){params.push(domainFilter);extraWhere+=` AND p.package_profile->>'domain'=$${params.length}::text`;}
+ const result=await pool.query(`WITH page AS MATERIALIZED (SELECT p.id,p.name,p.description,p.tags,p.source_batch,p.material_grade,p.package_profile,p.current_revision_id,p.lock_version,p.deleted_at,p.created_at,p.updated_at,
   COALESCE(r.file_count,0)::int AS file_count,r.state AS revision_state,
   ${needsAvailableFilter?'available.count AS pre_available_count,':''}
   ${needsExtractedFilter?'extracted.count AS pre_extracted_count,':''}
@@ -135,15 +201,16 @@ export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:num
   FROM ai_distill.library_packages p LEFT JOIN ai_distill.library_revisions r ON r.package_id=p.id AND r.id=p.current_revision_id
   ${needsAvailableFilter?availableLateral('p.id'):''}
   ${needsExtractedFilter?extractedLateral('p.id'):''}
-  WHERE (($7::boolean=false AND p.deleted_at IS NULL) OR ($7::boolean=true AND p.deleted_at IS NOT NULL))
+  WHERE p.bundle_id IS NULL AND (($7::boolean=false AND p.deleted_at IS NULL) OR ($7::boolean=true AND p.deleted_at IS NOT NULL))
   ${preparationFilter}
   AND ($4::boolean=false OR ${needsAvailableFilter?'available.count>0':'true'})
   AND ($5::text='all' OR ($5::text='ready' AND ${needsAvailableFilter?'available.count>0':'false'}) OR ($5::text='not_ready' AND ${needsAvailableFilter?'available.count=0':'false'}))
   AND (${sourceModeParam}='any' OR (${sourceModeParam}='redacted' AND ${needsAvailableFilter?'available.count>0':'false'}) OR (${sourceModeParam}='original' AND ${needsExtractedFilter?'extracted.count>0':'false'}))
   AND (cardinality($6::uuid[])=0 OR EXISTS(SELECT 1 FROM ai_distill.project_library_packages l JOIN ai_distill.projects project ON project.id=l.project_id AND project.deleted_at IS NULL WHERE l.package_id=p.id AND l.removed_at IS NULL AND l.project_id=ANY($6::uuid[])))
-  AND ($1::text='' OR p.name ILIKE '%'||$1::text||'%' OR p.description ILIKE '%'||$1::text||'%' OR $1::text=ANY(p.tags))
+  AND ($1::text='' OR p.name ILIKE '%'||$1::text||'%' OR p.description ILIKE '%'||$1::text||'%' OR COALESCE(p.source_batch,'') ILIKE '%'||$1::text||'%' OR $1::text=ANY(p.tags))
+  ${extraWhere}
   ORDER BY p.updated_at DESC,p.id LIMIT $2 OFFSET $3)
-  SELECT page.id,page.name,page.description,page.tags,page.current_revision_id,page.lock_version,page.deleted_at,page.created_at,page.updated_at,
+  SELECT page.id,page.name,page.description,page.tags,page.source_batch,page.material_grade,page.package_profile,page.current_revision_id,page.lock_version,page.deleted_at,page.created_at,page.updated_at,
    page.file_count,page.revision_state,
    COALESCE((SELECT j.status FROM ai_distill.library_jobs j WHERE j.package_id=page.id AND j.revision_id=page.current_revision_id AND j.kind='intake' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),CASE WHEN page.revision_state='ready' THEN 'succeeded' ELSE 'not_started' END) AS intake_status,
    COALESCE((SELECT j.status FROM ai_distill.library_jobs j WHERE j.package_id=page.id AND j.revision_id=page.current_revision_id AND j.kind='extract' ORDER BY j.created_at DESC,j.id DESC LIMIT 1),'not_started') AS extraction_status,
@@ -161,7 +228,7 @@ export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:num
   ${needsExtractedFilter?'':extractedLateral('page.id')}
   LEFT JOIN LATERAL (SELECT eligibility.estimated_page_count,eligibility.load_eligible FROM ai_distill.library_jobs extraction_job
    LEFT JOIN ai_distill.library_load_eligibility eligibility ON eligibility.extraction_job_id=extraction_job.id
-    AND eligibility.revision_id=page.current_revision_id AND eligibility.assessment_version=$${params.length}
+    AND eligibility.revision_id=page.current_revision_id AND eligibility.assessment_version=$${assessmentParamIndex}
    WHERE extraction_job.package_id=page.id AND extraction_job.revision_id=page.current_revision_id AND extraction_job.kind='extract' AND extraction_job.status='succeeded'
     AND (SELECT count(*) FROM ai_distill.library_documents d WHERE d.revision_id=page.current_revision_id AND d.extraction_job_id=extraction_job.id)=page.file_count
    ORDER BY extraction_job.finished_at DESC,extraction_job.id DESC LIMIT 1) load_check ON true
@@ -181,7 +248,7 @@ export async function readLibraryPackages(pool:Pool,options:{q?:string;page?:num
 }
 
 export async function readLibraryPackage(pool:Pool,id:string){
- const result=await pool.query(`SELECT p.id,p.name,p.description,p.tags,p.current_revision_id,p.lock_version,p.created_at,p.updated_at,
+ const result=await pool.query(`SELECT p.id,p.bundle_id,p.name,p.description,p.tags,p.source_batch,p.material_grade,p.package_profile,p.current_revision_id,p.lock_version,p.created_at,p.updated_at,
   (SELECT count(*)::int FROM ai_distill.project_library_packages l JOIN ai_distill.projects project ON project.id=l.project_id AND project.deleted_at IS NULL WHERE l.package_id=p.id AND l.removed_at IS NULL) AS loaded_project_count
   FROM ai_distill.library_packages p WHERE p.id=$1 AND p.deleted_at IS NULL`,[id]);
  if(!result.rowCount)throw new HTTPException(404,{message:'材料包不存在'});
@@ -231,13 +298,20 @@ export async function readLibraryRevisions(pool:Pool,id:string,options:{page?:nu
 
 export async function updateLibraryPackage(pool:Pool,id:string,expectedVersion:number,value:unknown){
  if(object(value)&&'processing_settings'in value)throw new HTTPException(400,{message:'请通过材料库共用处理设置配置模型和提示词'});
- if(!Number.isSafeInteger(expectedVersion)||expectedVersion<1||!object(value)||Object.keys(value).some(key=>!['name','description','tags','processing_settings'].includes(key)))throw new HTTPException(400,{message:'材料包更新参数无效'});
- const current=(await pool.query('SELECT lock_version,name,description,tags FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NULL',[id])).rows[0];
+ if(!Number.isSafeInteger(expectedVersion)||expectedVersion<1||!object(value)||Object.keys(value).some(key=>!['name','description','tags','source_batch','material_grade','package_profile','processing_settings'].includes(key)))throw new HTTPException(400,{message:'材料包更新参数无效'});
+ const current=(await pool.query('SELECT lock_version,name,description,tags,source_batch,material_grade,package_profile FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL AND deleted_at IS NULL',[id])).rows[0];
  if(!current)throw new HTTPException(404,{message:'材料包不存在'});
  if(Number(current.lock_version)!==expectedVersion)throw conflict('材料包已被其他操作更新，请刷新后重试');
- const input=validateLibraryPackageInput({name:value.name??current.name,description:value.description??current.description,tags:value.tags??current.tags});
- const saved=await pool.query(`UPDATE ai_distill.library_packages SET name=$3,description=$4,tags=$5,lock_version=lock_version+1,updated_at=now()
-  WHERE id=$1 AND deleted_at IS NULL AND lock_version=$2 RETURNING id,name,description,tags,lock_version,updated_at`,[id,expectedVersion,input.name,input.description,input.tags]);
+ const input=validateLibraryPackageInput({
+  name:value.name??current.name,
+  description:value.description??current.description,
+  tags:value.tags??current.tags,
+  source_batch:('source_batch'in value)?value.source_batch:(current.source_batch??null),
+  material_grade:('material_grade'in value)?value.material_grade:(current.material_grade??null),
+  package_profile:('package_profile'in value)?value.package_profile:(current.package_profile??{}),
+ });
+ const saved=await pool.query(`UPDATE ai_distill.library_packages SET name=$3,description=$4,tags=$5,source_batch=$6,material_grade=$7,package_profile=$8::jsonb,lock_version=lock_version+1,updated_at=now()
+  WHERE id=$1 AND deleted_at IS NULL AND lock_version=$2 RETURNING id,name,description,tags,source_batch,material_grade,package_profile,lock_version,updated_at`,[id,expectedVersion,input.name,input.description,input.tags,input.source_batch??null,input.material_grade??null,JSON.stringify(input.package_profile??{})]);
  if(!saved.rowCount)throw conflict('材料包已被其他操作更新，请刷新后重试');
  return saved.rows[0];
 }
@@ -246,7 +320,7 @@ export async function archiveLibraryPackage(pool:Pool,id:string,expectedVersion:
  const db=await pool.connect();
  try{
   await db.query('BEGIN');
-  const row=(await db.query('SELECT lock_version FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NULL FOR UPDATE',[id])).rows[0];
+  const row=(await db.query('SELECT lock_version FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL AND deleted_at IS NULL FOR UPDATE',[id])).rows[0];
   if(!row)throw new HTTPException(404,{message:'材料包不存在'});
   if(Number(row.lock_version)!==expectedVersion)throw conflict('材料包已被其他操作更新，请刷新后重试');
   if((await db.query("SELECT id FROM ai_distill.library_jobs WHERE package_id=$1 AND status IN ('queued','running') LIMIT 1",[id])).rowCount)throw conflict('材料包仍有活动处理任务，结束后才能归档');
@@ -259,7 +333,7 @@ export async function restoreLibraryPackage(pool:Pool,id:string,expectedVersion:
  const db=await pool.connect();
  try{
   await db.query('BEGIN');
-  const row=(await db.query('SELECT lock_version FROM ai_distill.library_packages WHERE id=$1 AND deleted_at IS NOT NULL FOR UPDATE',[id])).rows[0];
+  const row=(await db.query('SELECT lock_version FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL AND deleted_at IS NOT NULL FOR UPDATE',[id])).rows[0];
   if(!row)throw new HTTPException(404,{message:'已归档材料包不存在'});
   if(Number(row.lock_version)!==expectedVersion)throw conflict('材料包已被其他操作更新，请刷新后重试');
   const saved=await db.query('UPDATE ai_distill.library_packages SET deleted_at=NULL,lock_version=lock_version+1,updated_at=now() WHERE id=$1 AND deleted_at IS NOT NULL RETURNING id,deleted_at,lock_version',[id]);
@@ -315,7 +389,7 @@ export async function createLibraryRevision(pool:Pool,storageRoot:string,id:stri
  const db=await pool.connect(),installed:InstalledLibraryBlob[]=[];
  try{
   await db.query('BEGIN');
-  const pkg=(await db.query('SELECT current_revision_id,lock_version,deleted_at FROM ai_distill.library_packages WHERE id=$1 FOR UPDATE',[id])).rows[0];
+  const pkg=(await db.query('SELECT current_revision_id,lock_version,deleted_at FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL FOR UPDATE',[id])).rows[0];
   if(!pkg||pkg.deleted_at)throw new HTTPException(404,{message:'材料包不存在'});
   const existing=(await db.query('SELECT id,request_digest FROM ai_distill.library_revisions WHERE package_id=$1 AND request_key=$2',[id,requestKey])).rows[0];
   if(existing){if(existing.request_digest!==requestDigest)throw conflict('同一请求标识对应了不同材料内容');await db.query('COMMIT');return{id:existing.id,reused:true};}

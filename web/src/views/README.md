@@ -5,7 +5,7 @@
 | --- | --- |
 | `ProjectGroups.vue` | 主项目首页；显示跨期主项目、期次数量，创建主项目首期、编辑主项目名称并维护新项目复制的系统级提示词 |
 | `ProjectList.vue` | 指定主项目的期次列表；创建期次、通过专用身份接口编辑期号/期名、编辑期次业务配置或删除期次；汇总该主项目内材料包记录和题目 |
-| `MaterialLibraryView.vue` | 全局材料包新建、文件集合上传、入库/提取/脱敏派发及跨项目、跨期使用记录；列表标记材料是否已使用，并可展开查看主项目、期次和状态；切换包时不重建材料库页面，保留左侧列表及筛选状态；支持通过 `/materials/:packageId` 直达材料详情，并兼容旧 `?packageId=` 链接；提交/返修历史与加载、题目归档历史分别展示 |
+| `MaterialLibraryView.vue` | 基础材料包导入、处理、归档和跨期记录，支持 `/materials/:packageId` 及旧 `?packageId=` 链接。组合材料包由 `/materials?view=bundles` 独立展示，`&bundle=组合ID` 直达详情，物化包直链按服务端的 `bundle_id` 转到组合详情。 |
 | `MonitorView.vue` | 全局任务监控，显示资源摘要及 Agent／API／Web 当前处理的项目、题目和步骤 |
 | `ResultsLibraryView.vue` | 跨项目当前已出题题目列表、多字段搜索（全部字段／任务名称／任务类型／prompt／输入附件／考点 rubric／作答思路／标准答案／题目与材料包）、归档状态筛选及分页，并展示任务名称与任务类型摘要 |
 | `SettingsView.vue` | 全局 Agent／API 并发与 Codex 凭证、默认模型设置，复用并发配置及 `CodexConfig` 组件 |

@@ -182,6 +182,7 @@ async function readBundleLibraryMaterials(db:Db,workflowId:string,root:string,ro
 
  const attachments:QuestionMaterialAttachment[]=[];
  const modelAttachments:QuestionMaterialAttachment[]=[];
+ const visibleTitles=new Map<number,string[]>();
  for(const mEntry of memberEntries){
   const pos=Number(mEntry.position);
   const mArt=artifacts.find(a=>a.id===mEntry.artifact_id)!;
@@ -204,10 +205,12 @@ async function readBundleLibraryMaterials(db:Db,workflowId:string,root:string,ro
 
   if(mEntry.material_scope?.result?.format==='material-preparation-v2'){
    const visibleDocs=visiblePreparedDocuments(mEntry.material_scope.result,preparationUnits(subIndex));
-   const modelContent=renderPreparationDocuments(visibleDocs);
-   if(!modelContent.trim())throw conflict(`组合包第 ${pos} 个成员在过滤隐藏文书后无可见正文，无法用于出题或作答`);
    const visiblePreparedDocs=filterAttachmentPreparedDocs(visibleDocs);
-   modelAttachments.push({...baseAtt,sha256:hash(modelContent),content:modelContent,prepared_documents:visiblePreparedDocs});
+   if(!visiblePreparedDocs)throw conflict(`组合包第 ${pos} 个成员在过滤隐藏文书后无可见正文，无法用于出题或作答`);
+   const modelContent=renderPreparationDocuments(visibleDocs.filter(doc=>doc.text.trim()));
+   const titles=visiblePreparedDocs.map(doc=>doc.title);
+   visibleTitles.set(pos,titles);
+   modelAttachments.push({...baseAtt,sha256:hash(modelContent),content:modelContent,source_names:titles,prepared_documents:visiblePreparedDocs});
   }else{
    const modelContent=allUnits.length?renderPreparationDocuments(allUnits):String(mArt.content);
    if(!modelContent.trim())throw conflict(`组合包第 ${pos} 个成员无可用正文`);
@@ -226,6 +229,11 @@ async function readBundleLibraryMaterials(db:Db,workflowId:string,root:string,ro
   snapshot_digest:String(row.snapshot_digest),
  };
  const bundleCtx=manifest.bundle?buildAuthoringMaterialBundleContext(manifest.bundle):undefined;
+ // 历史 v4 的组合清单可能列出隐藏文书，按附件位置复用本次可见投影。
+ for(const member of bundleCtx?.attachments??[]){
+  const titles=visibleTitles.get(member.member_position);
+  if(titles)member.document_titles=titles;
+ }
  const extra=includeIndex?{snapshot_manifest:manifest,parsed_index:parsedIndex}:{};
  return{
   origin,

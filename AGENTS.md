@@ -25,7 +25,7 @@
 | 类别 | 实体目录（`.agents/skills/` 软链暴露） | 读者与职责边界 |
 | --- | --- | --- |
 | **1. 工作流主操作 Skill** | [`skill/`](skill/README.md)（`ai-distill-workflow`） | **操作工作流/调度/材料/交付的 Agent 开工必读 [`skill/SKILL.md`](skill/SKILL.md)**；查路由与 CLI 全表读 [`skill/MAP.md`](skill/MAP.md)，状态分层读 [`skill/ARCHITECTURE.md`](skill/ARCHITECTURE.md)，SSH 隧道读 [`skill/REMOTE.md`](skill/REMOTE.md)。标准 `<30s` 流水线、三路恢复与主项目交付矩阵均以 `skill/` 为唯一权威源，本文件不重复抄录 |
-| **2. 专项工程工具 Skill** | [`toolSkills/*`](toolSkills/README.md) | 按需读取：`materials-full-capacity-dispatch`（材料入库/脱敏/整理/出题实时满槽补位）、`material-bundle-composer`（多包统筹立意与组合建题）、`feishu-operations`（飞书多维表格与领题分配）、`doubao-answer-review`（豆包网页复测收件与盲评）、`ai-trace-review`（残留核查）、`question-design-simulator`（出题推演）、`phase8-materials-full-capacity`（八期专班）。维护时改实体目录并保持软链同步 |
+| **2. 专项工程工具 Skill** | [`toolSkills/*`](toolSkills/README.md) | 按需读取：`materials-full-capacity-dispatch`（材料入库/脱敏/整理/出题实时满槽补位）、`material-bundle-composer`（多包统筹立意与组合建题，全仓总规则见 [`server/material-library/BUNDLES.md`](server/material-library/BUNDLES.md)，五维分级与体量参考见 [`server/material-library/GRADING.md`](server/material-library/GRADING.md)）、`feishu-operations`（飞书多维表格与领题分配）、`doubao-answer-review`（豆包网页复测收件与盲评）、`ai-trace-review`（残留核查）、`question-design-simulator`（出题推演）、`phase8-materials-full-capacity`（八期专班）。维护时改实体目录并保持软链同步 |
 | **3. 项目出题内容 Skill** | `projects/<主项目>/skill/` 或 `skills/<垂类>/` | **仅供步骤 4 出题作者 Agent 读取**（支持 `skill_path` 传路径、Skill `name` 或垂类短名如 `legal`、`life_science`）；严禁注入项目定制步骤被测 Agent，严禁混入工程说明文件 |
 
 ### CLI 架构与命令域（`bun run ai-distill`，详见 [`cli/README.md`](cli/README.md) 与 [`skill/MAP.md`](skill/MAP.md)）
@@ -33,7 +33,7 @@
 - **契约准则**：CLI 是本机 `http://127.0.0.1:3700` HTTP API 的安全客户端（白名单与路由见 [`cli/commands.ts`](cli/commands.ts)），全命令支持 `--json` 与分段 `--help`（如 `bun run ai-distill dispatch --help`）。**严禁绕过 HTTP API 直连 PG/SQLite**；写请求超时/断连绝不换键重发（先按原 ID/`request-key` 对账）；`--out`/`--out-dir` 均为 `0600`/`0700` 独占新建防覆盖。退出码：`0` 受理/终态（不等于业务达标或飞书已验证）、`1` 错误、`2` 部分失败/队列满、`3` 等待超时（后台继续运行）、`130` 中断。
 - **HTTP 与 CLI 分工**：细粒度只读查询或服务内调用直接走 HTTP API；启动持久 DAG、材料一键建题、交付前材料导出、飞书批量同步或用户要求命令行时用 CLI：
   - **持久 DAG 流水线**：`dispatch pipeline --project <UUID> (--all | --ids ... | --packages ... | --bundles ... | --source-dirs ...)` → `dispatch wait|show`（`dispatch` 驱动 Worker SQLite DAG；`batch create|show|skip` 仅维护本地静态切片文件，不派发任务）。
-  - **材料库与期次建题**：`library files prepare` → `library import` → `library job start` / `library prepare start|resume` → `library bundle templates|inspect|create` → `project materials onboard | load-bundle | bundle-question | direct-question`。
+  - **材料库与期次建题**：`library files prepare` → `library import` → `library job start`（`library prepare start|resume` [暂时废弃]）→ `library bundle templates|inspect|create` → `project materials onboard | load-bundle | bundle-question | direct-question`。
   - **单步、定制步骤与轻量查询**：`workflow ids`、`question list|show`、`workflow status`、`step dispatch`、`custom-step list|run|wait|cancel`、`attempt show|wait`。
   - **交付前/交付期导出与发布**：具备可用材料即可在交付前导出零大片留白文档 `workflow material-docx generate`、`workflow material-pdf generate [--mode image|hybrid]`；归档后下载 `workflow delivery-package meta|download`；飞书同步 `feishu [draft-]sync[-batch]` 与对账 `workflow delivery show`。
   - **队列与显式恢复**：`queue show|diagnose|cancel|adopt|abandon-job|reconcile-failed`、`workflow authoring restore|select|recover-draft`、`library name-revision source|review|preview|apply`。
@@ -55,7 +55,7 @@
 ## 4. 核心数据与工作流不变量
 
 1. **步骤身份与本机队列**：[`shared/step-registry.ts`](shared/step-registry.ts) `ordinal` 为持久化 ID（可见步骤为 `1`/`9`/`4`/`8`，`2`/`3` 保留内部/历史身份，禁按界面顺序重编号）；`steps` 为当前投影，`waiting` 须结合活动尝试与前置判断。默认 `EXECUTION_QUEUE_MODE=local`，实时排队与容量仅以本机 SQLite 为准，本机新派发仅可同事务替代他机未开始且无结果的初代意图。
-2. **材料入库、快照冻结与永久占用**：新上传走原子提取入库；期次 `material_processing_mode` 支持 `aliases`（默认 Agent 整包化名，显式 `api_settings` 可走 API）与 `original`（`mask` 仅历史只读）。新题冻结来源快照，改期次设置不影响旧题。`project_material_uses` 永久记录主项目占用（删题/删期不释放；Work法律全场景与 ALE专家出题固定一包一题，出题必读其 `AGENTS.md` 与 `skill/SKILL.md`）。
+2. **材料入库、快照冻结与永久占用**：新上传走原子提取入库；期次 `material_processing_mode` 支持 `aliases`（默认 Agent 整包化名，显式 `api_settings` 可走 API）与 `original`（`mask` 仅历史只读）。**材料整理（`prepare` / `require_prepared`）当前已暂时废弃，所有环境默认关闭，脱敏后直接加载建题与导出 DOCX/PDF。**新题冻结来源快照，改期次设置不影响旧题。`project_material_uses` 永久记录主项目占用（删题/删期不释放；Work法律全场景与 ALE专家出题固定一包一题，出题必读其 `AGENTS.md` 与 `skill/SKILL.md`；跨项目组合材料包总规则与各主项目 `allow_bundle` 矩阵见 [`server/material-library/BUNDLES.md`](server/material-library/BUNDLES.md)）。
 3. **出题与项目定制步骤隔离**：步骤 4 出题对齐桌面端完整工具集，新建隔离会话，仅喂冻结附件与指定项目 Skill（结果直接保存，不设内容准入拦截）；项目级实跑标定（如 ALE `ale_calibrate_8plus1`、初牛 `chuniu_l4_rollout_3models`）统一收拢在隔离定制步骤（`custom_steps`），严禁向被测 Agent 泄露项目出题 Skill 或参考答案。
 4. **入笼扩展与通用材料导出**：项目专属逻辑收拢在 `projects/<主项目>/`（支持多垂类 `skills/*`、本地 `source_dir` 原件免 OCR 直通、共用前置多模态材料锁/`staged` 门禁/归档与统一 `delivery-package` SHA-256 下载）。具备可用材料即可在交付前调 `exportCurrentMaterialDocx`/`Pdf` 导出零大片留白文档，不改步骤状态。
 5. **版本绑定与存储边界**：改题面/Rubric/附件必重跑下游，禁继承旧结果或篡改标准凑达标；绝不改原始来源文件（副本在 `.storage/`，导出在 `assets/out/`）。

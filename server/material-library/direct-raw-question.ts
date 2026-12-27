@@ -447,7 +447,7 @@ export async function createDirectRawQuestion(
         packageId = String(existingUse.package_id);
         const pkgRow = (
           await db.query(
-            'SELECT id, name, current_revision_id, deleted_at FROM ai_distill.library_packages WHERE id=$1 FOR UPDATE',
+            'SELECT id, name, current_revision_id, deleted_at FROM ai_distill.library_packages WHERE id=$1 AND bundle_id IS NULL FOR UPDATE',
             [packageId],
           )
         ).rows[0];

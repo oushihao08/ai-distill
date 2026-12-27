@@ -20,6 +20,8 @@ declare module 'vue' {
     DirectRawQuestionDialog: typeof import('./components/DirectRawQuestionDialog.vue')['default']
     DispatchBatches: typeof import('./components/DispatchBatches.vue')['default']
     LegacyMaterialOrigin: typeof import('./components/LegacyMaterialOrigin.vue')['default']
+    LibraryBundleDialog: typeof import('./components/LibraryBundleDialog.vue')['default']
+    LibraryBundleList: typeof import('./components/LibraryBundleList.vue')['default']
     LibraryFileReader: typeof import('./components/LibraryFileReader.vue')['default']
     LibraryJobHistory: typeof import('./components/LibraryJobHistory.vue')['default']
     LibraryMaterialPreview: typeof import('./components/LibraryMaterialPreview.vue')['default']

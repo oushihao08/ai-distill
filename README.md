@@ -1,5 +1,9 @@
 # ai-distill
 
+步骤 4 本地出题可选 `--authoring-mode goal|fork`，默认 `standard`。仅 Goal 派发时读取可选的 `projects/<主项目>/GOAL.md`。见[原生作者会话](server/authoring/README.md#原生作者会话)。
+
+各项目的本地步骤 4 自动提供[批读、私有底稿与用量对账](server/authoring/README.md#本地作者工具)，无需项目配置。
+
 <a id="gemini-native"></a>
 
 ## Gemini 原生 Skill 出题
@@ -22,7 +26,7 @@ ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](
 
 ## 阅读入口
 
-豆包法律题步骤 4 默认只写完整文本标答，入选后按交付要求补入私有 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，归档 ZIP 供下载及飞书取件。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
+豆包法律题步骤 4 同版保存完整文本标答和私有分件声明 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，归档 ZIP 供下载及飞书取件。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -48,10 +52,12 @@ ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](
 
 ## 当前材料与题目流程
 
+[材料库](http://127.0.0.1:3800/materials?view=bundles) 分基础材料包与组合材料包。按 [组合操作手册](toolSkills/material-bundle-composer/SKILL.md) 只读未脱敏原文选材，`library bundle compose` 输出 L3、L4、L4+ 等候选，`library bundle create` 固定库内原文组合，随后可整包化名。永久删除同时清除组合自己的脱敏和整理结果，基础包独立保留。私有清理未完成时用原 ID、原版本在任务所属执行端重放删除。需按序应用迁移 068、069 并更新服务与 Worker。[CLI 参数与输出](cli/README.md#bundle-compose)
+
 1. 新界面创建主项目下的 `library_v1` 期次。在全局材料库提交独立提取入库任务（054原子导入契约）。上传只建立任务与暂存文件，全部提取通过后才在一个事务写入正式包、版本、文件与正文；失败不新增正式材料数据。脱敏仍由用户单独派发。部署和兼容边界见材料库模块README。
 2. 每期的出题设置默认 `redacted`，也可显式使用 `original`。脱敏模式须选择成功可用的脱敏结果；原文模式须选择完整成功提取的版本。原文模式使用提取文字与结构，不把原始二进制直接交给模型。
 3. 本期材料加载关系保存选版与顺序；建题时可填写角色、场景、方向和标签。除从全局材料库选包建题外，期次还支持直接指定本机/仓库内材料目录或文件列表（`POST /api/projects/:id/direct-raw-questions` 的 `source_dir` / `file_paths` 或 CLI `project materials direct-question`）免云端提取秒级建题（`raw_passthrough`）。新题冻结所选来源与正文摘要，后续更换期次设置或材料版本不切换旧题来源。
-4. 题目按步骤 4 出题、可选项目隔离定制步骤（如反例门禁与 `formal_5` / `sample_3` / `formal_3models` 多模型标定组）、第 8 步归档推进。项目同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 及混合布局，单次或批量出题可通过 `skill_path` 指定垂类 Skill。出题使用本次冻结附件和项目有效 Skill；项目定制步骤中的被测 Agent 仅接收公开任务与工作区材料，绝不读取项目出题 Skill 或参考答案。
+4. 题目按步骤 4 出题、可选项目隔离定制步骤（如反例门禁与 `formal_5` / `sample_3` / `formal_3models` 多模型标定组）、第 8 步归档推进。项目同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 及混合布局，所有项目单次或批量出题均可通过 `skill_path` 指定 Skill。本地 Worker 在本次选中的 Skill 目录启动作者，材料与产物按尝试隔离。出题使用本次冻结附件和项目有效 Skill；项目定制步骤中的被测 Agent 仅接收公开任务与工作区材料，绝不读取项目出题 Skill 或参考答案。
 5. 普通步骤由用户单步、批量或批次流水线（`dispatch pipeline` / `dispatch start`）派发；每次派发必须吃满实时队列可用空槽（任务不足空槽时一次派完），多路并发定制步骤遵循 **1 Agent = 1 槽位且同组单波全量齐发**（如 ALE 默认 `formal_5` 一次齐发 5 槽、初牛 `formal_3models` 一次齐发 3 槽，严禁拆波分段串行等待；多题任务用 `dispatch pipeline --project <UUID> --all` 一次填满空槽并跨阶段流水线推进），由 [`server/run-group/`](server/run-group/README.md) 统一管理事务屏障、早停撤单与 `regrade_only` 秒级重评。第 8 步归档严格核对当前题面、冻结附件与定制步骤门控的版本绑定。
 6. 归档、导出、上传平台与平台验收是不同状态。各项目 `scripts/delivery.ts` 写出标准回执 `delivery-package.json` 后，网页与 CLI 统一经 `GET /api/workflows/:id/delivery-package`（`workflow delivery-package download`）校验 SHA-256 下载交付包（自动兼容 Work `Siriser五件套.json` 与初牛 `初牛交付包.json`；专有路由 `siriser download` 等继续保留兼容）；下载命令不上传外部平台。Harbor 身份是可选的后续转换参数，缺失不阻止生成 Siriser 五件套。
 
@@ -115,7 +121,7 @@ bun run build
 
 项目工作区与Skill配置使用仓库相对路径，例如`projects/豆包高经济价值/skill`，每台机器按自己的仓库根解析；历史绝对路径兼容和文件同步边界见[项目目录契约](server/README.md#项目目录与多机路径)。
 
-新材料先完成[原子提取入库](server/material-library/README.md#新材料处理顺序与可跳过步骤)。脱敏和Agent材料整理均可跳过：aliases来源需成功脱敏，原文来源直接使用提取结果；整理可基于任一来源生成摘要和支持范围，匹配的整理结果随建题冻结。ALE专家出题（含 B 组）步骤 4 默认隔离整理建议，作者按可见原卷和明确交办立意，详见[作者输入边界](server/authoring/README.md#来源与设计输入)。新加载、选版及恢复须通过[完整材料合并DOCX的快速估算门槛](server/material-library/README.md#拼接docx页数加载门槛)；估算10页及以下不得加载到任何项目期次。既有题目保持冻结来源。
+新材料先完成[原子提取入库](server/material-library/README.md#新材料处理顺序与可跳过步骤)。**Agent 材料整理（`prepare` / `require_prepared`）当前已暂时废弃，所有环境默认关闭**：aliases 来源完成脱敏后直接加载建题与导出 DOCX/PDF，原文来源直接使用提取结果；历史整理记录仍兼容只读。豆包高经济价值（含返修）与 ALE专家出题（含 B 组）步骤 4 隔离整理建议，作者按可见原卷和明确交办立意，详见[作者输入边界](server/authoring/README.md#来源与设计输入)。豆包法律作者按业务声明 `answer_requirements`，本机作答配置仅保留在队列快照。新加载、选版及恢复须通过[完整材料合并DOCX的快速估算门槛](server/material-library/README.md#拼接docx页数加载门槛)；估算10页及以下不得加载到任何项目期次。既有题目保持冻结来源。
 
 ## 前端批量操作与持久任务
 

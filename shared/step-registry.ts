@@ -1,5 +1,5 @@
 /**
- * 文件职责：维护工作流步骤稳定 key、数据库 ordinal 与界面 position 的对应关系。
+ * 文件职责：维护工作流步骤稳定 key、数据库 ordinal 与界面 position 的对应关系和步骤 4 单次派发模式。
  * 关键导出与用法：STEP_REGISTRY 是步骤定义源，STEP_BY_KEY／STEP_BY_ORDINAL 提供索引，getStepDefinition(key) 按 key 查询；服务端装配步骤、前端汇总显示共用该注册表。新增步骤必须分配新 ordinal，不重编号历史记录。
  */
 export const STEP_REGISTRY = [
@@ -14,6 +14,12 @@ export const STEP_REGISTRY = [
 ] as const;
 
 export type StepKey = typeof STEP_REGISTRY[number]['key'];
+/** 仅作用于本次本地作者派发。旧快照缺省使用 standard。 */
+export type AuthoringMode = 'standard' | 'goal' | 'fork';
+export const CODEX_GOAL_MAX_CHARS = 4_000;
+export function isAuthoringMode(value: unknown): value is AuthoringMode {
+  return value === 'standard' || value === 'goal' || value === 'fork';
+}
 export const STEP_BY_KEY = Object.fromEntries(STEP_REGISTRY.map(step => [step.key, step])) as Record<StepKey, typeof STEP_REGISTRY[number]>;
 export const STEP_BY_ORDINAL = Object.fromEntries(STEP_REGISTRY.map(step => [step.ordinal, step])) as Record<number, typeof STEP_REGISTRY[number]>;
 

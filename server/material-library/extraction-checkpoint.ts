@@ -32,7 +32,9 @@ export async function readExtractionCheckpoint(root:string,job:CheckpointJob,fil
   if(!info.isFile()||info.isSymbolicLink())throw new Error('unsafe checkpoint file');
   const record=JSON.parse(await readFile(path,'utf8'));
   if(record.sha256!==hash(record.document)||record.document?.source_sha256!==file.source_sha256)throw new Error('checkpoint mismatch');
-  if(!['local','mineru-api','mineru-cli','glm-ocr','reused'].includes(record.provider))throw new Error('invalid checkpoint provider');
+  // 旧复用检查点只有正文，没有成功来源 ID。回到数据库按文件查验完整来源链。
+  if(record.provider==='reused')return;
+  if(!['local','mineru-api','mineru-cli','glm-ocr'].includes(record.provider))throw new Error('invalid checkpoint provider');
   return{document:ensurePages(record.document.pages,file.source_sha256),provider:record.provider};
  }catch(error){
   if((error as NodeJS.ErrnoException).code!=='ENOENT')degraded('checkpoint_unusable');
@@ -41,6 +43,7 @@ export async function readExtractionCheckpoint(root:string,job:CheckpointJob,fil
 }
 
 export async function writeExtractionCheckpoint(root:string,job:CheckpointJob,file:CheckpointFile,document:Document,provider='local',providerVersion?:string):Promise<boolean>{
+ if(provider==='reused')return false;
  let temporary:string|undefined;
  try{
   if(!uuid.test(file.file_id))throw new Error('invalid checkpoint file');

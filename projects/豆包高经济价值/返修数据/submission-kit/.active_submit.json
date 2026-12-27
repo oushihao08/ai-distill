@@ -1,0 +1,14 @@
+{
+  "accountManifestPath": "/Users/jack/.gemini/antigravity/brain/72c82016-f8ef-4406-9638-fb209f8233da/scratch/submit_liang/account_梁丽婷.json",
+  "mode": "fill_and_mark",
+  "fastMode": true,
+  "doneStatusByTable": {
+    "B7": "返修完成"
+  },
+  "spaceName": "b7-submit-llt",
+  "createSpace": true,
+  "finishSpace": true,
+  "resume": true,
+  "statePath": "/Users/jack/.gemini/antigravity/brain/72c82016-f8ef-4406-9638-fb209f8233da/scratch/submit_liang/state_梁丽婷.json",
+  "logPath": "/Users/jack/.gemini/antigravity/brain/72c82016-f8ef-4406-9638-fb209f8233da/scratch/submit_liang/log_梁丽婷.txt"
+}

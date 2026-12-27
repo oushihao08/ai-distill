@@ -19,7 +19,7 @@ import {logEvent,classifyLogError} from '../logging';
 
 /** 成功整包化名只在原件集合完全相同时复用；仍为当前包发布独立结果和来源绑定。 */
 async function reuseRedaction(pool:Pool,job:RedactionJob){
- if(job.previous_job_id)return false;
+ if(job.previous_job_id||job.input_snapshot.bundle_positions)return false;
  const candidates=(await pool.query(`SELECT r.id,r.revision_id,r.redaction_job_id,r.markdown_blob_id,r.index_blob_id,r.validation_report
   FROM ai_distill.library_redactions r
   JOIN ai_distill.library_jobs j ON j.id=r.redaction_job_id AND j.package_id=r.package_id AND j.status='succeeded'
@@ -59,7 +59,7 @@ async function reuseRedaction(pool:Pool,job:RedactionJob){
 /** 只描述本执行器实际读取的冻结字段；原始队列行的其他元数据不参与正文组装。 */
 type RedactionJob={
  id:string;package_id:string;revision_id:string;lease_token:string;input_digest:string;deadline_at:string;previous_job_id?:string|null;
- input_snapshot:{extraction_job_id:string;material_processing_mode?:string;files:{file_id:string;document_sha256:string}[]};
+ input_snapshot:{extraction_job_id:string;bundle_positions?:number[];material_processing_mode?:string;files:{file_id:string;document_sha256:string}[]};
  config_snapshot:{
   text_protocol?:string;
   settings:{redaction:RedactionConfig;execution:{task_timeout_ms:number;request_timeout_ms:number}};
@@ -112,13 +112,23 @@ export async function executeRedaction(pool:Pool,root:string,job:RedactionJob,si
   const reasoning=isAgent?agentConfig.reasoning_effort:'none';
   const executeModel=api?apiMaterialExecutor(api):web?(await import('../web-executors/redaction')).offlineMaterialExecutor(web):execute;
   const noTimeout=settings.execution?.task_timeout_ms===0||job.deadline_at==='9999-12-31T23:59:59.000Z';
+  const positions = job.input_snapshot.bundle_positions;
   const output=await cachedExternalCall('library_preparation_complete',()=>prepareAgentLibraryMaterials({directory:join(jobDirectory(root,job.id),'private'),files:documents.map(d=>({file_id:d.file_id,text_sha256:hash(d.pages.map(p=>p.text).join('\n')),pages:d.pages.map(redactionPageInput)})),revision_id:job.revision_id,extraction_job_id:job.input_snapshot.extraction_job_id,
-   template,model,reasoning_effort:reasoning,...(api?{api}:{}),signal,timeout_ms:noTimeout?0:Math.min(2147483647,Math.max(1,new Date(job.deadline_at).getTime()-Date.now())),
+   template,bundlePositions:positions,model,reasoning_effort:reasoning,...(api?{api}:{}),signal,timeout_ms:noTimeout?0:Math.min(2147483647,Math.max(1,new Date(job.deadline_at).getTime()-Date.now())),
    ...(job.previous_job_id?{previous_directory:join(jobDirectory(root,job.previous_job_id),'private')}:{}),
    execute:options=>runExternalCall({library_job_id:job.id,library_package_id:job.package_id,library_revision_id:job.revision_id,operation:api?'library_preparation_api':web?'library_preparation_offline':'library_preparation_agent'},call_id=>executeModel({...options,call_id})),
   }));
   // 不换调用缓存键重调旧/未知请求；旧缓存缺少新协议时拒绝发布，交由显式新任务处理。
   if(output.text_protocol!==AGENT_TEXT_REDACTION_PROTOCOL)throw Object.assign(new Error('脱敏调用缓存不符合当前文本协议，请重新创建任务'),{reason_code:'agent_text_protocol_invalid'});
+  if (positions) {
+   const owners = new Map(documents.map((doc,i) => [doc.file_id, positions[i]]));
+   for (const doc of output.plan.documents) {
+    const owner = owners.get(doc.segments[0]?.file_id ?? '');
+    if (!owner || doc.segments.some((segment:{file_id:string}) => owners.get(segment.file_id) !== owner)) {
+     throw Object.assign(new Error('整包化名的单份文书不能跨越基础包边界'), {reason_code:'bundle_document_boundary'});
+    }
+   }
+  }
   const materials=documents.map(d=>({material_id:d.file_id,pages:output.prepared.pages.filter((p:any)=>p.file_id===d.file_id).map((p:any)=>({page:p.page,text:p.text,structure:p.structure,issues:d.pages.find(original=>original.page===p.page)?.issues}))}));
   const rendered=renderRedactedMaterials(materials),index=JSON.parse(rendered.index);
   index.prepared_documents=output.prepared.documents.map((d:any,i:number)=>({id:d.id,title:d.title,text:d.text,duplicate_of:output.plan.documents[i]!.duplicate_of,segments:output.plan.documents[i]!.segments,document:d.document}));

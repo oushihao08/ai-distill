@@ -8,7 +8,7 @@ import {api,apiPostIntent} from '../api/client';
 import DirectRawQuestionDialog from './DirectRawQuestionDialog.vue';
 import {redactionProcessingMode,type MaterialProcessingMode} from '@shared/material-library';
 import {formatMaterialLoadStageLabel,type EffectiveMaterialLoadPolicy,type MaterialLoadPolicyBlockReason} from '@shared/material-load-policy';
-import type {LoadedMaterialBundle,MaterialBundleSummary} from '@shared/material-bundle';
+import {bundleQuestionLevel,type LoadedMaterialBundle,type MaterialBundleSummary} from '@shared/material-bundle';
 import type {CreateLibraryQuestionRequest,MaterialLibraryPackageSummary,MaterialUseRecord} from '@shared/material-library';
 
 interface RedactionChoice {redaction_template_id?:string|null;redaction_template_workflow?:string|null;id:string;output_digest:string;usable_for_question:boolean|string;created_at:string;revision_id:string;load_estimated_docx_pages?:number|null;load_eligible?:boolean|null}
@@ -177,7 +177,7 @@ async function loadBundleCandidates(){
  bundleLoading.value=true;
  try{
   const res=await api<{items:BundleCandidate[]}>(`/material-library/bundles?q=${encodeURIComponent(bundleCandidateQuery.value.trim())}&material_mode=${props.materialSourceMode}&usage_project_id=${props.projectId}&page=1&page_size=50`);
-  bundleCandidates.value=res.items;
+  bundleCandidates.value=res.items.filter(item=>item.source_revision_id);
  }catch(cause){error.value=cause instanceof Error?cause.message:'读取材料包组合失败';}
  finally{bundleLoading.value=false;}
 }
@@ -206,7 +206,13 @@ async function restoreBundle(item:LoadedMaterialBundle){
 function openBundleQuestionDialog(item:LoadedMaterialBundle){
  if(!item.policy_usable||item.usage_status==='submitted')return;
  activeBundleLink.value=item;
- Object.assign(questionForm,{title:'',scenario:item.blueprint?.business_scenario??'',role_perspective:item.blueprint?.unifying_role??'',authoring_direction:'',target_level:levelFromPackageName(item.bundle_name),question_tags:[]});
+ const targetLevel=bundleQuestionLevel(item.blueprint?.target_level);
+ Object.assign(questionForm,{
+  title:'',authoring_direction:'',question_tags:[],
+  scenario:item.selected_redaction_id?'':item.blueprint?.business_scenario??'',
+  role_perspective:item.selected_redaction_id?'':item.blueprint?.unifying_role??'',
+  target_level:targetLevel??(item.selected_redaction_id?'':levelFromPackageName(item.bundle_name)),
+ });
  error.value='';bundleQuestionDialog.value=true;
 }
 async function createBundleQuestion(){
@@ -310,7 +316,7 @@ onBeforeUnmount(()=>{disposed=true;refreshVersion++;refreshController?.abort();i
    <thead><tr><th scope="col">材料包组合</th><th scope="col">成员材料包（永久占用）</th><th scope="col">统筹蓝图 / 模板</th><th scope="col">题目操作</th><th scope="col">引用操作</th></tr></thead>
    <tbody>
     <tr v-for="bLink in activeBundles" :key="bLink.id">
-     <td class="min-w-220"><Column :gap="4"><span class="font-medium">{{ bLink.bundle_name }}</span><span class="text-xs text-muted">{{ bLink.member_count }} 个成员包 · 合计约 {{ bLink.estimated_page_count??'?' }} 页</span><span v-if="!bLink.policy_usable" class="text-xs text-danger">{{ blockReasonLabel(bLink.policy_block_reason as any) }}</span></Column></td>
+     <td class="min-w-220"><Column :gap="4"><RouterLink :to="{path:'/materials',query:{view:'bundles',bundle:bLink.bundle_id}}" class="link-text font-medium">{{ bLink.bundle_name }}</RouterLink><span v-if="bLink.selected_redaction_id" class="text-xs text-muted">整包化名 {{ bLink.selected_redaction_id.slice(0,8) }}</span><span class="text-xs text-muted">{{ bLink.member_count }} 个成员包 · 合计约 {{ bLink.estimated_page_count??'?' }} 页</span><span v-if="!bLink.policy_usable" class="text-xs text-danger">{{ blockReasonLabel(bLink.policy_block_reason as any) }}</span></Column></td>
      <td class="min-w-260"><Column :gap="2"><Row v-for="m in bLink.members" :key="m.package_id" wrap y="center" :gap="6" class="text-xs"><RouterLink :to="{path:`/materials/${m.package_id}`,query:{projectId:props.projectId}}" class="link-text">附件{{ m.position }}：{{ m.package_name }}</RouterLink><span class="text-muted">（{{ m.usage_status==='submitted'?'已提交':'使用中' }}）</span></Row></Column></td>
      <td class="min-w-220 text-xs text-muted"><Column :gap="2"><span>模板：{{ bLink.template_key }}</span><span v-if="bLink.blueprint?.unifying_role">统筹角色：{{ bLink.blueprint.unifying_role }}</span><span v-if="bLink.blueprint?.shared_constraint" class="line-clamp-2">共享约束：{{ bLink.blueprint.shared_constraint }}</span></Column></td>
      <td><v-btn size="small" color="primary" variant="outlined" :disabled="busy||!bLink.policy_usable||bLink.usage_status==='submitted'" @click="openBundleQuestionDialog(bLink)">创建组合题目</v-btn></td>
@@ -338,7 +344,7 @@ onBeforeUnmount(()=>{disposed=true;refreshVersion++;refreshController?.abort();i
   <Row x="between" y="center"><h2 class="section-title">项目材料加载准入规则</h2><v-btn icon="$close" variant="text" aria-label="关闭" @click="policyDialog=false"/></Row>
   <p class="text-xs text-muted">当前步骤4材料模式：{{ props.materialSourceMode==='original'?'提取原文（original）':'Agent化名脱敏（aliases）' }}。开启“必须完成材料整理”后，未完成整理的包将被拦截加载。</p>
   <v-checkbox v-model="policyForm.require_prepared" label="必须完成材料整理（prepare）才允许加载并建题（如豆包高经）" hide-details density="compact"/>
-  <v-checkbox v-model="policyForm.allow_bundle" label="允许加载并使用【材料包组合】出题（如初牛 / ALE）" hide-details density="compact"/>
+  <v-checkbox v-model="policyForm.allow_bundle" :disabled="loadPolicy?.project_key==='Work法律全场景'||loadPolicy?.project_key==='ALE专家出题'" label="允许加载并使用【材料包组合】出题（如初牛 / ALE）" hide-details density="compact"/>
   <v-text-field v-model="policyForm.min_estimated_pages" label="单包最小估算页数门槛（留空表示不硬拦低页数单包）" type="number" hide-details/>
   <v-alert v-if="error" type="error" density="compact">{{ error }}</v-alert>
   <Row x="between" y="center" :gap="8">
@@ -362,7 +368,7 @@ onBeforeUnmount(()=>{disposed=true;refreshVersion++;refreshController?.abort();i
   <Row x="between" y="center"><Column :gap="4"><h2 class="section-title">加载【材料包组合】</h2><p class="text-xs text-muted">加载后自动锁定组合内全部成员包在本主项目下的永久使用资格；可通过 CLI <code>library bundle create</code> 或 <code>material-bundle-composer</code> Skill 让 Agent 自由构建新组合。</p></Column><v-btn icon="$close" variant="text" aria-label="关闭" @click="bundleLoadDialog=false"/></Row>
   <v-text-field v-model="bundleCandidateQuery" label="搜索材料包组合" placeholder="输入组合名称或说明" prepend-inner-icon="$search" hide-details clearable @keyup.enter="loadBundleCandidates"/>
   <p v-if="bundleLoading" class="text-sm text-muted">正在读取可用材料包组合…</p>
-  <p v-else-if="!bundleCandidates.length" class="text-sm text-muted">暂无匹配本期模式的材料包组合（可让 Agent 使用 <code>bun run ai-distill library bundle inspect / create</code> 创建）。</p>
+  <p v-else-if="!bundleCandidates.length" class="text-sm text-muted">暂无匹配本期模式的组合材料包。<RouterLink to="/materials?view=bundles" class="link-text">查看组合与整包脱敏状态</RouterLink></p>
   <v-table v-else density="compact"><thead><tr><th scope="col">组合名称</th><th scope="col">成员包数 / 总页数</th><th scope="col">统筹模板与角色</th><th scope="col">跨期冲突</th><th scope="col">操作</th></tr></thead><tbody>
    <tr v-for="b in bundleCandidates" :key="b.id">
     <td><Column :gap="2"><span class="font-medium">{{ b.name }}</span><span class="text-xs text-muted">{{ b.members.map(m=>m.package_name).join(' + ') }}</span></Column></td>

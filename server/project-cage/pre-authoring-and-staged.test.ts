@@ -17,6 +17,8 @@ import { resolveChuniuDataRoomMaterials } from '../../projects/初牛/scripts/do
 import { resolveVerifiedCagedStagedTaskDir } from './archive-helper';
 import {
   materializeLockedBeforeGateInputs,
+  resolveEffectiveInputMode,
+  resolveRegisteredBeforeGateTextMaterials,
   runCagedPreAuthoringLock,
 } from './pre-authoring-lock';
 import {
@@ -165,6 +167,87 @@ describe('U3: 项目笼共用前置材料锁复现、定制步骤生命周期与
         cacheDir,
       }),
     ).rejects.toMatchObject({ reason_code: 'authoring_input_binding_changed' });
+
+    // 5. 统一声明式 db_text 模式：直读数据库文本、动态切换白名单与投影防篡改
+    const dbLock = await runCagedPreAuthoringLock(
+      {
+        project_key: 'ALE专家出题',
+        project_id: 'p1',
+        workflow_id: 'w4',
+        materials: [{ id: 'att-db', sha256: sha256Hex('raw-source'), text: '合同金额 100 万元，邮箱 raw@example.org' }],
+      },
+      {
+        projectRoot: root,
+        projectLabel: 'ALE专家出题',
+        mountDir: '输入材料',
+        mountPathField: 'input_material_path',
+        lockedArrayKey: 'locked_input_materials',
+        defaultInputMode: 'db_text',
+        allowedDirectionModes: ['db_text', 'combined_docx', 'prepared_docx'],
+      },
+    );
+    expect((dbLock.frozen_metadata as any).input_mode).toBe('db_text');
+    expect((dbLock.frozen_metadata as any).locked_input_materials[0]).toMatchObject({
+      authoring_attachment_name: '附件1.txt',
+      input_material_path: '输入材料/附件1.txt',
+      format: 'txt',
+      sha256: sha256Hex('合同金额 100 万元，邮箱 raw@example.org'),
+    });
+    expect(
+      resolveEffectiveInputMode('[input_mode=image_pdf]', {
+        defaultInputMode: 'db_text',
+        allowedDirectionModes: ['db_text', 'combined_docx'],
+      }, true),
+    ).toBe('db_text');
+    expect(
+      resolveEffectiveInputMode('[input_mode=combined_docx]', {
+        defaultInputMode: 'db_text',
+        allowedDirectionModes: ['db_text', 'combined_docx'],
+      }, true),
+    ).toBe('combined_docx');
+
+    const mockRegistry = {
+      getByStepKey: (key: string) =>
+        key === 'test_db_lock'
+          ? {
+              lockedMaterialProjection: {
+                version: 'mask_v1',
+                apply: (atts: any[]) => atts.map((a) => ({ ...a, text: String(a.text).replace('raw@example.org', 'ra***@example.org') })),
+              },
+            }
+          : undefined,
+    } as any;
+    const maskedDbLock = await runCagedPreAuthoringLock(
+      {
+        project_key: 'ALE专家出题',
+        project_id: 'p1',
+        workflow_id: 'w5',
+        materials: [{ id: 'att-db', sha256: sha256Hex('raw-source'), text: '邮箱 ra***@example.org' }],
+      },
+      {
+        projectRoot: root,
+        projectLabel: 'ALE专家出题',
+        mountDir: '输入材料',
+        mountPathField: 'input_material_path',
+        lockedArrayKey: 'locked_input_materials',
+        defaultInputMode: 'db_text',
+      },
+    );
+    (maskedDbLock.frozen_metadata as any).material_projection = 'mask_v1';
+    const verifiedDb = resolveRegisteredBeforeGateTextMaterials({
+      frozenGates: { test_db_lock: maskedDbLock.frozen_metadata! },
+      registry: mockRegistry,
+      materials: [{ id: 'att-db', sha256: sha256Hex('raw-source'), text: '邮箱 raw@example.org' }],
+    });
+    expect(verifiedDb?.[0]?.text).toBe('邮箱 ra***@example.org');
+    expect(verifiedDb?.[0]?.sha256).toBe(sha256Hex('邮箱 ra***@example.org'));
+    expect(() =>
+      resolveRegisteredBeforeGateTextMaterials({
+        frozenGates: { test_db_lock: maskedDbLock.frozen_metadata! },
+        registry: mockRegistry,
+        materials: [{ id: 'att-db', sha256: sha256Hex('raw-source'), text: '被篡改的正文' }],
+      }),
+    ).toThrow();
   });
 
   test('staged-lifecycle: 内嵌包解析、verify_gate 失败自动清场、并发单飞解析与同组早停联动', async () => {

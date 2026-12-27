@@ -5,7 +5,6 @@
  * 两个主项目共用同一回调，飞书目标仍由 feishu-targets 按主项目分别冻结；注册 key 不代替权限或业务检查。
  * 同步未成功必须向调用方报告；已提交的本地归档不回滚，也不自动重跑模型/归档。
  */
-import {syncArchivedWorkflowToFeishu} from '../../publishing/feishu';
 import type {ProjectImplementations, ProjectImplementation} from '../project-registry';
 import type {ProjectDeliveryContext} from '../project-delivery';
 import type {PublicationContext} from '../publication';
@@ -20,7 +19,9 @@ export function registerDoubaoPublication(registry:ProjectImplementations<Public
  const publish=async (context:PublicationContext)=>{
   try {
    context.signal.throwIfAborted();
-   const receipt=await (context.sync??syncArchivedWorkflowToFeishu)(context.pool,context.workflowId,context.root,context.exportsRoot);
+   // 延迟载入归档同步，避免 Worker 启动时经飞书模块回到尚未完成的项目注册。
+   const sync=context.sync??(await import('../../publishing/feishu')).syncArchivedWorkflowToFeishu;
+   const receipt=await sync(context.pool,context.workflowId,context.root,context.exportsRoot);
    if(receipt.status!=='succeeded')throw Object.assign(new Error('项目飞书交付未完成，请查看独立同步回执'),{reason_code:'project_feishu_delivery_incomplete'});
   } catch(error){throw error;}
  };

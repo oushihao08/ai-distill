@@ -6,9 +6,9 @@
 
 | 顺序 | `step_key` | 模式与通道 | 槽位占用 | 核心门禁与恢复路径 |
 | --- | --- | --- | --- | --- |
-| 1（`before:4`） | `ale_expert_pre_authoring_lock` | `inline_before_gate` / `internal` | `0` | 核验 `skills/*/assets/office_lint.py` 无漂移，执行同源未遮蔽邮箱星号兜底脱敏，锁定挂载至 `输入材料/` 的文件名与 SHA-256 |
+| 1（`before:4`） | `ale_expert_pre_authoring_lock` | `inline_before_gate` / `internal` | `0` | 核验 `skills/*/assets/office_lint.py` 无漂移，执行同源未遮蔽邮箱星号兜底脱敏，**默认 `defaultInputMode: 'db_text'` 直读数据库材料包（`附件N.txt`，与豆包一致，不渲染 `input/raw/` 碎片 `.docx`）**；原件期次自动 `raw_passthrough`，并支持 `authoring_direction` 显式 `[input_mode=db_text|combined_docx|prepared_docx|prepared_pdf_hybrid|image_pdf]` 按题灵活切换 |
 | 2（`after:4, order:1`） | `ale_expert_package_gate` | `queued_single` / `internal` | `0` | 展开 `staged/tasks/<task_id>/`（含同源未遮蔽邮箱星号兜底脱敏），核验 13 字段、`>=20` 项 8 字段总分 `=== 100`、《输入材料说明.txt》 `1:1` 对齐、`输入材料.zip`、SHA-256 隔离与 `office_lint.py` 零公式报错 |
-| 3（`after:4, order:2`） | `ale_expert_platform_eval` | `queued_subruns` / `agent` | 可选，不阻断第 8 步。默认 `pilot_platform_2slots`，深审后用 `gpt-6.1-sol / medium` 单模盲答、独立判分。 | `stage1_review_only` 只深审。`formal_platform_3slots` 深审后并行双模。`formal_platform_redteam_5slots` 三路红队后双模。双模可开启 `audit_consensus_zero` 追加仲裁。 |
+| 3（`after:4, order:2`） | `ale_expert_platform_eval` | `queued_subruns` / `agent` | 可选，不阻断第 8 步。**默认关闭阶段一红黄牌深审与参考 100 分门禁**，直接盲测：默认 `pilot_platform_2slots` 用 `gpt-6.1-sol / medium` 1 槽单模盲答、独立判分。 | `formal_platform_3slots` 默认 2 槽直跑双异构盲测（显式传 `enable_stage1_review: true` 才额外开启 Stage1）。`stage1_review_only` 显式只跑红黄牌深审。`formal_platform_redteam_5slots` 显式三路红队后双模。双模可开启 `audit_consensus_zero` 追加仲裁。 |
 
 直出跳过预演。新单模任务在深审配置中冻结 `pilot_solver_effort`，续排时独立于深审的 high。旧深审按历史档位接续。`model_1` 和 `reasoning_effort` 可显式覆盖。单模通过仅记 `sampling_qualified`。未指定预设但指定第二模型、共同反馈阈值或共同零分仲裁时使用正式双模，默认 neon + hydrogen，按 `x < 80`、单分非零、分差不超过 45 核验。
 

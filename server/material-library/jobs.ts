@@ -118,9 +118,13 @@ export async function enqueueLibraryJob(pool:Pool,packageId:string,revisionId:st
  const request=validateLibraryJobRequest(value),db=await pool.connect();
  try{
   await db.query('BEGIN');
-  const pkg=(await db.query('SELECT id,processing_settings,deleted_at FROM ai_distill.library_packages WHERE id=$1 FOR UPDATE',[packageId])).rows[0];
+  const pkg=(await db.query('SELECT id,processing_settings,deleted_at,bundle_id FROM ai_distill.library_packages WHERE id=$1 FOR UPDATE',[packageId])).rows[0];
   if(!pkg||pkg.deleted_at)throw new HTTPException(404,{message:'材料包不存在'});
-  const revision=(await db.query('SELECT id,package_id,state,manifest_sha256,file_count FROM ai_distill.library_revisions WHERE id=$1 AND package_id=$2 FOR UPDATE',[revisionId,packageId])).rows[0];
+  if(pkg.bundle_id&&request.kind!=='redact')throw conflict('组合包已冻结原文，只能整包化名；整理使用独立整理入口');
+  if(request.web_settings && request.web_settings.task!=='redact-'+revisionId.toLowerCase()){
+   throw conflict('离线化名任务键必须绑定本材料包原文版本');
+  }
+  const revision=(await db.query(`SELECT id,package_id,state,manifest_sha256,file_count,source_info->'files' AS bundle_files FROM ai_distill.library_revisions WHERE id=$1 AND package_id=$2 FOR UPDATE`,[revisionId,packageId])).rows[0];
   if(!revision)throw new HTTPException(404,{message:'材料文件集合不存在'});
   const files=(await db.query(`SELECT f.id,f.blob_id,f.original_name,f.position,f.redaction_mode,b.sha256,b.size_bytes,b.content_type,b.storage_target,b.storage_path
    FROM ai_distill.library_files f JOIN ai_distill.library_blobs b ON b.id=f.blob_id WHERE f.revision_id=$1 ORDER BY f.position`,[revisionId])).rows as LibraryFileRow[];
@@ -137,6 +141,7 @@ export async function enqueueLibraryJob(pool:Pool,packageId:string,revisionId:st
   if(request.kind==='extract'&&!request.previous_job_id&&files.length){
    const completed=(await db.query(`SELECT j.id FROM ai_distill.library_jobs j
     WHERE j.revision_id=$1 AND j.kind='extract' AND j.status='succeeded'
+     AND ai_distill.is_document_extraction(j.id)
      AND (SELECT count(*) FROM ai_distill.library_documents d WHERE d.extraction_job_id=j.id AND d.revision_id=$1)=$2
      AND NOT EXISTS(SELECT 1 FROM ai_distill.library_files f JOIN ai_distill.library_blobs b ON b.id=f.blob_id
       WHERE f.revision_id=$1 AND NOT EXISTS(SELECT 1 FROM ai_distill.library_documents d
@@ -159,7 +164,7 @@ export async function enqueueLibraryJob(pool:Pool,packageId:string,revisionId:st
    const completed=(await db.query(`SELECT j.id FROM ai_distill.library_redactions r
     JOIN ai_distill.library_jobs j ON j.id=r.redaction_job_id AND j.status='succeeded'
     WHERE r.revision_id=$1 AND r.validation_report->>'usable_for_question'='true'
-     ${batchJobId?'AND r.extraction_job_id=$2':''}
+     ${batchJobId||pkg.bundle_id?'AND r.extraction_job_id=$2':''}
      AND r.validation_report->>'material_processing_mode'='aliases'
      AND (j.result_summary->'latest_program_validation'->>'valid') IS DISTINCT FROM 'false'
      AND EXISTS(SELECT 1 FROM ai_distill.library_jobs e WHERE e.id=$2 AND e.revision_id=$1 AND e.kind='extract' AND e.status='succeeded')
@@ -198,7 +203,8 @@ export async function enqueueLibraryJob(pool:Pool,packageId:string,revisionId:st
   }else{
    fileSnapshot=files.map(file=>({file_id:file.id,blob_id:file.blob_id,original_name:file.original_name,position:file.position,source_sha256:file.sha256,size_bytes:Number(file.size_bytes),content_type:file.content_type,storage_path:file.storage_path,redaction_mode:file.redaction_mode,format:fileFormat(file.original_name)}));
   }
-  const inputSnapshot={...intent,...(projectMode?{material_processing_mode:projectMode}:{}),manifest_sha256:revision.manifest_sha256,request_digest:requestDigest,files:fileSnapshot};
+  const bundlePositions = pkg.bundle_id ? revision.bundle_files.map((file:{member_position:number}) => file.member_position) : undefined;
+  const inputSnapshot={...intent,...(bundlePositions ? {bundle_positions:bundlePositions} : {}),...(projectMode?{material_processing_mode:projectMode}:{}),manifest_sha256:revision.manifest_sha256,request_digest:requestDigest,files:fileSnapshot};
   if(request.kind==='extract'&&executor==='api'&&!['mineru-api','mineru-cli','glm-ocr'].includes(pdfProvider))throw conflict('当前文本提取供应商不支持');
   if(request.kind==='extract'&&executor==='api'){
    const ready=explicitProvider
