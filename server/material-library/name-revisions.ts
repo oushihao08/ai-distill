@@ -1,4 +1,5 @@
 /** 职责：读取本期材料/题包同源快照，生成名称修订预览并原子应用；由材料库HTTP路由调用，不运行模型或覆盖历史。 */
+import {DOUBAO_LEGAL_PROJECT_KEYS} from '../lifecycle/projects/doubao';
 import type {Pool,PoolClient} from 'pg';
 import {randomUUID} from 'node:crypto';
 import {basename} from 'node:path';
@@ -39,12 +40,12 @@ export interface NameRevisionContext {project_id:string;redaction:any;originals:
 async function readContext(db:PoolClient,projectId:string,redactionId:string):Promise<NameRevisionContext>{
  const redaction=(await db.query(`SELECT r.id,r.package_id,r.revision_id,r.extraction_job_id,r.redaction_job_id,r.input_digest,r.output_digest,r.validation_report,
   m.text_content AS markdown,m.sha256 AS markdown_sha256,i.text_content AS index_content,i.sha256 AS index_sha256,
-  p.name AS package_name,l.id AS link_id,l.lock_version AS link_version,l.selected_redaction_id
+  project.parent_name,p.name AS package_name,l.id AS link_id,l.lock_version AS link_version,l.selected_redaction_id
   FROM ai_distill.library_redactions r JOIN ai_distill.library_packages p ON p.id=r.package_id AND p.deleted_at IS NULL
   JOIN ai_distill.library_blobs m ON m.id=r.markdown_blob_id JOIN ai_distill.library_blobs i ON i.id=r.index_blob_id
   JOIN ai_distill.project_library_packages l ON l.package_id=r.package_id AND l.project_id=$1 AND l.removed_at IS NULL
-  JOIN ai_distill.projects project ON project.id=l.project_id AND project.deleted_at IS NULL AND project.parent_name='豆包高经济价值'
-  WHERE r.id=$2`,[projectId,redactionId])).rows[0];
+  JOIN ai_distill.projects project ON project.id=l.project_id AND project.deleted_at IS NULL AND project.parent_name=ANY($3::text[])
+  WHERE r.id=$2`,[projectId,redactionId,DOUBAO_LEGAL_PROJECT_KEYS])).rows[0];
  if(!redaction)throw new HTTPException(404,{message:'本期未加载指定脱敏材料'});
  if(redaction.selected_redaction_id!==redactionId)throw conflict('本期选用的脱敏结果已变化');
  if(typeof redaction.markdown!=='string'||typeof redaction.index_content!=='string'||hash(redaction.markdown)!==redaction.markdown_sha256||hash(redaction.index_content)!==redaction.index_sha256)throw conflict('库级脱敏正文或索引摘要不匹配');
@@ -222,7 +223,7 @@ export async function applyNameRevision(pool:Pool,storageRoot:string,projectId:s
     after:{question:revisionQuestionFields(projected),material_binding:{snapshot_digest:snapshotDigest,materials:structuredClone(input.materials)}},created_at:new Date().toISOString()}};
    await db.query(`INSERT INTO ai_distill.step_attempts(id,workflow_id,ordinal,attempt,status,input,config,result,finished_at)
     SELECT $1,$2,4,COALESCE(MAX(attempt),0)+1,'succeeded',$3::jsonb,$4::jsonb,$5::jsonb,now() FROM ai_distill.step_attempts WHERE workflow_id=$2 AND ordinal=4`,[attemptId,old.id,JSON.stringify(input),JSON.stringify({...old.source_config,execution_kind:'manual_name_revision'}),JSON.stringify(result)]);
-   const content=renderPublicQuestionPackage({question:old.title,project_name:'豆包高经济价值',source_files:input.source_files??[]},result);
+   const content=renderPublicQuestionPackage({question:old.title,project_name:context.redaction.parent_name,source_files:input.source_files??[]},result);
    await db.query(`INSERT INTO ai_distill.artifacts(id,workflow_id,attempt_id,kind,storage_path,sha256,size_bytes,content) VALUES($1,$2,$3,'authored_question',$4,$5,$6,$7)`,[randomUUID(),old.id,attemptId,`${old.id}/${attemptId}/authored_question.md`,hash(content),Buffer.byteLength(content),content]);
    requireRow(await db.query("UPDATE ai_distill.steps SET result=$2::jsonb,error=NULL,finished_at=now() WHERE workflow_id=$1 AND ordinal=4",[old.id,JSON.stringify(result)]),'题目步骤4不存在');
    await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal=8",[old.id]);

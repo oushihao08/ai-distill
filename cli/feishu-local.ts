@@ -9,7 +9,7 @@ import {CliError} from './client';
 import {atomicWriteJson,isUuid,sha256Hex,writeExclusiveJson} from './shared';
 import type {FeishuCliTarget} from './feishu';
 import {createFeishuDeliverySession,deliverQuestionToFeishu,hasExactAttachmentNames,type FeishuAttachmentProvider} from '../server/publishing/feishu-delivery';
-import {loadLocalQuestion} from './feishu-local-pack';
+import {loadLocalQuestion,MAX_NATIVE_INPUT_BYTES} from './feishu-local-pack';
 import {VerificationError} from '../server/publishing/feishu-verification';
 import {materialPdfAttachments,peekCachedMaterialPdfNames,materialPdfBaseNames,isLegacyHashAttachmentList} from '../server/publishing/material-pdf';
 import {FeishuError} from '../toolSkills/feishu-operations/scripts/client';
@@ -57,7 +57,10 @@ export async function syncLocalFeishu(manifestPath:string,output:string,target:F
  const digest=sha256Hex(manifest);
  if(input?.version===2&&confirmedDigest!==digest)throw new CliError('含标答的快照须用 --manifest-sha256 指定 local-check 确认的清单摘要');
  if(input?.version!==2&&confirmedDigest!==undefined)throw new CliError('--manifest-sha256 仅用于 V2 双附件快照');
- const snapshot=input?.version===2?await loadLocalQuestion(manifestPath,digest):undefined;
+ const snapshot=input?.version===2?await loadLocalQuestion(manifestPath,digest,{maxInputBytes:MAX_NATIVE_INPUT_BYTES}):undefined;
+ if(snapshot&&(snapshot.hasNonPdfInputs||snapshot.hasProofsField||snapshot.answer_mode!==undefined||!snapshot.answers.length)){
+  throw new CliError('含非 PDF 原生案卷、证明材料或无标答实件的快照不支持旧版 feishu local-sync 草稿上传；仅限 local-check/试答或九期 submission-kit 原行返修使用');
+ }
  const items=snapshot?[snapshot]:await legacyItems(input,manifestPath);
  const path=resolve(output),cacheRoot=join(dirname(path),'local-pdf-cache');
  const state:any={version:input.version,stage:'draft',mode:'local',target,attachment_format:'pdf',manifest_sha256:digest,created_at:new Date().toISOString(),items:items.map(item=>({workflow_id:item.workflow_id,question_version:item.question.question_version,rubric_version:item.question.rubric_version,...(snapshot?{attempt_id:snapshot.attempt_id,answers:snapshot.summary.answers}:{}),status:'pending'}))};

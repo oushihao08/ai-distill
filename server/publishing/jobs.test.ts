@@ -205,6 +205,21 @@ test.each([false,true])('all projects run delivery outside DB connection and rev
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 
+test('交付使用有效出题尝试时间，忽略题包自行声明的时间',async()=>{
+ const f=await fixture();
+ try{
+  const finishedAt=new Date('2025-04-03T05:06:07.000Z');
+  Object.assign(f.snapshot.question,{finished_at:finishedAt});
+  Object.assign(f.snapshot.question.result,{reference_files:[{name:'意见.docx',paragraphs:[],pdf:false}],authoring_finished_at:'2001-01-01'});
+  let received:string|undefined;
+  await publishWorkflow(f.pool,'workflow',f.root,undefined,{
+   exportsRoot:f.root,resolveDelivery:async()=>({mode:'script',digest:'delivery'}),
+   deliver:async(_delivery,input)=>{received=input.authoring_finished_at;},
+  });
+  expect(received).toBe(finishedAt.toISOString());
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
 test('optional Office export failure does not block an accepted project delivery',async()=>{
  const f=await fixture();
  try{

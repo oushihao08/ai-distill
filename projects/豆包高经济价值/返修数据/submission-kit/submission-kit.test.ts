@@ -1,0 +1,1026 @@
+/**
+ * 被测对象：projects/豆包高经济价值/返修数据/submission-kit/ 下的 preflight_export.ts、feishu_roster_scan.mjs、
+ *          feishu_submit.mjs 与 feishu_blind_audit.mjs（E3-1..E3-4 逻辑与真实脚本沙盒回归）。
+ * 边界：仅使用临时目录与内存 mock 页面，绝不连接真实浏览器、飞书表、数据库或计费模型。
+ */
+import { describe, expect, test } from 'bun:test';
+import { deflateRawSync } from 'node:zlib';
+import { createRequire } from 'node:module';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { packLocalQuestion } from '../../../../cli/feishu-local-pack';
+import { sha256Hex } from '../../../../cli/shared';
+import {
+  materialPdfArgs,
+  orderedPdfs,
+  resumeReferences,
+  referenceSourceTime,
+  classifyRowEligibility,
+  inferTableKey,
+  prepareVersionedOutDir,
+  PROOF_FIELD_LONG_NAME,
+  runApprovedManifestsMode,
+  validateTargetDoneStatus,
+} from './preflight_export';
+
+const KIT_DIR = resolve(import.meta.dir);
+const WF_ID = '11111111-1111-4111-8111-111111111111';
+test('返修只采用能对上成功出题记录的时间，历史重选和缺失时不回填',()=>{
+  const finished_at = '2025-01-09T09:20:30.000Z';
+  const step = {finished_at};
+  const success = {ordinal:4,status:'succeeded',finished_at};
+  expect(referenceSourceTime(step,[success])).toBe(finished_at);
+  expect(referenceSourceTime(step,[{...success,status:'failed'}])).toBeUndefined();
+  expect(referenceSourceTime({finished_at:'2025-01-10T00:00:00.000Z'},[success])).toBeUndefined();
+  expect(referenceSourceTime({},[])).toBeUndefined();
+});
+test('传统台账 PDF 默认按项目分件，显式合册才选混合卷',()=>{
+  expect(materialPdfArgs(WF_ID,'out',false).slice(7)).toEqual(['--mode','image','--out-dir','out','--json']);
+  expect(materialPdfArgs(WF_ID,'out',true).slice(7)).toEqual(['--mode','hybrid','--combined','--out-dir','out','--json']);
+});
+test('分件收件按导出回执顺序，拒绝缺件、额外件和重名', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pdf-order-'));
+  const receipt = (names:string[]) => names.map(filename => ({filename,sha256:sha256Hex(Buffer.from('%PDF'))}));
+  try {
+    const names = ['Z.pdf', 'A.pdf'];
+    await Promise.all(names.map(name => writeFile(join(dir,name),'%PDF')));
+    expect(orderedPdfs(receipt(names),dir).map(file=>file.name)).toEqual(names);
+    await writeFile(join(dir,'Z.pdf'),'changed');
+    expect(() => orderedPdfs(receipt(names),dir)).toThrow('校验失败');
+    await writeFile(join(dir,'Z.pdf'),'%PDF');
+    expect(() => orderedPdfs(receipt(['Z.pdf']),dir)).toThrow();
+    expect(() => orderedPdfs(receipt(['Z.pdf','Z.pdf']),dir)).toThrow();
+    expect(() => orderedPdfs(receipt(['Z.pdf','B.pdf']),dir)).toThrow();
+  } finally {
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+test('返修只复用同版同序且实际字节匹配的标答，不覆盖损坏文件',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'resume-references-'));
+  try {
+    const name='内部稿.docx', bytes=Buffer.from('test'),sha256=sha256Hex(bytes);
+    const dest=join(dir,'ref',name);
+    await mkdir(join(dir,'ref'));
+    await writeFile(dest,bytes);
+    expect(resumeReferences(dir,'v1',[name])).toBeUndefined();
+    await writeFile(join(dir,'.reference-files.json'),JSON.stringify({version:'v1',files:[{name,sha256}]}));
+    expect(resumeReferences(dir,'v1',[name])).toEqual([{name,sha256,path:dest,size_bytes:bytes.length}]);
+    expect(()=>resumeReferences(dir,'v2',[name])).toThrow();
+    expect(()=>resumeReferences(dir,'v1',['其他.docx'])).toThrow();
+    await writeFile(dest,'changed');
+    expect(()=>resumeReferences(dir,'v1',[name])).toThrow('校验失败');
+  } finally {
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+const ATT_ID = '22222222-2222-4222-8222-222222222222';
+const PDF_BYTES = Buffer.from('%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF');
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+
+function buildDocx(): Buffer {
+  const entries = [
+    { name: '[Content_Types].xml', content: '<Types/>' },
+    { name: 'word/document.xml', content: '<w:document><w:body/></w:document>' },
+  ];
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const n = Buffer.from(e.name, 'utf8');
+    const raw = Buffer.from(e.content, 'utf8');
+    const data = deflateRawSync(raw);
+    const l = Buffer.alloc(30);
+    l.writeUInt32LE(0x04034b50, 0);
+    l.writeUInt16LE(20, 4);
+    l.writeUInt16LE(8, 8);
+    l.writeUInt32LE(data.length, 18);
+    l.writeUInt32LE(raw.length, 22);
+    l.writeUInt16LE(n.length, 26);
+    localParts.push(l, n, data);
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0);
+    c.writeUInt16LE(20, 4);
+    c.writeUInt16LE(20, 6);
+    c.writeUInt16LE(8, 10);
+    c.writeUInt32LE(data.length, 20);
+    c.writeUInt32LE(raw.length, 24);
+    c.writeUInt16LE(n.length, 28);
+    c.writeUInt32LE(offset, 42);
+    centralParts.push(c, n);
+    offset += l.length + n.length + data.length;
+  }
+  const cd = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cd, eocd]);
+}
+
+const VALID_DOCX = buildDocx();
+
+/** 在隔离异步函数中运行真实 .mjs 源码，仅替换全局 createTaskSpace/useTaskSpace 与 env。 */
+async function runKitScript(fileName: string, env: Record<string, string>, mockTaskSpaceFactory: () => any) {
+  const src = readFileSync(join(KIT_DIR, fileName), 'utf8')
+    .replace(/await import\("node:fs"\)/g, 'await __mockImport("node:fs")')
+    .replace(/await import\("node:path"\)/g, 'await __mockImport("node:path")')
+    .replace(/await import\("node:crypto"\)/g, 'await __mockImport("node:crypto")');
+  const prevEnv: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(env)) {
+    prevEnv[k] = process.env[k];
+    process.env[k] = v;
+  }
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: any[]) => logs.push(args.join(' '));
+  const req = createRequire(import.meta.url);
+  const fastSetTimeout = (cb: () => void, _ms?: number) => setTimeout(cb, 0);
+  const fn = new Function(
+    '__mockImport', 'createTaskSpace', 'useTaskSpace', 'process', 'console', 'setTimeout',
+    `return (async () => {\n${src}\n})();`,
+  );
+  try {
+    await fn(async (m: string) => req(m), mockTaskSpaceFactory, mockTaskSpaceFactory, process, console, fastSetTimeout);
+    return logs;
+  } finally {
+    console.log = origLog;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+describe('E3-1 选表、精确状态枚举与 B9 目标状态保护', () => {
+  test('inferTableKey 拒绝未知期次默认落 B7/C7，显式识别 B9/C9C1/C9C2，兼容七期 tblu18QtZqY9xoSF 并拒绝空来源猜 C7C1', () => {
+    expect(inferTableKey({ static: { 归属端: 'B端', 所属期次: '第八期' } })).toBeNull();
+    expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第九期', 飞书来源表: '' } })).toBeNull();
+    expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第七期', 飞书来源表: '' } })).toBeNull();
+    expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第七期', 飞书来源表: 'tblu18QtZqY9xoSF(第七期返修)' } })).toBe('C7C1');
+    expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第七期', 飞书来源表: 'C1' } })).toBe('C7C1');
+    expect(inferTableKey({ static: { 归属端: 'B端', 所属期次: '第九期' } })).toBe('B9');
+    expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第九期', 飞书来源表: 'C1高经九出题表' } })).toBe('C9C1');
+    expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第九期', 飞书来源表: 'tblXDBeWz9CjXQ3F' } })).toBe('C9C2');
+    expect(inferTableKey({ table_id: 'B9', static: { 归属端: 'C端' } })).toBeNull();
+  });
+
+  test('classifyRowEligibility 修复 includes("通过") 误杀，精确拦截通过/申诉/空值/已完成/未授权', () => {
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: 'AI率不通过' })).toEqual({ eligible: true, reason: 'ELIGIBLE' });
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '难度不通过' })).toEqual({ eligible: true, reason: 'ELIGIBLE' });
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '完备性不通过' })).toEqual({ eligible: true, reason: 'ELIGIBLE' });
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '完备性和AI率都不通过' })).toEqual({ eligible: true, reason: 'ELIGIBLE' });
+
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '题目通过' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '一次通过' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '通过' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '题目不符废弃' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: '满足FDE，AI率不通过（可申诉）' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '已完成', passStatus: 'AI率不通过' }).eligible).toBe(false);
+    expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: 'AI率不通过', authorized: false }).eligible).toBe(false);
+  });
+
+  test('B9 禁止默认或写入 返修完成，roster_scan 补读 1226 状态列', () => {
+    expect(() => validateTargetDoneStatus('B9', '返修完成')).toThrow('不允许状态');
+    expect(validateTargetDoneStatus('B9', '已完成')).toBe('已完成');
+    expect(validateTargetDoneStatus('C9C1', '返修完成')).toBe('返修完成');
+    const scanSrc = readFileSync(join(KIT_DIR, 'feishu_roster_scan.mjs'), 'utf8');
+    expect(scanSrc).toContain('"1226题目状态"');
+    expect(scanSrc).toContain('"1226一次质检结果"');
+  });
+});
+
+describe('E3-2 核准单源模式与独占版本化 outDir', () => {
+  test('拒绝复用无版本旧目录或不同版本目录，绑定同版六项正文/原生附件/证明材料', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'approved-export-'));
+    try {
+      const stale = join(root, 'stale');
+      await mkdir(stale);
+      await writeFile(join(stale, 'old.pdf'), PDF_BYTES);
+      expect(() => prepareVersionedOutDir(stale, 'a'.repeat(64))).toThrow('无版本标记');
+
+      const versioned = join(root, 'ver');
+      expect(prepareVersionedOutDir(versioned, 'a'.repeat(64)).resumed).toBe(false);
+      expect(prepareVersionedOutDir(versioned, 'a'.repeat(64)).resumed).toBe(true);
+      expect(() => prepareVersionedOutDir(versioned, 'b'.repeat(64))).toThrow('不同版本');
+
+      const inDir = join(root, 'in');
+      const ansDir = join(root, 'ans');
+      const proofDir = join(root, 'proof');
+      const qFile = join(root, 'q.json');
+      await Promise.all([mkdir(inDir), mkdir(ansDir), mkdir(proofDir)]);
+      await writeFile(join(inDir, '案卷.docx'), VALID_DOCX);
+      await writeFile(join(ansDir, '标答.docx'), VALID_DOCX);
+      await writeFile(join(proofDir, '原件截图.png'), PNG_BYTES);
+      await writeFile(qFile, JSON.stringify({
+        task_name: '九期核准题',
+        task_type: '诉讼举证清单核查',
+        question: '核准题面正文',
+        answer_approach: '核准思路',
+        reference_answer: '核准标答正文',
+        rubric: [{ id: 'R1', max_score: 10, criterion: '核查事实' }],
+      }));
+      const packed = await packLocalQuestion({
+        workflow: WF_ID,
+        attempt: ATT_ID,
+        file: qFile,
+        inputDir: inDir,
+        answerDir: ansDir,
+        proofDir,
+        outDir: join(root, 'snap'),
+      });
+
+      const idxPath = join(root, 'approved_index.json');
+      await writeFile(idxPath, JSON.stringify({
+        schema: 'feishu-approved-manifests-v1',
+        entries: [{
+          track: 'C',
+          table_id: 'C9C2',
+          account_name: '陈媛媛',
+          account_title: '豆包账号',
+          ledger_account_name: '陈媛媛',
+          qid: 'CGJ9xpert101',
+          record_id: 'recC9101',
+          source_type: 'manual',
+          manifest_path: packed.manifest,
+          manifest_sha256: packed.manifest_sha256,
+          protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+          authorized: true,
+        }],
+      }));
+
+      const outDir = join(root, 'out-v1');
+      const summary = await runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: idxPath,
+        outDir,
+        dryRun: false,
+        maxCellChars: 58000,
+      });
+      expect(summary.accounts).toHaveLength(1);
+      const acctManifest = JSON.parse(await readFile(summary.accounts[0]!.manifest_path!, 'utf8'));
+      const item = acctManifest.tables[0].items[0];
+      expect(item.expected_fields['prompt']).toBe('核准题面正文');
+      expect(item.expected_input_files[0].name).toBe('案卷.docx');
+      expect(item.expected_ref_files[0].name).toBe('标答.docx');
+      expect(await readFile(item.expected_ref_files[0].path)).toEqual(VALID_DOCX);
+      expect(await readFile(item.expected_input_files[0].path)).toEqual(VALID_DOCX);
+      expect(item.expected_proof_files[0].name).toBe('原件截图.png');
+      expect(item.expected_protected_fields['L2职业']).toBe('');
+      expect(item.proof_field_name).toBe(PROOF_FIELD_LONG_NAME);
+      expect(existsSync(item.expected_proof_files[0].path)).toBe(true);
+
+      // 篡改核准 manifest_sha256 立即报错，防止正文与附件错版混拼
+      const badIdx = join(root, 'bad_index.json');
+      await writeFile(badIdx, JSON.stringify({
+        schema: 'feishu-approved-manifests-v1',
+        entries: [{
+          track: 'C',
+          table_id: 'C9C2',
+          account_name: '陈媛媛',
+          qid: 'CGJ9xpert101',
+          record_id: 'recC9101',
+          source_type: 'manual',
+          manifest_path: packed.manifest,
+          manifest_sha256: '0'.repeat(64),
+          protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+          authorized: true,
+        }],
+      }));
+      await expect(runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: badIdx,
+        outDir: join(root, 'out-bad'),
+        dryRun: false,
+        maxCellChars: 58000,
+      })).rejects.toThrow('摘要');
+
+      // plain_text 无 expected_ref_empty=true 时应导出 skip（而非死锁 expect_empty）
+      const ptPacked = await packLocalQuestion({
+        workflow: WF_ID,
+        attempt: ATT_ID,
+        file: qFile,
+        inputDir: inDir,
+        plainTextAnswer: true,
+        outDir: join(root, 'snap-pt'),
+      });
+      const ptIdx = join(root, 'pt_index.json');
+      await writeFile(ptIdx, JSON.stringify({
+        schema: 'feishu-approved-manifests-v1',
+        entries: [{
+          track: 'C',
+          table_id: 'C9C2',
+          account_name: '陈媛媛',
+          qid: 'CGJ9xpert102',
+          record_id: 'recC9102',
+          source_type: 'system',
+          manifest_path: ptPacked.manifest,
+          manifest_sha256: ptPacked.manifest_sha256,
+          protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+          authorized: true,
+        }],
+      }));
+      const ptSummary = await runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: ptIdx,
+        outDir: join(root, 'out-pt'),
+        dryRun: false,
+        maxCellChars: 58000,
+      });
+      const ptManifest = JSON.parse(await readFile(ptSummary.accounts[0]!.manifest_path!, 'utf8'));
+      expect(ptManifest.tables[0].items[0].expected_ref_policy).toBe('skip');
+      expect(ptManifest.tables[0].items[0].expected_ref_files).toBeNull();
+
+      // --verify-api 校验 question_version / rubric_version 与成功 attempt 列表包含核准 attempt（兼容 authoring select 回切）
+      const ptLoaded = JSON.parse(await readFile(ptPacked.manifest, 'utf8'));
+      const qv = ptLoaded.item.question.question_version;
+      const rv = ptLoaded.item.question.rubric_version;
+      const verifyOk = await runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: ptIdx,
+        outDir: join(root, 'out-pt-verify-ok'),
+        dryRun: true,
+        maxCellChars: 58000,
+        verifyApi: true,
+        fetcher: (async () => Response.json({
+          steps: [{ ordinal: 4, status: 'succeeded', result: { question_version: qv, rubric_version: rv } }],
+          attempts: [
+            { id: ATT_ID, ordinal: 4, status: 'succeeded' },
+            { id: '99999999-9999-4999-8999-999999999999', ordinal: 4, status: 'succeeded' },
+          ],
+        })) as any,
+      });
+      expect(verifyOk.accounts).toHaveLength(1);
+
+      await expect(runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: ptIdx,
+        outDir: join(root, 'out-pt-verify-missing-att'),
+        dryRun: true,
+        maxCellChars: 58000,
+        verifyApi: true,
+        fetcher: (async () => Response.json({
+          steps: [{ ordinal: 4, status: 'succeeded', result: { question_version: qv, rubric_version: rv } }],
+          attempts: [{ id: '99999999-9999-4999-8999-999999999999', ordinal: 4, status: 'succeeded' }],
+        })) as any,
+      })).rejects.toThrow('未找到核准 attempt');
+
+      await expect(runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: ptIdx,
+        outDir: join(root, 'out-pt-verify-fail'),
+        dryRun: true,
+        maxCellChars: 58000,
+        verifyApi: true,
+        fetcher: (async () => Response.json({
+          steps: [{ ordinal: 4, status: 'succeeded', result: { question_version: 'stale', rubric_version: 'stale' } }],
+          attempts: [{ id: ATT_ID, ordinal: 4, status: 'succeeded' }],
+        })) as any,
+      })).rejects.toThrow('question_version/rubric_version');
+
+      // 改派账号时 bundle_sha256 必须变化，拒绝复用旧 outDir
+      const reassignedIdx = join(root, 'reassigned_index.json');
+      await writeFile(reassignedIdx, JSON.stringify({
+        schema: 'feishu-approved-manifests-v1',
+        entries: [{
+          track: 'C',
+          table_id: 'C9C2',
+          account_name: '其他律师',
+          qid: 'CGJ9xpert101',
+          record_id: 'recC9101',
+          source_type: 'manual',
+          manifest_path: packed.manifest,
+          manifest_sha256: packed.manifest_sha256,
+          protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+          authorized: true,
+        }],
+      }));
+      await expect(runApprovedManifestsMode({
+        track: 'C',
+        approvedManifestsPath: reassignedIdx,
+        outDir,
+        dryRun: false,
+        maxCellChars: 58000,
+      })).rejects.toThrow('不同版本');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('E3-3 & E3-4 feishu_submit 与 feishu_blind_audit 真实脚本沙盒回归', () => {
+  function makeMockPage(rowState: any) {
+    return {
+      async goto() {},
+      async reload() {},
+      async click() {},
+      mouse: { async click() {}, async move() {} },
+      keyboard: { async press() {}, async down() {}, async up() {}, async insertText() {} },
+      async setInputFiles() {},
+      async evaluate(fn: any, arg: any) {
+        const src = String(fn);
+        if (src.includes('切换账号') && src.includes('popover')) return '陈媛媛';
+        if (src.includes('document.body.innerText')) return true;
+        if (src.includes('ud__drawer__content__wrapper') && src.includes('fieldNames') && src.includes('attach-item-title')) {
+          return {
+            qid: rowState.qid,
+            fieldNames: rowState.fieldNames,
+            texts: rowState.texts,
+            atts: rowState.atts,
+            attOverflow: {},
+            selects: rowState.selects,
+          };
+        }
+        if (src.includes('fromRow') && src.includes('题目ID')) return rowState.qid;
+        if (src.includes('bitable-card-edit-cell-editor-SingleSelect') && src.includes('fname')) {
+          return rowState.selects[arg] ?? '';
+        }
+        if (src.includes('rows.length >= 6') && src.includes('doneVal')) return { rows: 10, doneVal: rowState.selects['题目是否完成'] };
+        if (src.includes('role=menuitem') && src.includes('查看详情')) return true;
+        if (src.includes('canvas') && src.includes('getBoundingClientRect')) return { x: 0, y: 0, w: 800, h: 600 };
+        if (src.includes('ud__drawer__content__wrapper') && src.includes('b-select-option')) return [];
+        if (src.includes('ud__drawer__content__wrapper') && src.includes('!d')) return true;
+        return null;
+      },
+    };
+  }
+
+  test('blind_audit 区分 expect_empty（远端旧件计入 diffs）与 skip（不计入 diffs），核验空值保护列与证明长名列', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'audit-sandbox-'));
+    try {
+      const manifestPath = join(root, 'account.json');
+      const outPath = join(root, 'audit.json');
+      const cfgPath = join(root, 'cfg.json');
+      const expectedTexts = {
+        任务名称: 'T1', 任务类型: '核查', prompt: 'P', 考点rubric: 'R', 作答思路: 'A', '标准答案-文本': 'S',
+      };
+      await writeFile(manifestPath, JSON.stringify({
+        profile_id: 'Profile 1',
+        account_name: '陈媛媛',
+        tables: [{
+          table_id: 'C9C2',
+          target_url: 'https://example.invalid',
+          sidebar_table_name: 'C2',
+          locate_mode: 'search_jump',
+          proof_field_name: PROOF_FIELD_LONG_NAME,
+          items: [
+            {
+              qid: 'CGJ9xpert1',
+              manifest_sha256: 'a'.repeat(64),
+              expected_fields: expectedTexts,
+              expected_input_files: [{ name: '案卷.docx' }],
+              expected_ref_files: [],
+              expected_ref_policy: 'expect_empty',
+              expected_proof_files: null,
+              expected_proof_policy: 'skip',
+              expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+              expected_completion_status: '待返修',
+            },
+          ],
+        }],
+      }));
+      await writeFile(cfgPath, JSON.stringify({
+        accountManifestPath: manifestPath,
+        spaceName: 'audit-test',
+        expectedCompletion: '待返修',
+        outPath,
+      }));
+
+      const liveRow = {
+        qid: 'CGJ9xpert1',
+        fieldNames: ['题目ID', '任务名称', '任务类型', 'prompt', '考点rubric', '作答思路', '标准答案-文本', '输入附件', '标准答案-附件', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'],
+        texts: expectedTexts,
+        atts: {
+          输入附件: ['案卷.docx'],
+          '标准答案-附件': ['残留旧标答.pdf'],
+          [PROOF_FIELD_LONG_NAME]: ['旧证明.png'],
+        },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '被篡改非空', 题目是否完成: '待返修' },
+      };
+      const page = makeMockPage(liveRow);
+      await runKitScript('feishu_blind_audit.mjs', { FEISHU_AUDIT_CONFIG: cfgPath }, async () => ({
+        page: () => page,
+        finish: async () => {},
+      }));
+      const report = JSON.parse(await readFile(outPath, 'utf8'));
+      const comp = report.tables[0].comparisons[0];
+      expect(comp.status).toBe('FAIL');
+      expect(comp.refStatus).toBe('UNEXPECTED(1)');
+      expect(comp.diffs).toContain('标准答案-附件(UNEXPECTED:1)');
+      expect(comp.proofStatus).toBe('SKIPPED (not_modified, remote=1)');
+      expect(comp.diffs.some((d: string) => d.startsWith('AI证明材料('))).toBe(false);
+      expect(comp.diffs.some((d: string) => d.startsWith('L2职业('))).toBe(true);
+      expect(comp.verification_scope).toBe('browser_attachment_names_only_not_remote_bytes_sha256');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('feishu_submit 写前拦截空值保护列篡改、默认拒绝覆盖既有证明附件、mark_done 拒绝内容不匹配', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'submit-sandbox-'));
+    try {
+      const inFile = join(root, '案卷.docx');
+      const proofFile = join(root, '新证明.png');
+      await writeFile(inFile, VALID_DOCX);
+      await writeFile(proofFile, PNG_BYTES);
+      const expectedTexts = {
+        任务名称: 'T1', 任务类型: '核查', prompt: 'P', 考点rubric: 'R', 作答思路: 'A', '标准答案-文本': 'S',
+      };
+      const baseManifest = (extraItem: any = {}) => ({
+        profile_id: 'Profile 1',
+        account_name: '陈媛媛',
+        tables: [{
+          table_id: 'C9C2',
+          target_url: 'https://example.invalid',
+          sidebar_table_name: 'C2',
+          locate_mode: 'search_jump',
+          done_status: '返修完成',
+          proof_field_name: PROOF_FIELD_LONG_NAME,
+          items: [{
+            qid: 'CGJ9xpert1',
+            manifest_sha256: 'c'.repeat(64),
+            expected_fields: expectedTexts,
+            expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }],
+            expected_ref_files: [],
+            expected_ref_policy: 'expect_empty',
+            expected_proof_files: [{ name: '新证明.png', path: proofFile, sha256: sha256Hex(PNG_BYTES) }],
+            expected_proof_policy: 'replace',
+            expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+            ...extraItem,
+          }],
+        }],
+      });
+
+      const manifestPath = join(root, 'm.json');
+      const cfgPath = join(root, 's.json');
+      const statePath = join(root, 'state.json');
+
+      // 1) 写前拦截保护列（L2 预期空但远端非空）
+      await writeFile(manifestPath, JSON.stringify(baseManifest()));
+      await writeFile(cfgPath, JSON.stringify({ accountManifestPath: manifestPath, mode: 'fill_and_selfcheck', spaceName: 's', createSpace: true, finishSpace: true, statePath }));
+      const badProtectedPage = makeMockPage({
+        qid: 'CGJ9xpert1',
+        fieldNames: ['题目ID', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'],
+        texts: expectedTexts,
+        atts: { 输入附件: [], '标准答案-附件': [], [PROOF_FIELD_LONG_NAME]: [] },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '非空', 题目是否完成: '待返修' },
+      });
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cfgPath }, async () => ({
+        page: () => badProtectedPage,
+        finish: async () => {},
+      }))).rejects.toThrow('PRE_WRITE_PROTECTED_FIELD_MISMATCH');
+
+      // 2) 默认拒绝覆盖既有证明附件
+      const existingProofPage = makeMockPage({
+        qid: 'CGJ9xpert1',
+        fieldNames: ['题目ID', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'],
+        texts: expectedTexts,
+        atts: { 输入附件: [], '标准答案-附件': [], [PROOF_FIELD_LONG_NAME]: ['原证明.png'] },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '', 题目是否完成: '待返修' },
+      });
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cfgPath }, async () => ({
+        page: () => existingProofPage,
+        finish: async () => {},
+      }))).rejects.toThrow('PRE_WRITE_PROOF_OVERWRITE_REFUSED');
+
+      // 3) mark_done 改状态前必须检查同版正文，不一致即阻断
+      await writeFile(cfgPath, JSON.stringify({ accountManifestPath: manifestPath, mode: 'mark_done', doneStatus: '返修完成', spaceName: 's', createSpace: true, finishSpace: true, statePath }));
+      const mismatchedTextPage = makeMockPage({
+        qid: 'CGJ9xpert1',
+        fieldNames: ['题目ID', '任务名称', '任务类型', 'prompt', '考点rubric', '作答思路', '标准答案-文本', '输入附件', '标准答案-附件', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'],
+        texts: { ...expectedTexts, prompt: '被换稿的旧题面' },
+        atts: { 输入附件: ['案卷.docx'], '标准答案-附件': [], [PROOF_FIELD_LONG_NAME]: ['新证明.png'] },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '', 题目是否完成: '待返修' },
+      });
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cfgPath }, async () => ({
+        page: () => mismatchedTextPage,
+        finish: async () => {},
+      }))).rejects.toThrow('PRE_MARK_CONTENT_MISMATCH');
+
+      // 4) P0: 首表已核验跳过时，次表仍必须校验登录账号（verifyAccount=true）；且不同 target_status 绝不误跳
+      const twoTableManifest = join(root, 'two.json');
+      const mSha2 = sha256Hex(Buffer.from(JSON.stringify({
+        profile_id: 'Profile 1',
+        account_name: '陈媛媛',
+        tables: [
+          {
+            table_id: 'C9C1',
+            target_url: 'https://example.invalid/1',
+            sidebar_table_name: 'C1',
+            locate_mode: 'search_jump',
+            done_status: '',
+            items: [{ qid: 'CGJ9xpert1', manifest_sha256: 'd'.repeat(64), expected_fields: expectedTexts, expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }], expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' } }],
+          },
+          {
+            table_id: 'C9C2',
+            target_url: 'https://example.invalid/2',
+            sidebar_table_name: 'C2',
+            locate_mode: 'search_jump',
+            done_status: '',
+            items: [{ qid: 'CGJ9xpert2', manifest_sha256: 'e'.repeat(64), expected_fields: expectedTexts, expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }], expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' } }],
+          },
+        ],
+      })));
+      await writeFile(twoTableManifest, JSON.stringify({
+        profile_id: 'Profile 1',
+        account_name: '陈媛媛',
+        tables: [
+          {
+            table_id: 'C9C1',
+            target_url: 'https://example.invalid/1',
+            sidebar_table_name: 'C1',
+            locate_mode: 'search_jump',
+            done_status: '',
+            items: [{ qid: 'CGJ9xpert1', manifest_sha256: 'd'.repeat(64), expected_fields: expectedTexts, expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }], expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' } }],
+          },
+          {
+            table_id: 'C9C2',
+            target_url: 'https://example.invalid/2',
+            sidebar_table_name: 'C2',
+            locate_mode: 'search_jump',
+            done_status: '',
+            items: [{ qid: 'CGJ9xpert2', manifest_sha256: 'e'.repeat(64), expected_fields: expectedTexts, expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }], expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' } }],
+          },
+        ],
+      }));
+      const realTwoSha = sha256Hex(await readFile(twoTableManifest));
+      expect(mSha2).toBe(realTwoSha);
+      const twoState = join(root, 'two_state.json');
+      await writeFile(twoState, JSON.stringify({
+        filled: {},
+        marked_done: {},
+        verified_accounts: {
+          陈媛媛: {
+            [`C9C1@${realTwoSha}@已完成`]: { manifest_sha256: realTwoSha, target_status: '已完成' },
+          },
+        },
+        recovery: {},
+      }));
+      const twoCfg = join(root, 'two_cfg.json');
+      await writeFile(twoCfg, JSON.stringify({
+        accountManifestPath: twoTableManifest,
+        mode: 'fill_and_mark',
+        doneStatus: '已完成',
+        resume: true,
+        spaceName: 's2',
+        createSpace: true,
+        finishSpace: true,
+        statePath: twoState,
+      }));
+      let avatarChecks = 0;
+      const twoPage = makeMockPage({
+        qid: 'CGJ9xpert2',
+        fieldNames: ['题目ID', '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'],
+        texts: expectedTexts,
+        atts: { 输入附件: [] },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '篡改', 题目是否完成: '待返修' },
+      });
+      const origEval = twoPage.evaluate.bind(twoPage);
+      twoPage.evaluate = async (fn: any, arg: any) => {
+        if (String(fn).includes('切换账号') && String(fn).includes('popover')) avatarChecks++;
+        return origEval(fn, arg);
+      };
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: twoCfg }, async () => ({
+        page: () => twoPage,
+        finish: async () => {},
+      }))).rejects.toThrow('PRE_WRITE_PROTECTED_FIELD_MISMATCH');
+      expect(avatarChecks).toBeGreaterThan(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  function makeStatefulMockPage(rows: any[], opts: { failUpload?: (ctx: { qid: string; field: string; files: string[] }) => Error | null } = {}) {
+    let curIdx = 0;
+    let activeTextField = '';
+    let activeAttachField = '';
+    let pendingNavDir = '';
+    let pendingOptionMap = new Map<string, string>();
+    const events: string[] = [];
+    const curRow = () => rows[curIdx];
+    const baseName = (p: string) => p.split('/').pop() || p;
+
+    return {
+      events,
+      rows,
+      async goto(url: string) {
+        events.push(`goto:${url}`);
+        curIdx = 0;
+        activeTextField = '';
+        activeAttachField = '';
+      },
+      async reload() { events.push('reload'); },
+      async click() {},
+      mouse: {
+        async move() {},
+        async click(x: number, y: number) {
+          if (x === 10 && y === 10 && pendingNavDir === 'prev') {
+            curIdx = Math.max(0, curIdx - 1);
+            pendingNavDir = '';
+          } else if (x === 30 && y === 10 && pendingNavDir === 'next') {
+            curIdx = Math.min(rows.length - 1, curIdx + 1);
+            pendingNavDir = '';
+          } else if (x === 500 && y === 500) {
+            // open dropdown
+          } else if (pendingOptionMap.has(`${x},${y}`)) {
+            const picked = pendingOptionMap.get(`${x},${y}`)!;
+            curRow().selects['题目是否完成'] = picked;
+            events.push(`mark:${curRow().qid}:${picked}`);
+            pendingOptionMap.clear();
+          }
+        },
+      },
+      keyboard: {
+        async down() {},
+        async up() {},
+        async press(k: string) {
+          if (k === 'Backspace' && activeTextField) {
+            curRow().texts[activeTextField] = '';
+          }
+        },
+        async insertText(t: string) {
+          if (activeTextField) {
+            curRow().texts[activeTextField] = (curRow().texts[activeTextField] || '') + t;
+            events.push(`insert:${curRow().qid}:${activeTextField}`);
+          }
+        },
+      },
+      async setInputFiles(_sel: string, files: string[]) {
+        const err = opts.failUpload?.({ qid: curRow().qid, field: activeAttachField, files });
+        if (err) throw err;
+        const list = curRow().atts[activeAttachField] || [];
+        curRow().atts[activeAttachField] = [...list, ...files.map(baseName)];
+        events.push(`upload:${curRow().qid}:${activeAttachField}:${files.map(baseName).join(',')}`);
+      },
+      async evaluate(fn: any, arg: any) {
+        const src = String(fn);
+        const r = curRow();
+        if (src.includes('切换账号') && src.includes('popover')) return '陈媛媛';
+        if (src.includes('document.body.innerText')) return true;
+        if (src.includes('fromRow') && src.includes('题目ID')) return r.qid;
+        if (src.includes('rows.length >= 6') && src.includes('doneVal')) return { rows: 12, doneVal: r.selects['题目是否完成'] };
+        if (src.includes('ud__drawer__content__wrapper') && src.includes('fieldNames') && src.includes('attach-item-title')) {
+          events.push(`snapshot:${r.qid}:${r.selects['题目是否完成']}`);
+          return {
+            qid: r.qid,
+            fieldNames: r.fieldNames,
+            texts: { ...r.texts },
+            atts: Object.fromEntries(Object.entries(r.atts).map(([k, v]: any) => [k, [...v]])),
+            attOverflow: {},
+            selects: { ...r.selects },
+          };
+        }
+        if (src.includes('direction') || (src.includes('btns[btns.length - 1]') && src.includes('btns[0]'))) {
+          pendingNavDir = arg;
+          return arg === 'next' ? (curIdx + 1 < rows.length ? { x: 30, y: 10 } : null) : (curIdx > 0 ? { x: 10, y: 10 } : null);
+        }
+        if (src.includes('bitable-card-edit-cell-editor-SingleSelect') && src.includes('fname')) {
+          return r.selects[arg] ?? '';
+        }
+        if (src.includes('tx:') && src.includes('ty:') && src.includes('题目是否完成')) {
+          return { tx: 500, ty: 500, lx: 50, ly: 50 };
+        }
+        if (src.includes('b-select-option')) {
+          const optsList = r.doneOptions || ['未完成', '已完成', '待返修', '返修完成'];
+          pendingOptionMap = new Map();
+          return optsList.map((txt: string, i: number) => {
+            const x = 600;
+            const y = 100 + i * 30;
+            pendingOptionMap.set(`${x},${y}`, txt);
+            return { text: txt, x, y, vis: true };
+          });
+        }
+        if (src.includes('Missing field:')) return undefined;
+        if (src.includes('ex, ey, lx, ly')) {
+          activeTextField = arg;
+          return { ex: 200, ey: 200, lx: 60, ly: 60 };
+        }
+        if (src.includes('document.activeElement === ed')) return true;
+        if (src.includes('replace(/\\u200b/g, "").trim()')) return r.texts[arg] || '';
+        if (src.includes('Missing attach field:') && !src.includes('scrollIntoView')) {
+          return [...(r.atts[arg] || [])];
+        }
+        if (src.includes('Missing attach field:') && src.includes('scrollIntoView')) {
+          const list = r.atts[arg] || [];
+          return list.length > 0 ? { x: 150, y: 150 } : null;
+        }
+        if (src.includes('delete-img')) {
+          const list = r.atts[arg] || [];
+          if (list.length > 0) {
+            const removed = list.shift();
+            events.push(`delete:${r.qid}:${arg}:${removed}`);
+          }
+          return undefined;
+        }
+        if (src.includes('t === "删除" || t === "确定"')) return [];
+        if (src.includes('row.querySelector("button")')) {
+          activeAttachField = arg;
+          return { x: 180, y: 180 };
+        }
+        if (src.includes('class*=loading')) {
+          return { titles: [...(r.atts[arg] || [])], loading: 0 };
+        }
+        if (src.includes('scrollIntoView')) return undefined;
+        if (src.includes('bitable-card-field-label__name') && !src.includes('zone-container') && !src.includes('attach-item-title')) {
+          return { x: 60, y: 60 };
+        }
+        if (src.includes('attach-item-title') && !src.includes('class*=loading')) {
+          return [...(r.atts[arg] || [])];
+        }
+        if (src.includes('zone-container') && src.includes('fname')) return r.texts[arg] || '';
+        if (src.includes('role=menuitem') && src.includes('查看详情')) return true;
+        if (src.includes('canvas') && src.includes('getBoundingClientRect')) return { x: 0, y: 0, w: 800, h: 600 };
+        return null;
+      },
+    };
+  }
+
+  test('feishu_submit 正路径 fill_and_mark 先核后标、target_status 变更不误跳、失败重试保留首次远端名且证明列同版幂等续跑', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'submit-positive-'));
+    try {
+      const inFile = join(root, '案卷.docx');
+      const proofFile = join(root, '新证明.png');
+      await writeFile(inFile, VALID_DOCX);
+      await writeFile(proofFile, PNG_BYTES);
+      const expectedTexts = {
+        任务名称: 'T1', 任务类型: '核查', prompt: 'P', 考点rubric: 'R', 作答思路: 'A', '标准答案-文本': 'S',
+      };
+      const fieldNames = ['题目ID', '任务名称', '任务类型', 'prompt', '考点rubric', '作答思路', '标准答案-文本', '输入附件', '标准答案-附件', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'];
+      const makeRow = (qid: string, initInput: string[], initProof: string[] = []) => ({
+        qid,
+        fieldNames,
+        texts: { 任务名称: 'old', 任务类型: 'old', prompt: 'old', 考点rubric: 'old', 作答思路: 'old', '标准答案-文本': 'old' },
+        atts: { 输入附件: [...initInput], '标准答案-附件': [], [PROOF_FIELD_LONG_NAME]: [...initProof] },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '', 题目是否完成: '待返修' },
+      });
+
+      // (a) 完整 fill_and_mark 正路径：验证 先写保持待返修 -> reload 全核 -> 改返修完成 -> 再 reload 全核
+      const mPos = join(root, 'm_pos.json');
+      const sPos = join(root, 'state_pos.json');
+      const cPos = join(root, 'cfg_pos.json');
+      const itemSha1 = '1'.repeat(64);
+      await writeFile(mPos, JSON.stringify({
+        profile_id: 'Profile 1',
+        account_name: '陈媛媛',
+        tables: [{
+          table_id: 'C9C2',
+          target_url: 'https://example.invalid/pos',
+          sidebar_table_name: 'C2',
+          locate_mode: 'search_jump',
+          done_status: '返修完成',
+          proof_field_name: PROOF_FIELD_LONG_NAME,
+          items: [{
+            qid: 'CGJ9xpert10',
+            manifest_sha256: itemSha1,
+            expected_fields: expectedTexts,
+            expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }],
+            expected_ref_files: [],
+            expected_ref_policy: 'expect_empty',
+            expected_proof_files: [{ name: '新证明.png', path: proofFile, sha256: sha256Hex(PNG_BYTES) }],
+            expected_proof_policy: 'replace',
+            expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+          }],
+        }],
+      }));
+      const mPosSha = sha256Hex(await readFile(mPos));
+      await writeFile(cPos, JSON.stringify({
+        accountManifestPath: mPos,
+        mode: 'fill_and_mark',
+        fastMode: true,
+        resume: true,
+        spaceName: 'pos',
+        createSpace: true,
+        finishSpace: true,
+        statePath: sPos,
+      }));
+      const posPage = makeStatefulMockPage([makeRow('CGJ9xpert10', ['旧卷.pdf'])]);
+      await runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cPos }, async () => ({
+        page: () => posPage,
+        finish: async () => {},
+      }));
+      const gotoIdxBeforeMark = posPage.events.indexOf('mark:CGJ9xpert10:返修完成');
+      expect(gotoIdxBeforeMark).toBeGreaterThan(0);
+      const reloadCountBeforeMark = posPage.events.slice(0, gotoIdxBeforeMark).filter(e => e.startsWith('goto:')).length;
+      const reloadCountAfterMark = posPage.events.slice(gotoIdxBeforeMark + 1).filter(e => e.startsWith('goto:')).length;
+      expect(reloadCountBeforeMark).toBeGreaterThanOrEqual(2); // 初始进入 + 改状态前重载全核
+      expect(reloadCountAfterMark).toBeGreaterThanOrEqual(1); // 改状态后重载全核
+
+      const savedPos = JSON.parse(await readFile(sPos, 'utf8'));
+      const rk1 = `C9C2:CGJ9xpert10@${itemSha1}`;
+      expect(savedPos.filled[rk1]?.manifest_sha256).toBe(itemSha1);
+      expect(savedPos.marked_done[rk1]).toMatchObject({ manifest_sha256: itemSha1, target_status: '返修完成' });
+      expect(savedPos.verified_accounts['陈媛媛'][`C9C2@${mPosSha}@返修完成`]?.target_status).toBe('返修完成');
+
+      // (b) 不同 target_status 续跑绝不因 verified_accounts 被误跳（以已完成为新目标，应因行已非待返修而显式拦停而非静默跳过）
+      await writeFile(cPos, JSON.stringify({
+        accountManifestPath: mPos,
+        mode: 'fill_and_mark',
+        fastMode: true,
+        doneStatus: '已完成',
+        resume: true,
+        spaceName: 'pos2',
+        createSpace: true,
+        finishSpace: true,
+        statePath: sPos,
+      }));
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cPos }, async () => ({
+        page: () => posPage,
+        finish: async () => {},
+      }))).rejects.toThrow('REFUSE TO EDIT PROTECTED ROW');
+
+      // (c) 第 1 题上传证明后、第 2 题删除旧卷后上传失败 -> 重试时：
+      //     1. 第 1 题同版证明列幂等跳过，不自锁于 PRE_WRITE_PROOF_OVERWRITE_REFUSED；
+      //     2. 第 2 题 recovery 仍保留首次删前的 "原始旧卷.pdf"。
+      const mRec = join(root, 'm_rec.json');
+      const sRec = join(root, 'state_rec.json');
+      const cRec = join(root, 'cfg_rec.json');
+      const itemShaA = 'a'.repeat(64);
+      const itemShaB = 'b'.repeat(64);
+      await writeFile(mRec, JSON.stringify({
+        profile_id: 'Profile 1',
+        account_name: '陈媛媛',
+        tables: [{
+          table_id: 'C9C2',
+          target_url: 'https://example.invalid/rec',
+          sidebar_table_name: 'C2',
+          locate_mode: 'search_jump',
+          done_status: '返修完成',
+          proof_field_name: PROOF_FIELD_LONG_NAME,
+          items: [
+            {
+              qid: 'CGJ9xpert1',
+              manifest_sha256: itemShaA,
+              expected_fields: expectedTexts,
+              expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }],
+              expected_ref_files: [],
+              expected_ref_policy: 'expect_empty',
+              expected_proof_files: [{ name: '新证明.png', path: proofFile, sha256: sha256Hex(PNG_BYTES) }],
+              expected_proof_policy: 'replace',
+              expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+            },
+            {
+              qid: 'CGJ9xpert2',
+              manifest_sha256: itemShaB,
+              expected_fields: expectedTexts,
+              expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }],
+              expected_ref_files: [],
+              expected_ref_policy: 'expect_empty',
+              expected_proof_files: [{ name: '新证明.png', path: proofFile, sha256: sha256Hex(PNG_BYTES) }],
+              expected_proof_policy: 'replace',
+              expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+            },
+          ],
+        }],
+      }));
+      await writeFile(cRec, JSON.stringify({
+        accountManifestPath: mRec,
+        mode: 'fill_and_mark',
+        fastMode: true,
+        resume: true,
+        spaceName: 'rec',
+        createSpace: true,
+        finishSpace: true,
+        statePath: sRec,
+      }));
+      const recRows = [makeRow('CGJ9xpert1', ['一题旧卷.pdf']), makeRow('CGJ9xpert2', ['原始旧卷.pdf'])];
+      let shouldFailRow2 = true;
+      const recPage = makeStatefulMockPage(recRows, {
+        failUpload: ({ qid, field }) => (shouldFailRow2 && qid === 'CGJ9xpert2' && field === '输入附件') ? new Error('SIMULATED_UPLOAD_DROP') : null,
+      });
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cRec }, async () => ({
+        page: () => recPage,
+        finish: async () => {},
+      }))).rejects.toThrow('SIMULATED_UPLOAD_DROP');
+
+      const midState = JSON.parse(await readFile(sRec, 'utf8'));
+      const rkB = `C9C2:CGJ9xpert2@${itemShaB}`;
+      expect(midState.recovery[rkB].original_pre_existing_attachments['输入附件']).toEqual(['原始旧卷.pdf']);
+      expect(midState.recovery[rkB].attachments['输入附件'].pre_existing_names).toEqual(['原始旧卷.pdf']);
+      expect(midState.recovery[`C9C2:CGJ9xpert1@${itemShaA}`].attachments[PROOF_FIELD_LONG_NAME].status).toBe('uploaded');
+      expect(recRows[0].atts[PROOF_FIELD_LONG_NAME]).toEqual(['新证明.png']);
+      expect(recRows[1].atts['输入附件']).toEqual([]); // 已被删空待恢复
+      expect(recRows[0].selects['题目是否完成']).toBe('待返修');
+      expect(recRows[1].selects['题目是否完成']).toBe('待返修');
+
+      // 第 2 次重试：不再失败，验证第 1 题证明列同版幂等跳过不自锁，第 2 题仍保留首次删前名，整表最终通过并标完成
+      shouldFailRow2 = false;
+      const retryLogs = await runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cRec }, async () => ({
+        page: () => recPage,
+        finish: async () => {},
+      }));
+      expect(retryLogs.some(l => l.includes('AI证明材料 SKIPPED (same-manifest already uploaded)'))).toBe(true);
+      const finalState = JSON.parse(await readFile(sRec, 'utf8'));
+      expect(finalState.recovery[rkB].original_pre_existing_attachments['输入附件']).toEqual(['原始旧卷.pdf']);
+      expect(finalState.recovery[rkB].attachments['输入附件'].pre_existing_names).toEqual(['原始旧卷.pdf']);
+      expect(finalState.recovery[rkB].attachments['输入附件'].status).toBe('uploaded');
+      expect(recRows[0].selects['题目是否完成']).toBe('返修完成');
+      expect(recRows[1].selects['题目是否完成']).toBe('返修完成');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

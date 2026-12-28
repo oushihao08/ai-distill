@@ -279,6 +279,23 @@ describe('deliverQuestionToFeishu 共用函数核心行为',()=>{
 });
 
 describe('多项目目标路由、大文件分片上传与本地快照零跨网读取',()=>{
+ test('普通与返修共用 PDF 默认值和显式目标配置，返修不能借用同名普通期次的目标',async()=>{
+  const normal='315407cd-43db-49d1-8eb3-c2dff77af859',revision='95e1e1d7-a567-4d48-90a6-3191821d93d6';
+  const config=(project_group_id:string,phase_name:string,settings:unknown=null)=>{
+   const pool={query:async()=>({rows:[{project_group_id,phase_name,settings}]})} as unknown as Pick<Pool,'query'>;
+   return readFeishuDeliveryConfig(pool,'11111111-1111-4111-8111-111111111111');
+  };
+  const explicit={default_target:{base_token:BASE,table_id:TABLE},attachment_format:'docx'} as const;
+  const [a,b,unset,custom,customRevision]=await Promise.all([
+   config(normal,'第六期'),config(revision,'第六期'),config(revision,'第五期'),
+   config(normal,'第五期',explicit),config(revision,'第五期',explicit),
+  ]);
+  expect(a).toMatchObject({attachment_format:'pdf',default_target:{table_id:'tblbT3gCovrk5lf0'}});
+  expect(b).toMatchObject({attachment_format:'pdf',default_target:{table_id:'tbltG8eGJOWdKsYh'}});
+  expect(unset).toEqual({default_target:null,source:'unconfigured',attachment_format:'pdf'});
+  expect(custom).toEqual({...explicit,source:'configured'});
+  expect(customRevision).toEqual(custom);
+ });
  test('非豆包主项目未配置时返回 unconfigured(null) 防自动误投，配置 default_target 后正常返回',async()=>{
   const unconfiguredPool={
    query:async()=>({rows:[{project_group_id:'99999999-9999-4999-8999-999999999999',phase_name:'第一期',settings:null}]}),
@@ -412,7 +429,7 @@ describe('多项目目标路由、大文件分片上传与本地快照零跨网�
      if(sql.startsWith('SELECT p.material_backend')){
       return{rows:[{material_backend:'library_v1',has_library_snapshot:true}]};
      }
-     if(sql.includes('FROM ai_distill.question_library_sources WHERE workflow_id=$1')){
+     if(sql.includes('FROM ai_distill.question_library_sources q WHERE workflow_id=$1')){
       return{rows:[{
        project_id:pkgId,package_id:pkgId,revision_id:revId,redaction_id:redId,material_mode:'redacted',
        source_digest:snapshotManifest.origin.source_digest,snapshot_manifest:snapshotManifest,snapshot_digest:snapshotDigest,
@@ -455,7 +472,7 @@ describe('多项目目标路由、大文件分片上传与本地快照零跨网�
    expect(first.files).toHaveLength(1);
    expect(first.files[0]!.filename).toBe('脱敏材料.docx');
    expect(first.files[0]!.bytes.readUInt32LE(0)).toBe(0x04034b50);
-   expect(JSON.parse(savedManifests[0]!.content).renderer_version).toBe(REDACTED_DOCX_RENDERER_VERSION);
+   expect(JSON.parse(savedManifests[0]!.content).renderer_version).toBe(REDACTED_DOCX_RENDERER_VERSION+'-source-v1');
 
    // 第二次同源导出：命中 reused 且跳过全部 INSERT/UPDATE/DELETE 数据库写操作
    writeSqlCount=0;
@@ -546,7 +563,7 @@ describe('多项目目标路由、大文件分片上传与本地快照零跨网�
     const pdfPath=join(cacheDir,'0-借款合同.pdf');
     await writeFile(pdfPath,fakePdf);
     const cacheKey=sha256(JSON.stringify({
-     version:'feishu-delivery-pdf-cache-v1',
+     version:'feishu-delivery-pdf-cache-v2',
      maxBytes:15_000_000,
      items:[{stem:'借款合同',size:docxBytes.byteLength,sha256:sha256(docxBytes)}],
     })).slice(0,24);

@@ -20,8 +20,12 @@ def inputs():
                 raise ValueError(item)
             if item.is_file():
                 yield item
-    for name in ("AGENTS.md", "README.md", "Agent精简操作与实验指南.md"):
+    for name in ("AGENTS.md", "README.md"):
         yield PROJECT / name
+    for optional in ("Agent精简操作与实验指南.md", "GOAL.md"):
+        path = PROJECT / optional
+        if path.is_file() and not path.is_symlink():
+            yield path
 
 
 def verify(path, files):

@@ -19,7 +19,10 @@ function fixture(options:{fail?:string;active?:boolean;archived?:boolean;prior?:
   else if(sql.startsWith('SELECT input_digest,result_summary'))rows=options.prior?[options.prior]:[];
   else if(sql.includes('ORDER BY w.id FOR UPDATE OF w'))rows=[{id:'workflow'}];
   else if(sql.includes('pg_try_advisory_xact_lock'))rows=[{locked:true}];
-  else if(sql.includes('m.text_content AS markdown'))rows=[c.redaction];
+  else if(sql.includes('m.text_content AS markdown')){
+   expect(values).toEqual(['project','red',['豆包高经济价值','豆包高经济价值-返修']]);
+   rows=[{...c.redaction,parent_name:'豆包高经济价值-返修'}];
+  }
   else if(sql.includes('f.id AS file_id'))rows=c.originals;
   else if(sql.includes('q.result AS question'))rows=c.workflows;
   else if(sql.startsWith('INSERT INTO ai_distill.library_blobs'))rows=[{id:values[0]}];

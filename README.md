@@ -1,8 +1,10 @@
 # ai-distill
 
+豆包法律普通与返修项目的标答附件按件记录[题版来源与实体生成时间](server/document-generation/README.md#逐件版本)，归档后用 `workflow delivery-package meta --workflow UUID --json` 核对。 自动导出件在应用字段记录生成工具，署名留空，分件来源时间仅存私有回执。
+
 步骤 4 本地出题可选 `--authoring-mode goal|fork`，默认 `standard`。仅 Goal 派发时读取可选的 `projects/<主项目>/GOAL.md`。见[原生作者会话](server/authoring/README.md#原生作者会话)。
 
-各项目的本地步骤 4 自动提供[批读、私有底稿与用量对账](server/authoring/README.md#本地作者工具)，无需项目配置。
+各项目的本地步骤 4 自动提供[批读、私有底稿、公式扰动与用量对账](server/authoring/README.md#本地作者工具)，无需项目配置。macOS 本地出题的 Python 选择见 [Codex 执行环境](server/codex/README.md)。
 
 <a id="gemini-native"></a>
 
@@ -26,7 +28,7 @@ ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](
 
 ## 阅读入口
 
-豆包法律题步骤 4 同版保存完整文本标答和私有分件声明 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，归档 ZIP 供下载及飞书取件。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
+豆包法律普通及返修项目共用第 8 步归档和飞书自动同步，分别按本期目标核对回执。步骤 4 同版保存完整文本标答和私有分件声明 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷，沿用项目布局（法律与返修默认按冻结原附件分卷，`--combined` 可合册）。新生成的材料 DOCX 与标答 DOCX/XLSX 按件追踪系统首建、内容修改、修订号和实际封装时间，相同版本校验后复用。详见[文件版本](server/document-generation/README.md#逐件版本)。也可离线交接（用 `feishu local-pack --public-only` 导出的隔离 `公开/`，证明材料置于 `公开/` 之外）。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，内部稿可用 `internal_review` 引用正文意见生成原生批注。归档 ZIP 供下载及飞书取件；九期原行返修走 `projects/豆包高经济价值/返修数据/submission-kit`（`--approved-manifests`）。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -127,6 +129,6 @@ bun run build
 
 工作台以查看状态和产物为主，材料库提供表格勾选、全筛选预览与批量提取/脱敏/整理，项目题目表提供勾选及全期批量出题。确认后统一提交 `/api/dispatch-batches`，关闭网页后 Worker 继续调度。入口、来源冻结和恢复说明见 [材料库](server/material-library/README.md) 与 [批次调度](server/batch-dispatch/README.md)。本轮工程验收见 [修改地图](执行观察/frontend-batch-unification-20261203/修改地图与验收清单.md)。
 
-本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`ALE专家出题` 两个主项目默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。题面写定后由同一作者把可核实的解题结果分组存入本次私有记事本，冻结后据同一版提炼考点、制作标答和判据。`focus ID ...` 回读指定整卡和去向，空选时按 `next` 选组。ALE 专家法律作者先从成品取证试判，再从原始材料反查未入卡事项。交办或依据变动时另开版本，清空去向后重核。[设置与回读](server/authoring/README.md#步骤-4--单作者解题锚点)
+本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`（含返修）、`ALE专家出题` 默认启用。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。题面写定后由同一作者把可核实的解题结果分组存入本次私有记事本，冻结后据同一版提炼考点、制作标答和判据。`focus ID ...` 回读指定整卡和去向，空选时按 `next` 选组。ALE 专家法律作者先从成品取证试判，再从原始材料反查未入卡事项。交办或依据变动时另开版本，清空去向后重核。[设置与回读](server/authoring/README.md#步骤-4--单作者解题锚点)
 
 ALE 专家出题的本地草稿外壳诊断可通过 `bun run ai-distill workflow authoring check-ale-draft --workspace <作者沙盒根目录> --json` 执行，供作者在同次出题中修复缺字段或评分分值错位。法律题按[出题 Skill](projects/ALE专家出题/skills/legal/SKILL.md)形成内部候选，正式提交前另做[独立审查](toolSkills/ale-legal-pre-submit-audit/SKILL.md)并核对专家实作依据。

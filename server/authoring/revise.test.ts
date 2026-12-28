@@ -52,8 +52,8 @@ test('题面和任务类型都未变化时幂等提交，不制造新版本或�
  expect(f.calls.some(call=>/^(INSERT|UPDATE)/.test(call.sql))).toBe(false);
 });
 
-test('真实修订复用冻结输入、生成新attempt并仅失效第8步归档',async()=>{
- const f=fixture();
+test.each(['豆包高经济价值','豆包高经济价值-返修'])('%s 真实修订复用冻结输入、生成新attempt并仅失效第8步归档',async parent=>{
+ const f=fixture({parent});
  const result=await reviseQuestionOpening(f.pool,workflowId,body({task_type:'判断'}));
  expect(result).toMatchObject({changed:true,attempt_id:expect.any(String),question_version:expect.any(String),rubric_version:'r1',invalidated_ordinals:[8]});
  const attempt=f.calls.find(call=>call.sql.startsWith('INSERT INTO ai_distill.step_attempts'))!;

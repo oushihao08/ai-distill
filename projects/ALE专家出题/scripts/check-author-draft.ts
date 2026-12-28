@@ -166,18 +166,45 @@ export async function checkAuthorDraft(workspace: string): Promise<void> {
   }
   assertNoJapaneseKanaInChinesePkg(pkg);
 
-  // 若存在干净沙盒 input/input.json 的 raw_files（或 input/raw 目录），确定性校验 input_material_manifest 文件名 1:1 对齐
+  // 若存在干净沙盒 input/input.json 的 raw_files（或 input/raw 目录），确定性校验 input_material_manifest 文件名 1:1 对齐；
+  // 默认 db_text 模式下无 raw_files，则按 materials[].path 提取 basename（如 附件1.txt）做 1:1 对齐。
+  // 当 input.json 提供 64 位 sha256 且 manifest 条目显式填写了非空 sha256 时，同时核验 SHA-256 同源一致。
   const inputJsonPath = resolve(workspace, "input", "input.json");
   const inputRawDir = resolve(workspace, "input", "raw");
   let expectedNames: string[] = [];
+  const expectedShas = new Map<string, string>();
+  let expectedSource = "input/raw";
+  const HEX64_RE = /^[a-f0-9]{64}$/i;
   if (existsSync(inputJsonPath)) {
     try {
       const inputData = JSON.parse(await readFile(inputJsonPath, "utf8"));
       const rawFiles = Array.isArray(inputData?.raw_files) ? inputData.raw_files : [];
-      expectedNames = rawFiles
-        .map((m: any) => (typeof m?.name === "string" ? m.name.trim() : ""))
-        .filter((n: string) => Boolean(n) && n !== "输入材料说明.txt" && !n.startsWith("."))
-        .sort((a: string, b: string) => a.localeCompare(b, "en"));
+      for (const m of rawFiles) {
+        const name = typeof m?.name === "string" ? m.name.trim() : "";
+        if (!name || name === "输入材料说明.txt" || name.startsWith(".")) continue;
+        expectedNames.push(name);
+        if (typeof m?.sha256 === "string" && HEX64_RE.test(m.sha256.trim())) {
+          expectedShas.set(name, m.sha256.trim().toLowerCase());
+        }
+      }
+      expectedNames.sort((a: string, b: string) => a.localeCompare(b, "en"));
+      if (expectedNames.length === 0) {
+        const materials = Array.isArray(inputData?.materials) ? inputData.materials : [];
+        const dbTextNames: string[] = [];
+        for (const m of materials) {
+          const name = typeof m?.path === "string" && m.path.trim() ? basename(m.path.trim()) : "";
+          if (!name || name === "输入材料说明.txt" || name.startsWith(".")) continue;
+          dbTextNames.push(name);
+          if (typeof m?.sha256 === "string" && HEX64_RE.test(m.sha256.trim())) {
+            expectedShas.set(name, m.sha256.trim().toLowerCase());
+          }
+        }
+        dbTextNames.sort((a: string, b: string) => a.localeCompare(b, "en"));
+        if (dbTextNames.length > 0) {
+          expectedNames = dbTextNames;
+          expectedSource = "db_text: input/attachments";
+        }
+      }
     } catch {
       // ignore malformed input.json
     }
@@ -187,6 +214,7 @@ export async function checkAuthorDraft(workspace: string): Promise<void> {
       .map((n) => n.trim())
       .filter((n) => Boolean(n) && n !== "输入材料说明.txt" && !n.startsWith("."))
       .sort((a: string, b: string) => a.localeCompare(b, "en"));
+    expectedSource = "input/raw";
   }
   if (expectedNames.length > 0) {
     const manifestNames = pkg.input_material_manifest
@@ -194,8 +222,18 @@ export async function checkAuthorDraft(workspace: string): Promise<void> {
       .sort((a: string, b: string) => a.localeCompare(b, "en"));
     if (JSON.stringify(expectedNames) !== JSON.stringify(manifestNames)) {
       throw new Error(
-        `input_material_manifest 文件名与挂载输入文件（input/raw）不 1:1 一致：期望 [${expectedNames.join(", ")}]，实际 [${manifestNames.join(", ")}]`,
+        `input_material_manifest 文件名与挂载输入文件（${expectedSource}）不 1:1 一致：期望 [${expectedNames.join(", ")}]，实际 [${manifestNames.join(", ")}]`,
       );
+    }
+    for (const m of pkg.input_material_manifest) {
+      const name = m.filename.trim();
+      const declaredSha = typeof m.sha256 === "string" ? m.sha256.trim().toLowerCase() : "";
+      const expectedSha = expectedShas.get(name);
+      if (declaredSha && expectedSha && declaredSha !== expectedSha) {
+        throw new Error(
+          `input_material_manifest[${name}] 声明 SHA-256 (${declaredSha}) 与挂载输入文件（${expectedSource}）不符 (${expectedSha})`,
+        );
+      }
     }
   }
 

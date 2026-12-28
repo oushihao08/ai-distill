@@ -1,5 +1,6 @@
-"""单账号闭环回账工具：将已通过双遍核查并完成状态变更（默认 返修完成，可传 --done-status 覆盖如 已完成）的账号清单回写台账，并强制触发 sync_repair_ledger.py --rebuild --verify。"""
+"""单账号闭环回账工具（v2.3：支持显式 --ledger、分表 --done-status-map、清单版本与逐行回执/盲审核对；严禁把九期误写进六/七期台账或把跳过/失败项标为整账号已提交）。"""
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -7,56 +8,272 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path("/Users/jack/Documents/codes/lvgou/ai-distill")
-LEDGER = ROOT / "projects/豆包高经济价值/返修数据/返修材料包执行台账.json"
+DEFAULT_LEDGER = ROOT / "projects/豆包高经济价值/返修数据/返修材料包执行台账.json"
 SYNC_SCRIPT = ROOT / "projects/豆包高经济价值/返修数据/sync_repair_ledger.py"
+LEGACY_TABLES = {"B6", "B7", "C6C1", "C7C1", "C7C2"}
+PHASE9_TABLES = {"B9", "C9C1", "C9C2"}
+TABLE_ALIAS = {
+    "B6": "B6",
+    "B7": "B7",
+    "B9": "B9",
+    "C6C1": "C6C1",
+    "C7C1": "C7C1",
+    "C7C2": "C7C2",
+    "C9C1": "C9C1",
+    "C9C2": "C9C2",
+    "C9_1": "C9C1",
+    "C9_2": "C9C2",
+}
+ALLOWED_DONE_BY_TABLE = {
+    "B6": {"未完成", "已完成", "待返修", "废弃", "放弃返修"},
+    "B7": {"未完成", "已完成", "待返修", "返修完成", "修改中"},
+    "B9": {"未完成", "已完成", "待返修"},
+    "C6C1": {"未完成", "已完成", "待返修", "返修完成"},
+    "C7C1": {"未完成", "已完成", "待返修", "返修完成"},
+    "C7C2": {"未完成", "已完成", "待返修", "返修完成"},
+    "C9C1": {"未完成", "已完成", "待返修", "返修完成"},
+    "C9C2": {"未完成", "已完成", "待返修", "返修完成"},
+}
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="回写单个飞书账号已提交记录并重建校验双端台账。")
-    ap.add_argument("--manifest", required=True, help="account_<slug>.json 路径（兼容 v1 单表 manifest）")
-    ap.add_argument("--auditor-id", required=True, help="零心智盲审子 Agent conversationId")
-    ap.add_argument("--done-status", default="返修完成", help="飞书表 题目是否完成 写入的目标状态（默认：返修完成；B6 若用 已完成 可显式指定）")
-    ap.add_argument("--note", default="", help="可选附加备注")
-    args = ap.parse_args()
+def normalize_table_id(raw: str) -> str:
+    s = str(raw or "").strip().upper()
+    return TABLE_ALIAS.get(s, s)
 
-    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    data = json.loads(LEDGER.read_text(encoding="utf-8"))
-    by_idx = {r["global_idx"]: r for r in data["records"]}
+
+def parse_done_status_map(raw: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"--done-status-map 格式须为 表ID=状态，当前：{part}")
+        k, v = part.split("=", 1)
+        result[normalize_table_id(k)] = v.strip()
+    return result
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_audit_index(audit_path: Path | None) -> dict[tuple[str, str], dict]:
+    if not audit_path:
+        return {}
+    raw = json.loads(audit_path.read_text(encoding="utf-8"))
+    accounts = raw.get("accounts") if isinstance(raw.get("accounts"), list) else [raw]
+    idx: dict[tuple[str, str], dict] = {}
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        for tbl in acc.get("tables", []):
+            tid = normalize_table_id(tbl.get("table_id", ""))
+            for comp in tbl.get("comparisons", []):
+                qid = str(comp.get("qid", "")).strip()
+                if not tid or not qid:
+                    continue
+                key = (tid, qid)
+                if key in idx:
+                    raise ValueError(f"盲审报告含重复行 ({tid}, {qid})，拒绝静默覆盖")
+                idx[key] = comp
+    return idx
+
+
+def sync_account_ledger(
+    manifest_path: Path,
+    auditor_id: str,
+    ledger_path: Path = DEFAULT_LEDGER,
+    done_status: str = "",
+    done_status_map: dict[str, str] | None = None,
+    receipt_path: Path | None = None,
+    audit_path: Path | None = None,
+    note: str = "",
+    run_legacy_rebuild: bool = True,
+) -> tuple[int, dict]:
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    data = json.loads(ledger_path.read_text(encoding="utf-8"))
+    is_legacy_ledger = ledger_path.resolve() == DEFAULT_LEDGER.resolve()
     now_iso = datetime.now(timezone(timedelta(hours=8))).isoformat()
 
     tables = manifest.get("tables")
     if not tables:
-        # Backward compatibility with v1 single-table manifest
         tables = [{"table_id": manifest.get("batch_id", "single"), "items": manifest.get("items", [])}]
+
+    table_ids = {normalize_table_id(t.get("table_id", "")) for t in tables}
+    is_phase9_manifest = bool(table_ids & PHASE9_TABLES) or manifest.get("schema") == "feishu-account-submission-manifest-v3"
+    if is_legacy_ledger and (is_phase9_manifest or not table_ids.issubset(LEGACY_TABLES)):
+        raise ValueError(f"拒绝把九期/非六七期 manifest ({sorted(table_ids)}) 回写进六/七期旧台账 {ledger_path}；请显式指定 --ledger")
+
+    if not is_legacy_ledger and not receipt_path:
+        raise ValueError("非旧台账（含九期）回账必须提供 --receipt <state.json> 以逐行核验提交回执与清单版本")
+
+    receipt_state = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path else None
+    marked_done_map = (receipt_state or {}).get("marked_done", {}) if isinstance(receipt_state, dict) else {}
+    audit_index = load_audit_index(audit_path)
+    norm_status_map = {normalize_table_id(k): v for k, v in (done_status_map or {}).items()}
+
+    if is_legacy_ledger:
+        by_idx = {r["global_idx"]: r for r in data.get("records", [])}
+        by_key = None
+    else:
+        by_idx = None
+        by_key = {}
+        for r in data.get("records", []):
+            key = (normalize_table_id(r.get("table_id", "")), str(r.get("qid", "")).strip())
+            if not key[0] or not key[1]:
+                raise ValueError(f"台账记录缺少 table_id 或 qid：{r}")
+            if key in by_key:
+                raise ValueError(f"台账含重复记录 {key}，拒绝静默覆盖")
+            by_key[key] = r
 
     updated = []
     skipped = []
+    failed = []
+    total_items = 0
+    extra = f" | {note}" if note else ""
+
     for tbl in tables:
-        tid = tbl.get("table_id", "")
+        raw_tid = str(tbl.get("table_id", "")).strip()
+        tid = normalize_table_id(raw_tid)
+        target_status = norm_status_map.get(tid) or norm_status_map.get(raw_tid) or str(tbl.get("done_status", "")).strip() or done_status.strip()
+        if not target_status:
+            if is_legacy_ledger and tid != "B6":
+                target_status = "返修完成"
+            else:
+                raise ValueError(f"目标表 {tid} 缺少明确 done_status（请通过 --done-status-map {tid}=<状态> 或 --done-status 指定）")
+        allowed = ALLOWED_DONE_BY_TABLE.get(tid)
+        if allowed and target_status not in allowed:
+            raise ValueError(f"目标表 {tid} 不允许目标状态 {target_status!r}（实表允许：{sorted(allowed)}）")
+
         for it in tbl.get("items", []):
-            idx = it["global_idx"]
-            r = by_idx[idx]
-            if r["exec_status"] == "已提交飞书":
-                skipped.append((idx, it.get("qid", "")))
-                continue
-            if r["exec_status"] != "已重出待提交":
-                raise SystemExit(f"[ABORT] idx={idx} qid={it.get('qid')} exec_status={r['exec_status']} (expected 已重出待提交)")
-            r["exec_status"] = "已提交飞书"
-            r["exec_updated_by"] = "submission-kit-v2"
-            extra = f" | {args.note}" if args.note else ""
-            r["exec_evidence_note"] = (
-                (r.get("exec_evidence_note") or "")
-                + f" | {tid}已提交={args.done_status}({manifest.get('profile_id')}/{manifest.get('account_name')}/{it.get('qid')})"
-                + f" | 盲审PASS={args.auditor_id}{extra} | {now_iso[:10]}"
-            )
-            r["exec_updated_at"] = now_iso
-            updated.append((idx, it.get("qid", "")))
+            total_items += 1
+            qid = str(it.get("qid", "")).strip()
+            item_sha = str(it.get("manifest_sha256") or manifest_sha).strip().lower()
+            resume_key = f"{raw_tid}:{qid}@{item_sha}"
+            norm_resume_key = f"{tid}:{qid}@{item_sha}"
 
-    LEDGER.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[ACCOUNT LEDGER OK] {manifest.get('account_name')} updated={len(updated)} skipped={len(skipped)} items={updated}")
+            if receipt_state is not None:
+                mark_entry = marked_done_map.get(resume_key) or marked_done_map.get(norm_resume_key)
+                if not isinstance(mark_entry, dict):
+                    failed.append({"table_id": tid, "qid": qid, "reason": "RECEIPT_MISSING_OR_VERSION_MISMATCH"})
+                    continue
+                if str(mark_entry.get("manifest_sha256", "")).lower() != item_sha:
+                    failed.append({"table_id": tid, "qid": qid, "reason": "RECEIPT_SHA_MISMATCH"})
+                    continue
+                if str(mark_entry.get("target_status", "")).strip() != target_status:
+                    failed.append({"table_id": tid, "qid": qid, "reason": f"RECEIPT_STATUS_MISMATCH:{mark_entry.get('target_status')}"})
+                    continue
 
-    proc = subprocess.run([sys.executable, str(SYNC_SCRIPT), "--rebuild", "--verify"], cwd=str(ROOT))
-    return proc.returncode
+            if audit_path is not None:
+                comp = audit_index.get((tid, qid))
+                if not comp:
+                    failed.append({"table_id": tid, "qid": qid, "reason": "AUDIT_ROW_MISSING"})
+                    continue
+                if comp.get("status") != "PASS":
+                    failed.append({"table_id": tid, "qid": qid, "reason": f"AUDIT_NOT_PASS:{comp.get('status')}"})
+                    continue
+                comp_sha = str(comp.get("manifest_sha256", "")).strip().lower()
+                if not comp_sha or comp_sha != item_sha:
+                    failed.append({"table_id": tid, "qid": qid, "reason": "AUDIT_SHA_MISSING_OR_MISMATCH"})
+                    continue
+                comp_done = str(comp.get("expectedDone", "")).strip()
+                if not comp_done or comp_done != target_status:
+                    failed.append({"table_id": tid, "qid": qid, "reason": f"AUDIT_STATUS_MISSING_OR_MISMATCH:{comp_done}"})
+                    continue
+
+            if is_legacy_ledger:
+                idx = it["global_idx"]
+                r = by_idx[idx]
+                if r["exec_status"] == "已提交飞书":
+                    skipped.append({"table_id": tid, "qid": qid, "global_idx": idx, "reason": "ALREADY_SUBMITTED"})
+                    continue
+                if r["exec_status"] != "已重出待提交":
+                    failed.append({"table_id": tid, "qid": qid, "global_idx": idx, "reason": f"UNEXPECTED_STATUS:{r['exec_status']}"})
+                    continue
+                r["exec_status"] = "已提交飞书"
+                r["exec_updated_by"] = "submission-kit-v2"
+                r["exec_evidence_note"] = (
+                    (r.get("exec_evidence_note") or "")
+                    + f" | {tid}已提交={target_status}({manifest.get('profile_id')}/{manifest.get('account_name')}/{qid})"
+                    + f" | sha={item_sha[:12]} | 盲审PASS={auditor_id}{extra} | {now_iso[:10]}"
+                )
+                r["exec_updated_at"] = now_iso
+                updated.append({"table_id": tid, "qid": qid, "global_idx": idx, "done_status": target_status, "manifest_sha256": item_sha})
+            else:
+                r = by_key.get((tid, qid))
+                if r is None:
+                    failed.append({"table_id": tid, "qid": qid, "reason": "LEDGER_ROW_MISSING"})
+                    continue
+                if it.get("record_id") and r.get("record_id") and str(it["record_id"]) != str(r["record_id"]):
+                    failed.append({"table_id": tid, "qid": qid, "reason": "LEDGER_RECORD_ID_MISMATCH"})
+                    continue
+                if r.get("exec_status") == "已提交飞书" and str(r.get("submitted_manifest_sha256", "")).lower() == item_sha:
+                    skipped.append({"table_id": tid, "qid": qid, "reason": "ALREADY_SUBMITTED_SAME_SHA"})
+                    continue
+                if r.get("exec_status") not in ("已重出待提交", "待提交飞书", "待返修"):
+                    failed.append({"table_id": tid, "qid": qid, "reason": f"UNEXPECTED_STATUS:{r.get('exec_status')}"})
+                    continue
+                r["exec_status"] = "已提交飞书"
+                r["done_status"] = target_status
+                r["submitted_manifest_sha256"] = item_sha
+                r["verification_scope"] = "browser_attachment_names_only_not_remote_bytes_sha256"
+                r["exec_updated_by"] = "submission-kit-v3"
+                r["auditor_id"] = auditor_id
+                r["exec_updated_at"] = now_iso
+                if extra:
+                    r["exec_evidence_note"] = (r.get("exec_evidence_note") or "") + extra
+                updated.append({"table_id": tid, "qid": qid, "done_status": target_status, "manifest_sha256": item_sha})
+
+    if updated:
+        ledger_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    account_complete = total_items > 0 and len(failed) == 0 and len(skipped) == 0
+    summary = {
+        "account_name": manifest.get("account_name"),
+        "ledger_path": str(ledger_path),
+        "manifest_sha256": manifest_sha,
+        "total_items": total_items,
+        "account_fully_submitted": account_complete,
+        "updated": updated,
+        "skipped": skipped,
+        "failed": failed,
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+
+    if is_legacy_ledger and run_legacy_rebuild and len(updated) > 0:
+        proc = subprocess.run([sys.executable, str(SYNC_SCRIPT), "--rebuild", "--verify"], cwd=str(ROOT))
+        if proc.returncode != 0:
+            return proc.returncode, summary
+
+    return (0 if (total_items > 0 and len(failed) == 0) else 2), summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="按实表/题号/清单版本/每表目标状态逐行核回执并回写账号台账。")
+    ap.add_argument("--manifest", required=True, help="account_<slug>.json 路径")
+    ap.add_argument("--auditor-id", required=True, help="零心智盲审子 Agent conversationId")
+    ap.add_argument("--ledger", default=str(DEFAULT_LEDGER), help="目标台账 JSON（九期必须显式指定独立台账，禁写六/七期旧台账）")
+    ap.add_argument("--done-status", default="", help="单表回退目标状态（多表/B9 建议显式使用 --done-status-map）")
+    ap.add_argument("--done-status-map", default="", help="分表目标状态映射，如 B9=已完成,C9C1=返修完成")
+    ap.add_argument("--receipt", default="", help="feishu_submit.mjs 生成的 state.json（非旧台账必填）")
+    ap.add_argument("--audit", default="", help="可选 feishu_blind_audit.mjs 盲审输出 JSON，核验同版 PASS、清单摘要与预期状态")
+    ap.add_argument("--note", default="", help="可选附加备注")
+    args = ap.parse_args()
+
+    rc, _ = sync_account_ledger(
+        manifest_path=Path(args.manifest),
+        auditor_id=args.auditor_id,
+        ledger_path=Path(args.ledger),
+        done_status=args.done_status,
+        done_status_map=parse_done_status_map(args.done_status_map),
+        receipt_path=Path(args.receipt) if args.receipt else None,
+        audit_path=Path(args.audit) if args.audit else None,
+        note=args.note,
+    )
+    return rc
 
 
 if __name__ == "__main__":

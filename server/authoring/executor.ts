@@ -96,12 +96,19 @@ export function renderPrivateQuestionPackage(input:PackageContext,draft:Draft|Mo
 /** 只在本次本地作者工作区提供，不改变项目 Skill、独立 Goal 或题包契约。 */
 async function authorWorkTools(options:AuthoringOptions,directory:string){
  if(options.native_web_author||options.provider==='web')return '';
- const tool=await readFile(new URL('./author_work.py',import.meta.url));
- await writeFile(join(directory,'input','author_work.py'),tool,{mode:0o400,flag:'wx'});
+ const [tool,verifier]=await Promise.all([
+  readFile(new URL('./author_work.py',import.meta.url)),
+  readFile(new URL('../project-cage/python/ooxml_verifier_core.py',import.meta.url)),
+ ]);
+ await Promise.all([
+  writeFile(join(directory,'input','author_work.py'),tool,{mode:0o400,flag:'wx'}),
+  writeFile(join(directory,'input','_ooxml_verifier_core.py'),verifier,{mode:0o400,flag:'wx'}),
+ ]);
  return [
-  '同批处理无依赖的读取、核算和检查，逐项核对结果和失败项；长文截断须接续读全。原件核验仍按项目要求。',
-  '可用 python3 -B <交付契约所在目录>/author_work.py 1:1-50 2 批读清单文本（序号[:起行-止行]）。把该目录加入 sys.path 后可 import author_work as w，w.batch(名称=零参函数, ...) 并行返回各项 ok 及 value/error。',
-  '可写阶段用 w.save("v1", JSON数据) 留存带出处、对象、时点和口径的私有底稿，成稿同口径处用 w.load("v1") 复用。复核从原件独立重算，差异回查全部引用，更新另存新名。',
+  '【内置作者工具套装（已预装在交付契约同目录，直接复用，勿每题重写 read.py/audit.py/verify.py/pack.py）】',
+  '1. 读卷与抽表（CLI：`python3 -B <交付契约所在目录>/author_work.py`）：`init` 一次取清单/契约/SHA核验/行数页数/备忘录路径及速查；`pages [附件号]` 建全卷页码与标题目录；`clean 1:1-200 2` 无损精简读（展开HTML表/散标签并折叠完全同文重扫，保留全部原行号）；`tables 1:100-300 --json` 抽结构化二维表；`grep 词 [--att 1] [--regex]` 跨卷检索；原样批读仍支持 `1:1-50 2`；`guide` 打印完整 API 速查。',
+  '2. 确定性算账与成稿构造（Python：`sys.path.insert(0, "<交付契约所在目录>"); import author_work as w`）：数学原语 `w.round_half_up`、`w.days_between`、`w.date_segments(本金,起,止,利率表)`（一次出合并/分段四舍五入双口径）、`w.tiered_fee`、`w.waterfall`；工作簿 `w.book`/`w.sheet`/`w.F` + `w.fill_cache(wb)`（内存 Excel AST 自动回填全部公式 `cached_value`，免手算）；分件 `w.DocPack()` 自动拼接 `reference_answer`、生成精确 1-based `paragraphs`、独立 `internal_review` 批注段并隔离尾节；`w.batch(...)` 并行核算、`w.save("v1", data)`/`w.load("v1")` 独占底稿。',
+  '3. 一键核验与锚点合步：`author_work.py verify [result.json] [--probe probe.json]` 一次完成完整 JSON Schema、锚点冻结、65 函数、段号防自引用、纯 Python 内存 Excel AST 全表重算与多场景动态扰动；`recalc --write-cache` 回写缓存、`project` 预览分件、`assemble --verify` 原子合并并验收；`solution_anchors.py save --focus [ID ...]` 同轮保存并回读卡片。长文截断须接续读全，原件核验仍按项目要求。',
  ].join('\n');
 }
 
@@ -307,7 +314,8 @@ export async function runAuthoring(options:AuthoringOptions):Promise<AuthoringRe
    },
   }:{}),
   ...(session?{authoring_session:session}:{}),
-  prompt:workTools?taskPrompt+'\n'+workTools:taskPrompt,
+  // 原生会话将跨题一致的静态工具说明置于前置，每题专属路径置于尾部，避免破坏前缀缓存对齐。
+  prompt:workTools?(session?workTools+'\n\n'+taskPrompt:taskPrompt+'\n'+workTools):taskPrompt,
   provider:options.provider,
   model:options.model,
   reasoning_effort:options.reasoning_effort,

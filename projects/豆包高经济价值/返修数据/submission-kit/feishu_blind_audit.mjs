@@ -1,4 +1,4 @@
-// 严格只读的飞书多维表独立盲审引擎（供零心智 feishu-blind-auditor 审阅后直跑，v2.2）。
+// 严格只读的飞书多维表独立盲审引擎（供零心智 feishu-blind-auditor 审阅后直跑，v2.3）。
 // 职责：支持单账号（accountManifestPath）与多账号单空间批量盲审（accountManifestPaths），
 //       核验当前登录账号、激活子表、6 个文本字段（sq 规整）、输入/标答附件名精确匹配与无折叠、
 //       保护列与 题目是否完成 状态（支持 cfg.expectedCompletionByTable / cfg.expectedCompletion 覆盖）；
@@ -6,6 +6,12 @@
 // 硬红线：禁止任何编辑、删除、上传、选项点击、筛选器修改或抽屉内按 Escape；finally 必关自身 TaskSpace。
 const fs = await import("node:fs");
 const path = await import("node:path");
+const crypto = await import("node:crypto");
+
+const PROOF_FIELD_LONG_NAME = "AI证明材料（返修时可提供对应数据原始资料截图）";
+const PROOF_FIELD_NAMES = [PROOF_FIELD_LONG_NAME, "AI证明材料"];
+const VERIFICATION_SCOPE_NOTE = "browser_attachment_names_only_not_remote_bytes_sha256";
+const sha256Hex = buf => crypto.createHash("sha256").update(buf).digest("hex");
 
 const DEFAULT_CFG = "/Users/jack/Documents/codes/lvgou/ai-distill/projects/豆包高经济价值/返修数据/submission-kit/.active_audit.json";
 const cfgPath = process.env.FEISHU_AUDIT_CONFIG || DEFAULT_CFG;
@@ -154,11 +160,13 @@ try {
         qid = m ? m[0] : fromRow;
       }
       const texts = {}, atts = {}, selects = {}, attOverflow = {};
+      const fieldNames = [];
       for (const row of d.querySelectorAll(".base_record_card_field_editor_wrapper")) {
         const name = (row.querySelector(".bitable-card-field-label__name")?.innerText || "").trim();
+        if (name) fieldNames.push(name);
         if (["任务名称", "任务类型", "prompt", "考点rubric", "作答思路", "标准答案-文本"].includes(name)) {
           texts[name] = row.querySelector(".zone-container")?.innerText || "";
-        } else if (["输入附件", "标准答案-附件"].includes(name)) {
+        } else if (["输入附件", "标准答案-附件", "AI证明材料（返修时可提供对应数据原始资料截图）", "AI证明材料"].includes(name)) {
           atts[name] = [...row.querySelectorAll(".attach-item-title")].map(e => e.getAttribute("title") || e.innerText.trim());
           attOverflow[name] = /(?:展开|更多|\+\d+)/.test((row.innerText || "").replace(/\s+/g, " "));
         } else if (["二级行业", "L1职业簇", "L2职业", "题目是否完成", "飞书账号"].includes(name)) {
@@ -166,7 +174,7 @@ try {
           selects[name] = ((ed ? ed.innerText : row.innerText.replace(name, "")) || "").trim().split("\n")[0].trim();
         }
       }
-      return { qid, texts, atts, attOverflow, selects };
+      return { qid, fieldNames, texts, atts, attOverflow, selects };
     });
   }
 
@@ -404,7 +412,9 @@ try {
 
   const accountReports = [];
   for (let mi = 0; mi < manifestPaths.length; mi++) {
-    account = normalizeAccount(JSON.parse(fs.readFileSync(manifestPaths[mi], "utf8")));
+    const rawManifestBytes = fs.readFileSync(manifestPaths[mi]);
+    const manifestSha = sha256Hex(rawManifestBytes);
+    account = normalizeAccount(JSON.parse(rawManifestBytes.toString("utf8")));
     const activeTables = cfg.tableIds
       ? account.tables.filter(t => cfg.tableIds.includes(t.table_id))
       : account.tables;
@@ -477,20 +487,65 @@ try {
             diffs.push(`${fn}(${a.length}/${e.length}@${p})`);
           }
         }
-        const expIn = it.expected_input_files.map(x => x.name).sort();
+        const expIn = (it.expected_input_files || []).map(x => x.name).sort();
         const actIn = [...(live.atts["输入附件"] || [])].sort();
-        if (JSON.stringify(expIn) !== JSON.stringify(actIn)) diffs.push(`输入附件(${actIn.length}/${expIn.length})`);
-        let refStatus = "SKIPPED (none)";
-        if (it.expected_ref_files && it.expected_ref_files.length > 0) {
-          const expRef = it.expected_ref_files.map(x => x.name).sort();
-          const actRef = [...(live.atts["标准答案-附件"] || [])].sort();
+        if (!expIn.length || JSON.stringify(expIn) !== JSON.stringify(actIn)) diffs.push(`输入附件(${actIn.length}/${expIn.length})`);
+
+        // 区分“预期为空(expect_empty)”与“本次不改(skip)”；冲突旧附件必须计入 diffs
+        const refPolicy = it.expected_ref_policy || (it.expected_ref_files && it.expected_ref_files.length > 0 ? "replace" : (Array.isArray(it.expected_ref_files) ? "expect_empty" : "skip"));
+        const actRef = [...(live.atts["标准答案-附件"] || [])].sort();
+        let refStatus = "SKIPPED (not_modified)";
+        if (refPolicy === "replace") {
+          const expRef = (it.expected_ref_files || []).map(x => x.name).sort();
           refStatus = `${actRef.length}/${expRef.length}`;
           if (JSON.stringify(expRef) !== JSON.stringify(actRef)) diffs.push(`标准答案-附件(${refStatus})`);
-        } else if ((live.atts["标准答案-附件"] || []).length > 0) {
-          refStatus = `UNEXPECTED(${live.atts["标准答案-附件"].length})`;
+        } else if (refPolicy === "expect_empty") {
+          if (actRef.length > 0) {
+            refStatus = `UNEXPECTED(${actRef.length})`;
+            diffs.push(`标准答案-附件(UNEXPECTED:${actRef.length})`);
+          } else {
+            refStatus = "EMPTY_OK";
+          }
+        } else if (actRef.length > 0) {
+          refStatus = `SKIPPED (not_modified, remote=${actRef.length})`;
         }
-        for (const [pk, pv] of Object.entries(it.expected_protected_fields)) {
-          if (pv && live.selects[pk] !== pv) diffs.push(`${pk}(${live.selects[pk]}!=${pv})`);
+
+        const fieldNames = Array.isArray(live.fieldNames) ? live.fieldNames : Object.keys(live.atts || {});
+        const preferredProof = tbl.proof_field_name || it.proof_field_name || "";
+        const matchedProofCols = (preferredProof && fieldNames.includes(preferredProof))
+          ? [preferredProof]
+          : PROOF_FIELD_NAMES.filter(n => fieldNames.includes(n));
+        const proofCol = matchedProofCols.length === 1 ? matchedProofCols[0] : "";
+        const proofPolicy = it.expected_proof_policy || (it.expected_proof_files && it.expected_proof_files.length > 0 ? "replace" : (Array.isArray(it.expected_proof_files) ? "expect_empty" : "skip"));
+        const actProof = proofCol ? [...(live.atts[proofCol] || [])].sort() : [];
+        let proofStatus = "SKIPPED (not_modified)";
+        if (matchedProofCols.length > 1 && proofPolicy !== "skip") {
+          proofStatus = "AMBIGUOUS_COLUMN";
+          diffs.push(`AI证明材料(AMBIGUOUS:${matchedProofCols.join("/")})`);
+        } else if (proofPolicy === "replace") {
+          if (!proofCol) {
+            proofStatus = "COLUMN_MISSING";
+            diffs.push("AI证明材料(COLUMN_MISSING)");
+          } else {
+            const expProof = (it.expected_proof_files || []).map(x => x.name).sort();
+            proofStatus = `${actProof.length}/${expProof.length}`;
+            if (JSON.stringify(expProof) !== JSON.stringify(actProof)) diffs.push(`AI证明材料(${proofStatus})`);
+          }
+        } else if (proofPolicy === "expect_empty") {
+          if (actProof.length > 0) {
+            proofStatus = `UNEXPECTED(${actProof.length})`;
+            diffs.push(`AI证明材料(UNEXPECTED:${actProof.length})`);
+          } else {
+            proofStatus = "EMPTY_OK";
+          }
+        } else if (actProof.length > 0) {
+          proofStatus = `SKIPPED (not_modified, remote=${actProof.length})`;
+        }
+
+        for (const [pk, pv] of Object.entries(it.expected_protected_fields || {})) {
+          const act = sq(live.selects[pk] ?? "");
+          const exp = sq(pv ?? "");
+          if (act !== exp) diffs.push(`${pk}(${JSON.stringify(act)}!=${JSON.stringify(exp)})`);
         }
         const expectedDone = String(cfg.expectedCompletionByTable?.[tbl.table_id] || cfg.expectedCompletion || tbl.expected_completion || it.expected_completion_status || "待返修").trim();
         if (expectedDone && live.selects["题目是否完成"] !== expectedDone) {
@@ -498,13 +553,17 @@ try {
         }
         comparisons.push({
           qid: it.qid,
+          manifest_sha256: it.manifest_sha256 || manifestSha,
           status: diffs.length === 0 ? "PASS" : "FAIL",
           diffs,
           fieldLens,
           inCount: `${actIn.length}/${expIn.length}`,
           refStatus,
+          proofStatus,
+          proofField: proofCol || null,
+          verification_scope: VERIFICATION_SCOPE_NOTE,
           attOverflow: live.attOverflow,
-          protected: Object.fromEntries(Object.keys(it.expected_protected_fields).map(k => [k, live.selects[k]])),
+          protected: Object.fromEntries(Object.keys(it.expected_protected_fields || {}).map(k => [k, live.selects[k]])),
           done: live.selects["题目是否完成"],
           expectedDone,
         });
@@ -529,6 +588,8 @@ try {
       profile_id: account.profile_id,
       ledger_account_name: account.ledger_account_name,
       verified_account: accountInfo?.accountName || "",
+      manifest_sha256: manifestSha,
+      verification_scope: VERIFICATION_SCOPE_NOTE,
       switched: accountInfo?.switched || false,
       tables: tableReports,
       total_manifest: tableReports.reduce((s, t) => s + t.manifest_count, 0),

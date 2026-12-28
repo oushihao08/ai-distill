@@ -1,5 +1,6 @@
 /** 豆包法律作者契约、私有标答版本与阅读稿考点投影；供步骤策略、修订和飞书导出使用，不生成文件。 */
-import {referenceFilesSchema} from '../../../shared/reference-files';
+import {DOUBAO_LEGAL_PROJECT_KEYS} from './doubao';
+import {reviewReferenceFilesSchema} from '../../../shared/reference-files';
 import {ANSWER_LOCAL_TOOLS,OPENROUTER_SERVER_TOOLS} from '../../../shared/types';
 import {canonicalJson} from '../../../shared/workflow-config';
 import type {AuthoringPlan,StepRegistries} from '../step-types';
@@ -25,12 +26,13 @@ export function doubaoReferenceVersion(draft:Record<string,unknown>):Record<stri
 function doubaoAuthoringPlan({base}:{base:Record<string,any>}):AuthoringPlan {
   const schema=structuredClone(base);
   schema.properties.answer_requirements={type:'object',additionalProperties:false,properties:{input_mode:{type:'string',enum:['text']},output_mode:{type:'string',enum:['text','file']},tools:{type:'array',uniqueItems:true,items:{type:'string',minLength:1}}},required:['input_mode','output_mode','tools']};
-  schema.properties.reference_files=referenceFilesSchema;
+  schema.properties.reference_files=reviewReferenceFilesSchema;
   if(Array.isArray(schema.required)&&!schema.required.includes('reference_files'))schema.required.push('reference_files');
   const taskInstruction=[
-    '题面须向作答者交办可实际使用的文件。文件用途、专业判断和验收条件由本案决定。',
-    '作者在私有 reference_answer 中写足文本标答（含必要明细、计算依据、实算结果及续办条件），并同步在 reference_files 中按共享轻量契约声明全部标答附件：DOCX 仅填 paragraphs 段号索引（按空行分节，1 起，制表符列自动成表，无样式），XLSX 仅填无样式 sheets（表名、列名、单元格值或允许白名单内的公式对象 {formula,cached_value}），pdf 标明是否同步导出同版印本；纯文本无附件时填 []，禁填二进制、Base64 或本地路径。',
-    '保存前按指定 Skill 对照题面、标答、rubric 和 answer_requirements。文本试算与实际文件核验分别据实记录。',
+    '题面须站在交办人真实知情边界向作答者交办可实际使用的文件；主备方案抉择、全量业务范围、收件人用途与客观口径由本案决定，不写脱离交办人岗位的系统操作或评测术语。',
+    '作者在私有 reference_answer（即“标准答案-文本”）中只写纯正书面法律文书正文与配套表格说明，严禁在文本中排布电子表格、制表符分列表格或竖线表：一切电子表格、多列台账、逐笔流水/查控/计息核销表与矩阵一律单独做成独立的 .xlsx 附件（唯一写入 reference_files.sheets），并在 reference_answer 末尾按本案业务自然拟题（不跨题复用固定标题）单起一节自然书面工作簿使用与交接说明，供接手人交代各表用途、基准日核定数、卷内真实分歧实算、双层守恒核对总数、续录办理规则、保持项与异常处置（专供评审测试公式的人造多步剧本与断言只留存私有核验记录与 rubric，严禁写入标答正文、作答思路或预填工作簿；该尾节严禁选入任何 .docx 的 paragraphs）；各份 .docx 均按真实文种礼仪与分项论述段写足完整可签发正文（法定未决权利按惯例写权利保留，不写反向辩白未主张事项的段落，严禁出现 None、批量占位词、Excel 日期序列裸整数、其余从略或电报缩写）。同步在 reference_files 中声明全部标答附件：DOCX 填 paragraphs 精确段号索引（1 起，含多件/内部意见/末尾工作簿说明节时禁传空数组 []），XLSX 填无样式 sheets（表名、列名、单元格值或 65 函数白名单公式对象 {formula,cached_value}，cached_value 填对应实算数值、文本【留空公式填 ""】或布尔值，展示日期的公式须用 IF 判空配合 TEXT(...,"yyyy-mm-dd") 输出日期字符串防显示序列裸整数，仅无缓存结果时填 null），pdf 标明是否同步导出同版印本；纯文本无附件时填 []，禁填二进制、Base64 或本地路径。',
+    '需定位审改意见的内部稿可用 internal_review 引用正文意见段，pdf 为 false。清稿单独选段。批注、修订开关及版本由系统生成。',
+    '保存前按指定 Skill 对照已冻结的题面与标答实件只读萃取 rubric 和 answer_requirements，确保零超纲、零核心缺项（卷内已定数与真实分歧实算须在实件落地，动态功能的评审副本验证输入由冻结前核验记录提取，无须在标答文本重复）。文本试算与实际文件核验分别据实记录。',
   ].join('\n');
   return{
     schema,validation_options:{requireHarborMetadata:false},
@@ -45,7 +47,7 @@ function doubaoAuthoringPlan({base}:{base:Record<string,any>}):AuthoringPlan {
 }
 
 export function registerDoubaoProjections(registries:StepRegistries){
- for(const project of ['豆包高经济价值','豆包高经济价值-返修']){
+ for(const project of DOUBAO_LEGAL_PROJECT_KEYS){
   // 材料层仍负责划定可见卷宗，作者从卷内事实和明确交办中立意。
   registries.includePreparationAdvice.register(project,()=>false);
   registries.authoringPlan.register(project,doubaoAuthoringPlan);

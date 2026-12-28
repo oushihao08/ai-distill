@@ -8,7 +8,7 @@
  * - 普通出题默认模式（`fresh_authoring` + `workspace_mode='default'`）在项目工作目录运行并保留完整桌面工具能力。
  * - `SCORE_ISOLATION_CONFIG` 控制受限隔离沙箱的 `codex` 配置项，严禁随意改动其键值。
  */
-import {existsSync} from 'node:fs';
+import {accessSync,constants,existsSync} from 'node:fs';
 import {appendFile,chmod,copyFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {homedir,tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
@@ -54,6 +54,20 @@ const CODEX_SPEC:CliRuntimeSpec={
 const bundledCodex='/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
 const defaultBinary=process.env.CODEX_BIN??(process.platform==='darwin'&&existsSync(bundledCodex)?bundledCodex:process.platform==='win32'?'codex.exe':'codex');
 let credentialsHomeProvider:(()=>Promise<string|undefined>)|undefined;
+
+// macOS 登录 shell 会经 path_helper 将 /usr/bin/python3 (3.9) 排回首位。
+// 该解释器解析长中文源码可能在多字节字符中间误报 Non-UTF-8。
+function authorPythonDir(){
+ if(process.platform!=='darwin')return;
+ const prefix=process.arch==='arm64'?'/opt/homebrew':'/usr/local';
+ const dir=join(prefix,'opt/python@3.12/libexec/bin');
+ try{
+  accessSync(join(dir,'python3'),constants.X_OK);
+  return dir;
+ }catch{
+  return;
+ }
+}
 
 export function configureCodexCredentialsHome(provider:()=>Promise<string|undefined>){
  credentialsHomeProvider=provider;
@@ -301,10 +315,13 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    cleanupModelInstructions=!ws.scratchDir;
   }
 
+  const pythonDir=fresh?authorPythonDir():undefined;
+  const authorShellArgs=pythonDir?['-c','allow_login_shell=false','-c','features.shell_snapshot=false']:[];
   const useEphemeral=!isolatedCodexHome;
   if(session&&!modelInstructionsPath)throw new Error('原生作者会话缺少完整 Skill');
   const args=session?[
    'app-server','--stdio','--enable','goals',
+   ...authorShellArgs,
    '-c','features.memories=false','-c','features.skip_host_skill_discovery=true',
    '-c','model_instructions_file='+JSON.stringify(modelInstructionsPath),
    '-c','model_reasoning_effort='+JSON.stringify(options.reasoning_effort),
@@ -329,6 +346,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
    '-c',`model_reasoning_effort=${JSON.stringify(options.reasoning_effort)}`,
    ...(modelInstructionsPath?['-c',`model_instructions_file=${JSON.stringify(modelInstructionsPath)}`]:[]),
    ...isolationArgs,
+   ...authorShellArgs,
    ...capabilityOverrideArgs,
    ...(options.developer_instructions?['-c',`developer_instructions=${JSON.stringify(options.developer_instructions)}`]:[]),
    ...(options.codex_options?.extra_args??[]),
@@ -386,6 +404,7 @@ async function runCodexInternal<T>(options:CodexOptions<T>):Promise<CodexRunOutp
   const effectiveCredHome=isolatedCodexHome||credentialsHome;
   const bundledSiblingBinDir=resolve(dirname(binary),'../../../bin');
   const extraBinDirs=[
+   ...(pythonDir?[pythonDir]:[]),
    ...(existsSync(bundledSiblingBinDir)?[bundledSiblingBinDir]:[]),
    ...(caps?.runtime_read_dirs??[])
     .map(d=>join(d,'bin'))

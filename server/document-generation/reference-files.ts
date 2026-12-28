@@ -8,13 +8,22 @@ import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { parseReferenceFiles, referenceParagraphs } from '../../shared/reference-files';
+import { parseReferenceFiles, referenceParagraphs, type ReferenceFile } from '../../shared/reference-files';
 import { createLibreOfficeEnvironment } from '../materials/libreoffice';
 import { resolveLibreOfficeSofficePath } from '../materials/material-pdf-render';
-import { buildDocx, preparedTextDocument } from './docx';
-import { buildXlsx } from './xlsx';
+import { buildDocx, preparedTextDocument, type DocumentStructure } from './docx';
+import { buildXlsx, type WorkbookSheet } from './xlsx';
 
-type RenderedFile = { name: string; bytes: Uint8Array };
+import {nextOfficeVersion,officeContentHash,type OfficeVersion} from './office-properties';
+import {priorSystemVersion,verifyOfficeCore} from './office-evidence';
+
+type RenderedFile = { name: string; bytes: Uint8Array; office?:OfficeVersion };
+export type PreviousReference = {
+  read:(name:string)=>Buffer|undefined;
+  sameRenderer:boolean;
+  propertiesVersion:number;
+  versions:ReadonlyMap<string,OfficeVersion>;
+};
 const run = promisify(execFile);
 
 // Wait for every temporary-file user before cleanup, even if another operation fails.
@@ -80,27 +89,75 @@ async function convertPdfs(files: RenderedFile[]): Promise<Map<string, RenderedF
   }
 }
 
-export async function renderReferenceFiles(referenceAnswer: string, raw: unknown): Promise<RenderedFile[]> {
+// Resolve note text before hashing. The same paragraph can also appear in a clean file.
+function referenceSource(file:ReferenceFile, paragraphs:string[]):DocumentStructure|WorkbookSheet[] {
+  if ('paragraphs' in file) {
+    const selected=file.paragraphs.length ? file.paragraphs : paragraphs.map((_,i)=>i+1);
+    if (!file.internal_review) {
+      return preparedTextDocument(selected.map(i=>paragraphs[i-1]).join('\n\n'),'reference');
+    }
+    const page:DocumentStructure['pages'][number]={page:1,blocks:[]};
+    const review={trackChanges:file.internal_review.track_changes,comments:[] as {blockIndex:number;text:string}[]};
+    const notes=new Map(file.internal_review.comments.map(c=>[c.paragraph,paragraphs[c.note_paragraph-1]]));
+    for (const i of selected) {
+      const blocks=preparedTextDocument(paragraphs[i-1],'reference-'+i).pages[0].blocks;
+      const text=notes.get(i);
+      if (text) {
+        const start=blocks.findIndex(b=>b.kind==='table'||(b.kind==='paragraph'&&b.text.trim()));
+        if(start<0)throw new Error('批注目标无可用正文');
+        review.comments.push({blockIndex:page.blocks.length+start,text});
+      }
+      page.blocks.push(...blocks);
+    }
+    return {format:'redacted-structure-v1',pages:[page],review};
+  }
+  return file.sheets.map(({name,columns,rows})=>{
+    const notes=file.internal_review?.comments.filter(c=>c.sheet===name)
+      .map(c=>({row:c.row,column:c.column,text:paragraphs[c.note_paragraph-1]}));
+    return {name,columns,fitOnePageWide:true,
+      rows:rows.map(row=>Object.fromEntries(columns.map((column,index)=>[column,row[index]]))),
+      ...(notes?.length?{notes}:{}),
+    };
+  });
+}
+
+export async function renderReferenceFiles(referenceAnswer: string, raw: unknown, previous?:PreviousReference, sourceFinishedAt?:string): Promise<RenderedFile[]> {
   const files = parseReferenceFiles(raw, referenceAnswer);
   if (!files.length) return [];
   const paragraphs = referenceParagraphs(referenceAnswer);
+  const pdfs = new Map<string,RenderedFile>();
   const office = await Promise.all(files.map(async file => {
-    if ('paragraphs' in file) {
-      const selected = file.paragraphs.length ? file.paragraphs.map(index => paragraphs[index - 1]) : paragraphs;
-      const source = preparedTextDocument(selected.join('\n\n'), 'reference');
-      return { name: file.name, bytes: await buildDocx(source) };
+    const name=file.name;
+    const source=referenceSource(file,paragraphs);
+    const hash=officeContentHash(source);
+    const priorBytes=previous?.read(name);
+    const prior=priorBytes && priorSystemVersion(priorBytes);
+    const saved=previous?.versions.get(name);
+    if (priorBytes && saved && !verifyOfficeCore(priorBytes,saved,previous?.propertiesVersion)) {
+      throw new Error('标答文件与上次版本回执不一致');
     }
-    const bytes = buildXlsx(file.sheets.map(({ name, columns, rows }) => ({
-      name,
-      columns,
-      rows: rows.map(row => Object.fromEntries(columns.map((column, index) => [column, row[index]]))),
-      fitOnePageWide: true,
-    })));
-    return { name: file.name, bytes };
+    if (prior && saved && (saved.content_sha256!==prior.content_sha256 || saved.revision!==prior.revision ||
+        saved.created_at!==prior.created_at || saved.modified_at!==prior.modified_at)) {
+      throw new Error('标答文件与上次版本回执不一致');
+    }
+    const baseline=saved??prior;
+    if (previous?.sameRenderer && priorBytes && baseline?.content_sha256===hash) {
+      if (file.pdf) {
+        const pdfName=name.slice(0,-5)+'.pdf';
+        const pdf=previous.read(pdfName);
+        if (pdf) pdfs.set(name,{name:pdfName, bytes:pdf});
+      }
+      return {name,bytes:priorBytes,office:baseline};
+    }
+    const version=nextOfficeVersion(hash,baseline,sourceFinishedAt);
+    const attachment={name,role:'标准答案-附件',version} as const;
+    const bytes=Array.isArray(source)?buildXlsx(source,attachment):await buildDocx(source,{attachment});
+    return {name,bytes,office:version};
   }));
-  const requested = office.filter((_, index) => files[index].pdf);
-  if (!requested.length) return office;
-  const pdfs = await convertPdfs(requested);
+  const requested = office.filter((file,index) => files[index].pdf && !pdfs.has(file.name));
+  if (requested.length) {
+    for (const [name,pdf] of await convertPdfs(requested)) pdfs.set(name,pdf);
+  }
   return office.flatMap(file => {
     const pdf = pdfs.get(file.name);
     return pdf ? [file, pdf] : [file];

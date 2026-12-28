@@ -48,6 +48,7 @@ declare module 'vue' {
     ProjectQuestionRecords: typeof import('./components/ProjectQuestionRecords.vue')['default']
     ProjectRules: typeof import('./components/rules/ProjectRules.vue')['default']
     ProjectStepRecords: typeof import('./components/ProjectStepRecords.vue')['default']
+    ReferenceFilesPreview: typeof import('./components/ReferenceFilesPreview.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     Row: typeof import('./layout/Row.vue')['default']

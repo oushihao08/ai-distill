@@ -2,15 +2,23 @@
  * 跨项目私有标答契约。只解析数据、文件名、引用范围和可渲染公式边界。
  * 不读写文件或数据库，不执行公式，不根据标答判断答题质量。
  */
-export type ReferenceCell = string | number | boolean | null | { formula: string; cached_value: number | null };
+export type ReferenceCachedValue = number | string | boolean | null;
+export type ReferenceCell = string | number | boolean | null | { formula: string; cached_value: ReferenceCachedValue };
 export interface ReferenceSheet {
   name: string;
   columns: string[];
   rows: ReferenceCell[][];
 }
+interface WordReview {
+  track_changes: boolean;
+  comments: {paragraph:number; note_paragraph:number}[];
+}
+interface SheetReview {
+  comments: {sheet:string; row:number; column:number; note_paragraph:number}[];
+}
 export type ReferenceFile =
-  | { name: string; pdf: boolean; paragraphs: number[] }
-  | { name: string; pdf: boolean; sheets: ReferenceSheet[] };
+  | { name: string; pdf: boolean; paragraphs: number[]; internal_review?:WordReview }
+  | { name: string; pdf: boolean; sheets: ReferenceSheet[]; internal_review?:SheetReview };
 
 const text = {type:'string', minLength:1};
 const list = (items:unknown) => ({type:'array', items, minItems:1});
@@ -19,15 +27,27 @@ const object = (properties:Record<string,unknown>) => ({
 });
 const cell = {anyOf:[
   {type:'string'}, {type:'number'}, {type:'boolean'}, {type:'null'},
-  object({formula:text, cached_value:{anyOf:[{type:'number'},{type:'null'}]}}),
+  object({formula:text, cached_value:{anyOf:[{type:'number'},{type:'string'},{type:'boolean'},{type:'null'}]}}),
 ]};
 const sheet = object({name:text, columns:list(text), rows:list(list(cell))});
-const pdf = {type:'boolean'};
+const position = {type:'integer',minimum:1};
+const docFields = {name:{...text,pattern:'\\.docx$'},pdf:{type:'boolean'},paragraphs:{type:'array',items:position}};
+const bookFields = {name:{...text,pattern:'\\.xlsx$'},pdf:{type:'boolean'},sheets:list(sheet)};
 export const referenceFilesSchema = {
   type:'array',
-  items:{anyOf:[
-    object({name:{...text,pattern:'\\.docx$'}, pdf, paragraphs:{type:'array',items:{type:'integer',minimum:1}}}),
-    object({name:{...text,pattern:'\\.xlsx$'}, pdf, sheets:list(sheet)}),
+  items:{anyOf:[object(docFields),object(bookFields)]},
+};
+// Only authoring plans explicitly opting into internal review expose these variants.
+export const reviewReferenceFilesSchema = {
+  type:'array', items:{anyOf:[
+    ...referenceFilesSchema.items.anyOf,
+    object({...docFields,pdf:{type:'boolean',enum:[false]},internal_review:object({
+      track_changes:{type:'boolean'},
+      comments:{type:'array',items:object({paragraph:position,note_paragraph:position})},
+    })}),
+    object({...bookFields,pdf:{type:'boolean',enum:[false]},internal_review:object({
+      comments:list(object({sheet:text,row:position,column:position,note_paragraph:position})),
+    })}),
   ]},
 };
 
@@ -41,8 +61,13 @@ function record(value:unknown, keys:string[]):value is Record<string,unknown> {
     && Object.keys(value).length===keys.length && keys.every(key=>Object.hasOwn(value,key));
 }
 
+const illegalXmlChar = /[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/u;
+const formulaError = /^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|CALC!|SPILL!)$/i;
+function validTextCell(value:unknown):value is string {
+  return typeof value==='string' && value.length<=30_000 && !illegalXmlChar.test(value) && !formulaError.test(value.trim());
+}
 function nonempty(value:unknown):value is string {
-  return typeof value==='string' && !!value.trim() && !/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/u.test(value);
+  return typeof value==='string' && !!value.trim() && !illegalXmlChar.test(value);
 }
 
 // 仅允许工作簿内常用函数，禁止外部工作簿、DDE、宏及网络调用。
@@ -54,15 +79,18 @@ const functions = new Set([
   'PRODUCT','RIGHT','ROUND','ROUNDDOWN','ROUNDUP','SIGN','SUBTOTAL','SUM','SUMIF','SUMIFS',
   'SUMPRODUCT','TEXT','TRUE','TRUNC','VALUE','VLOOKUP','WEEKDAY','WORKDAY','YEAR','YEARFRAC',
 ]);
+function validCachedValue(value:unknown):value is ReferenceCachedValue {
+  return value===null || typeof value==='boolean' || Number.isFinite(value) || validTextCell(value);
+}
 function validCell(value:unknown):value is ReferenceCell {
   if(value===null || typeof value==='boolean' || Number.isFinite(value))return true;
-  if(typeof value==='string')return value.length<=30_000 && (!value.trim() || nonempty(value));
+  if(typeof value==='string')return validTextCell(value);
   if(!record(value,['formula','cached_value']) || !nonempty(value.formula))return false;
-  if(value.cached_value!==null && !Number.isFinite(value.cached_value))return false;
+  if(!validCachedValue(value.cached_value))return false;
   const expression=value.formula.replace(/^=/,'');
-  if(!expression.trim() || expression.length>8192 || /[\x00-\x1f\[\]|\\#]/.test(expression))return false;
+  if(!expression.trim() || expression.length>8192 || /[\x00-\x1f\[\]]/.test(expression))return false;
   const tokens=expression.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'!/g,'0');
-  if(/["']/.test(tokens))return false;
+  if(/["'|\\#]/.test(tokens))return false;
   for(const call of tokens.matchAll(/([^\s()+\-*\/^&,=<>%;:]+)\s*\(/gu)){
     if(!functions.has(call[1]!.toUpperCase()))return false;
   }
@@ -88,12 +116,66 @@ function parseSheet(value:unknown,names:Set<string>):ReferenceSheet {
   return {name,columns,rows};
 }
 
+function indexIn(value:unknown,length:number):value is number {
+  return typeof value==='number' && Number.isInteger(value) && value>=1 && value<=length;
+}
+
+function noteIndex(value:unknown,parts:string[]) {
+  if (!indexIn(value,parts.length) || !nonempty(parts[value-1])) throw new Error('审改意见段号或文本无效');
+  return value;
+}
+
+function wordReview(raw:unknown,parts:string[],selected:number[]):WordReview {
+  if (!record(raw,['track_changes','comments']) || typeof raw.track_changes!=='boolean' ||
+      !Array.isArray(raw.comments) || (!raw.comments.length && !raw.track_changes)) throw new Error('内部审改稿声明无效');
+  const targets=new Set<number>();
+  const comments=raw.comments.map((item:unknown)=>{
+    if (!record(item,['paragraph','note_paragraph']) || !indexIn(item.paragraph,parts.length)) {
+      throw new Error('批注目标段号无效');
+    }
+    const paragraph=item.paragraph;
+    if ((selected.length && selected.indexOf(paragraph)<0) ||
+        selected.indexOf(paragraph)!==selected.lastIndexOf(paragraph) || targets.has(paragraph)) {
+      throw new Error('批注须对应本件唯一选中段落，每段一条');
+    }
+    targets.add(paragraph);
+    const note_paragraph=noteIndex(item.note_paragraph,parts);
+    if (paragraph===note_paragraph) throw new Error('批注应引用单独的意见段');
+    return {paragraph,note_paragraph};
+  });
+  return {track_changes:raw.track_changes,comments};
+}
+
+function sheetReview(raw:unknown,parts:string[],sheets:ReferenceSheet[]):SheetReview {
+  if (!record(raw,['comments']) || !Array.isArray(raw.comments) || !raw.comments.length) {
+    throw new Error('工作簿内部批注声明无效');
+  }
+  const targets=new Set<string>();
+  const comments=raw.comments.map((item:unknown)=>{
+    if (!record(item,['sheet','row','column','note_paragraph'])) throw new Error('单元格批注字段无效');
+    const sheet=sheets.find(s=>s.name===item.sheet);
+    if (!sheet || !indexIn(item.row,sheet.rows.length+1) || !indexIn(item.column,sheet.columns.length)) {
+      throw new Error('批注表名或行列越界');
+    }
+    const key=JSON.stringify([sheet.name,item.row,item.column]);
+    if (targets.has(key)) throw new Error('单元格批注重复');
+    targets.add(key);
+    const note_paragraph=noteIndex(item.note_paragraph,parts);
+    if (parts[note_paragraph-1].length>32767) throw new Error('单元格批注过长');
+    return {sheet:sheet.name,row:item.row,column:item.column,note_paragraph};
+  });
+  return {comments};
+}
+
 export function parseReferenceFiles(raw:unknown,referenceAnswer:string):ReferenceFile[] {
   if(!Array.isArray(raw))throw new Error('reference_files 应为数组');
   const parts=referenceParagraphs(referenceAnswer);
   const names=new Set<string>();
   return raw.map((value):ReferenceFile=>{
-    if(!record(value,['name','pdf','paragraphs']) && !record(value,['name','pdf','sheets']))throw new Error('标答文件字段无效');
+    const review=value!=null && Object.hasOwn(value,'internal_review');
+    const fields=review?['name','pdf','internal_review']:['name','pdf'];
+    if(!record(value,[...fields,'paragraphs']) && !record(value,[...fields,'sheets']))throw new Error('标答文件字段无效');
+    if(review && value.pdf!==false) throw new Error('内部审改件不直接输出 PDF，请另列清稿');
     const doc=Object.hasOwn(value,'paragraphs');
     const {name,pdf}=value;
     if(!nonempty(name) || typeof pdf!=='boolean' || name!==name.trim() || name.startsWith('.')
@@ -108,10 +190,11 @@ export function parseReferenceFiles(raw:unknown,referenceAnswer:string):Referenc
       const {paragraphs}=value;
       if(!parts.length || !Array.isArray(paragraphs)
         || !paragraphs.every(i=>Number.isInteger(i) && i>=1 && i<=parts.length))throw new Error('标答正文段号越界');
-      return {name,pdf,paragraphs};
+      return {name,pdf,paragraphs,...(review?{internal_review:wordReview(value.internal_review,parts,paragraphs)}:{})};
     }
     if(!Array.isArray(value.sheets) || !value.sheets.length || value.sheets.length>200)throw new Error('标答工作簿需有 1 至 200 张工作表');
-    const sheets=new Set<string>();
-    return {name,pdf,sheets:value.sheets.map((s:unknown)=>parseSheet(s,sheets))};
+    const sheetNames=new Set<string>();
+    const sheets=value.sheets.map((s:unknown)=>parseSheet(s,sheetNames));
+    return {name,pdf,sheets,...(review?{internal_review:sheetReview(value.internal_review,parts,sheets)}:{})};
   });
 }

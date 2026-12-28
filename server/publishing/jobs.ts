@@ -150,6 +150,10 @@ export async function publishWorkflow(pool:Pool,workflowId:string,root:string,de
   if(dependencies.expected&&canonicalJson(binding)!==canonicalJson(dependencies.expected))throw new HTTPException(409,{message:'交付排队后来源、项目身份或脚本已变化，请核对后重新派发'});
   const deliveryIdentityDigest=hash(JSON.stringify(deliveryIdentity??null));
   const deliveryInput:DeliveryInput={version:1,project_id:workflow.project_id,workflow_id:workflowId,title:workflow.title,source_digest:digest,delivery_digest:delivery.digest,question_version:q.question_version,rubric_version:q.rubric_version,question:{...projectStepPolicies.publicationFields.execute(resolveStepProjectKey({content_contract:q.content_contract}),q),task_name:q.task_name,task_type:q.task_type,header:q.header,question:q.question,attachment_ids:q.attachment_ids,rubric:q.rubric,answer_approach:q.answer_approach,reference_answer:q.reference_answer,...(q.reference_files!==undefined?{reference_files:q.reference_files}:{}),...(q.scoring_policy?{scoring_policy:q.scoring_policy}:{}),...(deliveryIdentity?{delivery_identity:deliveryIdentity}:{})},acceptance:acceptancePayload,attachments:[]};
+  // 以当前绑定的成功尝试为准，恢复旧版时不能取步骤投影的重新选择时间。
+  if (q.reference_files !== undefined && author.finished_at != null) {
+   deliveryInput.authoring_finished_at = new Date(author.finished_at).toISOString();
+  }
   await db.query('COMMIT');inTransaction=false;
   db.release();connectionHeld=false;
   failurePhase='delivery';

@@ -12,7 +12,7 @@ test('本地作者实跑批读和跨进程底稿，失败项保留且同名写�
  try{
   const task=options(root,async call=>{
    const input=join(call.directory,'input');
-   const run=(...args:string[])=>Bun.spawnSync(['python3','-B',...args],{cwd:input});
+   const run=(...args:string[])=>Bun.spawnSync(['python3','-B',...args],{cwd:input,stdout:'pipe',stderr:'pipe'});
    const read=run('author_work.py','2:2-','3','1','2:1');
    expect(read.exitCode).toBe(1);
    expect(read.stdout.toString()).toBe('[附件2 2-3/3]\n乙\n丙\n[附件1 1-1/1]\n合同金额100元\n[附件2 1-1/3]\n甲\n');
@@ -64,7 +64,10 @@ test('本地出题把冻结入口原文作为独立目标，Codex 超限在调�
   const task=options(root,async call=>{
    expect(call.authoring_session).toEqual({mode:'goal',objective});
    expect(await Bun.file(join(call.directory,'input','author_work.py')).exists()).toBe(true);
+   expect(await Bun.file(join(call.directory,'input','_ooxml_verifier_core.py')).exists()).toBe(true);
    expect(call.prompt).toContain('author_work.py');
+   // 静态工具说明必须在每题专属路径之前，保证跨题前缀缓存对齐
+   expect(call.prompt.indexOf('author_work.py')).toBeLessThan(call.prompt.indexOf('输入清单：'));
    const delivery=await Bun.file(join(call.directory,'input/delivery.json')).json();
    expect(delivery.schema).toBeDefined();
    return {result:draft,session_id:'fixture',usage:null,duration_ms:1,diagnostic_path:'private',provider:'codex',model:'gpt-6.3-astra'};
@@ -217,6 +220,16 @@ test('出题记事本仅挂载给开启的作者，按卡恢复、保护冻结�
     return status===0?JSON.parse(stdout):null;
    };
    const {memo}=await read('save',{notes:{legacy:1},brief:{id:'B'}});
+   const first=await Bun.file(memo).json();
+   expect(first.notes).toEqual({legacy:1});
+   await read('save',{notes:{notes:{legacy:2}}},2);
+   // 模拟旧版仅在根写入的私记，增量保存后可按 notes 原样读回。
+   delete first.notes;
+   await writeFile(memo,JSON.stringify(first));
+   const saved=await read('save',{notes:{位置:'卷二第 8 页'}});
+   expect(saved).not.toHaveProperty('notes');
+   expect(await read('index')).not.toHaveProperty('notes');
+   expect(await read('focus')).not.toHaveProperty('notes');
    expect(await read('focus')).toMatchObject({cards:{},links:{},next:expect.any(String)});
    const other={依据:{原文:'source',位置:'p2'},条件:['x'],结果:2,例外:['y']};
    await read('save',{desk:{active:['A']},cards:{A:{x:1},B:other}});
@@ -234,6 +247,8 @@ test('出题记事本仅挂载给开启的作者，按卡恢复、保护冻结�
    await read('save',{desk:{active:['A']},cards:{A:{x:3}}});
    const stored=await Bun.file(memo).json();
    expect(stored.legacy).toBe(1);
+   expect(stored.notes).toEqual({legacy:1,位置:'卷二第 8 页'});
+   expect(stored.位置).toBe('卷二第 8 页');
    expect(stored.solution_anchors[0]).toMatchObject({cards:{A:{x:1}},links:{A:{id:'R1'}}});
    expect(await read('focus')).toMatchObject({cards:{A:{x:3}},links:{},frozen:false});
    return {result:call.validate(draft),session_id:'fixture',usage:{},duration_ms:1};
@@ -410,7 +425,153 @@ test('豆包法律主项目及返修隐藏作答端配置，保留工具名和�
     return{result:call.validate(withRefs),session_id:'fixture',usage:null,duration_ms:1};
    });
    const res=await runAuthoring({...task,project_key,answer_capabilities:{server_tools:[],local_tools:[]}});
+   expect(res.draft as any).toBeDefined();
    expect((res.draft as any).reference_files).toEqual([{name:'意见.docx',pdf:true,paragraphs:[1]}]);
   }finally{await rm(root,{recursive:true,force:true});}
  }
+});
+
+test('author_work 支持 init、clean 无损精简、check/recalc/probe/verify/assemble 及 solution_anchors save --focus', async()=>{
+ const root=await mkdtemp(join(tmpdir(),'author-work-v2-'));
+ try{
+  const repeatedLine='这是一段用于验证重扫去重功能的完全相同长文本行内容，包含金额12345.67元与2026年1月15日。';
+  const htmlMat=[
+   '第一页标题',
+   '<table><tr><th>项目</th><th>金额</th></tr><tr><td>工程款</td><td>100000</td></tr></table>',
+   repeatedLine,
+   '中间唯一事实：付款日2026-02-01。',
+   repeatedLine,
+  ].join('\n');
+  const task=options(root,async call=>{
+   const input=join(call.directory,'input');
+   const run=(...args:string[])=>Bun.spawnSync(['python3','-B',...args],{cwd:input,stdout:'pipe',stderr:'pipe'});
+
+   // 1. init 合并返回清单、契约、附件行数与 HTML 表格标记
+   const initRes=run('author_work.py','init');
+   expect(initRes.exitCode).toBe(0);
+   const initJson=JSON.parse(initRes.stdout.toString());
+   expect(initJson.attachments[0]).toMatchObject({index:1,lines:5,has_html_table:true});
+   expect(initJson.delivery.solution_anchors).toBe(true);
+   expect(initJson.delivery.memo_path).toContain('design-memo-');
+
+   // 2. clean 展开 HTML 表并折叠完全同文重扫，保留全部物理行号与唯一事实
+   const cleanRes=run('author_work.py','clean','1:1-5');
+   expect(cleanRes.exitCode).toBe(0);
+   const cleanOut=cleanRes.stdout.toString();
+   expect(cleanOut).toContain('| 项目 | 金额 |');
+   expect(cleanOut).toContain('| 工程款 | 100000 |');
+   expect(cleanOut).toContain('中间唯一事实：付款日2026-02-01。');
+   expect(cleanOut).toContain('L3 == L5');
+   expect(cleanOut).not.toContain('<table');
+
+   // 3. assemble + verify（含 check + recalc + probe）与 internal_review 自引用拦截
+   const badDoc={
+    ...draft,
+    rubric:[{id:'R1',criterion:'主计算',max_score:100}],
+    reference_answer:'第一段正文\n\n第二段正文\n\n第三段意见',
+    reference_files:[
+     {name:'审改稿.docx',pdf:false,paragraphs:[1,2,3],internal_review:{track_changes:true,comments:[{paragraph:1,note_paragraph:3}]}},
+    ],
+   };
+   const badPath=join(call.directory,'output','bad.json');
+   await writeFile(badPath,JSON.stringify(badDoc));
+   const badChk=run('author_work.py','check',badPath);
+   expect(badChk.exitCode).toBe(1);
+   expect(JSON.parse(badChk.stdout.toString()).errors.join('\n')).toContain('note_paragraph=3');
+
+   const goodDoc={
+    ...draft,
+    rubric:[{id:'R1',criterion:'主计算',max_score:100}],
+    reference_answer:'第一段正文\n\n第二段正文\n\n第三段意见',
+    reference_files:[
+     {name:'审改稿.docx',pdf:false,paragraphs:[1,2],internal_review:{track_changes:true,comments:[{paragraph:1,note_paragraph:3}]}},
+     {name:'台账.xlsx',pdf:false,sheets:[
+      {name:'明细',columns:['项目','本金','已付','余额'],rows:[
+       ['工程款',1000,200,{formula:'=B2-C2',cached_value:800}],
+       ['合计',{formula:'=SUM(B2:B2)',cached_value:1000},{formula:'=SUM(C2:C2)',cached_value:200},{formula:'=SUM(D2:D2)',cached_value:800}],
+      ]},
+     ]},
+    ],
+   };
+   const partPath=join(call.directory,'output','parts.json');
+   await writeFile(partPath,JSON.stringify(goodDoc));
+   const probeSpec=JSON.stringify([{name:'增付100',file:'台账.xlsx',overrides:{'明细!C2':300},watch:['明细!D2','明细!D3']}]);
+   const asmRes=run('author_work.py','assemble','--parts',partPath,'--verify','--probe',probeSpec);
+   expect(asmRes.exitCode).toBe(0);
+   const asmJson=JSON.parse(asmRes.stdout.toString());
+   expect(asmJson.ok).toBe(true);
+   expect(asmJson.recalc.workbooks[0]).toMatchObject({formula_count:4,matched:4,mismatch_count:0,error_count:0});
+   expect(asmJson.probe.cases[0].results[0]).toMatchObject({target:'明细!D2',before:800,after:700,delta:-100,changed:true});
+   expect(asmJson.probe.cases[0].watch).toEqual(asmJson.probe.cases[0].results);
+   const probe=run('author_work.py','probe','--spec',probeSpec);
+   expect(probe.exitCode).toBe(0);
+   expect(JSON.parse(probe.stdout.toString()).cases[0].watch[1].after).toBe(700);
+   const direct=run('-c',`import author_work as w, json
+case = w.probe_result(json.loads('${probeSpec}'))['cases'][0]
+assert case['watch'] is case['results']
+assert case['watch'][0]['after'] == 700`);
+   expect(direct.exitCode).toBe(0);
+
+   // 4. recalc 检出缓存错值，--write-cache 自动同步
+   const staleDoc=structuredClone(goodDoc);
+   (staleDoc.reference_files[1] as any).sheets[0].rows[0][3].cached_value=999;
+   await writeFile(join(call.directory,'output','result.json'),JSON.stringify(staleDoc));
+   const staleRecalc=run('author_work.py','recalc');
+   expect(staleRecalc.exitCode).toBe(1);
+   expect(JSON.parse(staleRecalc.stdout.toString()).workbooks[0].mismatch_count).toBe(1);
+   const fixRecalc=run('author_work.py','recalc','--write-cache');
+   expect(fixRecalc.exitCode).toBe(0);
+   expect(JSON.parse(fixRecalc.stdout.toString()).updated_cells).toBe(1);
+
+   // 5. solution_anchors.py save --focus 一次保存并回读，非法 focus ID 原子拒绝
+   const runAnchor=(args:string[],payload?:unknown)=>{
+    const p=Bun.spawnSync(['python3','-B','solution_anchors.py',...args],{
+     cwd:input,stdin:payload!==undefined?new TextEncoder().encode(JSON.stringify(payload)):undefined,
+    });
+    return p;
+   };
+   const sf=runAnchor(['save','--focus','C1'],{brief:{q:'demo'},cards:{C1:{v:1},C2:{v:2}},desk:{active:['C1']}});
+   expect(sf.exitCode).toBe(0);
+   const sfJson=JSON.parse(sf.stdout.toString());
+   expect(sfJson.cards).toEqual({C1:{v:1}});
+   expect(sfJson.memo).toContain('design-memo-');
+   const sfBad=runAnchor(['save','--focus','NO_SUCH'],{cards:{C3:{v:3}}});
+   expect(sfBad.exitCode).not.toBe(0);
+   // 验证失败未污染已保存文件
+   const idxRes=runAnchor(['index']);
+   expect(Object.keys(JSON.parse(idxRes.stdout.toString()).index)).toEqual(['C1','C2']);
+
+   // 6. 6 模块套装：pages/tables/grep/guide + 数学原语 + w.book/fill_cache + w.DocPack
+   expect(initJson.toolkit_quickstart['1_read']).toContain('pages');
+   expect(run('author_work.py','guide').stdout.toString()).toContain('w.DocPack');
+   const tblRes=run('author_work.py','tables','1','--json');
+   expect(tblRes.exitCode).toBe(0);
+   expect(JSON.parse(tblRes.stdout.toString())[0].rows).toEqual([['项目','金额'],['工程款','100000']]);
+   const grepRes=run('author_work.py','grep','100000');
+   expect(grepRes.exitCode).toBe(0);
+   expect(JSON.parse(grepRes.stdout.toString()).count).toBe(1);
+
+   const pySuite=run('-c',`import author_work as w
+assert w.round_half_up('1.005', 2) == 1.01
+seg = w.date_segments(100000, '2024-01-01', '2024-01-11', [('2023-01-01', 0.0365)], basis=365)
+assert seg['total_days'] == 10 and seg['sum_then_round'] == 100.0
+assert w.tiered_fee(20000, [(10000, 0, 50), (100000, 0.025, 0)]) == 300.0
+wf = w.waterfall(1000, [{'date':'2024-01-10','accrued_interest':50,'payment':200}])
+assert wf['final_balance'] == {'fee': 0.0, 'interest': 0.0, 'principal': 850.0}
+wb = w.book('自动表', w.sheet('明细', '项 本金 已付 余额', [['甲', 500, 120, w.F('B2-C2')]]))
+fc = w.fill_cache(wb)
+assert fc['filled_formulas'] == 1 and wb['sheets'][0]['rows'][0][3]['cached_value'] == 380
+pack = w.DocPack().add_doc('意见', '段一\\n\\n段二', track_changes=True, comments=[(2, '核对金额')]).add_trailing_note('工作簿说明')
+ans, docs = pack.build()
+assert docs[0]['paragraphs'] == [1, 2] and docs[0]['internal_review']['comments'] == [{'paragraph': 2, 'note_paragraph': 3}]
+assert len(w.reference_paragraphs(ans)) == 4
+`);
+   expect(pySuite.stderr.toString()).toBe('');
+   expect(pySuite.exitCode).toBe(0);
+
+   return {result:call.validate(goodDoc),session_id:'fixture',usage:null,duration_ms:1};
+  });
+  task.materials=[{id:'artifact-1',sha256:'a'.repeat(64),text:htmlMat}];
+  await runAuthoring({...task,project_name:'豆包高经济价值 - 第一期'});
+ }finally{await rm(root,{recursive:true,force:true});}
 });

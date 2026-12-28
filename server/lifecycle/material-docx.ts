@@ -3,7 +3,7 @@ import {SyncProjectImplementations} from './project-registry';
 import {registerDoubaoMaterialLayouts} from './projects/doubao-materials';
 import {resolveStepProjectKey} from './steps';
 import type {ProjectIdentity} from './step-types';
-export type MaterialDocxLayout='separate'|'combined';
+export type MaterialDocxLayout='separate'|'combined'|'source';
 const layouts=new SyncProjectImplementations<ProjectIdentity,MaterialDocxLayout>(()=>'separate');
 /** 项目注册固定交付布局；未注册项目逐文书输出，不额外插入标题。 */
 export function registerMaterialDocxLayout(key:string,layout:MaterialDocxLayout){return layouts.register(key,()=>layout);}

@@ -1096,10 +1096,11 @@ describe('ALE专家出题 3 槽平台仿真、blind-cache 复用与单题/整批
       options: {},
       base: { prompt_mode: 'default' } as any,
     });
-    expect(authoringPlan.contract_prefix).toContain('skills/legal/');
-    expect(authoringPlan.contract_prefix).toContain('skills/life_science/');
-    expect(authoringPlan.contract_prefix).toContain('skills/life_health/');
-    expect(authoringPlan.contract_prefix).toContain('skills/manufacturing/');
+    expect(authoringPlan.contract_prefix).toContain('【ALE专家出题专属契约】');
+    expect(authoringPlan.contract_prefix).toContain('<<<ALE_EXPERT_PACKAGE_JSON');
+    expect(authoringPlan.contract_prefix).toContain('office_lint.py');
+    expect(authoringPlan.contract_prefix).toContain('db_text');
+    expect(authoringPlan.runner_instruction).toContain('project_check_command');
     expect(authoringPlan.contract_prefix).not.toContain('对外可签协议/决议/呈庭异议申请');
 
     const { pkg } = await buildSampleDraftAndAttachment();

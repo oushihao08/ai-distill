@@ -1,5 +1,7 @@
 # 本机与远程工作流 CLI
 
+macOS 本地 Codex 作者解释器由 [Worker 选择](../server/codex/README.md)，沿用原派发参数。
+
 `step dispatch author_question` 可加 `--authoring-mode standard|goal|fork`，仅本地 Codex、AGY，传入 `authoring_settings.authoring_mode`。指定 `goal` 时由服务端冻结主项目 `GOAL.md`，缺省沿用 Skill 入口。详见[限制与恢复](../server/authoring/README.md#原生作者会话)。
 
 在 Worker 所在机器运行 `bun run ai-distill workflow authoring usage --workspace <本次author目录> --json`，离线读取 `output/events.jsonl`。查看[明细、合计与缺失值口径](../server/authoring/README.md#本地作者工具)。
@@ -229,6 +231,7 @@ bun run ai-distill library files prepare --manifest /绝对路径/原件清单.j
 - **启动与续作**：`library prepare start --revision UUID (--redaction UUID | --extraction-job UUID) --request-key UUID [--project UUID] [--agent-model 模型 --reasoning-effort 等级 | --api-provider 供应商 --api-model 模型 [--api-base-url URL] [--api-thinking on|off] | --api-settings-file JSON | --web deepseek|gemini [--web-thinking on|off] [--web-model-label 标签]] [--execution-timeout 30m|0 | --no-timeout] [--force]`；失败/取消任务显式恢复用 `library prepare resume --job UUID --request-key UUID [--execution-timeout 30m|0 | --no-timeout]`。同样地，`library job start`、`library batch run`、`step dispatch`、`custom-step run` 与 `dispatch pipeline` 均支持 `--execution-timeout <时长|0|none>`（如 `45m`、`2h`、`0`）或 `--no-timeout` 按单次请求自定义超时或显式关闭超时。
 - **查询与诊断**：`library prepare list --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N --page-size N] [--summary-only]`；`library prepare show --preparation UUID [--content]`；`library prepare diagnose --job UUID`（仅返回阶段、停止原因与安全计数，不含正文）。
 - **建题绑定与同步**：`project materials question` 由服务端按包、版本、来源摘要与项目自动匹配冻结最近成功整理结果（对出题及材料 DOCX 排除 `hidden` 文书）；未归档且无活动任务的既有题目重跑整理后可用 `workflow material-scope sync --workflow UUID` 同步最新整理范围。
+- **Office 版本查询**：`workflow material-docx generate --workflow UUID --json` 查看 `data.artifacts[].office`（此入口会生成或复用材料）；豆包标答归档后 `workflow delivery-package meta --workflow UUID --json` 查看 `data.metadata.office_versions`。`revision`、`created_at`、`modified_at`、`packaged_at` 和 `content_sha256` 随件返回。历史回执可缺省。 当前题版完成、ZIP 封包与各分件来源完成时间分别见 `metadata.authoring_finished_at`、`metadata.packaged_at`、`metadata.office_versions[].office.source_finished_at`，历史缺失视为未知。 `metadata.office_properties_version` 为标答附件属性格式版本，历史可能缺省。版本 3 起通过分件回执查询来源完成时间，Office 文件仅记录自身时间。
 - **交付前与交付期通用零空白材料 DOCX / PDF 导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可通过 `workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录]` 或 `workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录]` 生成无大片留白的文书分件/合册 DOCX、去留白图像 PDF 或合册混合 PDF 至 `附件库/.../成果/`，并可选同步导出至全新本地目录。
 
 ## 4. 零记忆 `<30s` 批次流水线（推荐首选）、单步派发、定制步骤与离线/远程通道
@@ -289,6 +292,8 @@ bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-i
 
 ## 豆包飞书交付
 
+普通和返修项目用 `workflow publish --workflow UUID` 归档，系统按分件声明生成标答文件，自动同步本期目标。用 `workflow delivery show --workflow UUID` 查远端回执。返修除第六期冻结目标外，须配置本期目标；本地已归档后缺目标或同步失败，核对目标再走 `feishu sync` 补传。指定原行返修另按审批清单办理。
+
 复用共用飞书交付函数 `server/publishing/feishu-delivery.ts`（豆包各主项目自带冻结期次默认目标，其他主项目可通过 `feishu config set` 配置默认目标或在命令中显式指定 `--base-token` 与 `--table`；需运行服务加载最新代码，安装 `soffice` 方可转图像版 PDF）：
 
 ```sh
@@ -306,7 +311,7 @@ bun run ai-distill feishu sync --workflow <WORKFLOW_UUID> [--base-token <BASE> -
 bun run ai-distill feishu sync-batch --project <PROJECT_UUID> --ids <UUID1,UUID2> --out .storage/sync.json [--base-token <BASE> --table <TABLE>] [--attachment-format pdf --combined-material] [--concurrency 4] --json
 
 # 步骤 4 成功后，送测只取公开题面和交付案卷。将 CLI 回执留在公开目录外
-bun run ai-distill workflow public-input export --workflow <UUID> --out-dir <新目录> --json
+bun run ai-distill workflow public-input export --workflow <UUID> [--combined] --out-dir <新目录> --json
 
 # 步骤 8 成功后，取归档标答，禁止发给答题端
 bun run ai-distill workflow delivery-package download --workflow <UUID> --out <标答新文件.zip> --json
@@ -314,15 +319,17 @@ bun run ai-distill workflow delivery-package download --workflow <UUID> --out <�
 # 脱离业务API的本地快照草稿交付（仅用户明确要求时使用；复用同一进程内会话与并发上传）
 bun run ai-distill feishu local-sync --manifest <清单.json> --out <新回执.json> --base-token <BASE> --table <TABLE> --json
 
-# V2 单题。前两条仅本地读写，最后一条需明确授权向指定表发草稿
-bun run ai-distill feishu local-pack --workflow <UUID> --attempt <UUID> --file <审定题包.json> --input-dir <公开案卷目录> --answer-dir <标答附件目录> --out-dir <新快照目录> --json
-bun run ai-distill feishu local-check --manifest <快照目录/manifest.json> --json
+# V2 单题本地快照。支持原生 .pdf/.docx/.xlsx 与获准图片(.png/.jpg/.jpeg，仅公开案卷，禁作标答；默认单件 <=15MB，不自动拆分)，
+# 可选 --proof-dir 隔离在 公开/ 外的 证明材料/，支持 --plain-text-answer 或 --public-only 解耦空标答目录。
+# 前两条仅本地读写；最后一条仅兼容纯 PDF + 非空标答的旧版草稿上传，九期原行返修请走 submission-kit。
+bun run ai-distill feishu local-pack --workflow <UUID> --attempt <UUID> --file <审定题包.json> --input-dir <公开原生案卷目录> [--answer-dir <标答附件目录> | --plain-text-answer | --public-only] [--proof-dir <证明材料目录>] [--max-input-bytes 15000000] --out-dir <新快照目录> --json
+bun run ai-distill feishu local-check --manifest <快照目录/manifest.json> [--max-input-bytes 15000000] --json
 bun run ai-distill feishu local-sync --manifest <快照目录/manifest.json> --manifest-sha256 <已审清单摘要> --out <新回执.json> --base-token <BASE> --table <TABLE> --json
 ```
 
-`public-input export` 请求 `POST /api/workflows/:id/public-input`，按有效出题版本和当前合册交付格式导出 `题面.txt`、`案卷/`，返回各件顺序、大小及 SHA-256。核对送测权限与冻结输入后只给答题端这两项。出题时同步保存标答正文和私有分件声明，交付时生成文件。只有旧题缺少所需声明时才在归档前用 `workflow authoring recover-draft --workflow <UUID> --attempt <最新尝试UUID> --inspect` 核对来源，再将 `--inspect` 换为 `--file <同源恢复请求.json>`。请求须含 `expected_input_digest`、`reason`、完整 `draft`（内含 `reference_answer` 与非空 `reference_files`）。按[制作与核验](../toolSkills/doubao-answer-review/references/标答制作与交付.md)核对新增尝试及新版本，重新核验下游。带 `reference_files` 的豆包题在步骤 8 自动生成可下载标答 ZIP，已归档的 `feishu sync` 从该 ZIP 分件上传，端到端取件不需本地再封包。
+`public-input export` 请求 `POST /api/workflows/:id/public-input`，按有效出题版本、项目布局与默认交付格式导出 `题面.txt`、`案卷/`，返回各件顺序、大小及 SHA-256。豆包法律与返修默认按冻结原附件分卷。选材题只导出已选正文，单卷超过 15 MB 时按卷续分 PDF。送测 `--combined` 对应 `?combined=true`，同步同样合册需同时指定 `--attachment-format pdf|docx --combined-material`，格式与送测一致。核对送测权限与冻结输入后只给答题端这两项。出题时同步保存标答正文和私有分件声明，交付时生成文件。只有旧题缺少所需声明时才在归档前用 `workflow authoring recover-draft --workflow <UUID> --attempt <最新尝试UUID> --inspect` 核对来源，再将 `--inspect` 换为 `--file <同源恢复请求.json>`。请求须含 `expected_input_digest`、`reason`、完整 `draft`（内含 `reference_answer` 与非空 `reference_files`）。按[制作与核验](../toolSkills/doubao-answer-review/references/标答制作与交付.md)核对新增尝试及新版本，重新核验下游。带 `reference_files` 的豆包题在步骤 8 自动生成可下载标答 ZIP，已归档的 `feishu sync` 从该 ZIP 分件上传，端到端取件不需本地再封包。
 
-V1 沿用 DOCX 输入清单。V2 将题面、案卷 PDF、独立标答 DOCX/XLSX/PDF 分区复制，按文件名排序。父目录须存在，快照独占创建。清单含私有答案和判据，仅 `公开/` 用于答题。离线命令核验结构、文件头与字节绑定，工作流和尝试 ID 由操作方对应冻结记录。按[标答核验指引](../toolSkills/doubao-answer-review/references/标答制作与交付.md)另验内容、功能和版式。核对原封包与回读的 `manifest_sha256` 后才可使用该摘要同步。V2 在同一记录分列交付，只新建或核验同版未完成草稿，冲突即停。保留回执，未知状态按原题目 ID、client_token 对账。此路径不写业务库或推进归档。
+V1 沿用 DOCX 输入清单。V2 支持原生案卷 PDF/DOCX/XLSX/PNG/JPG/JPEG（`.docx` 验 `word/document.xml`、`.xlsx` 验 `xl/workbook.xml`、图片验魔数头，单件默认上限 `15,000,000` 字节，超限报错不静默改写）、独立标答 DOCX/XLSX/PDF（禁止图片作标答）及可选隔离的 `证明材料/`（`.png`/`.jpg`/`.jpeg`/`.pdf`，严格置于 `公开/` 外）。`--plain-text-answer` / `--public-only` 允许 `answers: []` 避免提前伪造标答附件；无 `proofs`/`answer_mode` 的历史 V2 清单保持兼容。父目录须存在，快照独占创建。清单含私有答案和判据，仅 `公开/` 用于答题。含非 PDF 原生输入、`证明材料/` 或空标答实件的快照会被 `feishu local-sync` 拒绝（仅限本地核对/试答或九期 `submission-kit` 原行返修）；纯 PDF + 非空标答 V2 仍走旧版草稿上传并核对两列附件与摘要。按[标答核验指引](../toolSkills/doubao-answer-review/references/标答制作与交付.md)另验内容、功能和版式。此路径不写业务库或推进归档。
 
 批次命令仅接受明确 `--ids`（无 `--all`），支持 `--concurrency 1..8`（CLI 默认 `4`），每题发送前落盘 `dispatching`，遇到任一 `failed` / `in_progress` / `unknown` 立即停止领取后续 `pending` 项并等待在途请求正常落盘，**绝不中断或自动重试**（合册 DOCX 草稿异常时仅做一次只读远端字段/token 对账恢复）。补传前必须先核实远端记录与 `workflow delivery show` 回执。
 

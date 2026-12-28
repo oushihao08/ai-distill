@@ -4,15 +4,28 @@
 
 | 文件 | 公开入口及职责 |
 | --- | --- |
+| `office-properties.ts` | 材料 DOCX、标答 DOCX/XLSX 指定 `attachment` 后写入安全标题、实际导出服务身份、修订号、时间及结构属性。内容版 SHA-256 保存在私有清单。 |
 | `docx.ts` | `buildDocx(textOrStructure, options)`生成DOCX；`preparedTextDocument()`将制表符文本转成结构。默认连续排版；`pagination: source`显式保留源页分页。渲染版本参与材料导出缓存；章节标题或版式改变时递增版本。 |
 | `material-math-docx.ts` | `materialMathRuns()`在材料DOCX显式启用`materialMath`时转换OCR圈号与可解析公式为Word原生内容；解析失败时将已知命令转成可读文本，无法判断的指数显示“指数待核对”，调用方仍须核对原件。 |
 | `table-layout.ts` | `planTableLayout()`设置确定列宽；异常超宽或越界OCR跨度按原行及单元格顺序保留非空文字，不猜测原表格几何，不改冻结数据。 |
-| `xlsx.ts` | `buildXlsx(sheets)`返回XLSX字节，`writeXlsx(path,sheets)`写文件；支持多表、列宽、换行、超长文字分列、数值/布尔、链接及显式 `{formula,cached_value}` 公式对象。普通字符串保留文本；公式工作簿禁止自动改表名或拆列，打开时要求重算，生成器本身不计算公式。`buildZip(files)` 将相对文件名和文本或字节打包为内存 ZIP32，供归档复用。 |
-| `reference-files.ts` | `renderReferenceFiles(referenceAnswer, raw)` 在步骤 8 读取标答正文和 `reference_files`，按声明顺序返回 `{name,bytes}[]`，同版 PDF 紧随对应 Office 文件。 |
+| `xlsx.ts` | `buildXlsx(sheets)`返回XLSX字节，`writeXlsx(path,sheets)`写文件；支持多表、列宽、换行、超长文字分列、数值/布尔、链接及显式 `{formula,cached_value}` 公式对象（`cached_value` 支持数值、文本 `t="str"`、布尔 `t="b"` 与 `null` 离线缓存直显）。普通字符串保留文本；公式工作簿禁止自动改表名或拆列，打开时要求重算，生成器本身不计算公式。`buildZip(files)` 将相对文件名和文本或字节打包为内存 ZIP32，供归档复用。 |
+| `reference-files.ts` | `renderReferenceFiles(referenceAnswer, raw, previous?, sourceFinishedAt?)` 在步骤 8 读取标答正文和 `reference_files`，按声明顺序返回 `{name,bytes}[]`，同版 PDF 紧随对应 Office 文件。 |
+
+## 逐件版本
+
+属性版本 3 的自动导出件将“文档导出服务”写入 `Application`。作者及最后修改者留空，不引用案卷人员、批注显示名或操作员身份。DOCX `Paragraphs` 记录主文档实际段落，含表格单元格、分页段和图片段，不含批注。XLSX `HeadingPairs` 与 `TitlesOfParts` 记录最终工作表数和有序表名。无编辑会话时不填 `rsid` 和编辑分钟数，页数也不从来源页数推算。已核准原件走字节直通。
+
+标答所属题版的完成时间（UTC）仅保存在私有回执 `office.source_finished_at` 中，按件复用时保留原值，缺失时不补猜。旧版含此自定义属性的 Office 文件仍按旧回执校验。升级后重封装不增加内容修订号，文件的创建与修改时间仍在 `core.xml`。
+
+`office-properties.ts` 将当前分件的生成数据摘要与上版清单回执比对。首次生成写 `created_at = modified_at`、`revision = 1`；内容变化保留首次创建时间并递增修订，改回旧值也算一次。仅重新封装时保留内容版本，另记 `packaged_at`。版本号记录系统产物的变化，不推定人工修改次数、编辑时长或签发状态，也不写入内部工具名或任何伪造人工元数据。
+
+`office-evidence.ts` 读取已核对字节的 OOXML 固定属性：`verifyOfficeCore()` 校验归档字节 `core.xml` 的修订号与时间同清单 `office_versions` 一致；`priorSystemVersion()` 仅用于兼容未带 `office_versions` 的历史旧系统生成件。输入原件只将能解析的声明时间保存在私有材料清单，依原始文件 SHA-256 追溯，未复制或不可读时保持未知。新文件不继承原作者姓名或原件修订号。
 
 ## 标答文件
 
 步骤 4 保存文本标答，需导出文件时另存[结构化声明](../../shared/reference-files.ts)。步骤 8 复核文件名、段号、工作表及单元格结构，按空行分段，从 1 开始按 `paragraphs` 所列顺序取用正文，空数组取全文。DOCX 沿用下述连续排版与制表符表格规则。XLSX 按列名与行内位置一一对应写入工作表，启用 `fitOnePageWide`，按 A4 横向一页宽、纵向自然分页打印，未指定行高时由 Office 自动排高。其他调用方默认沿用固定行高。
+
+豆包法律及返修允许内部标答件声明 `internal_review` 并设 `pdf:false`。标答按空行分节，`note_paragraph` 指向独立意见段。DOCX 的 `paragraph` 指向本件唯一选入的原段号，批注锚定该节首个可见块。`track_changes` 仅控制后续编辑是否开启修订。XLSX 按表名和从 1 起的行列写入传统单元格批注，第 1 行是表头。批注采用中性角色名 `审校`（不暴露内部工具名，也不伪造人员姓名），所引用的意见参与对应分件版本。清稿省略审改字段并明确选择可发段号，`paragraphs: []` 会取整篇。
 
 只有 `pdf: true` 的项会把本次生成的原始 Office 字节写入私有临时目录，同批调用一次 LibreOffice 导出可选取文本的 PDF。沿用材料模块的 `LIBREOFFICE_PATH`、本机应用及 PATH 中的 `soffice` 查找顺序，macOS 另向临时用户配置链接 STHeiti 字体。需有 `pdffonts` 检查已知错误字体回退。转换超时、文件缺失或校验失败时整组报错并清理临时目录，修复运行环境后可用原数据重新生成。字体检查不能证明所有版面都可读，宽表缩放和超长单元格换行仍需查看实际印本。
 

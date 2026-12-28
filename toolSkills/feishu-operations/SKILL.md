@@ -52,12 +52,14 @@ description: 创建和管理飞书多维表格、字段、记录和附件；执�
 
 ### 项目交付入口与模式
 
+豆包法律与返修按冻结原附件分卷，限域仅交付可见正文；送测用了 `--combined` 时，同步需指定同一 `--attachment-format` 和 `--combined-material`。历史清单按原布局回读。返修核准前按本件文件摘要和对应回执复核，内部 `.reference-files.json` 不上传。
+
 用户要求将业务题目交付到飞书（含拼接材料PDF/DOCX＋填写出题信息）时，统一复用公共交付实现 `server/publishing/feishu-delivery.ts`（`deliverQuestionToFeishu` / `createFeishuDeliverySession`，由服务端草稿/归档HTTP同步、`batch-dispatch` 与 `feishu local-sync` 共用，支持任意配置了目标或显式传入 `--base-token --table` 的项目），不要自己手拼字段与逐份串行上传：当前业务题目用草稿/归档HTTP同步，显式 `attachment_format:"pdf",combined_material:true`；用户要求CLI时用项目 `feishu draft-sync[-batch]` / `sync[-batch]` 加 `--attachment-format pdf --combined-material [--concurrency 4]`。已核验的冻结材料先合册再多核转换并缓存分册结果，远端附件一致时自动跳过转换与上传。模式、CLI示例与恢复的唯一说明见[项目CLI](../../cli/README.md#豆包飞书交付)，HTTP与共用函数契约见[发布模块](../../server/publishing/README.md#豆包飞书交付)。这些是源码能力，需运行服务加载对应能力标记。
 
 本工具的 file upload / record update 只负责通用传输，不能替代题目版本、材料包身份和完整回执。`feishu local-sync`只适用于用户明确要求本地快照交付，不读取数据库当前版本，也不自动合并多DOCX。批次前后做范围内全表对账；逐题交付按稳定ID搜索后回读命中行，避免重复拉取整表正文。
 
-豆包法律题默认只有文本标答。按当期要求需交附件时，先补齐同版分件再由步骤 8 生成归档 ZIP。正式归档同步自动复用同版文件，核对两列附件与回执。送测输入从 `workflow public-input export` 取得。独立的本地快照路径仅用于另行指定的草稿。
+豆包法律普通与返修在步骤 4 保存标答正文与分件声明，步骤 8 按声明生成标答 ZIP 并自动同步本期目标。无冻结目标的返修期须先配置目标，旧题缺件时先补同版声明。正式归档同步自动复用同版文件，核对两列附件与回执。送测输入从 `workflow public-input export` 取得。独立的本地快照路径仅用于另行指定的草稿。
 
-豆包含专家实件的单题按[标答制作与交付](../doubao-answer-review/references/标答制作与交付.md)核验。先 `feishu local-pack`、`local-check`，核对冻结记录和原清单摘要后，显式授权的 V2 `local-sync` 加 `--manifest-sha256`。检查「输入附件」和「标准答案-附件」各自回读。已有行只核验，缺件或不同版停止。写入不明先按原回执、题目 ID、client_token 对账。
+豆包含专家实件的单题按[标答制作与交付](../doubao-answer-review/references/标答制作与交付.md)核验。先 `feishu local-pack`（支持原生案卷 `.pdf/.docx/.xlsx/.png/.jpg/.jpeg`<=15MB、独立 `--proof-dir` 隔离至 `证明材料/`、`--plain-text-answer`/`--public-only` 解耦空标答目录）、`local-check`，核对冻结记录和原清单摘要；仅纯 PDF+非空标答获准走 V2 `local-sync --manifest-sha256`（含非 PDF/证明/空标答会被拦截，不用于九期原行返修）。检查「输入附件」和「标准答案-附件」各自回读，写入不明先按原回执、题目 ID、client_token 对账。
 
-需经浏览器（Ego Browser）按登录账号行级权限串行返修提交多维表、做零心智只读盲审与标记 `返修完成` 时，复用 [`projects/豆包高经济价值/返修数据/submission-kit/README.md`](../../projects/豆包高经济价值/返修数据/submission-kit/README.md)（全量预检导出、单账号闭环、`>=2.15s`/列拟人节奏、B6 混表蓝框定位与 `~45s` 只读盲审引擎）。
+需经浏览器（Ego Browser）按登录账号行级权限串行返修提交多维表、做零心智只读盲审与标记状态时，复用 [`projects/豆包高经济价值/返修数据/submission-kit/README.md`](../../projects/豆包高经济价值/返修数据/submission-kit/README.md) v2.3（`--approved-manifests` 核准单源模式、九期 `B9`/`C9C1`/`C9C2` 显式表坐标、`1226题目状态` 精确枚举、`B9` 禁默认 `返修完成`、独占版本化目录、写前保护列与防覆盖证明附件检查、先核后标、`manifest_sha256` 续跑键与 `sync_account_ledger.py` 分表逐行回账）。网页端仅核验附件名，不等同远端字节 SHA-256。

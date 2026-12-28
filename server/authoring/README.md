@@ -1,12 +1,20 @@
 # 出题模块
 
-## 本地作者工具
+## 本地作者工具套装
 
-本地步骤 4 的 standard、Goal、Fork 由 `runAuthoring` 统一挂载 `input/author_work.py`，用法随环境提示传入，项目无需声明。网页作者不挂载。工具按需调用，只依赖 Python 3 标准库。
+本地步骤 4 的 standard、Goal、Fork 由 `runAuthoring` 统一挂载 `input/author_work.py` 与 `input/_ooxml_verifier_core.py`，6 大模块速查随环境提示置顶传入（原生 Goal/Fork 会话把跨题一致的静态工具说明置于每题动态路径之前），项目无需声明。网页作者不挂载。工具只依赖 Python 3 标准库，仅做确定性计算与物理/结构核验，绝不评判内容语义或硬编码法条利率。
 
-- 批读时从作者目录运行 `python3 -B input/author_work.py 1:1-50 2 1:51-`。附件序号和行号从 1 开始，闭区间，省略末行即读至末尾。按参数顺序输出来源与行段。某项失败保留其他结果，错误写入 stderr，退出码为 1。仅针对清单文本，原件仍按项目要求读取。
-- 将本次 input 目录加入 Python 模块搜索路径后，`import author_work as w`。用 `w.batch(a=fn_a, b=fn_b)` 并行执行无依赖的零参函数，分别检查返回的 `ok` 及 `value` 或 `error`。相互依赖的工作按顺序执行。
-- 在允许写入的阶段使用 `w.save("v1", data)` 原子发布 JSON 底稿至私有 `output/.author-v1.json`，同名拒绝覆盖。只在本次尝试内用 `w.load("v1")` 引用同口径数据。原件复核与冻结锚点仍按项目要求执行，底稿不进入公开题包、结果 Schema 或后续作答。
+1. **读卷、分页索引、抽表与检索（CLI + Python）**：
+   - `python3 -B input/author_work.py init`：一次返回清单、交付契约、附件 SHA-256 核验、行数/页数/HTML 表格标记、备忘录路径与 `toolkit_quickstart` 速查；`guide` 打印完整命令与 Python 签名速查。
+   - `pages [附件号]` 列出所有 `【第 N 页】` 起止行号与首行摘要；`tables 1:100-300 [--json]` 直接抽取 HTML `<table>`/残表为二维数组；`grep 词 [--att 1] [--regex] [--context 1]` 跨卷检索并带物理页行号。
+   - `clean 1:1-200 2` 无损精简读（支持同行多表、半截残表与散 HTML 标签剥离，对逐字完全相同的长行折叠重扫并保留全部原始物理行号）。原有位置批读 `1:1-50 2 1:51-` 保持 100% 兼容。
+2. **高精度财务与日期确定性数学原语（`import author_work as w`）**：`w.round_half_up`、`w.days_between`、`w.add_days`、`w.date_segments`（调用方传入核定利率表，一次输出合并/分段四舍五入双口径）、`w.tiered_fee`（分段累进费率）、`w.waterfall`（瀑布清偿抵充）。
+3. **工作簿构造与自动缓存回填（Python）**：`w.F()`、`w.sheet()`、`w.book()` 构造轻量声明并即时校验列宽；`w.fill_cache(wb)` 调用内存 Excel AST 引擎自动回填全部公式 `cached_value`，遇错误立即抛错。
+4. **分件正文与段号自动索引（Python）**：`w.DocPack()` 自动拼接 `reference_answer`、计算每份 `.docx` 精确 1-based `paragraphs`、把 `internal_review.comments` 批注自动落到独立尾段并隔离文末工作簿说明节。
+5. **全量契约与结构审计（`check` / `verify`）**：递归校验 `delivery.json` 完整 JSON Schema、`registered_tool_names`、`rubric` 总分 100 与整数分值、65 函数白名单、段号覆盖、`internal_review` 防自引用/跨文档重叠及 `design-memo` 冻结与卡片同步。
+6. **内存 Excel AST 重算与多场景扰动（`recalc` / `probe` / `verify` / `project` / `assemble`）**：`recalc [--write-cache]` 全表重算比对 `cached_value`；`probe --spec` 内存克隆微扰动并检测扰动后错误；`verify [--probe]` 一次串联全部核验；`assemble --verify` 原子合稿并验收；另有 `w.batch()` 并行核算与 `w.save()`/`w.load()` 独占底稿。
+
+`probe` 先查各场景的 `ok` 与 `error`。完成计算的场景可用 `cases[i].results` 或 `cases[i].watch` 读同一份变化明细，组合命令在 `probe` 下读取。工具脚本按新工作区复制，运行中的副本保持原版本。macOS 作者解释器选择见 [Codex 执行环境](../codex/README.md)。
 - 在 Worker 本机运行 `bun run ai-distill workflow authoring usage --workspace <authoring-UUID/author> --json`。按事件行号读取 `output/events.jsonl`，只投影用量和定位字段。Codex Goal/Fork 的 `codex.update` 是相邻累计回执的增量，可能跨多个工具。未缓存输入为输入减缓存。对账以 `codex.turn` 为准，避免将两层相加。缺少明细时 `reconciled` 为 null。标准 Codex 可能只有轮合计。AGY 按 `agy.result` 或 `agy.acp_turn` 原回执保留字段，缓存口径依协议而定。
 - 空明细、缺字段、未结束轮次均不能当作零消耗。解析失败的行记在 `invalid_lines`。该命令不触发派发或恢复。工具调用、实际成本及出题质量需结合真实运行核实。
 
@@ -42,7 +50,7 @@
 
 ## 豆包法律的私有标答
 
-法律主项目及返修按[出题计划](../lifecycle/projects/doubao-projection.ts)提交完整私有 `reference_answer` 及轻量 `reference_files`（DOCX 仅存空行分节 `paragraphs` 段号索引，XLSX 仅存无样式 `sheets` 值与白名单公式，纯文本题填 `[]`，零二进制/Base64/样式）。步骤 8 按[共享格式](../../shared/reference-files.ts)实时渲染标答 ZIP；作答端仍按题面制作文件，公开送测只取题面与案卷。
+法律主项目及返修按[出题计划](../lifecycle/projects/doubao-projection.ts)提交完整私有 `reference_answer` 及轻量 `reference_files`（DOCX 存空行分节 `paragraphs` 段号索引，XLSX 存无样式 `sheets` 值与白名单公式，纯文本题填 `[]`，零二进制/Base64/样式）。内部件可声明 `internal_review` 引用正文意见段，设 `pdf:false`。普通与返修均可通过开头修订入口保留实际项目身份。步骤 8 按[共享格式](../../shared/reference-files.ts)实时渲染标答 ZIP；作答端仍按题面制作文件，公开送测只取题面与案卷。
 
 已出旧题若未声明 `reference_files` 仍保持兼容（不生成标答 ZIP）；确需补入时按[标答制作与交付](../../toolSkills/doubao-answer-review/references/标答制作与交付.md)复核同源完整草稿，借已有 `recover-draft` 补入私有 `reference_files` 并产生新尝试。
 
@@ -66,7 +74,7 @@ bun test ./server/project-folders.test.ts ./server/authoring/jobs.test.ts ./serv
 
 | 操作 | 读写范围 |
 | --- | --- |
-| `save` | 从标准输入接收 JSON 增量。先存公开全文及范围 `brief`，按稳定 ID 写入 `cards` 中的独立结果、证据定位、条件、等效路径和反证。现有项目字段通过 `notes` 更新，保留题号与历史版本。 |
+| `save [--focus [ID ...]]` | 从标准输入接收 JSON 增量。先存公开全文及范围 `brief`，按稳定 ID 写入 `cards` 中的独立结果、证据定位、条件、等效路径和反证。现有项目字段通过 `notes` 更新，保留题号与历史版本。附带 `--focus [ID ...]` 时在落盘前校验目标 ID 存在并在同一次调用直接返回所选卡片与去向，减少机械往返。 |
 | `focus [ID ...]` | 显式 ID 优先，省略时用 `desk.active`。只返回当前便签和所选完整卡片及去向。未选中时保留空 `cards` 与 `links`，附 `next` 提示：已有卡时用 `index` 选组再 `focus ID ...`，尚未建卡时先 `brief` 回读题面。无自动全量展开。 |
 | `freeze` | 固定当版题面与全部结果卡。随后按 ID 保存 `links` 中的考点、标答位置、评分归属与试判差异。题面和原件仍决定可要求的工作。 |
 | `revise` | 题面或求解依据变化时另启草稿，继承题面与卡片、清空下游去向。更新受影响内容并重新冻结，逐组复查新版本，旧版留作追溯。 |
@@ -74,6 +82,8 @@ bun test ./server/project-folders.test.ts ./server/authoring/jobs.test.ts ./serv
 ALE 法律作者按组读取事实、条件、结论、例外。自审先收起卡片和卷宗，从实际交付文件逐条件取证、记缺口和试判。再用 `brief` 取公开交办，按原件另行核对，最后调取整卡比对。逐项实证存在私有笔记，`links` 只需引用其位置。修订成品或细则时重新取证，交办或解题依据改变时用 `revise`。见[项目流程](../../projects/ALE专家出题/skills/legal/SKILL.md)。
 
 `save` 中 `brief`、`desk` 分别整体替换，`notes` 按顶层字段更新，`cards`、`links` 按 ID 合并下一层字段，ID 对应 `null` 删除；引用 ID 必须存在。冻结由工具保护，不能防止直接编辑文件。脚本不校验专业内容。看见开关或工具只证明配置就绪，实际遵守须看作者事件、冻结前后版本和真实成果。
+
+工具写盘时将顶层项目私记同步到 `memo["notes"]`，兼容旧稿，下次写入自动补齐。`solution_anchors[-1]` 仍为当前版本。私记增量不得嵌套同名 `notes`，私记内容只在作者文件里读取。
 
 ## AI维护者查证顺序
 
@@ -108,7 +118,7 @@ ALE 法律作者按组读取事实、条件、结论、例外。自审先收起�
 | `executor.ts` | `runAuthoring()`建立本次私有输入，调用Agent并接收JSON，不以Markdown存在或一致性阻断保存；`renderPublicQuestionPackage()`排除思路、标答及Work内部研究信息，`renderPrivateQuestionPackage()`用于完整渲染。 |
 | `receive.ts`、`validate.ts` | 前者的`validateDraft()`只转换下游兼容字段，后者仅保留旧导入路径；不校验内容、数量、附件引用或runner声明。 |
 | `restore.ts` | 显式恢复原任务本地检查点，或在后续尝试失败后选择同冻结材料的历史成功结果；不重新调用作者。 |
-| `current-result.ts` | 统一读取当前有效成功出题尝试；显式历史选择要求步骤4成功、题目和rubric版本一致，且最新尝试仍为选择时的失败/跳过记录；新派发使旧选择失效。供定制步骤、批次和归档共用，保留原attempt身份与摘要。 |
+| `current-result.ts` | 统一读取当前有效成功出题尝试；显式历史选择要求步骤4成功、题目和rubric版本一致，且最新尝试仍为选择时的失败/跳过记录；新派发使旧选择失效。供定制步骤、批次和归档共用，保留原attempt身份、完成时间与摘要。 |
 | `revise.ts` | 豆包题面开头的显式人工修订；绑定预期题面/rubric版本与原前缀，无变化时幂等返回，变化时保留冻结输入并失效步骤8及下游定制步骤。 |
 | `work-contract.ts` | 旧导入兼容；schema、同源标答/判据和Work交付要求的实现位于`../lifecycle/projects/work-contract.ts`。 |
 | `jobs.test.ts` | 队列冻结、摘要、重出和绑定相关回归；注入数据库/作者替身不证明真实worker或Codex执行。 |

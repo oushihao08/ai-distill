@@ -25,7 +25,7 @@ async function buildSampleXlsx(pyBody: string, outPath: string, scrubAndWriteCac
   return new Uint8Array(await readFile(outPath));
 }
 
-function makeValidDraft(xlsxBytes: Uint8Array, manifestFilename = '案卷材料_第01册.pdf') {
+function makeValidDraft(xlsxBytes: Uint8Array, manifestFilename = '案卷材料_第01册.pdf', manifestSha?: string) {
   const sha = sha256Hex(xlsxBytes);
   const b64 = Buffer.from(xlsxBytes).toString('base64');
   const rubricItems = Array.from({ length: 20 }, (_, i) => ({
@@ -57,6 +57,7 @@ function makeValidDraft(xlsxBytes: Uint8Array, manifestFilename = '案卷材料_
       {
         index: 1,
         filename: manifestFilename,
+        ...(manifestSha ? { sha256: manifestSha } : {}),
         content_summary: '工商内档与历年财务报表',
         business_usage: '核对实收资本与往来余额',
         source_and_redaction_note: '真实业务档案一致性化名处理',
@@ -157,6 +158,50 @@ wb.save(sys.argv[1])
       kanaDraft.answer_approach = kanaDraft.answer_approach.replace('准确算出核定结果300.00元', '准确算出核定の一百元');
       await writeFile(join(ws, 'output', 'result.json'), JSON.stringify(kanaDraft));
       await expect(checkAuthorDraft(ws)).rejects.toThrow(/非中文假名字符/);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  test('validates input_material_manifest 1:1 against materials[].path in db_text mode', async () => {
+    const ws = await realpath(await mkdtemp(join(tmpdir(), 'ale-draft-dbtext-')));
+    try {
+      await mkdir(join(ws, 'skills', 'legal', 'assets'), { recursive: true });
+      await mkdir(join(ws, 'input'), { recursive: true });
+      await mkdir(join(ws, 'output'), { recursive: true });
+      await copyFile(OFFICE_LINT_SRC, join(ws, 'skills', 'legal', 'assets', 'office_lint.py'));
+      await writeFile(
+        join(ws, 'input', 'input.json'),
+        JSON.stringify({
+          materials: [{ id: 'm1', name: '附件1', path: 'input/attachments/附件1.txt', sha256: 'a'.repeat(64) }],
+        }),
+      );
+
+      const cleanXlsx = await buildSampleXlsx(
+        `
+import openpyxl, sys
+wb = openpyxl.Workbook()
+ws = wb.active
+ws.title = "汇总"
+ws["A1"] = "交割核定汇总"
+ws["A2"], ws["B2"], ws["C2"], ws["D2"] = "项目", "基数（元）", "扣减（元）", "净额（元）"
+ws["A3"], ws["B3"], ws["C3"], ws["D3"] = "对价", 500.0, 200.0, "=B3-C3"
+wb.save(sys.argv[1])
+`,
+        join(ws, 'clean.xlsx'),
+      );
+
+      await writeFile(join(ws, 'output', 'result.json'), JSON.stringify(makeValidDraft(cleanXlsx, '附件1.txt')));
+      await checkAuthorDraft(ws);
+
+      await writeFile(join(ws, 'output', 'result.json'), JSON.stringify(makeValidDraft(cleanXlsx, '附件1.txt', 'a'.repeat(64))));
+      await checkAuthorDraft(ws);
+
+      await writeFile(join(ws, 'output', 'result.json'), JSON.stringify(makeValidDraft(cleanXlsx, '附件1.txt', 'b'.repeat(64))));
+      await expect(checkAuthorDraft(ws)).rejects.toThrow(/SHA-256/);
+
+      await writeFile(join(ws, 'output', 'result.json'), JSON.stringify(makeValidDraft(cleanXlsx, '错误文件名.docx')));
+      await expect(checkAuthorDraft(ws)).rejects.toThrow(/input_material_manifest.*db_text/);
     } finally {
       await rm(ws, { recursive: true, force: true });
     }

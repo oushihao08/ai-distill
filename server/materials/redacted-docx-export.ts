@@ -3,6 +3,8 @@
  * 主要入口：`exportCurrentMaterialDocx()` 按冻结模式归档；`readCurrentMaterialDocx()` 校验指纹后读取；`isLibraryDocxPath()` 供下载与重置共用路径契约。
  * 使用场景：由工作流 API 调用；不派发 worker 任务或写入步骤、尝试、发布与返修状态。
  */
+import {nextOfficeVersion,officeContentHash,type OfficeVersion} from '../document-generation/office-properties';
+import {priorSystemVersion,sourceOfficeTimes,verifyOfficeCore} from '../document-generation/office-evidence';
 import {materialDocxLayout,type MaterialDocxLayout} from '../lifecycle/material-docx';
 import {resolveProjectPath,storageDirectory} from '../paths';
 import {assertAuthoringMaterialBinding,assertOriginalManifest} from '../publishing/feishu-verification';
@@ -18,7 +20,7 @@ import {HTTPException} from 'hono/http-exception';
 import {redactionInputDigest} from './redaction-jobs';
 import {REDACTED_DOCX_RENDERER_VERSION,buildDocx,preparedTextDocument,type RedactedDocumentStructure} from '../document-generation/docx';
 import {documentBlocksToText} from './pdf';
-import {readQuestionMaterials,readQuestionMaterialsWithIndex,type QuestionMaterials} from '../question-materials';
+import {readQuestionMaterials,readQuestionMaterialsWithIndex,type QuestionMaterials,type QuestionMaterialsWithIndex} from '../question-materials';
 import {filterEnglishOnlyBlocks,filterEnglishOnlyText} from '../../shared/material-paragraph-filter';
 import {documentBlockFields} from '../../shared/prepared-structure';
 import {readLibraryBlob} from '../material-library/storage';
@@ -46,12 +48,19 @@ type Source={material_id:string;source_sha256:string;artifact_id:string;artifact
 type Original={id:string;original_name:string;storage_path:string;sha256:string;size_bytes:number|string};
 type FileChange={path:string;previous:Buffer|null};
 type IndexedDocument={document:RedactedDocumentStructure;structure_sha256:string};
-type ExportContext={question_materials?:QuestionMaterials;selected_materials?:boolean;preparation_applied?:boolean;workflow_id:string;project_id:string;project_name:string;parent_name:string|null;phase_name:string|null;title:string;source_key:string|null;attempt_id:string|null;redacted_sha256:string;markdown:string;materialMarkdown:Map<string,string>;materialDocuments:Map<string,IndexedDocument>;originals:Original[];material_origin?:import('@shared/material-library').QuestionMaterialOrigin;material_snapshot_digest?:string;material_mode?:'redacted'|'original';prepared_documents?:{id:string;title:string;text:string;duplicate_of?:string|null;document?:RedactedDocumentStructure}[]};
+type ExportContext={snapshot_at?:string;redaction_at?:string;question_materials?:QuestionMaterialsWithIndex;sourceOrder?:string[];selected_materials?:boolean;preparation_applied?:boolean;workflow_id:string;project_id:string;project_name:string;parent_name:string|null;phase_name:string|null;title:string;source_key:string|null;attempt_id:string|null;redacted_sha256:string;markdown:string;materialMarkdown:Map<string,string>;materialDocuments:Map<string,IndexedDocument>;originals:Original[];material_origin?:import('@shared/material-library').QuestionMaterialOrigin;material_snapshot_digest?:string;material_mode?:'redacted'|'original';prepared_documents?:{id:string;title:string;text:string;duplicate_of?:string|null;document?:RedactedDocumentStructure}[]};
 type ManifestMaterial={material_id:string;source_sha256:string;document_sha256:string;docx_artifact_id:string;docx_sha256:string};
 type DocxManifestV1={format:'redacted-docx-manifest-v1';attempt_id:string|null;redacted_sha256:string;renderer_version:string;materials:ManifestMaterial[]};
 type DocxManifestV2={format:'redacted-docx-manifest-v2';attempt_id:null;material_origin:import('@shared/material-library').QuestionMaterialOrigin;snapshot_digest:string;redacted_sha256:string;renderer_version:string;materials:ManifestMaterial[]};
 type DocxManifestV3={format:'material-docx-manifest-v3';attempt_id:null;material_origin:import('@shared/material-library').QuestionMaterialOrigin;snapshot_digest:string;material_mode:'redacted'|'original';source_sha256:string;renderer_version:string;materials:ManifestMaterial[]};
-type DocxManifest=DocxManifestV1|DocxManifestV2|DocxManifestV3;
+type MaterialEdition={
+ key:string; layout:MaterialDocxLayout; filename:string; sha256:string; renderer:string; office:OfficeVersion;
+};
+type DocxManifest=(DocxManifestV1|DocxManifestV2|DocxManifestV3)&{
+ office_files?:MaterialEdition[];
+ source_times?:{material_id:string;sha256:string;created_at:string|null;modified_at:string|null}[];
+ snapshot_at?:string; redaction_at?:string;
+};
 type ArchiveLocation={questionDir:string;originalDir:string;docxPath:string;storagePath:string;archivePath:string};
 
 function safeLabel(value:string,fallback:string){
@@ -266,7 +275,7 @@ export async function readCurrentRedactionForDocx(db:Pool|PoolClient,workflowId:
   return{question_materials:source,attempt_id:null,redacted_sha256:combinedSha,markdown:combinedMd,materialMarkdown,materialDocuments,material_origin:source.origin,material_snapshot_digest:source.origin.snapshot_digest,material_mode:'redacted' as const,preparation_applied:projection.applied,prepared_documents};
  }
  const step=(await db.query('SELECT status FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=9',[workflowId])).rows[0];
- const row=(await db.query("SELECT a.id,a.status,a.input,a.result,ar.id AS artifact_id,ar.content,ar.sha256 FROM ai_distill.step_attempts a JOIN ai_distill.artifacts ar ON ar.workflow_id=a.workflow_id AND ar.attempt_id=a.id AND ar.kind='redacted_markdown' WHERE a.workflow_id=$1 AND a.ordinal=9 ORDER BY a.attempt DESC LIMIT 1",[workflowId])).rows[0];
+ const row=(await db.query("SELECT a.id,a.status,a.input,a.result,ar.id AS artifact_id,ar.content,ar.sha256,a.finished_at AS redaction_at FROM ai_distill.step_attempts a JOIN ai_distill.artifacts ar ON ar.workflow_id=a.workflow_id AND ar.attempt_id=a.id AND ar.kind='redacted_markdown' WHERE a.workflow_id=$1 AND a.ordinal=9 ORDER BY a.attempt DESC LIMIT 1",[workflowId])).rows[0];
  if(step?.status!=='succeeded'||row?.status!=='succeeded'||typeof row.content!=='string')throw new HTTPException(409,{message:'当前脱敏结果未完成'});
  const input=row.input&&typeof row.input==='object'?row.input as {digest?:unknown;materials?:unknown}:{};
  const sources=await readCurrentSources(db,workflowId);
@@ -295,7 +304,7 @@ export async function readCurrentRedactionForDocx(db:Pool|PoolClient,workflowId:
  }
  if(sources.some(source=>!materialMarkdown.has(source.material_id)))throw new HTTPException(409,{message:'脱敏附件索引与当前附件不一致'});
  if(index.format==='redacted-index-v2'&&sources.some(source=>!materialDocuments.has(source.material_id)))throw new HTTPException(409,{message:'结构化脱敏索引缺少文档结构'});
- return{attempt_id:String(row.id),redacted_sha256:String(row.sha256),markdown:String(row.content),materialMarkdown,materialDocuments};
+ return{sourceOrder:sources.map(item=>item.material_id),redaction_at:row.redaction_at,attempt_id:String(row.id),redacted_sha256:String(row.sha256),markdown:String(row.content),materialMarkdown,materialDocuments};
 }
 
 /** 冻结分册可能包含清理后的纯空白页；仅省略其导出，不改快照，非空分册仍严格验证。 */
@@ -332,7 +341,7 @@ export function preparationDocxProjection(manifest:any,index:any,source?:Questio
 }
 
 /** 仅组合显示副本；复用文书首标题，保留同名正文与重复扫描，不改冻结结构。 */
-export function combineMaterialSections(sections:ReadonlyArray<{title:string;duplicate_of?:string|null;document:RedactedDocumentStructure}>):RedactedDocumentStructure{
+export function combineMaterialSections(sections:ReadonlyArray<{title:string;duplicate_of?:string|null;document:RedactedDocumentStructure}>,includeHeadings=true):RedactedDocumentStructure{
  const counts=new Map<string,number>(),indexes=new Map<string,number>();
  for(const section of sections)counts.set(section.title.trim(),(counts.get(section.title.trim())??0)+1);
  const pages:RedactedDocumentStructure['pages']=[];
@@ -343,7 +352,7 @@ export function combineMaterialSections(sections:ReadonlyArray<{title:string;dup
   let started=false;
   for(const page of section.document.pages){
    let blocks=page.blocks;
-   if(!started&&sections.length>1){
+   if(includeHeadings&&!started&&sections.length>1){
     const first=blocks.findIndex(block=>documentBlocksToText([block]).trim());
     if(first>=0){
      started=true;const block=blocks[first]!;
@@ -358,14 +367,51 @@ export function combineMaterialSections(sections:ReadonlyArray<{title:string;dup
  return{format:'redacted-structure-v1',pages};
 }
 
+type VolumeInput = Pick<ExportContext, 'question_materials' | 'selected_materials' | 'preparation_applied' |
+ 'prepared_documents' | 'materialDocuments' | 'materialMarkdown' | 'sourceOrder'>;
+
+/** 原附件只提供边界和顺序。受限快照只合并已选正文，绝不从全卷补页。 */
+export function sourceVolumeSections(input: VolumeInput) {
+ const manifest = input.question_materials?.snapshot_manifest;
+ const members = manifest?.version === 4 ? manifest.member_markdowns : undefined;
+ const scoped = manifest?.material_scope || members?.some((m: {material_scope?: unknown}) => m.material_scope);
+ if (scoped && !input.preparation_applied)
+  throw new HTTPException(409, {message:'冻结选材范围未解析，不能回退原卷'});
+ const restricted = input.selected_materials || scoped || (!members && input.preparation_applied);
+ if (restricted) {
+  const groups = members
+   ? input.question_materials?.model_attachments?.map(a => ({id: a.id, docs: a.prepared_documents}))
+   : [{id: 'visible-material', docs: input.prepared_documents}];
+  if (!groups?.length || (members && groups.length !== members.length))
+   throw new HTTPException(409, {message:'冻结选材与可见附件不一致'});
+  return groups.map(({id, docs}) => {
+   if (!docs?.length) throw new HTTPException(409, {message:'冻结范围内没有可见文书'});
+   const sections = docs.map(d => ({title:'', document:d.document ?? preparedTextDocument(d.text, d.id)}));
+   return {id, title:'案卷材料', document:combineMaterialSections(sections, false)};
+  });
+ }
+ const ids: string[] | undefined = manifest?.files?.map((file: {material_id: string}) => file.material_id) ?? input.sourceOrder;
+ if (!ids?.length || new Set(ids).size !== ids.length || ids.length !== input.materialMarkdown.size)
+  throw new HTTPException(409, {message:'冻结原附件顺序缺失或重复'});
+ return ids.map(id => {
+  const markdown = input.materialMarkdown.get(id);
+  if (markdown === undefined) throw new HTTPException(409, {message:'冻结原附件缺少对应正文'});
+  const document = input.materialDocuments.get(id)?.document ?? preparedTextDocument(markdown, id);
+  return {id, title:'案卷材料', document};
+ });
+}
+
 /** 项目布局选定后共用的纯导出计划；逐份直接使用正文，合并时才处理文书边界标题。 */
-export function planMaterialDocxExports(sections:ReadonlyArray<{id:string;title:string;duplicate_of?:string|null;document:RedactedDocumentStructure}>,layout:MaterialDocxLayout,mode:'redacted'|'original'){
- if(layout==='combined')return[{id:'combined-material',title:mode==='original'?'原文材料':'脱敏材料',filename:mode==='original'?'原文材料.docx':'脱敏材料.docx',document:combineMaterialSections(sections)}];
+export function planMaterialDocxExports(sections:ReadonlyArray<{id:string;title:string;duplicate_of?:string|null;document:RedactedDocumentStructure}>,layout:MaterialDocxLayout,mode:'redacted'|'original',includeHeadings=true){
+ if(layout==='combined')return[{id:'combined-material',title:mode==='original'?'原文材料':'脱敏材料',filename:mode==='original'?'原文材料.docx':'脱敏材料.docx',document:combineMaterialSections(sections,includeHeadings)}];
+ if(layout==='source')return sections.map((section,index)=>({
+  ...section,filename:sections.length===1?'案卷材料.docx':`案卷材料-卷${String(index+1).padStart(2,'0')}.docx`,
+ }));
  return sections.map((section,index)=>({...section,filename:preparedDocxFilename(section,index)}));
 }
 
 async function contextForExport(db:Pool|PoolClient,workflowId:string,storageRoot?:string):Promise<ExportContext>{
- const workflow=(await db.query('SELECT w.id AS workflow_id,w.project_id,w.title,w.source_key,w.workflow_kind,p.material_backend,EXISTS(SELECT 1 FROM ai_distill.question_library_sources s WHERE s.workflow_id=w.id) AS has_library_snapshot,p.name AS project_name,p.parent_name,p.phase_name FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL WHERE w.id=$1 AND w.deleted_at IS NULL FOR UPDATE OF w',[workflowId])).rows[0];
+ const workflow=(await db.query('SELECT w.id AS workflow_id,w.project_id,w.title,w.source_key,w.workflow_kind,p.material_backend,EXISTS(SELECT 1 FROM ai_distill.question_library_sources s WHERE s.workflow_id=w.id) AS has_library_snapshot,p.name AS project_name,p.parent_name,p.phase_name,(SELECT s.created_at FROM ai_distill.question_library_sources s WHERE s.workflow_id=w.id) AS snapshot_at FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id AND p.deleted_at IS NULL WHERE w.id=$1 AND w.deleted_at IS NULL FOR UPDATE OF w',[workflowId])).rows[0];
  if(!workflow)throw new HTTPException(404,{message:'工作流不存在'});
  // 材料导出独立于出题、评分、达标与归档；冻结来源校验仍由下方读取器负责。
  const redaction=await readCurrentRedactionForDocx(db,workflowId,storageRoot);
@@ -406,7 +452,8 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
   for(const row of priorManifestRows){
    try{if(typeof row.content!=='string'||digest(row.content)!==row.sha256)continue;const parsed=JSON.parse(row.content);if(['redacted-docx-manifest-v1','redacted-docx-manifest-v2','material-docx-manifest-v3'].includes(parsed?.format)&&Array.isArray(parsed.materials)){priorManifest=parsed as DocxManifest;break;}}catch(error){if(error instanceof SyntaxError)continue;continue;}
   }
-  const artifacts:{artifact_id:string;material_id:string;filename:string;sha256:string;reused:boolean}[]=[];
+  const artifacts:{artifact_id:string;material_id:string;filename:string;sha256:string;reused:boolean;office:OfficeVersion}[]=[];
+  const sourceTimes:NonNullable<DocxManifest['source_times']>=[];
   const exportedFiles:{bytes:Buffer;filename:string}[]=[];
   const manifestMaterials:ManifestMaterial[]=[];
   for(const material of context.originals){
@@ -418,43 +465,98 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
     if(materialMode==='redacted'&&error instanceof HTTPException&&error.status===409&&error.message==='当前附件原件文件缺失')continue;
     throw error;
    }
+   if(/\.(docx|xlsx|pptx)$/i.test(material.original_name)){
+    const times=sourceOfficeTimes(bytes);
+    if(times)sourceTimes.push({material_id:material.id,sha256:material.sha256,...times});
+   }
    const normalizedName=basename(material.original_name).normalize('NFKC').replace(/[\\/\u0000-\u001f<>:"|?*]/g,'_').replace(/^\.+|\.+$/g,'');let name='';for(const character of normalizedName){if(Buffer.byteLength(name+character)>150)break;name+=character;}name||='附件';
    const target=join(location.originalDir,`${material.id.slice(0,8)}_${name}`);if(!beneath(location.questionDir,target))throw new HTTPException(409,{message:'附件归档路径无效'});
    await installFile(target,bytes,material.sha256,changes);
   }
-  // 整理结果存在时只用可见文书及其顺序；否则按原件顺序取冻结正文/结构，脱敏模式不暴露原始文件名。
-  // 选用材料快照与现行豆包高经济价值、医疗、Work均逐文书分件导出；仅历史旧名豆包高经保留合册。
-  // 导出只操作显示副本，不去重、不改冻结正文或原始附件。
-  const preparedSections=context.prepared_documents?.map(doc=>({id:doc.id,title:doc.title,duplicate_of:doc.duplicate_of??null,document:doc.document??preparedTextDocument(doc.text,doc.id)}));
-  if(context.preparation_applied&&!preparedSections?.length)throw new HTTPException(409,{message:'材料整理结果没有可见文书，不能生成DOCX'});
-  const sourceSections=preparedSections?.length?preparedSections:context.originals.map(material=>{const document=context.materialDocuments.get(material.id)?.document??preparedTextDocument(context.materialMarkdown.get(material.id)!,material.id);return{id:material.id,title:fallbackSectionTitle(material,document,materialMode),duplicate_of:null,document};});
-  const exportItems=planMaterialDocxExports(sourceSections,options.deliveryLayout??(context.selected_materials?'separate':materialDocxLayout(context)),materialMode).map(prepared=>({material:context.originals.find(item=>item.id===prepared.id)??context.originals[0]!,prepared}));
+  const projectLayout=materialDocxLayout(context);
+  const bySource=projectLayout==='source';
+  const layout=options.deliveryLayout??(context.selected_materials&&!bySource?'separate':projectLayout);
+  const renderer=bySource?REDACTED_DOCX_RENDERER_VERSION+'-source-v1':REDACTED_DOCX_RENDERER_VERSION;
+  const originalsById=new Map(context.originals.map(item=>[item.id,item]));
+  const frozenFiles=context.question_materials?.snapshot_manifest?.files;
+  if(bySource && frozenFiles?.length){
+   assertOriginalManifest(frozenFiles.map((file:any)=>({id:file.material_id,sha256:file.source_sha256})),context.originals);
+  }
+  function documentSections(){
+   const prepared=context.prepared_documents?.map(doc=>({id:doc.id,title:doc.title,duplicate_of:doc.duplicate_of??null,document:doc.document??preparedTextDocument(doc.text,doc.id)}));
+   if(prepared?.length)return prepared;
+   if(context.preparation_applied||context.selected_materials)throw new HTTPException(409,{message:'材料整理结果没有可见文书，不能生成DOCX'});
+   return context.originals.map(material=>{
+    const document=context.materialDocuments.get(material.id)?.document??preparedTextDocument(context.materialMarkdown.get(material.id)!,material.id);
+    return {id:material.id,title:fallbackSectionTitle(material,document,materialMode),document};
+   });
+  }
+  const sourceSections=bySource?sourceVolumeSections(context):documentSections();
+  const exportItems=planMaterialDocxExports(sourceSections,layout,materialMode,!bySource).map(prepared=>({
+   material:originalsById.get(prepared.id)??context.originals[0]!,prepared,
+  }));
+  // 当前清单只索引有效附件。另保留另一布局最近一次的摘要，切换合册不会重置分件历史。
+  const oldEditions=priorManifest?.office_files??[];
+  const editions=oldEditions.filter(item=>item.layout!==layout);
+  const previousByKey=new Map(oldEditions.map(item=>[item.key,item]));
+  // 老清单没有逐文书身份，只有整卷来源和本件都一致时才可迁移。
+  const legacyMatches=!priorManifest?.office_files && (context.material_origin?.kind==='library_v1'
+   ? priorManifest?.format==='material-docx-manifest-v3' && priorManifest.snapshot_digest===context.material_snapshot_digest &&
+     priorManifest.material_mode===materialMode && priorManifest.source_sha256===context.redacted_sha256 &&
+     canonicalJson(priorManifest.material_origin)===canonicalJson(context.material_origin)
+   : priorManifest?.format==='redacted-docx-manifest-v1' && priorManifest.attempt_id===context.attempt_id &&
+     priorManifest.redacted_sha256===context.redacted_sha256);
   for(const {material,prepared} of exportItems){
    const filename=prepared.filename,docxPath=join(dirname(location.docxPath),filename),storagePath=location.storagePath.replace(/[^/]+$/,filename);
    const current=prior.find(row=>row.material_id===material.id&&row.storage_path===storagePath);
-   const preparedStructure:RedactedDocumentStructure|undefined=prepared.document;
-   const document=preparedStructure?{document:preparedStructure,structure_sha256:digest(JSON.stringify(preparedStructure))}:context.materialDocuments.get(material.id),document_sha256=document?.structure_sha256??digest(context.materialMarkdown.get(material.id)!);
-   const priorSourceMatches=context.material_origin?.kind==='library_v1'
-    ?priorManifest?.format==='material-docx-manifest-v3'&&priorManifest.snapshot_digest===context.material_snapshot_digest&&priorManifest.material_mode===materialMode&&canonicalJson(priorManifest.material_origin)===canonicalJson(context.material_origin)
-    :priorManifest?.format==='redacted-docx-manifest-v1'&&priorManifest.attempt_id===context.attempt_id;
-   const sourceDigest=priorManifest&&'source_sha256'in priorManifest?priorManifest.source_sha256:priorManifest?.redacted_sha256;
-   const manifestMaterial=priorManifest?.materials.find(item=>(current?item.docx_artifact_id===String(current.id)&&item.material_id===material.id&&item.document_sha256===document_sha256:item.material_id===material.id&&item.document_sha256===document_sha256)),manifestMatches=priorSourceMatches&&sourceDigest===context.redacted_sha256&&priorManifest?.renderer_version===REDACTED_DOCX_RENDERER_VERSION&&manifestMaterial?.source_sha256===material.sha256&&manifestMaterial?.document_sha256===document_sha256&&manifestMaterial?.docx_artifact_id===current?.id&&manifestMaterial?.docx_sha256===current?.sha256;
-   if(current?.attempt_id===context.attempt_id&&current.storage_path===storagePath&&manifestMatches){
-    try{const existing=await readSafeFile(projectExportsRoot,storagePath);if(digest(existing)===current.sha256){artifacts.push({artifact_id:String(current.id),material_id:material.id,filename,sha256:current.sha256,reused:true});exportedFiles.push({bytes:existing,filename});manifestMaterials.push({material_id:material.id,source_sha256:material.sha256,document_sha256,docx_artifact_id:String(current.id),docx_sha256:current.sha256});continue;}}catch(error){if(!(error instanceof HTTPException&&error.status===404))throw error;}
+   const document_sha256=digest(JSON.stringify(prepared.document));
+   const source=filterMaterialDocxSource(prepared.document);
+   const contentHash=officeContentHash(source);
+   const key=digest(JSON.stringify([workflowId,materialMode,layout,prepared.id]));
+   const last=previousByKey.get(key);
+   const legacy=legacyMatches && current ? priorManifest?.materials.find(item=>
+    item.docx_artifact_id===String(current.id) && item.material_id===material.id &&
+    item.source_sha256===material.sha256 && item.document_sha256===document_sha256 &&
+    item.docx_sha256===current.sha256) : undefined;
+   const expected=last?.filename===filename?last.sha256:legacy?.docx_sha256;
+   let existing:Buffer|undefined;
+   if(expected){
+    try{
+     const bytes=await readSafeFile(projectExportsRoot,storagePath);
+     if(digest(bytes)===expected&&(!last?.office||verifyOfficeCore(bytes,last.office)))existing=bytes;
+    }catch(error){
+     if(!(error instanceof HTTPException&&error.status===404))throw error;
+    }
    }
-   const docx=Buffer.from(await buildDocx(filterMaterialDocxSource(document?.document??context.materialMarkdown.get(material.id)!),{materialMath:true})),sha256=digest(docx);
-   await installFile(docxPath,docx,sha256,changes);
+   const previous=last?.office??(existing?priorSystemVersion(existing):undefined);
+   const reuse=existing && previous && previous.content_sha256===contentHash &&
+    (last?last.filename===filename && last.renderer===renderer:priorManifest?.renderer_version===renderer)
+    ? {bytes:existing,office:previous} : undefined;
+   const office=reuse?.office??nextOfficeVersion(contentHash,previous);
+   const docx=reuse?.bytes??Buffer.from(await buildDocx(source,{
+    materialMath:true,attachment:{name:filename,role:'输入附件',version:office},
+   }));
+   const sha256=digest(docx);
+   if(!reuse)await installFile(docxPath,docx,sha256,changes);
    const artifactId=current?String(current.id):randomUUID();
-   if(current)await db.query('UPDATE ai_distill.artifacts SET attempt_id=$2,storage_path=$3,sha256=$4,size_bytes=$5,content=NULL,created_at=now() WHERE id=$1',[artifactId,context.attempt_id,storagePath,sha256,docx.byteLength]);
-   else await db.query("INSERT INTO ai_distill.artifacts(id,workflow_id,attempt_id,kind,storage_path,sha256,size_bytes,content,material_id) VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8)",[artifactId,workflowId,context.attempt_id,artifactKind,storagePath,sha256,docx.byteLength,material.id]);
-   artifacts.push({artifact_id:artifactId,material_id:material.id,filename,sha256,reused:false});
+   if(!current){
+    await db.query("INSERT INTO ai_distill.artifacts(id,workflow_id,attempt_id,kind,storage_path,sha256,size_bytes,content,material_id) VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8)",[artifactId,workflowId,context.attempt_id,artifactKind,storagePath,sha256,docx.byteLength,material.id]);
+   }else if(current.attempt_id!==context.attempt_id||current.sha256!==sha256){
+    await db.query('UPDATE ai_distill.artifacts SET attempt_id=$2,storage_path=$3,sha256=$4,size_bytes=$5,content=NULL,created_at=now() WHERE id=$1',[artifactId,context.attempt_id,storagePath,sha256,docx.byteLength]);
+   }
+   editions.push({key,layout,filename,sha256,renderer,office});
+   artifacts.push({artifact_id:artifactId,material_id:material.id,filename,sha256,reused:Boolean(reuse),office});
    exportedFiles.push({bytes:docx,filename});
    manifestMaterials.push({material_id:material.id,source_sha256:material.sha256,document_sha256,docx_artifact_id:artifactId,docx_sha256:sha256});
   }
   const allReused=artifacts.length>0&&artifacts.every(artifact=>artifact.reused);
   const manifest:DocxManifest=context.material_origin?.kind==='library_v1'
-   ?{format:'material-docx-manifest-v3',attempt_id:null,material_origin:context.material_origin,snapshot_digest:context.material_snapshot_digest!,material_mode:materialMode,source_sha256:context.redacted_sha256,renderer_version:REDACTED_DOCX_RENDERER_VERSION,materials:manifestMaterials}
-   :{format:'redacted-docx-manifest-v1',attempt_id:context.attempt_id,redacted_sha256:context.redacted_sha256,renderer_version:REDACTED_DOCX_RENDERER_VERSION,materials:manifestMaterials};
+   ?{format:'material-docx-manifest-v3',attempt_id:null,material_origin:context.material_origin,snapshot_digest:context.material_snapshot_digest!,material_mode:materialMode,source_sha256:context.redacted_sha256,renderer_version:renderer,materials:manifestMaterials}
+   :{format:'redacted-docx-manifest-v1',attempt_id:context.attempt_id,redacted_sha256:context.redacted_sha256,renderer_version:renderer,materials:manifestMaterials};
+  manifest.office_files=editions;
+  if(sourceTimes.length)manifest.source_times=sourceTimes;
+  if(context.snapshot_at)manifest.snapshot_at=context.snapshot_at;
+  if(context.redaction_at)manifest.redaction_at=context.redaction_at;
   const manifestContent=JSON.stringify(manifest),manifestSha256=digest(manifestContent),manifestFilename=context.material_origin?.kind==='library_v1'?'material-docx-manifest.json':'redacted-docx-manifest.json',manifestPath=join(dirname(location.docxPath),manifestFilename),manifestStoragePath=location.storagePath.replace(/[^/]+$/,manifestFilename),currentManifestRow=priorManifestRows.find(row=>row.content===manifestContent),manifestArtifactId=currentManifestRow?String(currentManifestRow.id):priorManifestRows[0]?String(priorManifestRows[0].id):randomUUID();
   await installFile(manifestPath,Buffer.from(manifestContent),manifestSha256,changes);
   // 若全部DOCX与唯一manifest行均完全一致，跳过无变更UPDATE/DELETE往返以缩短远端事务耗时。
@@ -574,5 +676,5 @@ export async function buildCurrentMaterialImageDocx(pool:Pool,workflowId:string,
  }
  if(!pages.length)throw new HTTPException(409,{message:'图文版正文为空'});
  if([...imagesByPage.values()].reduce((count,images)=>count+images.length,0)!==exportableCount)throw new HTTPException(409,{message:'图片决定未完整映射到冻结页码'});
- return{bytes:await buildDocx({format:'redacted-structure-v1',pages},{materialMath:true,imagesByPage}),filename:'图文材料.docx',image_count:exportableCount};
+ return{bytes:await buildDocx({format:'redacted-structure-v1',pages},{materialMath:true,imagesByPage,attachment:{name:'图文材料.docx',role:'输入附件'}}),filename:'图文材料.docx',image_count:exportableCount};
 }

@@ -12,9 +12,11 @@ if(process.env.AI_DISTILL_FEISHU_TEST_ISOLATED!=='1'){
 const id='11111111-1111-4111-8111-111111111111',base='base1234567890',table='tbl123456789',bytes=Buffer.from('verified docx');
 const filename='001-民事起诉状.docx';
 let state:any;
-mock.module('../materials/redacted-docx-export',()=>({exportCurrentMaterialDocx:async(...args:any[])=>{state.exportOptions=args[5];return{artifacts:[{artifact_id:'docx'}]};},readCurrentMaterialDocx:async()=>({bytes,filename}),readCurrentRedactionForDocx:async()=>undefined}));
+const materials={...await import('../materials/redacted-docx-export')};
+mock.module('../materials/redacted-docx-export',()=>({...materials,exportCurrentMaterialDocx:async(...args:any[])=>{state.exportOptions=args[5];return{artifacts:[{artifact_id:'docx'}]};},readCurrentMaterialDocx:async()=>({bytes,filename}),readCurrentRedactionForDocx:async()=>undefined}));
 mock.module('./feishu-targets',()=>({readFeishuDeliveryConfig:async()=>({default_target:{base_token:base,table_id:table}}),validateFeishuTarget:(x:any)=>x}));
-mock.module('../logging',()=>({logEvent:()=>{},classifyLogError:(error:unknown)=>({error_message:error instanceof Error?error.message:String(error)})}));
+const logging={...await import('../logging')};
+mock.module('../logging',()=>({...logging,logEvent:()=>{},classifyLogError:(error:unknown)=>({error_message:error instanceof Error?error.message:String(error)})}));
 mock.module('./feishu-api',()=>({SyncError:class extends Error{constructor(public code:string){super(code);}},ensureFeishuSchema:async()=>{},createFeishuTable:async()=>({table_id:table}),removeEmptyFeishuRows:async()=>{},feishuClient:async()=>({close:async()=>{state.closed=true;},list:async(path:string)=>path.endsWith('/records')?state.rows:[],call:async(path:string,method='GET',body?:any)=>{
  state.calls.push({path,method,body});if(state.networkError)throw new Error('network');
  if(path.includes('/records/search'))return{items:state.rows};
@@ -37,7 +39,7 @@ function setup(existing=true){
   if(sql.includes('WITH saved AS')){state.receipts.push(JSON.parse(args[1]));return{rows:[],rowCount:1};}
   if(sql.includes('pg_try_'))return{rows:[{locked:true}]};return{rows:[],rowCount:1};
  }};
- return{connect:async()=>{state.heldDb++;return db;},query:async(sql:string,args:any[])=>sql.startsWith('SELECT w.project_id')?{rows:[{project_id:'project',phase_name:'第六期'}]}:db.query(sql,args)} as any;
+ return{connect:async()=>{state.heldDb++;return db;},query:async(sql:string,args:any[])=>sql.startsWith('SELECT w.project_id')?{rows:[{project_id:'project',project_group_id:'315407cd-43db-49d1-8eb3-c2dff77af859',phase_name:'第六期'}]}:db.query(sql,args)} as any;
 }
 test('草稿和归档均在写飞书前核对清单冻结的出题尝试',async()=>{
  for(const mode of ['draft','archived']){
@@ -47,7 +49,7 @@ test('草稿和归档均在写飞书前核对清单冻结的出题尝试',async(
   expect((r as any).reason_code).toBe('feishu_authoring_version_changed');expect(state.calls).toHaveLength(0);
  }
 });
-test('新记录写可见题目ID，六字段回读通过才成功，且媒体上传不持有PG连接',async()=>{const pool=setup(false);let uploadHeldDb=-1;const r=await syncArchivedWorkflowToFeishu(pool,id,'storage','assets');uploadHeldDb=state.heldDb;expect(r.status).toBe('succeeded');expect((r as any).verification.status).toBe('passed');expect(state.fields['题目ID']).toBe(id);expect(state.exportOptions.expectedAuthoringInput).toEqual(state.snapshot.authoring_input);expect(state.closed).toBe(true);expect(uploadHeldDb).toBe(0);});
+test('新记录写可见题目ID，六字段回读通过才成功，且媒体上传不持有PG连接',async()=>{const pool=setup(false);let uploadHeldDb=-1;const r=await syncArchivedWorkflowToFeishu(pool,id,'storage','assets');uploadHeldDb=state.heldDb;expect(r.status).toBe('succeeded');expect((r as any).verification.status).toBe('passed');expect(state.fields['题目ID']).toBe(id);expect(state.exportOptions.deliveryLayout).toBeUndefined();expect(state.exportOptions.expectedAuthoringInput).toEqual(state.snapshot.authoring_input);expect(state.closed).toBe(true);expect(uploadHeldDb).toBe(0);});
 test('已有记录补空题目ID后重新核对，不重复创建',async()=>{const pool=setup();delete state.fields['题目ID'];const r=await syncArchivedWorkflowToFeishu(pool,id,'storage','assets');expect(r.status).toBe('succeeded');expect(state.calls.filter((c:any)=>c.method==='POST'&&!c.path.includes('/records/search')&&!c.path.includes('upload_all'))).toHaveLength(0);expect(state.calls.some((c:any)=>c.method==='PUT')).toBe(true);});
 test('已有记录正文截断返回具体差异，绝不覆写',async()=>{const pool=setup();state.fields.prompt='';const r:any=await syncArchivedWorkflowToFeishu(pool,id,'storage','assets');expect(r.status).toBe('failed');expect(r.verification.status).toBe('failed');expect(r.verification.differences[0].field).toBe('prompt');expect(state.fields.prompt).toBe('');expect(state.calls.some((c:any)=>c.method==='POST'&&!c.path.includes('/records/search')&&!c.path.includes('upload_all'))).toBe(false);});
 test('不同的人工题目ID不被覆盖',async()=>{const pool=setup();state.rows[0].fields['题目ID']='manual';state.fields['题目ID']='manual';const r:any=await syncArchivedWorkflowToFeishu(pool,id,'storage','assets');expect(r.status).toBe('failed');expect(r.verification.fields).toContain('题目ID');expect(state.calls.some((c:any)=>c.method==='PUT')).toBe(false);});

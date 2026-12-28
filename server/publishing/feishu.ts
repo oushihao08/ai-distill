@@ -16,7 +16,7 @@ import {VerificationError} from './feishu-verification';
 import {readStandardDeliveryArchive} from '../project-cage/delivery-receipt';
 import {listZipEntries} from '../materials/raw-package-inspector';
 import {parseReferenceFiles} from '../../shared/reference-files';
-import {combinedPdfSource} from './public-input';
+import {deliverySources} from './public-input';
 import {SyncError,createFeishuTable} from './feishu-api';
 import {readFeishuDeliveryConfig,validateFeishuTarget,type FeishuTarget,type FeishuAttachmentFormat} from './feishu-targets';
 import {materialPdfAttachments,peekCachedMaterialPdfNames,materialPdfBaseNames,materialCleanPdfBaseNames,isLegacyHashAttachmentList} from './material-pdf';
@@ -39,8 +39,6 @@ export {
  type DeliverQuestionToFeishuOptions,
 };
 
-const DOUBAO_LEGAL_GROUP='315407cd-43db-49d1-8eb3-c2dff77af859';
-const DOUBAO_REVISION_GROUP='95e1e1d7-a567-4d48-90a6-3191821d93d6';
 const TABLE_WRITE_LOCK_WAIT_MS=15_000;
 const TABLE_WRITE_LOCK_POLL_MS=250;
 
@@ -129,7 +127,6 @@ async function syncWorkflowToFeishu(
  if(!target)return{status:'not_applicable'};
  const resolvedDefaultTarget=target;
  const attachmentFormat:FeishuAttachmentFormat=attachmentFormatOverride??settings.attachment_format??'docx';
- combinedMaterial=combinedMaterial||String(context.project_group_id)===DOUBAO_LEGAL_GROUP||String(context.project_group_id)===DOUBAO_REVISION_GROUP;
  const base=resolvedDefaultTarget.base_token;
  let tableId='table_id' in resolvedDefaultTarget?resolvedDefaultTarget.table_id:undefined;
  let db:PoolClient|undefined,connectionHeld=false,transaction=false,archiveId:string|undefined,archiveAttemptId:string|undefined;
@@ -214,10 +211,9 @@ async function syncWorkflowToFeishu(
   }
   if(combinedMaterial&&files.length!==1)throw new SyncError('feishu_combined_attachment_count');
 
-  const pdfSourceFiles=combinedMaterial?combinedPdfSource(files):files;
+  const {pdfSources:pdfSourceFiles,docxNames}=deliverySources(files,combinedMaterial);
   const pdfStems=materialPdfBaseNames(files),cleanPdfStems=materialCleanPdfBaseNames(pdfSourceFiles);
   const allPdfStems=[...new Set([...cleanPdfStems,...materialCleanPdfBaseNames(files),...pdfStems])];
-  const docxNames=combinedMaterial?['材料.docx']:pdfStems.map(stem=>`${stem}.docx`);
   const alternateAttachmentNames=attachmentFormat==='pdf'?docxNames:cleanPdfStems.map(stem=>`${stem}.pdf`);
   const isCombinedDocxAttachment=(value:unknown)=>hasExactAttachmentNames(value,['材料.docx']);
   const matchesSplitPdfStems=(value:unknown)=>Array.isArray(value)&&value.length>0&&value.every((file:any)=>typeof file?.name==='string'&&allPdfStems.some(stem=>file.name===`${stem}.pdf`||(file.name.startsWith(`${stem}-页`)&&file.name.endsWith('.pdf'))||(file.name.startsWith(`${stem}（第`)&&file.name.endsWith('册）.pdf'))));

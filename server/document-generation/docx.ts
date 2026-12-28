@@ -4,13 +4,19 @@
  * 使用场景：由材料DOCX导出和项目五件套工具调用；不读取原件或修改数据库。
  */
 import {AlignmentType,TableLayoutType,Document,HeadingLevel,Packer,Paragraph,Table,TableCell,TableRow,TextRun,WidthType,ImageRun} from 'docx';
+import {CommentRangeStart,CommentRangeEnd,CommentReference,type ICommentOptions} from 'docx';
+import {officeReviewAuthor,officeProperties,type AttachmentInfo} from './office-properties';
 import {planTableLayout} from './table-layout';
 import {materialMathRuns} from './material-math-docx';
 import type {DocumentBlock} from '../../shared/document-structure';
 
-export interface DocumentStructure {format:'redacted-structure-v1';pages:{page:number;blocks:DocumentBlock[];issues?:string[]}[]}
+export interface DocumentStructure {
+ format:'redacted-structure-v1';
+ pages:{page:number;blocks:DocumentBlock[];issues?:string[]}[];
+ review?:{trackChanges:boolean;comments:{blockIndex:number;text:string}[]};
+}
 export type RedactedDocumentStructure=DocumentStructure;
-export const DOCX_RENDERER_VERSION='redacted-structure-docx-v12';
+export const DOCX_RENDERER_VERSION='redacted-structure-docx-v16';
 export const REDACTED_DOCX_RENDERER_VERSION=DOCX_RENDERER_VERSION;
 
 /** 已提取页文本的保真结构：保留换行和制表符列，不推断表头或恢复不存在的合并单元格。 */
@@ -53,21 +59,33 @@ function asTable(lines:string[],materialMath=false){
 }
 
 function plainRuns(value:string,materialMath=false){const text=cleanText(value);return materialMath?materialMathRuns(text):[new TextRun({text})];}
-function structuredTable(block:Extract<DocumentBlock,{kind:'table'}>,markdown=false,materialMath=false){
+function withComment(runs:ReturnType<typeof plainRuns>,id?:number){
+ if(id===undefined)return runs;
+ return [new CommentRangeStart(id),...runs,new CommentRangeEnd(id),new TextRun({children:[new CommentReference(id)]})];
+}
+function structuredTable(block:Extract<DocumentBlock,{kind:'table'}>,markdown=false,materialMath=false,commentId?:number){
  const plan=planTableLayout(block);
- const rows=plan.rows.map((row,rowIndex)=>new TableRow({children:row.cells.map(cell=>new TableCell({
+ const rows=plan.rows.map((row,rowIndex)=>new TableRow({children:row.cells.map((cell,columnIndex)=>new TableCell({
   ...(cell.rowSpan?{rowSpan:cell.rowSpan}:{}),...(cell.columnSpan?{columnSpan:cell.columnSpan}:{}),
   width:{size:plan.columnWidth*(cell.columnSpan??1),type:WidthType.DXA},
-  children:[new Paragraph({children:markdown?textRuns(cell.text,rowIndex===0):plainRuns(cell.text,materialMath),spacing:{before:0,after:0,line:240}})],
+  children:[new Paragraph({children:withComment(markdown?textRuns(cell.text,rowIndex===0):plainRuns(cell.text,materialMath),
+   rowIndex===0&&columnIndex===0?commentId:undefined),spacing:{before:0,after:0,line:240}})],
  }))}));
- return new Table({width:{size:9360,type:WidthType.DXA},layout:TableLayoutType.FIXED,columnWidths:Array(plan.columnCount).fill(plan.columnWidth),rows});
+ const table=new Table({width:{size:9360,type:WidthType.DXA},layout:TableLayoutType.FIXED,columnWidths:Array(plan.columnCount).fill(plan.columnWidth),rows});
+ // 每格写一个段落。构造表格后才包含跨行合并产生的续格。
+ return Object.assign(table,{paragraphs:rows.reduce((sum,row)=>sum+row.cells.length,0)});
+}
+
+type BodyBlock=Paragraph|ReturnType<typeof structuredTable>;
+function bodyStructure(children:BodyBlock[]){
+ return {paragraphs:children.reduce((sum,child)=>sum+(child instanceof Paragraph?1:child.paragraphs),0)};
 }
 /** 扫描件末页的版式提示不适用于连续重排；只隐藏独立提示段，不改来源或句内引用。 */
 const isSourcePageNotice=(text:string)=>/^[(（【\[]\s*(?:此页|本页|以下)\s*(?:无正文|空白)\s*[)）】\]]$/.test(text.trim());
 const isLargeTableBlock=(block:DocumentBlock|undefined)=>block?.kind==='table'&&block.rows.length>4;
 
-function structuredPageChildren(blocks:DocumentBlock[],materialMath=false):(Paragraph|Table)[]{
- const children:(Paragraph|Table)[]=[];
+function structuredPageChildren(blocks:DocumentBlock[],materialMath=false,anchors?:Map<DocumentBlock,number>):BodyBlock[]{
+ const children:BodyBlock[]=[];
  const visible=blocks.filter(block=>block.kind==='table'||block.kind==='list'||(Boolean(block.text.trim())&&!isSourcePageNotice(block.text)));
  let consecutiveKeepNext=0;
  for(let i=0;i<visible.length;i++){
@@ -75,7 +93,7 @@ function structuredPageChildren(blocks:DocumentBlock[],materialMath=false):(Para
   if(block.kind==='table'){
    consecutiveKeepNext=0;
    if(block.caption!==undefined)children.push(new Paragraph({children:plainRuns(block.caption,materialMath),style:'Caption'}));
-   children.push(structuredTable(block,false,materialMath));
+   children.push(structuredTable(block,false,materialMath,anchors?.get(block)));
    for(const footnote of block.footnotes??[])children.push(new Paragraph({children:plainRuns(footnote,materialMath),style:'Caption'}));
   }else if(block.kind==='list'){
    consecutiveKeepNext=0;
@@ -88,19 +106,40 @@ function structuredPageChildren(blocks:DocumentBlock[],materialMath=false):(Para
    children.push(new Paragraph({children:plainRuns(block.text,materialMath),heading,...(keepNext?{keepNext:true}:{})}));
   }else{
    consecutiveKeepNext=0;
-   children.push(new Paragraph({children:plainRuns(block.text,materialMath),...(block.kind==='footnote'?{style:'Caption'}:{})}));
+   children.push(new Paragraph({children:withComment(plainRuns(block.text,materialMath),anchors?.get(block)),...(block.kind==='footnote'?{style:'Caption'}:{})}));
   }
  }
  return children;
 }
 
+function reviewOptions(source:DocumentStructure,attachment?:AttachmentInfo){
+ if(!source.review)return;
+ if(attachment?.role!=='标准答案-附件'||source.pages.length!==1)throw new Error('内部审改仅用于标答文稿');
+ const anchors=new Map<DocumentBlock,number>();
+ const comments=source.review.comments.map(({blockIndex,text},id):ICommentOptions=>{
+  const target=source.pages[0].blocks[blockIndex];
+  if(!target || anchors.has(target) || (target.kind!=='table' &&
+     (target.kind!=='paragraph'||!target.text.trim()||isSourcePageNotice(target.text)))){
+   throw new Error('批注目标未能定位到正文或表格');
+  }
+  anchors.set(target,id);
+  return {id,author:officeReviewAuthor,date:new Date(attachment.version?.modified_at??Date.now()),
+   children:text.split('\n').map(line=>new Paragraph({text:line}))};
+ });
+ return {anchors,options:{
+  ...(comments.length?{comments:{children:comments}}:{}),
+  ...(source.review.trackChanges?{features:{trackRevisions:true}}:{}),
+ }};
+}
+
 /** Render supplied text/structure only; caller owns source-mode verification, this function never opens original material. */
-export async function buildDocx(source:string|RedactedDocumentStructure,options:{style?:'legal';pagination?:'flow'|'source';materialMath?:boolean;imagesByPage?:Map<number,Array<{data:Uint8Array;type:'png'|'jpg';width:number;height:number}>>}={}):Promise<Uint8Array>{
+export async function buildDocx(source:string|RedactedDocumentStructure,options:{attachment?:AttachmentInfo;style?:'legal';pagination?:'flow'|'source';materialMath?:boolean;imagesByPage?:Map<number,Array<{data:Uint8Array;type:'png'|'jpg';width:number;height:number}>>}={}):Promise<Uint8Array>{
  if(typeof source==='string')return buildMarkdownRedactedDocx(source,options);
  if(!source||source.format!=='redacted-structure-v1'||!Array.isArray(source.pages)||!source.pages.length||source.pages.some(page=>!Number.isSafeInteger(page.page)||!Array.isArray(page.blocks)))throw new Error('脱敏文档结构无效');
- const children:(Paragraph|Table)[]=[];
+ const children:BodyBlock[]=[];
+ const review=reviewOptions(source,options.attachment);
  for(const page of source.pages){
-  const content=structuredPageChildren(page.blocks,options.materialMath);
+  const content=structuredPageChildren(page.blocks,options.materialMath,review?.anchors);
   // 图片由调用方按已核验页号提供；生成器不读取来源、不筛选图片。默认连续排版，只有显式source才硬分页。
   const images=options.imagesByPage?.get(page.page)??[];
   if(!content.length&&!images.length)continue;
@@ -113,13 +152,14 @@ export async function buildDocx(source:string|RedactedDocumentStructure,options:
   }
  }
  if(!children.length)throw new Error('脱敏文本为空');
- const document=new Document({creator:'',lastModifiedBy:'',revision:0,styles:{default:{document:{run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'宋体'},size:22,color:'000000'},paragraph:{spacing:{line:280,after:80}}}},paragraphStyles:[{id:'Heading1',name:'Heading 1',basedOn:'Normal',next:'Normal',run:{color:'000000',size:28,bold:true},paragraph:{spacing:{before:160,after:120}}},{id:'Heading2',name:'Heading 2',basedOn:'Normal',next:'Normal',run:{color:'000000',size:25,bold:true},paragraph:{spacing:{before:120,after:80}}},{id:'Heading3',name:'Heading 3',basedOn:'Normal',next:'Normal',run:{color:'000000',size:23,bold:true},paragraph:{spacing:{before:100,after:80}}}]},sections:[{properties:{page:{margin:{top:1134,right:1134,bottom:1134,left:1134}}},children}]});
- return new Uint8Array(await Packer.toBuffer(document));
+ const document=new Document({...review?.options,creator:'',lastModifiedBy:'',revision:0,styles:{default:{document:{run:{font:{ascii:'Times New Roman',hAnsi:'Times New Roman',eastAsia:'宋体'},size:22,color:'000000'},paragraph:{spacing:{line:280,after:80}}}},paragraphStyles:[{id:'Heading1',name:'Heading 1',basedOn:'Normal',next:'Normal',run:{color:'000000',size:28,bold:true},paragraph:{spacing:{before:160,after:120}}},{id:'Heading2',name:'Heading 2',basedOn:'Normal',next:'Normal',run:{color:'000000',size:25,bold:true},paragraph:{spacing:{before:120,after:80}}},{id:'Heading3',name:'Heading 3',basedOn:'Normal',next:'Normal',run:{color:'000000',size:23,bold:true},paragraph:{spacing:{before:100,after:80}}}]},sections:[{properties:{page:{margin:{top:1134,right:1134,bottom:1134,left:1134}}},children}]});
+ const properties=options.attachment ? officeProperties(options.attachment,source,bodyStructure(children),options.imagesByPage).parts : [];
+ return new Uint8Array(await Packer.toBuffer(document,undefined,properties));
 }
 
-async function buildMarkdownRedactedDocx(markdown:string,options:{style?:'legal';pagination?:'flow'|'source';materialMath?:boolean}={}):Promise<Uint8Array>{
+async function buildMarkdownRedactedDocx(markdown:string,options:{attachment?:AttachmentInfo;style?:'legal';pagination?:'flow'|'source';materialMath?:boolean}={}):Promise<Uint8Array>{
  if(typeof markdown!=='string'||!markdown.trim())throw new Error('脱敏文本为空');
- const lines=markdown.replace(/\r\n?/g,'\n').split('\n'),children:(Paragraph|Table)[]=[];let seenPage=false,pendingPageBreak=false,consecutiveKeepNext=0;
+ const lines=markdown.replace(/\r\n?/g,'\n').split('\n'),children:BodyBlock[]=[];let seenPage=false,pendingPageBreak=false,consecutiveKeepNext=0;
  const peekNextNonEmptyTableRows=(startIdx:number)=>{
   let k=startIdx;
   while(k<lines.length){
@@ -159,5 +199,6 @@ async function buildMarkdownRedactedDocx(markdown:string,options:{style?:'legal'
   ],
  }:undefined;
  const document=new Document({creator:'',lastModifiedBy:'',revision:0,...(styles?{styles}:{}),sections:[{properties:{page:{margin:{top:1134,right:1134,bottom:1134,left:1134}}},children}]});
- return new Uint8Array(await Packer.toBuffer(document));
+ const properties=options.attachment ? officeProperties(options.attachment,markdown,bodyStructure(children)).parts : [];
+ return new Uint8Array(await Packer.toBuffer(document,undefined,properties));
 }

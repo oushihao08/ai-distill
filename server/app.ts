@@ -937,7 +937,9 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
   return c.json(result);
  });
  app.post('/api/workflows/:id/public-input',async c=>{
-  const bytes=await exportPublicInput(pool,uuid(c.req.param('id')),storageRoot,assetExportRoot);
+  const combined=c.req.query('combined');
+  if(combined!==undefined&&combined!=='true'&&combined!=='false')throw new HTTPException(400,{message:'combined须为true或false'});
+  const bytes=await exportPublicInput(pool,uuid(c.req.param('id')),storageRoot,assetExportRoot,combined==='true');
   return new Response(Uint8Array.from(bytes).buffer,{headers:{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="public-input.zip"','Cache-Control':'no-store'}});
  });
  app.post('/api/workflows/:id/material-docx',async c=>{

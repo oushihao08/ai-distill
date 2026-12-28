@@ -11,7 +11,8 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `reference-files.ts` | 项目共用的私有标答 JSON 契约，正文按段复用、工作表按列序保留值和显式公式，PDF 只存导出选项。`parseReferenceFiles` 校验名称、段号、矩阵和公式边界。 |
+| `reference-files.ts` | 项目共用的私有标答 JSON 契约，正文按段复用、工作表按列序保留值和显式公式（`cached_value` 支持实算数值、文本、布尔或 `null` 离线缓存，拦截 Excel 错误字面量），PDF 只存导出选项。`parseReferenceFiles` 校验名称、段号、矩阵和公式边界。`reviewReferenceFilesSchema` 供豆包法律及返修选择内部审改件，校验意见段、定位和印本互斥。 |
+| `reference-files.test.ts` | 验证标答工作簿公式数值、文本（`t="str"`）、布尔（`t="b"`）与 `null` 离线缓存生成，以及公式错误码、控制字符与超长缓存拦截。 |
 | `agent-defaults.ts` | 服务端、工作台和本机脚本的初始模型与推理档位 |
 | `material-filenames.ts` | DOCX导出和飞书DOCX/PDF交付共用名称净化；去掉历史摘要/UUID片段，同名以顺序号消歧，不修改来源摘要与正文 |
 | `material-paragraph-filter.ts` | 材料入库与材料DOCX导出共用的整段英文过滤；清理完整纯英文句和至少八词、含小写字母的纯英文OCR截断段；保留全大写标题、网址、邮箱、编号、单位和中英混排，表格逐单元格处理 |

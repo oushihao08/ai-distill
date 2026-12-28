@@ -12,8 +12,11 @@ import {spawnSync} from 'node:child_process';
 import type {Pool} from 'pg';
 import {STEP_REGISTRY} from '@shared/step-registry';
 import {redactionInputDigest} from './redaction-jobs';
-import {exportCurrentMaterialDocx,exportRedactedDocx,isLibraryDocxPath,projectPreparedDocuments,preparationDocxProjection,filterMaterialDocxSource} from './redacted-docx-export';
-import {REDACTED_DOCX_RENDERER_VERSION} from '../document-generation/docx';
+import {sourceVolumeSections,planMaterialDocxExports,exportCurrentMaterialDocx,exportRedactedDocx,isLibraryDocxPath,projectPreparedDocuments,preparationDocxProjection,filterMaterialDocxSource} from './redacted-docx-export';
+import {preparedTextDocument,REDACTED_DOCX_RENDERER_VERSION} from '../document-generation/docx';
+import {listZipEntries} from './raw-package-inspector';
+import {documentBlocksToText} from '../../shared/document-structure';
+import {buildZip} from '../document-generation/xlsx';
 import {compilePreparation,preparationBlocks,preparationUnits} from '../../shared/material-preparation-result';
 
 const workflowId='11111111-1111-4111-8111-111111111111',attemptId='22222222-2222-4222-8222-222222222222',materialId='33333333-3333-4333-8333-333333333333';
@@ -36,15 +39,26 @@ test('材料DOCX过滤整段英文且不修改冻结来源，中文、数字与�
 const roots:string[]=[];
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 
-async function fixture(options:{incomplete?:boolean;active?:boolean;publicationInProgress?:boolean;stale?:boolean;sourceKey?:string;parentName?:string;phaseName?:string;failInsert?:boolean;reversedSources?:boolean;invalidIndex?:boolean;structured?:boolean;invalidStructure?:boolean}={}){
+async function fixture(options:{originalOffice?:Buffer;incomplete?:boolean;active?:boolean;publicationInProgress?:boolean;stale?:boolean;sourceKey?:string;parentName?:string;phaseName?:string;failInsert?:boolean;reversedSources?:boolean;invalidIndex?:boolean;structured?:boolean;invalidStructure?:boolean}={}){
  const root=`${tmpdir()}/redacted-docx-${crypto.randomUUID()}`,materialRoot=join(root,'project','questions'),storageRoot=join(root,'managed'),projectExportsRoot=join(root,'assets','out'),calls:{sql:string;values?:unknown[]}[]=[];roots.push(root);
- const original=Buffer.from('original attachment');await mkdir(join(storageRoot,'sources'),{recursive:true});await writeFile(join(storageRoot,'sources','source.pdf'),original);
- const sources=[{material_id:materialId,source_sha256:hash(original),artifact_id:'44444444-4444-4444-8444-444444444444',artifact_sha256:'extraction-hash'}],markdown='【附件 1】\n\n【原附件第 1 页】\n脱敏文本';
+ const original=options.originalOffice??Buffer.from('original attachment');await mkdir(join(storageRoot,'sources'),{recursive:true});await writeFile(join(storageRoot,'sources','source.pdf'),original);
+ const sources=[{material_id:materialId,source_sha256:hash(original),artifact_id:'44444444-4444-4444-8444-444444444444',artifact_sha256:'extraction-hash'}];
+ let markdown='【附件 1】\n\n【原附件第 1 页】\n脱敏文本';
  if(options.reversedSources)sources.push({...sources[0]!,material_id:'55555555-5555-4555-8555-555555555555',artifact_id:'66666666-6666-4666-8666-666666666666'});
  const inputMaterials=options.stale?[{...sources[0],source_sha256:'old-hash'}]:options.reversedSources?[...sources].reverse():sources;
  const manifestArtifacts:{id:string;attempt_id:string;sha256:string;storage_path:string;content:string}[]=[],input={materials:inputMaterials,digest:redactionInputDigest(inputMaterials)},docxArtifacts:{id:string;attempt_id:string;sha256:string;storage_path:string;material_id:string}[]=[];
  const indexMaterials=sources.map((source,i)=>{const materialMarkdown=`附件${i+1}的脱敏正文`,document={format:'redacted-structure-v1',pages:[{page:1,blocks:[{id:'p1-b1',kind:'heading',level:1,text:materialMarkdown}]}]};return{material_id:source.material_id,markdown:materialMarkdown,...(options.structured?{document,structure_sha256:options.invalidStructure?'wrong':hash(JSON.stringify(document))}:{})};});
- const index=JSON.stringify({...(options.structured?{format:'redacted-index-v2'}:{}),redacted_sha256:options.invalidIndex?'wrong-hash':hash(markdown),materials:indexMaterials});
+ let index=JSON.stringify({...(options.structured?{format:'redacted-index-v2'}:{}),redacted_sha256:options.invalidIndex?'wrong-hash':hash(markdown),materials:indexMaterials});
+ function reviseSecond(text:string){
+  const updated=JSON.parse(index);
+  const item=updated.materials.find((entry:any)=>entry.material_id===materialId);
+  item.document.pages[0].blocks.push({id:'p1-b2',kind:'paragraph',text});
+  item.structure_sha256=hash(JSON.stringify(item.document));
+  item.markdown=documentBlocksToText(item.document.pages[0].blocks);
+  markdown+='\n'+text;
+  updated.redacted_sha256=hash(markdown);
+  index=JSON.stringify(updated);
+ }
  const steps=STEP_REGISTRY.filter(stage=>stage.visible).map(stage=>({ordinal:stage.ordinal,status:options.publicationInProgress&&stage.ordinal===8?'running':options.incomplete&&stage.ordinal===8?'waiting':'succeeded'}));
  const client={release(){},async query(sql:string,values?:unknown[]){calls.push({sql,values});
   if(sql.startsWith('SELECT p.material_backend'))return{rows:[{material_backend:'legacy',has_library_snapshot:false}]};
@@ -59,7 +73,7 @@ async function fixture(options:{incomplete?:boolean;active?:boolean;publicationI
   if(sql.includes("ar.kind='redacted_markdown'"))return{rows:[{id:attemptId,status:'succeeded',input,result:{redacted_sha256:hash(markdown)},content:markdown,sha256:hash(markdown)}],rowCount:1};
   if(sql.includes("ar.kind='private_extracted_pages'"))return{rows:sources,rowCount:1};
   if(sql.startsWith('SELECT count(*)::int'))return{rows:[{count:sources.length}],rowCount:1};
-  if(sql.startsWith('SELECT id,original_name,storage_path,sha256,size_bytes FROM ai_distill.materials'))return{rows:sources.map(source=>({id:source.material_id,original_name:'source.pdf',storage_path:'sources/source.pdf',sha256:hash(original),size_bytes:original.byteLength})),rowCount:sources.length};
+  if(sql.startsWith('SELECT id,original_name,storage_path,sha256,size_bytes FROM ai_distill.materials'))return{rows:sources.map(source=>({id:source.material_id,original_name:options.originalOffice?'source.docx':'source.pdf',storage_path:'sources/source.pdf',sha256:hash(original),size_bytes:original.byteLength})),rowCount:sources.length};
   if(sql.includes("kind='redacted_docx_manifest'"))return{rows:manifestArtifacts,rowCount:manifestArtifacts.length};
   if(sql.includes("kind='redacted_docx'")||(sql.includes('kind=$2')&&values?.[1]==='redacted_docx'))return{rows:docxArtifacts,rowCount:docxArtifacts.length};
   if(sql.startsWith('INSERT INTO ai_distill.artifacts')){if(options.failInsert)throw new Error('artifact write failed');if(sql.includes("'redacted_docx_manifest'"))manifestArtifacts.push({id:String(values?.[0]),attempt_id:String(values?.[2]),storage_path:String(values?.[3]),sha256:String(values?.[4]),content:String(values?.[6])});else docxArtifacts.push({id:String(values?.[0]),attempt_id:String(values?.[2]),storage_path:String(values?.[4]),sha256:String(values?.[5]),material_id:String(values?.[7])});return{rows:[],rowCount:1};}
@@ -67,13 +81,65 @@ async function fixture(options:{incomplete?:boolean;active?:boolean;publicationI
   return{rows:[],rowCount:1};
  }};
  const pool={connect:async()=>client,query:async(sql:string,values?:unknown[])=>sql.startsWith('SELECT material_mode FROM ai_distill.question_library_sources')?{rows:[],rowCount:0}:client.query(sql,values)};
- return{root,materialRoot,storageRoot,projectExportsRoot,calls,docxArtifacts,manifestArtifacts,authoringInput:{redaction_attempt_id:attemptId,materials:[{id:'77777777-7777-4777-8777-777777777777',sha256:hash(markdown)}]},pool:pool as unknown as Pool};
+ return{root,materialRoot,storageRoot,projectExportsRoot,calls,docxArtifacts,manifestArtifacts,reviseSecond,authoringInput:{redaction_attempt_id:attemptId,materials:[{id:'77777777-7777-4777-8777-777777777777',sha256:hash(markdown)}]},pool:pool as unknown as Pool};
 }
+
+test('改一份材料、切换合册再切回时各文书独立复用；损坏只触发重建',async()=>{
+ const f=await fixture({parentName:'豆包高经济价值',reversedSources:true,structured:true});
+ const run=()=>exportRedactedDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot);
+ const first=await run();
+ f.reviseSecond('新增核验记录');
+ const next=await run();
+ expect(next.artifacts[1]!.material_id).toBe(materialId);
+ expect(next.artifacts.map(item=>item.reused)).toEqual([true,false]);
+ expect(next.files[0]!.bytes).toEqual(first.files[0]!.bytes);
+ expect(next.artifacts[1]!.office).toMatchObject({revision:2,created_at:first.artifacts[1]!.office.created_at});
+ expect(next.artifacts[1]!.office.content_sha256).not.toBe(first.artifacts[1]!.office.content_sha256);
+ const merged=await exportCurrentMaterialDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot,undefined,{deliveryLayout:'combined'});
+ expect(merged.office.revision).toBe(1);
+ const split=await run();
+ expect(split.files).toEqual(next.files);
+ expect(split.artifacts[1]!.office).toEqual(next.artifacts[1]!.office);
+ await writeFile(join(f.projectExportsRoot,split.archive_path,'成果',split.filename),'damaged');
+ const repaired=await run();
+ expect(repaired.artifacts.map(item=>item.reused)).toEqual([false,true]);
+ expect(repaired.office.revision).toBe(1);
+ expect(repaired.office.modified_at).toBe(first.office.modified_at);
+});
+
+test('源件声明时间留在私有清单，输入 DOCX 使用本次生成时间且不继承人员身份',async()=>{
+ const stamp='2016-05-20T12:00:00Z';
+ const originalOffice=buildZip([{name:'docProps/core.xml',data:
+  `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>private-source</dc:creator><dcterms:created>${stamp}</dcterms:created></cp:coreProperties>`}]);
+ const f=await fixture({originalOffice});
+ const out=await exportRedactedDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot);
+ const manifest=JSON.parse(f.manifestArtifacts[0]!.content);
+ expect(manifest.source_times).toEqual([{material_id:materialId,sha256:hash(originalOffice),created_at:new Date(stamp).toISOString(),modified_at:null}]);
+ const core=listZipEntries(out.files[0]!.bytes).get('docProps/core.xml')!().toString();
+ expect(core).toContain(out.office.created_at);
+ expect(core).not.toContain('private-source');
+ expect(core).not.toContain('2016-05-20');
+});
 
 test('manual export writes one DOCX artifact without touching workflow state or attempts',async()=>{
  const f=await fixture();await mkdir(f.materialRoot,{recursive:true});
  const result=await exportRedactedDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot),file=join(f.projectExportsRoot,'附件库','豆包高经','问题1','成果','脱敏材料.docx'),sourceCopy=join(f.projectExportsRoot,'附件库','豆包高经','问题1','原件',`${materialId.slice(0,8)}_source.pdf`),bytes=await readFile(file),again=await exportRedactedDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot);
  expect(result).toMatchObject({reused:false,sha256:hash(bytes)});expect(bytes.readUInt32LE(0)).toBe(0x04034b50);expect(again).toMatchObject({artifact_id:result.artifact_id,reused:true});
+ const parts=listZipEntries(bytes);
+ const core=parts.get('docProps/core.xml')!().toString();
+ expect(core).toContain('<dc:creator/>');
+ expect(core).toContain('<cp:lastModifiedBy/>');
+ expect(core).toContain('<cp:revision>1</cp:revision>');
+ expect(core).not.toContain('ai-distill');
+ expect(core).not.toContain('系统生成');
+ expect(core).not.toContain('输入附件');
+ expect(core).not.toContain('source.pdf');
+ expect(core).not.toContain(workflowId);
+ const app=parts.get('docProps/app.xml')!().toString();
+ expect(app).toContain('<Application>文档导出服务</Application>');
+ expect(app).toContain('<Paragraphs>');
+ expect(app).not.toContain('ai-distill');
+ expect(app).not.toContain('TotalTime');
  expect(await readFile(sourceCopy)).toEqual(Buffer.from('original attachment'));
  expect(f.calls.filter(call=>call.sql.startsWith('INSERT INTO ai_distill.artifacts')&&call.values?.[3]==='redacted_docx')).toHaveLength(1);
  expect(f.manifestArtifacts).toHaveLength(1);expect(JSON.parse(f.manifestArtifacts[0]!.content).renderer_version).toBe(REDACTED_DOCX_RENDERER_VERSION);
@@ -84,7 +150,7 @@ test('new phase exports use project, phase, and question directory levels',async
  const f=await fixture({parentName:'豆包高经济价值',phaseName:'第五期',sourceKey:'题目3'});
  const result=await exportRedactedDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot);
  expect(result.archive_path).toBe('附件库/豆包高经济价值/第五期/题目3');
- expect(f.docxArtifacts[0]?.storage_path).toBe(`附件库/豆包高经济价值/第五期/题目3/成果/001-脱敏材料.docx`);
+ expect(f.docxArtifacts[0]?.storage_path).toBe(`附件库/豆包高经济价值/第五期/题目3/成果/案卷材料.docx`);
  expect(await Bun.file(join(f.projectExportsRoot,f.docxArtifacts[0]!.storage_path)).exists()).toBe(true);
 });
 
@@ -276,14 +342,52 @@ test('section labels never remove meaningful first paragraphs or repeated source
 });
 
 
+test('原卷以冻结 ID 排序，分卷及显式合册都不插入整理标题，缺件拒绝导出',()=>{
+ const one=preparedTextDocument('正文一','a'), two=preparedTextDocument('正文二','b');
+ const input={
+  sourceOrder:['b','a'],
+  materialDocuments:new Map([['a',{document:one,structure_sha256:''}],['b',{document:two,structure_sha256:''}]]),
+  materialMarkdown:new Map([['a','正文一'],['b','正文二']]),
+  prepared_documents:[{id:'fragment',title:'归纳标题',text:'片段'}],
+ };
+ const volumes=sourceVolumeSections(input);
+ const items=planMaterialDocxExports(volumes,'source','redacted');
+ expect(items.map(item=>item.filename)).toEqual(['案卷材料-卷01.docx','案卷材料-卷02.docx']);
+ expect(items.map(item=>item.document)).toEqual([two,one]);
+ const merged=planMaterialDocxExports(volumes,'combined','redacted',false)[0]!;
+ expect(merged.document.pages.map(page=>page.blocks)).toEqual([two.pages[0]!.blocks,one.pages[0]!.blocks]);
+ expect(()=>sourceVolumeSections({...input,sourceOrder:['a','a']})).toThrow('重复');
+ expect(()=>sourceVolumeSections({...input,sourceOrder:['a','c']})).toThrow('缺少对应正文');
+});
+
+test('受限旧卷只输出可见正文，隐藏全部时拒绝回退完整来源',()=>{
+ const prepared_documents=[{id:'visible',title:'归纳标题',text:'可见正文'}];
+ const input={materialDocuments:new Map(),materialMarkdown:new Map([['original','隐藏正文']]),sourceOrder:['original'],prepared_documents};
+ for(const scope of [{selected_materials:true},{preparation_applied:true}]){
+  const sections=sourceVolumeSections({...input,...scope});
+  expect(sections.map(s=>s.document)).toEqual([preparedTextDocument('可见正文','visible')]);
+  expect(()=>sourceVolumeSections({...input,...scope,prepared_documents:[]})).toThrow('没有可见文书');
+ }
+});
+
+test('组合快照按冻结顺序分卷，有选材时按成员隔离可见投影',()=>{
+ const source={origin:{},attachments:[],digest:'',snapshot_manifest:{version:4,files:[{material_id:'b'},{material_id:'a'}],member_markdowns:[{},{}]},
+  model_attachments:['a','b'].map(id=>({id,prepared_documents:[{id,title:'归纳标题',text:'选用'+id}]}))} as unknown as import('../question-materials').QuestionMaterialsWithIndex;
+ const input={materialDocuments:new Map(),materialMarkdown:new Map([['a','全卷一'],['b','全卷二']]),preparation_applied:true,question_materials:source};
+ expect(sourceVolumeSections(input).map(s=>s.id)).toEqual(['b','a']);
+ source.snapshot_manifest.member_markdowns[0].material_scope={result:{format:'material-preparation-v2'}};
+ expect(()=>sourceVolumeSections({...input,preparation_applied:false})).toThrow('不能回退原卷');
+ expect(sourceVolumeSections(input).map(s=>s.document)).toEqual(['a','b'].map(id=>preparedTextDocument('选用'+id,id)));
+});
+
 test('layout policy defaults to separate documents and combines only registered projects',async()=>{
  const {materialDocxLayout}=await import('../lifecycle/material-docx');
- const {planMaterialDocxExports}=await import('./redacted-docx-export');
  const document:any={format:'redacted-structure-v1',pages:[{page:1,blocks:[{id:'title',kind:'heading',text:'民事起诉状'},{id:'body',kind:'paragraph',text:'本金10000元'}]}]};
  const sections=[{id:'a',title:'民事起诉状',document},{id:'b',title:'民事起诉状',document:structuredClone(document)}],before=JSON.stringify(sections);
  expect(materialDocxLayout({parent_name:'Work法律全场景'})).toBe('separate');
  expect(materialDocxLayout({parent_name:'其他项目'})).toBe('separate');
- expect(materialDocxLayout({parent_name:'豆包高经济价值'})).toBe('separate');
+ expect(materialDocxLayout({parent_name:'豆包高经济价值'})).toBe('source');
+ expect(materialDocxLayout({parent_name:'豆包高经济价值-返修'})).toBe('source');
  expect(materialDocxLayout({parent_name:'豆包高经'})).toBe('combined');
  const separate=planMaterialDocxExports(sections,'separate','redacted');
  expect(separate.map(d=>d.filename)).toEqual(['001-民事起诉状.docx','002-民事起诉状.docx']);

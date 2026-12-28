@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ApiClient} from './client';
 import {HELP,runCommand} from './commands';
-import {publicInputZip} from '../server/publishing/public-input';
+import {deliverySources,publicInputZip} from '../server/publishing/public-input';
 import {buildZip} from '../server/document-generation/xlsx';
 import {sha256Hex} from './shared';
 import {validateManifest} from '../server/batch-dispatch/manifest';
@@ -63,7 +63,8 @@ describe('命令范围和结果', () => {
     const args=['step','dispatch','author_question','--project',project,'--ids',question];
     await runCommand(args,client);
     expect(JSON.parse(String(calls[0]!.init!.body))).toEqual({workflow_ids:[question]});
-    for(const [provider,mode] of [['codex','goal'],['agy','goal'],['agy','fork'],['agy','standard']] as const){
+    const modes=[['codex','standard'],['codex','goal'],['codex','fork'],['agy','goal'],['agy','fork'],['agy','standard']] as const;
+    for(const [provider,mode] of modes){
       await runCommand([...args,'--provider',provider,'--authoring-mode',mode],client);
       expect(JSON.parse(String(calls.at(-1)!.init!.body))).toEqual({
         workflow_ids:[question],authoring_settings:{provider,authoring_mode:mode},
@@ -73,7 +74,7 @@ describe('命令范围和结果', () => {
     await expect(runCommand([...args,'--web','gemini','--authoring-mode','goal'],client)).rejects.toThrow('authoring-mode');
     await expect(runCommand([...args,'--provider','gemini-web','--authoring-mode','fork'],client)).rejects.toThrow('authoring-mode');
     await expect(runCommand(['step','dispatch','publish_export','--authoring-mode','fork'],client)).rejects.toThrow('authoring-mode');
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(1+modes.length);
   });
   test('Gemini 盲测按步骤 4 版本分发公开文本与八栏，拒绝跨版、错卷和覆盖',async()=>{
     const root=await mkdtemp(join(tmpdir(),'ale-blind-'));
@@ -118,6 +119,14 @@ describe('命令范围和结果', () => {
     await expect(runCommand(['gemini','task','resume','--workflow',question,'--attempt',attempt],client)).rejects.toThrow('失败');
     expect(calls).toHaveLength(2);
   });
+  test('送测与飞书共用分件命名，显式合册仅接收已合并的单一来源',()=>{
+    const volumes=['案卷材料-卷01.docx','案卷材料-卷02.docx'].map(filename=>({filename,bytes:Buffer.from(filename)}));
+    expect(deliverySources(volumes,false)).toEqual({pdfSources:volumes,docxNames:volumes.map(file=>file.filename)});
+    const sources=['001-核定书.docx','002-明细.docx'].map(filename=>({filename,bytes:Buffer.from(filename)}));
+    expect(deliverySources(sources,false)).toEqual({pdfSources:sources,docxNames:sources.map(file=>file.filename)});
+    expect(()=>deliverySources(sources,true)).toThrow('合册输入');
+    expect(deliverySources(sources.slice(0,1),true)).toEqual({pdfSources:[{filename:'案卷材料.docx',bytes:sources[0]!.bytes}],docxNames:['材料.docx']});
+  });
   test('送测导出只落公开题面和交付卷，保留顺序，独占目录',async()=>{
     const root=await mkdtemp(join(tmpdir(),'public-input-'));
     const out=join(root,'公开');
@@ -135,6 +144,11 @@ describe('命令范围和结果', () => {
       expect(await readdir(join(out,'案卷'))).toEqual(['案卷.pdf']);
       expect(await readFile(join(out,'题面.txt'),'utf8')).toBe('核算');
       await expect(runCommand(args,api)).rejects.toThrow();
+      const combined=new ApiClient(undefined,async(url)=>{
+        expect(String(url)).toEndWith('/public-input?combined=true');
+        return new Response(Uint8Array.from(publicInputZip('核算',[{name:'材料.docx',bytes:Buffer.from('sample')}])).buffer);
+      });
+      await runCommand([...args.slice(0,-1),join(root,'合册'),'--combined'],combined);
     }finally{await rm(root,{recursive:true,force:true});}
   });
   test('双附件本地封包隔离公开卷与标答，摘要不匹配和同名换件均在联网前拒绝',async()=>{
@@ -157,6 +171,19 @@ describe('命令范围和结果', () => {
       await rm(stray);
       await writeFile(join(out,'标答附件','意见.pdf'),'%PDF-1.6');
       await expect(runCommand(['feishu','local-check','--manifest',manifest])).rejects.toThrow('已变化');
+
+      // E1 新旗标：--plain-text-answer + --proof-dir 隔离在 公开/ 之外，且禁止走旧 local-sync
+      const proofDir=join(root,'proof');
+      const outProof=join(root,'packed-proof');
+      await mkdir(proofDir);
+      await writeFile(join(proofDir,'截图.png'),Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d]));
+      const packedProof=await runCommand(['feishu','local-pack','--workflow',question,'--attempt',attempt,'--file',file,'--input-dir',input,'--plain-text-answer','--proof-dir',proofDir,'--max-input-bytes','15000000','--out-dir',outProof]);
+      expect(packedProof.data.answers).toEqual([]);
+      expect(packedProof.data.answer_mode).toBe('plain_text');
+      expect(packedProof.data.proofs[0].name).toBe('截图.png');
+      expect((await readdir(join(outProof,'公开'))).sort()).toEqual(['案卷','题面.txt']);
+      expect((await runCommand(['feishu','local-check','--manifest',packedProof.data.manifest,'--max-input-bytes','15000000'])).data).toEqual(packedProof.data);
+      await expect(runCommand(['feishu','local-sync','--manifest',packedProof.data.manifest,'--manifest-sha256',packedProof.data.manifest_sha256,'--base-token','baseTestToken12345','--table','tblTestTable12345','--out',join(root,'r2.json')])).rejects.toThrow('不支持旧版 feishu local-sync');
     }finally{await rm(root,{recursive:true,force:true});}
   });
   test('批量派发将已归档跳过视为明确完成回执，不要求重新创建attempt',async()=>{
@@ -1497,6 +1524,9 @@ describe('网页Agent派发参数', () => {
 
       const metaRes = await runCommand(['workflow', 'delivery-package', 'meta', '--workflow', question], client);
       expect(metaRes.data.has_package).toBe(true);
+      expect(HELP).toContain('metadata.authoring_finished_at');
+      expect(HELP).toContain('metadata.office_properties_version');
+      expect(HELP).toContain('metadata.office_versions[].office.source_finished_at');
 
       const zipOut = join(tmpOutDir, 'delivery.zip');
       const dlRes = await runCommand(
@@ -2551,7 +2581,7 @@ describe('网页Agent派发参数', () => {
           JSON.stringify({
             reused: false,
             archive_path: '附件库/ALE/第一期/样题',
-            artifacts: [{ artifact_id: wf, material_id: wf, filename: '脱敏材料.docx', sha256: 'b'.repeat(64), reused: false }],
+            artifacts: [{ artifact_id: wf, material_id: wf, filename: '脱敏材料.docx', sha256: 'b'.repeat(64), reused: false, office:{revision:2} }],
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } },
         );
@@ -2596,6 +2626,7 @@ describe('网页Agent派发参数', () => {
       );
       expect(docxRes.outcome).toBe('complete');
       expect(docxRes.data.exported_files).toHaveLength(1);
+      expect(docxRes.data.artifacts[0].office.revision).toBe(2);
     } finally {
       await rm(tmpParent, { recursive: true, force: true });
     }
@@ -2632,7 +2663,10 @@ describe('网页Agent派发参数', () => {
       const applyPath = join(tmpDir, 'apply.json');
       const recovery = {
         expected_input_digest: 'd1', reason: '补入标答分件',
-        draft: { question: 'q', reference_answer: '核定结果', reference_files: [{ name: '意见.docx', paragraphs: [1], pdf: false }] },
+        draft: { question: 'q', reference_answer: '核定结果\n\n复核回单', reference_files: [
+          { name: '意见.docx', paragraphs: [1], pdf: false,
+            internal_review:{track_changes:true,comments:[{paragraph:1,note_paragraph:2}]} },
+        ] },
       };
       await writeFile(draftPath, JSON.stringify(recovery));
       await writeFile(reviewPath, JSON.stringify({ project_id: proj, redaction_id: red, candidates: [] }));

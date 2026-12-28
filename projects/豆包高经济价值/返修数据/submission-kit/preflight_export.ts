@@ -1,21 +1,30 @@
-// 飞书多维表返修提交全量预检与导出工具（v2.1，单一来源：返修材料包执行台账.json + 本机 HTTP API + 可选 --live-roster）。
-// 职责：开跑前一次性完成 step4 状态校验、task_type 非泛化检查、--live-roster 实扫联动（自动排除已通过/申诉/缺行/异常账号、自动绑定 B7 题号）、
-//       有界并发 hybrid 合并 PDF 导出（--concurrency 默认 4）、reference_files 渲染（仅清洗导出副本非法文件名字符）、
-//       制表符归一与超长文本无损拆附件（完整原文导出 ref/完整标准答案文本.docx，格内保留全部法律正文与超长明细表首尾样本行），
-//       并按「单个飞书账号」输出纯客观中性基准 manifest JSON（不含任何执行结论或通过暗示）。
-// 副作用：仅写 --out-dir 目录；绝不修改 PostgreSQL 数据库、SQLite 或原始材料包。
+// 飞书多维表返修提交全量预检与导出工具（v2.3：支持 --approved-manifests 核准单源模式 + 九期显式表坐标 + 精确状态枚举 + 独占版本化目录）。
+// 职责：
+//   1. --approved-manifests 模式（九期及核准包主路径，禁与 --skip-pdf 混用）：直接复用 cli/feishu-local-pack.ts 核验同一核准版的
+//      全部 6 项正文、rubric、原生 inputs（.pdf/.docx/.xlsx/.png/.jpg/.jpeg，<=15MB）、answers 与可选 proofs（隔离在 公开/ 外），
+//      绝不从 DB 步骤 4 混拼旧文本，纯人工包不虚造步骤 4；核准后超格/改名一律拦截。
+//   2. 传统台账模式（六/七期兼容，支持 --ledger 覆盖）：移除非六期默认落 B7/C7 的猜测逻辑，精确枚举匹配 1226题目状态 / 1219质检状态，
+//      禁止跨表按标题猜行，B9 绝不默认 "返修完成"。
+//   3. 强制独占版本化 outDir（.preflight_version.json + SHA-256 绑定），拒绝静默复用旧目录或无版本残留文件。
+// 副作用：仅写 --out-dir；绝不修改 PostgreSQL、SQLite 或原始材料包。
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { buildDocx, preparedTextDocument } from "../../../../server/document-generation/docx.ts";
 import { renderReferenceFiles } from "../../../../server/document-generation/reference-files.ts";
+import { nextOfficeVersion, officeContentHash, OFFICE_PROPERTIES_VERSION } from "../../../../server/document-generation/office-properties.ts";
 import { formatDoubaoRubric } from "../../../../server/lifecycle/projects/doubao-projection.ts";
+import { loadLocalQuestion, MAX_NATIVE_INPUT_BYTES } from "../../../../cli/feishu-local-pack.ts";
+import { canonicalJson } from "../../../../shared/workflow-config.ts";
 
 const ROOT = "/Users/jack/Documents/codes/lvgou/ai-distill";
-const LEDGER_PATH = path.join(ROOT, "projects/豆包高经济价值/返修数据/返修材料包执行台账.json");
+const DEFAULT_LEDGER_PATH = path.join(ROOT, "projects/豆包高经济价值/返修数据/返修材料包执行台账.json");
 const API_BASE = "http://127.0.0.1:3700";
 const COMPANION_NAME = "完整标准答案文本.docx";
+const VERSION_MARKER = ".preflight_version.json";
+export const PROOF_FIELD_LONG_NAME = "AI证明材料（返修时可提供对应数据原始资料截图）";
+export const PROOF_FIELD_COMPAT_NAMES = [PROOF_FIELD_LONG_NAME, "AI证明材料"] as const;
 
 const BANNED_GENERIC_TASK_TYPES = new Set([
   "法律分析与咨询",
@@ -28,47 +37,158 @@ const BANNED_GENERIC_TASK_TYPES = new Set([
   "法律服务",
 ]);
 
-const TABLE_COORDS = {
+export const PASS_STATUSES = new Set(["题目通过", "一次通过", "通过"]);
+export const REPAIRABLE_STATUSES = new Set([
+  "AI率不通过",
+  "难度不通过",
+  "完备性不通过",
+  "完备性和AI率都不通过",
+  "AI率不通过（需返修）",
+  "AI率不通过（待返修）",
+  "难度不通过（需返修）",
+  "完备不通过（需返修）",
+  "难度不合格需返修",
+  "难度不足待返修",
+  "完备性不通过（待返修）",
+  "FDE完备不通过（待返修）",
+]);
+
+export interface TableCoord {
+  table_id: string;
+  track: "B" | "C";
+  phase: "6" | "7" | "9";
+  profile_id: string;
+  base_token?: string;
+  bitable_table_id?: string;
+  view_id?: string;
+  target_url: string;
+  sidebar_table_name: string;
+  locate_mode: "drawer_scan" | "search_jump";
+  done_status: string;
+  allowed_done_statuses: readonly string[];
+  proof_field_name?: string;
+  proof_field_id?: string;
+}
+
+export const TABLE_COORDS = {
   C6C1: {
     table_id: "C6C1",
+    track: "C",
+    phase: "6",
     profile_id: "Profile 1",
     target_url: "https://bytedance.larkoffice.com/base/ZM7ubVmoLadwUpsoZr9ccpJbnOe?table=tblSPcVVWXWIASY6&view=vewGp3Hg7f",
     sidebar_table_name: "1219质检结果",
-    locate_mode: "drawer_scan" as const,
+    locate_mode: "drawer_scan",
     done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
   },
   C7C1: {
     table_id: "C7C1",
+    track: "C",
+    phase: "7",
     profile_id: "Profile 1",
     target_url: "https://bytedance.larkoffice.com/base/M0yfbV9vXad52psxS8GcuLUrngY?table=tblr6wfSTn92c9hT&view=vewgflIgSb",
     sidebar_table_name: "1219一次质检结果表",
-    locate_mode: "drawer_scan" as const,
+    locate_mode: "drawer_scan",
     done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
   },
   C7C2: {
     table_id: "C7C2",
+    track: "C",
+    phase: "7",
     profile_id: "Profile 1",
     target_url: "https://bytedance.larkoffice.com/base/EWnLbm2quaFJbzs1iZYcCgWpnhO?table=tblJISnloMCApJbB&view=vewgflIgSb",
     sidebar_table_name: "1219第一次质检结果",
-    locate_mode: "drawer_scan" as const,
+    locate_mode: "drawer_scan",
     done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
   },
   B6: {
     table_id: "B6",
+    track: "B",
+    phase: "6",
     profile_id: "Profile 3",
     target_url: "https://bytedance.larkoffice.com/base/XQQrby4nNaD8IusCyjOcV920nWb?table=tblTQmffBokxPSBt&view=vewerxGufK",
     sidebar_table_name: "1219质检结果",
-    locate_mode: "search_jump" as const,
-    done_status: "", // B6 dropdown has NO 返修完成 option; explicitly pass job.doneStatus (e.g. "已完成") after confirmation
+    locate_mode: "search_jump",
+    done_status: "", // B6 dropdown has NO 返修完成 option; explicitly pass job.doneStatus (e.g. "已完成")
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "废弃", "放弃返修"],
   },
   B7: {
     table_id: "B7",
+    track: "B",
+    phase: "7",
     profile_id: "Profile 3",
     target_url: "https://bytedance.larkoffice.com/base/ZPdMbKnh3aM2BZsiJGlc4bm2nIf?table=tblE4PRKwj4nnLuz&view=vewgflIgSb",
     sidebar_table_name: "第一次质检结果",
-    locate_mode: "drawer_scan" as const,
+    locate_mode: "drawer_scan",
     done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成", "修改中"],
   },
+  B9: {
+    table_id: "B9",
+    track: "B",
+    phase: "9",
+    profile_id: "Profile 3",
+    base_token: "JVsNbPbOCaH458sQMS7cWw6anih",
+    bitable_table_id: "tbl3BE5WVTTqIeDT",
+    view_id: "vewgflIgSb",
+    target_url: "https://bytedance.larkoffice.com/base/JVsNbPbOCaH458sQMS7cWw6anih?table=tbl3BE5WVTTqIeDT&view=vewgflIgSb",
+    sidebar_table_name: "九B高经九出题表",
+    locate_mode: "drawer_scan",
+    done_status: "", // B9 实表 题目是否完成 仅有 ['未完成','已完成','待返修']，严禁默认 '返修完成'
+    allowed_done_statuses: ["未完成", "已完成", "待返修"],
+    proof_field_name: PROOF_FIELD_LONG_NAME,
+    proof_field_id: "fld7vOsGx3",
+  },
+  C9C1: {
+    table_id: "C9C1",
+    track: "C",
+    phase: "9",
+    profile_id: "Profile 1",
+    base_token: "AtinbATzGaq2CMs3swicBUK3nQc",
+    bitable_table_id: "tblSzrRIaZ8ruBDQ",
+    view_id: "vewgflIgSb",
+    target_url: "https://bytedance.larkoffice.com/base/AtinbATzGaq2CMs3swicBUK3nQc?table=tblSzrRIaZ8ruBDQ&view=vewgflIgSb",
+    sidebar_table_name: "C1高经九出题表",
+    locate_mode: "drawer_scan",
+    done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
+    proof_field_name: PROOF_FIELD_LONG_NAME,
+    proof_field_id: "fldqZq4Uc3",
+  },
+  C9C2: {
+    table_id: "C9C2",
+    track: "C",
+    phase: "9",
+    profile_id: "Profile 1",
+    base_token: "MXyxbnGBZawZBqs6vh0c6Wxvnnf",
+    bitable_table_id: "tblXDBeWz9CjXQ3F",
+    view_id: "vewgflIgSb",
+    target_url: "https://bytedance.larkoffice.com/base/MXyxbnGBZawZBqs6vh0c6Wxvnnf?table=tblXDBeWz9CjXQ3F&view=vewgflIgSb",
+    sidebar_table_name: "C2高经九出题表",
+    locate_mode: "drawer_scan",
+    done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
+    proof_field_name: PROOF_FIELD_LONG_NAME,
+    proof_field_id: "fldGTx9gox",
+  },
+} satisfies Record<string, TableCoord>;
+
+export type TableKey = keyof typeof TABLE_COORDS;
+
+const TABLE_ALIAS: Record<string, TableKey> = {
+  B6: "B6",
+  B7: "B7",
+  B9: "B9",
+  C6C1: "C6C1",
+  C7C1: "C7C1",
+  C7C2: "C7C2",
+  C9C1: "C9C1",
+  C9C2: "C9C2",
+  C9_1: "C9C1",
+  C9_2: "C9C2",
 };
 
 const B_ACCOUNT_MAP: Record<string, { name: string; title: string }> = {
@@ -85,30 +205,95 @@ const C_ACCOUNT_MAP: Record<string, { name: string; title: string }> = {
   "陈媛媛 内部": { name: "陈媛媛", title: "豆包账号" },
 };
 
-function resolveFeishuLogin(track: string, ledgerAcct: string): { name: string; title: string } {
+export function resolveFeishuLogin(track: string, ledgerAcct: string): { name: string; title: string } {
   if (track === "B") {
     return B_ACCOUNT_MAP[ledgerAcct] || { name: ledgerAcct.startsWith("EGW-") || ledgerAcct.startsWith("九盈-") ? ledgerAcct : `EGW-九盈-${ledgerAcct}`, title: "豆包账号" };
   }
   return C_ACCOUNT_MAP[ledgerAcct] || { name: ledgerAcct, title: "豆包账号" };
 }
 
+export function normalizeTableKey(raw: unknown): TableKey | null {
+  const key = String(raw || "").trim().toUpperCase();
+  return TABLE_ALIAS[key] || null;
+}
+
+export function validateTargetDoneStatus(tableKey: TableKey, requestedDoneStatus: string): string {
+  const coord = TABLE_COORDS[tableKey];
+  if (!coord) throw new Error(`未知目标表: ${String(tableKey)}`);
+  const status = String(requestedDoneStatus || "").trim();
+  if (!status) return "";
+  if (!(coord.allowed_done_statuses as readonly string[]).includes(status)) {
+    throw new Error(`目标表 ${tableKey} 不允许状态 "${status}"（实表允许：${coord.allowed_done_statuses.join(" / ")}）`);
+  }
+  return status;
+}
+
+/** 显式映射目标表；严禁把未知/非六期默认猜为 B7 或 C7。 */
+export function inferTableKey(rec: any): TableKey | null {
+  const end = String(rec?.static?.["归属端"] || "").trim();
+  const explicit = normalizeTableKey(rec?.table_id || rec?.static?.["目标表"]);
+  if (explicit) {
+    const coord = TABLE_COORDS[explicit];
+    if (end && coord.track !== (end === "B端" ? "B" : end === "C端" ? "C" : "")) return null;
+    return explicit;
+  }
+  const ph = String(rec?.static?.["所属期次"] || "");
+  const src = String(rec?.static?.["飞书来源表"] || "");
+  if (end === "B端") {
+    if (ph.includes("六")) return "B6";
+    if (ph.includes("七")) return "B7";
+    if (ph.includes("九")) return "B9";
+    return null;
+  }
+  if (end === "C端") {
+    if (ph.includes("六")) return "C6C1";
+    if (ph.includes("七")) {
+      if (src.includes("C2") || rec?.static?.["飞书表账号"] === "谭禅" || rec?.static?.["飞书表账号"] === "黄良川") return "C7C2";
+      if (src.includes("C1") || src.includes("tblu18QtZqY9xoSF")) return "C7C1";
+      return null;
+    }
+    if (ph.includes("九")) {
+      if (src.includes("C9C2") || src.includes("C9_2") || src.includes("C2") || src.includes("tblXDBeWz9CjXQ3F")) return "C9C2";
+      if (src.includes("C9C1") || src.includes("C9_1") || src.includes("C1") || src.includes("tblSzrRIaZ8ruBDQ")) return "C9C1";
+      return null;
+    }
+    return null;
+  }
+  return null;
+}
+
+/** 精确枚举判定行是否具备可写返修资格；修复 includes("通过") 误杀 "AI率不通过" 的致命缺陷。 */
+export function classifyRowEligibility(liveRow: any): { eligible: boolean; reason: string } {
+  if (!liveRow) return { eligible: false, reason: "UNMATCHED" };
+  if (liveRow.found === false) return { eligible: false, reason: "NOT_FOUND" };
+  if (liveRow.authorized === false) return { eligible: false, reason: "UNAUTHORIZED" };
+  const lDone = String(liveRow.done || "").trim();
+  if (!lDone) return { eligible: false, reason: "EMPTY_DONE" };
+  if (lDone !== "待返修") return { eligible: false, reason: `DONE_${lDone}` };
+  const lPass = String(liveRow.passStatus || "").trim();
+  if (PASS_STATUSES.has(lPass)) return { eligible: false, reason: "PASSED" };
+  if (lPass.includes("申诉")) return { eligible: false, reason: "APPEAL" };
+  if (!lPass) return { eligible: false, reason: "EMPTY_PASS_STATUS" };
+  if (!REPAIRABLE_STATUSES.has(lPass)) return { eligible: false, reason: `UNMATCHED_PASS_${lPass}` };
+  return { eligible: true, reason: "ELIGIBLE" };
+}
+
 function printHelp(): void {
   console.log(`用法:
+  # 核准版单源模式（推荐，九期主路径；禁止与 --skip-pdf 混用）:
   bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \\
-    --track <C|B> --out-dir <输出目录> [--accounts 账号1,账号2] \\
-    [--live-roster path1[,path2]] [--concurrency 4] \\
-    [--max-cell-chars 58000] [--skip-pdf] [--dry-run] [--include-unassigned]
+    --track <C|B> --approved-manifests <核准索引.json> --out-dir <全新输出目录> \\
+    [--live-roster path1[,path2]] [--max-cell-chars 58000] [--max-input-bytes 15000000] [--verify-api] [--dry-run]
 
-说明:
-  - 默认仅处理台账中 exec_status="已重出待提交" 且具备飞书账号与平台题目ID的记录。
-  - --live-roster 可传入一个或多个 feishu_roster_scan.mjs / b7_live_roster.json 输出，自动排除已通过/申诉/缺行/异常账号，并为无题号记录（B7）唯一绑定 题目ID。
-  - --concurrency 控制 hybrid PDF 导出异步有界并发数（默认 4）。
-  - --dry-run 只做 API 预检与超长/泛化/附件/实扫联动统计，不写 PDF/DOCX 文件。
-  - 输出按单个飞书账号聚合为 account_<slug>.json（纯客观中性清单）。`);
+  # 传统六/七期台账模式:
+  bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \\
+    --track <C|B> --out-dir <全新输出目录> [--ledger <台账.json>] [--accounts 账号1,账号2] \\
+    [--live-roster path1[,path2]] [--concurrency 4] [--max-cell-chars 58000] [--skip-pdf|--combined] [--dry-run] [--include-unassigned]`);
 }
 
 function parseArgs(argv: string[]) {
   const opts: Record<string, string | boolean> = {};
+  const valueFlags = new Set(["track", "approved-manifests", "out-dir", "ledger", "accounts", "live-roster", "concurrency", "max-cell-chars", "max-input-bytes"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") return { help: true };
@@ -119,11 +304,22 @@ function parseArgs(argv: string[]) {
         opts[k] = next;
         i++;
       } else {
+        if (valueFlags.has(k)) throw new Error(`参数缺值: --${k}`);
         opts[k] = true;
       }
     }
   }
   return opts;
+}
+
+function parsePositiveIntArg(raw: string | boolean | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+    throw new Error(`参数 --${name} 须为正整数，当前: ${String(raw)}`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`参数 --${name} 须为正整数，当前: ${raw}`);
+  return n;
 }
 
 function sha256(buf: Buffer | Uint8Array | string): string {
@@ -208,7 +404,6 @@ function buildCondensedReferenceText(fullText: string, targetMax = 52000): { tex
       return { text: cleaned, strategy: label, rowsRemoved: res.rowsRemoved };
     }
   }
-  // Last-resort clean paragraph-boundary cut preserving intact prose and pointing to full companion docx
   const notice = `\n\n【完整文本附件说明】因飞书单格字符上限，本单元格仅展示前段内容至段落边界；100% 未删减的完整标准答案原文已完整保存于「标准答案-附件」中的《${COMPANION_NAME}》及对应交付附件。`;
   const noTab = fullText.replace(/\r\n/g, "\n").replace(/\t/g, " ");
   const budget = targetMax - notice.length;
@@ -217,38 +412,33 @@ function buildCondensedReferenceText(fullText: string, targetMax = 52000): { tex
   return { text: noTab.slice(0, cut).trimEnd() + notice, strategy: "paragraph-boundary-cut", rowsRemoved: -1 };
 }
 
-function inferTableKey(rec: any): keyof typeof TABLE_COORDS | null {
-  const end = rec.static["归属端"];
-  const ph = String(rec.static["所属期次"] || "");
-  const src = String(rec.static["飞书来源表"] || "");
-  if (end === "B端") return ph.includes("六") ? "B6" : "B7";
-  if (end === "C端") {
-    if (ph.includes("六")) return "C6C1";
-    if (src.includes("C2") || rec.static["飞书表账号"] === "谭禅" || rec.static["飞书表账号"] === "黄良川") return "C7C2";
-    return "C7C1";
-  }
-  return null;
-}
-
 function normTitle(s: string): string {
   return String(s || "")
     .toLowerCase()
     .replace(/[\s，。、；：！？“”‘’"'（）()《》<>【】\[\]·\-—_:;,./?!]/g, "");
 }
 
-function inferRosterTable(entry: any, filePath: string): string {
-  if (entry?.table_id) return String(entry.table_id);
+export function inferRosterTable(entry: any, filePath: string): TableKey | "" {
+  const explicit = normalizeTableKey(entry?.table_id);
+  if (explicit) return explicit;
   const sampleQid = String(entry?.rows?.[0]?.qid || "");
+  if (sampleQid.startsWith("BGJ9")) return "B9";
   if (sampleQid.startsWith("BGJ7")) return "B7";
   if (sampleQid.startsWith("BGJ6")) return "B6";
   if (sampleQid.startsWith("AGJ6") || sampleQid.startsWith("CGJ6")) return "C6C1";
   const base = path.basename(filePath).toLowerCase();
+  if (base.includes("c9c1") || base.includes("c9_1")) return "C9C1";
+  if (base.includes("c9c2") || base.includes("c9_2")) return "C9C2";
+  if (base.includes("b9")) return "B9";
   if (base.includes("b7")) return "B7";
   if (base.includes("b6")) return "B6";
+  if (base.includes("c6c1") || base.includes("c6_1")) return "C6C1";
+  if (base.includes("c7c1") || base.includes("c7_1")) return "C7C1";
+  if (base.includes("c7c2") || base.includes("c7_2")) return "C7C2";
   return "";
 }
 
-function loadLiveRosters(pathsCsv: string) {
+export function loadLiveRosters(pathsCsv: string) {
   const blockers = new Map<string, { account_name: string; table_id: string; reason: string }>();
   const byAcctAndQid = new Map<string, any>();
   const byAcctTableAndTitle = new Map<string, any[]>();
@@ -259,10 +449,9 @@ function loadLiveRosters(pathsCsv: string) {
     const entries: any[] = Array.isArray(raw) ? raw : (Array.isArray(raw?.accounts) ? raw.accounts : []);
     for (const e of entries) {
       const tId = inferRosterTable(e, fp);
+      if (!tId) throw new Error(`实扫清单缺少明确目标表标识（禁止跨表猜行）: ${fp}`);
       const keys = [...new Set([e.real, e.login, e.ledger_account_name].map(x => String(x || "").trim()).filter(Boolean))];
-      for (const k of keys) {
-        if (tId) seenAcctTables.add(`${tId}::${k}`);
-      }
+      for (const k of keys) seenAcctTables.add(`${tId}::${k}`);
       const loginBad = e.sw?.ok === false || e.login_ok === false;
       if (e.err === "NO_ROWS" || loginBad) {
         const reason = String(e.err || e.sw?.err || "LOGIN_FAILED");
@@ -274,12 +463,9 @@ function loadLiveRosters(pathsCsv: string) {
         const rq = String(row.qid || "").trim();
         const nt = normTitle(row.title || "");
         for (const k of keys) {
-          if (rq) {
-            if (tId) byAcctAndQid.set(`${tId}::${k}::${rq}`, row);
-            byAcctAndQid.set(`*::${k}::${rq}`, row);
-          }
+          if (rq) byAcctAndQid.set(`${tId}::${k}::${rq}`, row);
           if (nt) {
-            const tk = `${tId || "*"}::${k}::${nt}`;
+            const tk = `${tId}::${k}::${nt}`;
             const arr = byAcctTableAndTitle.get(tk) || [];
             arr.push(row);
             byAcctTableAndTitle.set(tk, arr);
@@ -291,13 +477,115 @@ function loadLiveRosters(pathsCsv: string) {
   return { blockers, byAcctAndQid, byAcctTableAndTitle, seenAcctTables };
 }
 
-function runPdfExport(wf: string, inDir: string): Promise<{ ok: boolean; code: number | null; stderr: string }> {
+/** 强制版本化独占 outDir：目录已存在时仅允许同 bundle_sha256 恢复，严禁复用无版本或不同版本的旧件。 */
+export function prepareVersionedOutDir(outDir: string, bundleSha256: string): { resumed: boolean } {
+  const markerPath = path.join(outDir, VERSION_MARKER);
+  if (!fs.existsSync(outDir)) {
+    fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(markerPath, JSON.stringify({ schema: "preflight-out-version-v1", bundle_sha256: bundleSha256 }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    return { resumed: false };
+  }
+  const existing = fs.readdirSync(outDir).filter(f => f !== ".DS_Store");
+  if (!existing.length) {
+    fs.writeFileSync(markerPath, JSON.stringify({ schema: "preflight-out-version-v1", bundle_sha256: bundleSha256 }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    return { resumed: false };
+  }
+  if (!fs.existsSync(markerPath)) {
+    throw new Error(`拒绝复用非空且无版本标记的旧输出目录：${outDir}（请指定全新 --out-dir）`);
+  }
+  const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+  if (marker?.bundle_sha256 !== bundleSha256) {
+    throw new Error(`拒绝复用不同版本的旧输出目录：${outDir}（existing=${marker?.bundle_sha256}, current=${bundleSha256}）`);
+  }
+  return { resumed: true };
+}
+
+export function writeFileVerified(destPath: string, bytes: Uint8Array, expectedSha256: string): void {
+  if (fs.existsSync(destPath)) {
+    const existing = fs.readFileSync(destPath);
+    if (sha256(existing) !== expectedSha256) {
+      throw new Error(`拒绝复用摘要不一致的旧文件：${destPath}`);
+    }
+    return;
+  }
+  fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(destPath, bytes, { mode: 0o600, flag: "wx" });
+  const written = fs.readFileSync(destPath);
+  if (sha256(written) !== expectedSha256) {
+    throw new Error(`拷贝校验失败（SHA-256 不一致）：${destPath}`);
+  }
+}
+
+// 恢复历史题版会刷新步骤投影时间。只采用与成功尝试一致的完成时间。
+export function referenceSourceTime(step: {finished_at?: string | null}, attempts: {ordinal:number; status:string; finished_at?:string | null}[]) {
+  const stamp = step.finished_at;
+  if (!stamp || !attempts.some(a => a.ordinal === 4 && a.status === "succeeded" && a.finished_at === stamp)) return;
+  return new Date(stamp).toISOString();
+}
+
+export function materialPdfArgs(wf: string, inDir: string | undefined, combined: boolean) {
+  const layout = combined ? ["--mode", "hybrid", "--combined"] : ["--mode", "image"];
+  return ["run", "ai-distill", "workflow", "material-pdf", "generate", "--workflow", wf, ...layout, ...(inDir ? ["--out-dir",inDir] : []), "--json"];
+}
+
+type CachedFile = { name: string; path: string; size_bytes: number; sha256: string };
+
+function verifiedFile(dir: string, name: string, expected: string): CachedFile {
+  if (!name || path.basename(name)!==name || name.includes("\\") || !fs.lstatSync(dir).isDirectory()) {
+    throw new Error("导出件路径无效");
+  }
+  const dest = path.join(dir, name);
+  if (!fs.lstatSync(dest).isFile()) throw new Error("导出件必须为普通文件");
+  const bytes = fs.readFileSync(dest);
+  if (!bytes.length || sha256(bytes)!==expected) throw new Error(`导出件校验失败：${name}`);
+  return {name,path:dest,size_bytes:bytes.length,sha256:expected};
+}
+
+/** 私有回执随本题版本保存在 ref/ 外，防止中断后重封装改变 Office 字节。 */
+export function resumeReferences(dir:string, version:string, names:string[]):CachedFile[]|undefined {
+  const receipt=path.join(dir,".reference-files.json");
+  if (!fs.existsSync(receipt)) return;
+  if (!fs.lstatSync(receipt).isFile()) throw new Error("标答分件回执必须为普通文件");
+  const saved=JSON.parse(fs.readFileSync(receipt,"utf8"));
+  if (saved.version!==version || !Array.isArray(saved.files) || names.length!==saved.files.length) {
+    throw new Error("标答分件版本或件数变化");
+  }
+  return names.map((name,i)=>{
+    const file=saved.files[i];
+    if (file.name!==name) throw new Error("标答分件清单变化");
+    return verifiedFile(path.join(dir,"ref"),name,file.sha256);
+  });
+}
+
+/** CLI 的 artifacts 保留冻结顺序，不能依文件名重排同卷文书。 */
+export function orderedPdfs(files: {filename:string;sha256:string}[], inDir: string): CachedFile[] {
+  if (!Array.isArray(files) || !files.length) throw new Error("导出回执缺少输入 PDF");
+  const remaining = new Set(fs.readdirSync(inDir).filter(name => name.toLowerCase().endsWith(".pdf")));
+  const checked = files.map(file => {
+    const name = file?.filename;
+    if (!remaining.delete(name)) throw new Error("导出回执与目录中的 PDF 不一致");
+    return verifiedFile(inDir,name,file.sha256);
+  });
+  if (remaining.size) throw new Error("导出目录含回执外 PDF");
+  return checked;
+}
+
+type PdfExportResult = {ok:true; files:CachedFile[]} | {ok:false; code:number|null; stderr:string};
+
+function runPdfExport(wf: string, inDir: string, combined: boolean): Promise<PdfExportResult> {
   return new Promise((resolve) => {
+    const resume=fs.existsSync(inDir);
+    if (resume && !fs.lstatSync(inDir).isDirectory()) throw new Error("输入路径必须为真实目录");
+    // 重试仍从当前工作流取有序摘要。已有目录仅核对，不覆盖。
+    const args=materialPdfArgs(wf,resume ? undefined : inDir,combined);
     const child = spawn(
       "bun",
-      ["run", "ai-distill", "workflow", "material-pdf", "generate", "--workflow", wf, "--mode", "hybrid", "--combined", "--out-dir", inDir, "--json"],
+      args,
       { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] }
     );
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => { stdout += chunk; });
     let stderr = "";
     child.stderr.on("data", (d) => { stderr += String(d); });
     const timer = setTimeout(() => {
@@ -306,7 +594,13 @@ function runPdfExport(wf: string, inDir: string): Promise<{ ok: boolean; code: n
     }, 300_000);
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ ok: code === 0, code, stderr });
+      if (code !== 0) return resolve({ok:false, code, stderr});
+      try {
+        const artifacts=JSON.parse(stdout).data.artifacts;
+        resolve({ok:true, files:orderedPdfs(artifacts,inDir)});
+      } catch (error) {
+        resolve({ok:false, code, stderr:String(error)});
+      }
     });
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -315,318 +609,732 @@ function runPdfExport(wf: string, inDir: string): Promise<{ ok: boolean; code: n
   });
 }
 
-const args = parseArgs(process.argv.slice(2));
-if (args.help || !args.track || (!args["out-dir"] && !args["dry-run"])) {
-  printHelp();
-  process.exit(args.help ? 0 : 1);
-}
-
-const track = String(args.track).toUpperCase();
-if (track !== "C" && track !== "B") {
-  console.error("错误: --track 必须为 C 或 B");
-  process.exit(1);
-}
-const dryRun = Boolean(args["dry-run"]);
-const skipPdf = Boolean(args["skip-pdf"]);
-const includeUnassigned = Boolean(args["include-unassigned"]);
-const maxCellChars = Number(args["max-cell-chars"] || 58000);
-const concurrency = Math.max(1, Number(args["concurrency"] || 4));
-const outDir = args["out-dir"] ? path.resolve(String(args["out-dir"])) : "";
-const liveRosterArg = args["live-roster"] ? String(args["live-roster"]) : "";
-const roster = liveRosterArg ? loadLiveRosters(liveRosterArg) : null;
-const accountFilter = args.accounts
-  ? new Set(String(args.accounts).split(",").map(s => s.trim()).filter(Boolean))
-  : null;
-
-const ledger = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
-const candidates = ledger.records.filter((r: any) => {
-  if (r.static["归属端"] !== (track === "C" ? "C端" : "B端")) return false;
-  if (r.exec_status !== "已重出待提交") return false;
-  const acct = String(r.static["飞书表账号"] || "").trim();
-  if (!includeUnassigned && (!acct || acct.includes("未分配"))) return false;
-  if (accountFilter && !accountFilter.has(acct) && !accountFilter.has(String(r.static["出题人_真实姓名"] || ""))) return false;
-  return true;
-});
-
-const summary = {
-  track,
-  dryRun,
-  concurrency,
-  totalCandidates: candidates.length,
-  missingWorkflow: 0,
-  step4NotSucceeded: 0,
-  genericTaskTypes: [] as string[],
-  companionDocxItems: [] as Array<{ qid: string; acct: string; orig_len: number; condensed_len: number; strategy: string }>,
-  missingQids: [] as Array<{ idx: number; acct: string; table: string }>,
-  autoBoundQidsCount: 0,
-  autoBoundQids: [] as Array<{ idx: number; acct: string; table: string; qid: string }>,
-  excludedProtected: [] as Array<{ idx: number; acct: string; table: string; qid: string; done: string; passStatus: string }>,
-  notFoundInTable: [] as Array<{ idx: number; acct: string; table: string; qid: string }>,
-  rosterBlockers: [] as Array<{ account_name: string; table_id: string; reason: string }>,
-  unmatchedInRoster: [] as Array<{ idx: number; acct: string; table: string; title: string }>,
-  maxCellLenAfterCompact: 0,
-  maxRefCount: 0,
-  accounts: [] as Array<{ account_name: string; tables: number; rows: number; manifest_path?: string }>,
-};
-const recordedBlockers = new Set<string>();
-const pdfJobs: Array<{ item: any; wf: string; inDir: string; label: string }> = [];
-
-const byAccount = new Map<string, Map<string, any[]>>();
-
-for (const r of candidates) {
-  const wf = String(r.exec_new_workflow_id || "").trim();
-  let qid = String(r.static["平台题目ID"] || "").trim();
-  const acct = String(r.static["飞书表账号"] || r.static["出题人_真实姓名"] || "").trim();
-  const realName = String(r.static["出题人_真实姓名"] || "").trim();
-  const tableKey = inferTableKey(r);
-  if (!wf || !tableKey) {
-    summary.missingWorkflow++;
-    continue;
+function assertCleanExpectedFields(label: string, expectedFields: Record<string, string>) {
+  for (const [fn, fv] of Object.entries(expectedFields)) {
+    if (!fv.trim()) throw new Error(`空字段拦截: ${label} ${fn} 为空`);
+    if (fv.includes("[object Object]")) throw new Error(`序列化错误拦截: ${label} ${fn} 含 [object Object]`);
   }
+}
 
-  if (roster) {
-    const acctKeys = [...new Set([acct, realName, resolveFeishuLogin(track, acct).name].filter(Boolean))];
-    let blocker: { account_name: string; table_id: string; reason: string } | undefined;
-    for (const k of acctKeys) {
-      blocker = roster.blockers.get(`${tableKey}::${k}`) || roster.blockers.get(`::${k}`);
-      if (blocker) break;
+function normalizeProtectedFields(raw: any, label: string): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`缺少 protected_fields 对象: ${label}`);
+  }
+  const out: Record<string, string> = {};
+  for (const key of ["二级行业", "L1职业簇", "L2职业"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key) || typeof raw[key] !== "string") {
+      throw new Error(`protected_fields 缺少明确字符串字段 ${key}（允许空字符串 ""，禁止缺失）: ${label}`);
     }
-    if (blocker) {
-      const bKey = `${blocker.table_id}::${blocker.account_name}`;
-      if (!recordedBlockers.has(bKey)) {
-        recordedBlockers.add(bKey);
-        summary.rosterBlockers.push(blocker);
-      }
+    out[key] = raw[key];
+  }
+  return out;
+}
+
+export interface ApprovedManifestRunOptions {
+  track: "B" | "C";
+  approvedManifestsPath: string;
+  outDir: string;
+  dryRun: boolean;
+  maxCellChars: number;
+  maxInputBytes?: number;
+  liveRosterArg?: string;
+  verifyApi?: boolean;
+  apiBase?: string;
+  fetcher?: typeof fetch;
+}
+
+export async function runApprovedManifestsMode(opts: ApprovedManifestRunOptions) {
+  const indexRaw = JSON.parse(fs.readFileSync(path.resolve(opts.approvedManifestsPath), "utf8"));
+  if (!indexRaw || indexRaw.schema !== "feishu-approved-manifests-v1" || !Array.isArray(indexRaw.entries) || !indexRaw.entries.length) {
+    throw new Error("approved-manifests 索引须含 schema='feishu-approved-manifests-v1' 与非空 entries 数组");
+  }
+  const roster = opts.liveRosterArg ? loadLiveRosters(opts.liveRosterArg) : null;
+  const maxInputBytes = opts.maxInputBytes ?? MAX_NATIVE_INPUT_BYTES;
+  const fetcher = opts.fetcher ?? fetch;
+  const apiBase = opts.apiBase ?? API_BASE;
+
+  const summary = {
+    mode: "approved_manifests",
+    track: opts.track,
+    dryRun: opts.dryRun,
+    totalEntries: indexRaw.entries.length,
+    excludedUnauthorized: [] as Array<{ table: string; qid: string; record_id: string }>,
+    excludedProtected: [] as Array<{ table: string; qid: string; reason: string; done: string; passStatus: string }>,
+    unmatchedInRoster: [] as Array<{ table: string; qid: string; acct: string }>,
+    rosterBlockers: [] as Array<{ account_name: string; table_id: string; reason: string }>,
+    genericTaskTypes: [] as string[],
+    maxCellLen: 0,
+    maxRefCount: 0,
+    accounts: [] as Array<{ account_name: string; ledger_account_name: string; tables: number; rows: number; manifest_path?: string; manifest_sha256?: string }>,
+  };
+
+  const seenQids = new Set<string>();
+  const seenRecords = new Set<string>();
+  const recordedBlockers = new Set<string>();
+  const prepared: Array<{
+    acctKey: string;
+    loginName: string;
+    loginTitle: string;
+    ledgerAcct: string;
+    tableKey: TableKey;
+    targetDoneStatus: string;
+    item: any;
+    loaded: Awaited<ReturnType<typeof loadLocalQuestion>>;
+  }> = [];
+
+  for (const entry of indexRaw.entries) {
+    const entryTrack = String(entry?.track || "").trim().toUpperCase();
+    if (entryTrack !== "B" && entryTrack !== "C") throw new Error(`核准条目缺少有效 track: ${JSON.stringify(entry?.qid || "")}`);
+    if (entryTrack !== opts.track) continue;
+
+    const tableKey = normalizeTableKey(entry?.table_id);
+    if (!tableKey) throw new Error(`未知目标表 table_id=${String(entry?.table_id || "")}（严禁默认落表）`);
+    const coord = TABLE_COORDS[tableKey];
+    if (coord.track !== opts.track) throw new Error(`目标表 ${tableKey} 与 --track ${opts.track} 冲突`);
+
+    const qid = String(entry?.qid || "").trim();
+    const recordId = String(entry?.record_id || "").trim();
+    if (!qid || !recordId) throw new Error(`核准条目必须同时绑定 qid 与 record_id: table=${tableKey}`);
+    if (seenQids.has(`${tableKey}::${qid}`)) throw new Error(`重复核准条目 (table,qid): ${tableKey}::${qid}`);
+    if (seenRecords.has(`${tableKey}::${recordId}`)) throw new Error(`重复核准条目 (table,record_id): ${tableKey}::${recordId}`);
+    seenQids.add(`${tableKey}::${qid}`);
+    seenRecords.add(`${tableKey}::${recordId}`);
+
+    if (entry.authorized !== true) {
+      summary.excludedUnauthorized.push({ table: tableKey, qid, record_id: recordId });
       continue;
     }
 
-    let liveRow: any = null;
-    if (qid) {
+    const sourceType = String(entry?.source_type || "").trim();
+    if (sourceType !== "system" && sourceType !== "manual") {
+      throw new Error(`核准条目 source_type 须为 "system" 或 "manual": ${tableKey}::${qid}`);
+    }
+    const manifestPath = path.resolve(String(entry?.manifest_path || ""));
+    const manifestSha = String(entry?.manifest_sha256 || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(manifestSha)) {
+      throw new Error(`核准条目缺少 64 位 manifest_sha256: ${tableKey}::${qid}`);
+    }
+
+    const requestedDone = entry.done_status !== undefined ? String(entry.done_status).trim() : coord.done_status;
+    const targetDoneStatus = validateTargetDoneStatus(tableKey, requestedDone);
+
+    const ledgerAcct = String(entry?.ledger_account_name || entry?.account_name || "").trim();
+    const loginName = String(entry?.account_name || resolveFeishuLogin(opts.track, ledgerAcct).name).trim();
+    const loginTitle = String(entry?.account_title || resolveFeishuLogin(opts.track, ledgerAcct).title).trim();
+    if (!loginName) throw new Error(`核准条目缺少飞书账号 account_name: ${tableKey}::${qid}`);
+
+    if (roster) {
+      const acctKeys = [...new Set([loginName, ledgerAcct].filter(Boolean))];
+      let blocker: { account_name: string; table_id: string; reason: string } | undefined;
       for (const k of acctKeys) {
-        liveRow = roster.byAcctAndQid.get(`${tableKey}::${k}::${qid}`) || roster.byAcctAndQid.get(`*::${k}::${qid}`);
+        blocker = roster.blockers.get(`${tableKey}::${k}`);
+        if (blocker) break;
+      }
+      if (blocker) {
+        const bKey = `${blocker.table_id}::${blocker.account_name}`;
+        if (!recordedBlockers.has(bKey)) {
+          recordedBlockers.add(bKey);
+          summary.rosterBlockers.push(blocker);
+        }
+        continue;
+      }
+      let liveRow: any = null;
+      for (const k of acctKeys) {
+        liveRow = roster.byAcctAndQid.get(`${tableKey}::${k}::${qid}`);
         if (liveRow) break;
       }
+      if (!liveRow) {
+        summary.unmatchedInRoster.push({ table: tableKey, qid, acct: loginName });
+        continue;
+      }
+      const elig = classifyRowEligibility(liveRow);
+      if (!elig.eligible) {
+        summary.excludedProtected.push({
+          table: tableKey,
+          qid,
+          reason: elig.reason,
+          done: String(liveRow.done || ""),
+          passStatus: String(liveRow.passStatus || ""),
+        });
+        continue;
+      }
     }
-    if (!liveRow) {
-      const candidateTitles = [r.static["飞书任务名称"], r.static["飞书旧任务名称"]].map(normTitle).filter(Boolean);
-      const matched = new Map<string, any>();
-      for (const nt of candidateTitles) {
-        for (const k of acctKeys) {
-          for (const row of (roster.byAcctTableAndTitle.get(`${tableKey}::${k}::${nt}`) || roster.byAcctTableAndTitle.get(`*::${k}::${nt}`) || [])) {
-            matched.set(String(row.qid || nt), row);
-          }
+
+    const loaded = await loadLocalQuestion(manifestPath, manifestSha, { maxInputBytes });
+    if (loaded.answer_mode === "public_only" || !("reference_answer" in loaded.question) || !("rubric" in loaded.question)) {
+      throw new Error(`public_only 试答包不可用于飞书正式返修提交: ${tableKey}::${qid}`);
+    }
+    if (!loaded.inputs.length) {
+      throw new Error(`拒绝空输入附件: ${tableKey}::${qid}`);
+    }
+    if (sourceType === "system") {
+      if (entry.approved_attempt_id && String(entry.approved_attempt_id).toLowerCase() !== loaded.attempt_id.toLowerCase()) {
+        throw new Error(`系统核准 attempt_id 不一致: ${tableKey}::${qid}`);
+      }
+      if (opts.verifyApi) {
+        const resp = await fetcher(`${apiBase}/api/workflows/${loaded.workflow_id}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} for system workflow ${loaded.workflow_id}`);
+        const w: any = await resp.json();
+        const s4 = (w.steps ?? []).find((x: any) => x.ordinal === 4);
+        const s4Result = s4?.result;
+        const succeededAttempts = (Array.isArray(w.attempts) ? w.attempts : []).filter((a: any) => a?.ordinal === 4 && a?.status === "succeeded");
+        const matchedAttempt = succeededAttempts.find((a: any) => String(a?.id || "").toLowerCase() === loaded.attempt_id.toLowerCase());
+        const qAny: any = loaded.question;
+        if (!s4 || s4.status !== "succeeded" || !s4Result) {
+          throw new Error(`系统步骤 4 未处于成功状态: ${tableKey}::${qid}`);
+        }
+        if (String(s4Result.question_version || "") !== String(qAny.question_version || "") || String(s4Result.rubric_version || "") !== String(qAny.rubric_version || "")) {
+          throw new Error(`系统步骤 4 当前版本(question_version/rubric_version)与核准包不一致: ${tableKey}::${qid}`);
+        }
+        if (!matchedAttempt) {
+          throw new Error(`系统步骤 4 成功尝试列表中未找到核准 attempt(${loaded.attempt_id}): ${tableKey}::${qid}`);
         }
       }
-      if (matched.size === 1) liveRow = [...matched.values()][0];
     }
 
-    if (liveRow) {
-      if (liveRow.found === false) {
-        summary.notFoundInTable.push({ idx: r.global_idx, acct, table: tableKey, qid: qid || String(liveRow.qid || "") });
-        continue;
-      }
-      const lDone = String(liveRow.done || "").trim();
-      const lPass = String(liveRow.passStatus || "").trim();
-      if ((lDone && lDone !== "待返修") || lPass.includes("通过") || lPass.includes("申诉")) {
-        summary.excludedProtected.push({ idx: r.global_idx, acct, table: tableKey, qid: String(liveRow.qid || qid), done: lDone, passStatus: lPass });
-        continue;
-      }
-      if (!qid && liveRow.qid) {
-        qid = String(liveRow.qid).trim();
-        summary.autoBoundQids.push({ idx: r.global_idx, acct, table: tableKey, qid });
-      }
-    } else if (acctKeys.some(k => roster.seenAcctTables.has(`${tableKey}::${k}`))) {
-      summary.unmatchedInRoster.push({ idx: r.global_idx, acct, table: tableKey, title: String(r.static["飞书任务名称"] || "") });
+    const q: any = loaded.question;
+    const taskType = String(q.task_type || "").trim();
+    if (!taskType || BANNED_GENERIC_TASK_TYPES.has(taskType)) {
+      summary.genericTaskTypes.push(`${qid}:${taskType}`);
     }
+
+    const refAns = String(q.reference_answer || "");
+    if (refAns.length > opts.maxCellChars) {
+      throw new Error(`核准版标准答案超单格上限(${refAns.length} > ${opts.maxCellChars})，须在核准前完成拆分/补全文 DOCX 并重新核准: ${tableKey}::${qid}`);
+    }
+    if (refAns.length > summary.maxCellLen) summary.maxCellLen = refAns.length;
+    if (loaded.answers.length > summary.maxRefCount) summary.maxRefCount = loaded.answers.length;
+
+    const expectedFields: Record<string, string> = {
+      "任务名称": String(q.task_name ?? "").trim(),
+      "任务类型": taskType,
+      "prompt": String(q.question ?? ""),
+      "考点rubric": formatDoubaoRubric(q.rubric),
+      "作答思路": String(q.answer_approach ?? ""),
+      "标准答案-文本": refAns,
+    };
+    assertCleanExpectedFields(`${tableKey}:${qid}`, expectedFields);
+    const protectedFields = normalizeProtectedFields(entry.protected_fields, `${tableKey}:${qid}`);
+    const checksums = Object.fromEntries(
+      Object.entries(expectedFields).map(([k, v]) => [k, { length: v.length, sha256: sha256(v) }])
+    );
+
+    const expectedRefEmpty = entry.expected_ref_empty === true;
+    const expectedProofPolicy: "replace" | "expect_empty" | "skip" =
+      loaded.proofs.length > 0 ? "replace" : (entry.expected_proof_empty === true ? "expect_empty" : "skip");
+
+    const item = {
+      qid,
+      record_id: recordId,
+      source_type: sourceType,
+      workflow_id: loaded.workflow_id,
+      attempt_id: loaded.attempt_id,
+      manifest_path: manifestPath,
+      manifest_sha256: manifestSha,
+      approved_bundle: true,
+      expected_fields: expectedFields,
+      expected_field_checksums: checksums,
+      expected_input_files: [] as any[],
+      expected_ref_files: loaded.answers.length > 0 ? ([] as any[]) : (expectedRefEmpty ? ([] as any[]) : null),
+      expected_ref_policy: loaded.answers.length > 0 ? "replace" : (expectedRefEmpty ? "expect_empty" : "skip"),
+      expected_proof_files: loaded.proofs.length > 0 ? ([] as any[]) : (expectedProofPolicy === "expect_empty" ? ([] as any[]) : null),
+      expected_proof_policy: expectedProofPolicy,
+      proof_field_name: "proof_field_name" in coord ? coord.proof_field_name : "",
+      expected_protected_fields: protectedFields,
+      expected_completion_status: "待返修",
+    };
+
+    prepared.push({ acctKey: loginName, loginName, loginTitle, ledgerAcct, tableKey, targetDoneStatus, item, loaded });
   }
 
-  if (!qid) {
-    summary.missingQids.push({ idx: r.global_idx, acct, table: tableKey });
+  const bundleSha = sha256(canonicalJson({
+    schema: "feishu-approved-export-v1",
+    track: opts.track,
+    items: prepared.map(p => ({
+      table: p.tableKey,
+      account_name: p.loginName,
+      account_title: p.loginTitle,
+      ledger_account_name: p.ledgerAcct,
+      source_type: p.item.source_type,
+      qid: p.item.qid,
+      record_id: p.item.record_id,
+      manifest_sha256: p.item.manifest_sha256,
+      done_status: p.targetDoneStatus,
+      ref_policy: p.item.expected_ref_policy,
+      proof_policy: p.item.expected_proof_policy,
+      protected_fields: p.item.expected_protected_fields,
+    })),
+  }));
+
+  if (!opts.dryRun && prepared.length > 0) {
+    prepareVersionedOutDir(opts.outDir, bundleSha);
   }
 
-  const resp = await fetch(`${API_BASE}/api/workflows/${wf}`);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} for wf=${wf} idx=${r.global_idx}`);
-  const w: any = await resp.json();
-  const s4 = (w.steps ?? []).find((x: any) => x.ordinal === 4);
-  const q = s4?.result;
-  if (!q || s4.status !== "succeeded") {
-    summary.step4NotSucceeded++;
-    continue;
+  const byAccount = new Map<string, { loginName: string; loginTitle: string; ledgerAcct: string; tables: Map<TableKey, { doneStatus: string; items: any[] }> }>();
+  for (const p of prepared) {
+    if (!opts.dryRun) {
+      const qDir = path.join(opts.outDir, safeSlug(p.acctKey), p.tableKey, safeSlug(p.item.qid), p.item.manifest_sha256.slice(0, 12));
+      const inDir = path.join(qDir, "input");
+      const refDir = path.join(qDir, "ref");
+      const proofDir = path.join(qDir, "proof");
+      const fieldsPath = path.join(qDir, "fields.json");
+      const fieldsBytes = Buffer.from(JSON.stringify(p.item.expected_fields, null, 2) + "\n", "utf8");
+      writeFileVerified(fieldsPath, fieldsBytes, sha256(fieldsBytes));
+
+      for (const f of p.loaded.inputs) {
+        const dest = path.join(inDir, f.name);
+        const expectedDigest = sha256(f.bytes);
+        writeFileVerified(dest, f.bytes, expectedDigest);
+        p.item.expected_input_files.push({ name: f.name, path: dest, size_bytes: f.bytes.length, sha256: expectedDigest });
+      }
+      if (p.loaded.answers.length > 0) {
+        for (const f of p.loaded.answers) {
+          const dest = path.join(refDir, f.name);
+          const expectedDigest = sha256(f.bytes);
+          writeFileVerified(dest, f.bytes, expectedDigest);
+          p.item.expected_ref_files.push({ name: f.name, path: dest, size_bytes: f.bytes.length, sha256: expectedDigest });
+        }
+      }
+      if (p.loaded.proofs.length > 0) {
+        for (const f of p.loaded.proofs) {
+          const dest = path.join(proofDir, f.name);
+          const expectedDigest = sha256(f.bytes);
+          writeFileVerified(dest, f.bytes, expectedDigest);
+          p.item.expected_proof_files.push({ name: f.name, path: dest, size_bytes: f.bytes.length, sha256: expectedDigest });
+        }
+      }
+    }
+    if (!byAccount.has(p.acctKey)) {
+      byAccount.set(p.acctKey, { loginName: p.loginName, loginTitle: p.loginTitle, ledgerAcct: p.ledgerAcct, tables: new Map() });
+    }
+    const accObj = byAccount.get(p.acctKey)!;
+    if (!accObj.tables.has(p.tableKey)) accObj.tables.set(p.tableKey, { doneStatus: p.targetDoneStatus, items: [] });
+    accObj.tables.get(p.tableKey)!.items.push(p.item);
   }
 
-  const taskType = String(q.task_type || "").trim();
-  if (!taskType || BANNED_GENERIC_TASK_TYPES.has(taskType)) {
-    summary.genericTaskTypes.push(`${qid || r.global_idx}:${taskType}`);
+  for (const [, accObj] of [...byAccount.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-CN"))) {
+    const tables = [...accObj.tables.entries()].map(([tKey, group]) => ({
+      ...TABLE_COORDS[tKey],
+      done_status: group.doneStatus,
+      items: group.items,
+    }));
+    const rowTotal = tables.reduce((s, t) => s + t.items.length, 0);
+    const report: any = { account_name: accObj.loginName, ledger_account_name: accObj.ledgerAcct, tables: tables.length, rows: rowTotal };
+    if (!opts.dryRun) {
+      const manifestPath = path.join(opts.outDir, `account_${safeSlug(accObj.loginName)}.json`);
+      const manifest = {
+        schema: "feishu-account-submission-manifest-v3",
+        bundle_sha256: bundleSha,
+        profile_id: opts.track === "C" ? "Profile 1" : "Profile 3",
+        account_name: accObj.loginName,
+        account_title: accObj.loginTitle,
+        ledger_account_name: accObj.ledgerAcct,
+        tables,
+      };
+      const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8");
+      const manifestDigest = sha256(manifestBytes);
+      writeFileVerified(manifestPath, manifestBytes, manifestDigest);
+      report.manifest_path = manifestPath;
+      report.manifest_sha256 = manifestDigest;
+    }
+    summary.accounts.push(report);
+  }
+  return summary;
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const args = parseArgs(argv);
+  if (args.help || !args.track || (!args["out-dir"] && !args["dry-run"])) {
+    printHelp();
+    process.exit(args.help ? 0 : 1);
   }
 
-  const rawRefAns = String(q.reference_answer || "");
-  const cleanRefAns = rawRefAns.replace(/\t/g, " ");
-  const needSplit = cleanRefAns.length > maxCellChars;
-  let finalRefAns = cleanRefAns;
-  let splitMeta: { strategy: string; rowsRemoved: number } | null = null;
-  if (needSplit) {
-    const condensed = buildCondensedReferenceText(rawRefAns, Math.min(52000, maxCellChars - 2000));
-    finalRefAns = condensed.text;
-    splitMeta = { strategy: condensed.strategy, rowsRemoved: condensed.rowsRemoved };
-    summary.companionDocxItems.push({
-      qid: qid || `idx_${r.global_idx}`,
-      acct,
-      orig_len: rawRefAns.length,
-      condensed_len: finalRefAns.length,
-      strategy: condensed.strategy,
+  const track = String(args.track).toUpperCase();
+  if (track !== "C" && track !== "B") {
+    throw new Error("--track 必须为 C 或 B");
+  }
+  const dryRun = Boolean(args["dry-run"]);
+  const skipPdf = Boolean(args["skip-pdf"]);
+  const combined = args.combined === true;
+  if (args.combined !== undefined && (!combined || skipPdf || args["approved-manifests"])) {
+    throw new Error("--combined 仅适用于传统台账导出 PDF，不接受参数值");
+  }
+  const includeUnassigned = Boolean(args["include-unassigned"]);
+  const maxCellChars = parsePositiveIntArg(args["max-cell-chars"], 58000, "max-cell-chars");
+  const maxInputBytes = parsePositiveIntArg(args["max-input-bytes"], MAX_NATIVE_INPUT_BYTES, "max-input-bytes");
+  const concurrency = parsePositiveIntArg(args["concurrency"], 4, "concurrency");
+  const outDir = args["out-dir"] ? path.resolve(String(args["out-dir"])) : "";
+  const liveRosterArg = args["live-roster"] ? String(args["live-roster"]) : "";
+
+  if (args["approved-manifests"]) {
+    if (skipPdf) throw new Error("--approved-manifests 核准模式禁止与 --skip-pdf 混用");
+    const summary = await runApprovedManifestsMode({
+      track,
+      approvedManifestsPath: String(args["approved-manifests"]),
+      outDir,
+      dryRun,
+      maxCellChars,
+      maxInputBytes,
+      liveRosterArg,
+      verifyApi: Boolean(args["verify-api"]),
     });
-  }
-  if (finalRefAns.length > summary.maxCellLenAfterCompact) summary.maxCellLenAfterCompact = finalRefAns.length;
-
-  const refCount = (Array.isArray(q.reference_files) ? q.reference_files.length : 0) + (needSplit ? 1 : 0);
-  if (refCount > summary.maxRefCount) summary.maxRefCount = refCount;
-
-  const expectedFields: Record<string, string> = {
-    "任务名称": String(q.task_name ?? "").trim(),
-    "任务类型": taskType,
-    "prompt": String(q.question ?? ""),
-    "考点rubric": formatDoubaoRubric(q.rubric),
-    "作答思路": String(q.answer_approach ?? ""),
-    "标准答案-文本": finalRefAns,
-  };
-  for (const [fn, fv] of Object.entries(expectedFields)) {
-    if (!fv.trim()) throw new Error(`空字段拦截: ${qid || r.global_idx} ${fn} 为空`);
-    if (fv.includes("[object Object]")) throw new Error(`序列化错误拦截: ${qid || r.global_idx} ${fn} 含 [object Object]`);
+    console.log(JSON.stringify(summary, null, 2));
+    if (summary.genericTaskTypes.length > 0 || summary.unmatchedInRoster.length > 0 || summary.rosterBlockers.length > 0) {
+      process.exit(2);
+    }
+    return;
   }
 
-  const checksums = Object.fromEntries(
-    Object.entries(expectedFields).map(([k, v]) => [k, { length: v.length, sha256: sha256(v) }])
-  );
-  const item = {
-    global_idx: r.global_idx,
-    qid,
-    workflow_id: wf,
-    record_id: String(r.static["飞书record_id"] || ""),
-    expected_fields: expectedFields,
-    expected_field_checksums: checksums,
-    expected_input_files: [] as any[],
-    expected_ref_files: null as any[] | null,
-    expected_protected_fields: {
-      "二级行业": String(r.static["二级行业"] || ""),
-      "L1职业簇": String(r.static["L1职业簇"] || ""),
-      "L2职业": String(r.static["L2职业"] || ""),
-    },
-    expected_completion_status: "待返修",
-    split_note: splitMeta,
+  const ledgerPath = args.ledger ? path.resolve(String(args.ledger)) : DEFAULT_LEDGER_PATH;
+  const roster = liveRosterArg ? loadLiveRosters(liveRosterArg) : null;
+  const accountFilter = args.accounts
+    ? new Set(String(args.accounts).split(",").map(s => s.trim()).filter(Boolean))
+    : null;
+
+  const ledger = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
+  const candidates = ledger.records.filter((r: any) => {
+    if (r.static["归属端"] !== (track === "C" ? "C端" : "B端")) return false;
+    if (r.exec_status !== "已重出待提交") return false;
+    const acct = String(r.static["飞书表账号"] || "").trim();
+    if (!includeUnassigned && (!acct || acct.includes("未分配"))) return false;
+    if (accountFilter && !accountFilter.has(acct) && !accountFilter.has(String(r.static["出题人_真实姓名"] || ""))) return false;
+    return true;
+  });
+
+  const summary = {
+    mode: "legacy_ledger",
+    track,
+    dryRun,
+    concurrency,
+    totalCandidates: candidates.length,
+    missingWorkflow: 0,
+    unknownTable: 0,
+    step4NotSucceeded: 0,
+    genericTaskTypes: [] as string[],
+    companionDocxItems: [] as Array<{ qid: string; acct: string; orig_len: number; condensed_len: number; strategy: string }>,
+    missingQids: [] as Array<{ idx: number; acct: string; table: string }>,
+    autoBoundQidsCount: 0,
+    autoBoundQids: [] as Array<{ idx: number; acct: string; table: string; qid: string }>,
+    excludedProtected: [] as Array<{ idx: number; acct: string; table: string; qid: string; reason: string; done: string; passStatus: string }>,
+    notFoundInTable: [] as Array<{ idx: number; acct: string; table: string; qid: string }>,
+    rosterBlockers: [] as Array<{ account_name: string; table_id: string; reason: string }>,
+    unmatchedInRoster: [] as Array<{ idx: number; acct: string; table: string; title: string }>,
+    maxCellLenAfterCompact: 0,
+    maxRefCount: 0,
+    accounts: [] as Array<{ account_name: string; tables: number; rows: number; manifest_path?: string }>,
   };
+  const recordedBlockers = new Set<string>();
+  const pdfJobs: Array<{ item: any; wf: string; inDir: string; label: string }> = [];
+  const byAccount = new Map<string, Map<TableKey, any[]>>();
 
-  if (!dryRun) {
-    const qDir = path.join(outDir, safeSlug(acct), tableKey, qid || `idx_${r.global_idx}`);
-    const inDir = path.join(qDir, "input");
-    const refDir = path.join(qDir, "ref");
-    fs.mkdirSync(qDir, { recursive: true });
-    fs.writeFileSync(path.join(qDir, "fields.json"), JSON.stringify({ ...expectedFields, _orig_reference_answer_len: rawRefAns.length }, null, 2) + "\n", "utf8");
-    if (needSplit) fs.writeFileSync(path.join(qDir, "reference_answer_full.txt"), rawRefAns, "utf8");
+  const pendingExports: Array<{ sourceFinishedAt?:string; qDir: string; inDir: string; refDir: string; fieldsBytes: Buffer; rawRefAns: string; needSplit: boolean; q: any; qid: string; globalIdx: number; item: any }> = [];
 
-    if (!skipPdf) {
-      pdfJobs.push({ item, wf, inDir, label: `${qid || r.global_idx}` });
+  for (const r of candidates) {
+    const wf = String(r.exec_new_workflow_id || "").trim();
+    let qid = String(r.static["平台题目ID"] || "").trim();
+    const acct = String(r.static["飞书表账号"] || r.static["出题人_真实姓名"] || "").trim();
+    const realName = String(r.static["出题人_真实姓名"] || "").trim();
+    const tableKey = inferTableKey(r);
+    if (!tableKey) {
+      summary.unknownTable++;
+      continue;
+    }
+    if (!wf) {
+      summary.missingWorkflow++;
+      continue;
+    }
+    validateTargetDoneStatus(tableKey, TABLE_COORDS[tableKey].done_status);
+
+    if (roster) {
+      const acctKeys = [...new Set([acct, realName, resolveFeishuLogin(track, acct).name].filter(Boolean))];
+      let blocker: { account_name: string; table_id: string; reason: string } | undefined;
+      for (const k of acctKeys) {
+        blocker = roster.blockers.get(`${tableKey}::${k}`);
+        if (blocker) break;
+      }
+      if (blocker) {
+        const bKey = `${blocker.table_id}::${blocker.account_name}`;
+        if (!recordedBlockers.has(bKey)) {
+          recordedBlockers.add(bKey);
+          summary.rosterBlockers.push(blocker);
+        }
+        continue;
+      }
+
+      let liveRow: any = null;
+      if (qid) {
+        for (const k of acctKeys) {
+          liveRow = roster.byAcctAndQid.get(`${tableKey}::${k}::${qid}`);
+          if (liveRow) break;
+        }
+      }
+      // 九期严禁按标题猜行；仅六/七期历史未绑定题号记录允许同表同账号唯一标题匹配
+      if (!liveRow && TABLE_COORDS[tableKey].phase !== "9") {
+        const candidateTitles = [r.static["飞书任务名称"], r.static["飞书旧任务名称"]].map(normTitle).filter(Boolean);
+        const matched = new Map<string, any>();
+        for (const nt of candidateTitles) {
+          for (const k of acctKeys) {
+            for (const row of (roster.byAcctTableAndTitle.get(`${tableKey}::${k}::${nt}`) || [])) {
+              matched.set(String(row.qid || nt), row);
+            }
+          }
+        }
+        if (matched.size === 1) liveRow = [...matched.values()][0];
+      }
+
+      if (liveRow) {
+        if (liveRow.found === false) {
+          summary.notFoundInTable.push({ idx: r.global_idx, acct, table: tableKey, qid: qid || String(liveRow.qid || "") });
+          continue;
+        }
+        const elig = classifyRowEligibility(liveRow);
+        if (!elig.eligible) {
+          summary.excludedProtected.push({
+            idx: r.global_idx,
+            acct,
+            table: tableKey,
+            qid: String(liveRow.qid || qid),
+            reason: elig.reason,
+            done: String(liveRow.done || ""),
+            passStatus: String(liveRow.passStatus || ""),
+          });
+          continue;
+        }
+        if (!qid && liveRow.qid) {
+          qid = String(liveRow.qid).trim();
+          summary.autoBoundQids.push({ idx: r.global_idx, acct, table: tableKey, qid });
+        }
+      } else if (acctKeys.some(k => roster.seenAcctTables.has(`${tableKey}::${k}`))) {
+        summary.unmatchedInRoster.push({ idx: r.global_idx, acct, table: tableKey, title: String(r.static["飞书任务名称"] || "") });
+        continue;
+      }
     }
 
-    const rendered: any[] = [];
-    if (Array.isArray(q.reference_files) && q.reference_files.length > 0) {
-      fs.mkdirSync(refDir, { recursive: true });
-      const sanitized = q.reference_files.map((item: any) => ({
+    if (!qid) {
+      summary.missingQids.push({ idx: r.global_idx, acct, table: tableKey });
+    }
+
+    const resp = await fetch(`${API_BASE}/api/workflows/${wf}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} for wf=${wf} idx=${r.global_idx}`);
+    const w: any = await resp.json();
+    const s4 = (w.steps ?? []).find((x: any) => x.ordinal === 4);
+    const q = s4?.result;
+    if (!q || s4.status !== "succeeded") {
+      summary.step4NotSucceeded++;
+      continue;
+    }
+
+    const taskType = String(q.task_type || "").trim();
+    if (!taskType || BANNED_GENERIC_TASK_TYPES.has(taskType)) {
+      summary.genericTaskTypes.push(`${qid || r.global_idx}:${taskType}`);
+    }
+
+    const sourceFinishedAt = referenceSourceTime(s4, w.attempts ?? []);
+    const rawRefAns = String(q.reference_answer || "");
+    const cleanRefAns = rawRefAns.replace(/\t/g, " ");
+    const needSplit = cleanRefAns.length > maxCellChars;
+    let finalRefAns = cleanRefAns;
+    let splitMeta: { strategy: string; rowsRemoved: number } | null = null;
+    if (needSplit) {
+      const condensed = buildCondensedReferenceText(rawRefAns, Math.min(52000, maxCellChars - 2000));
+      finalRefAns = condensed.text;
+      splitMeta = { strategy: condensed.strategy, rowsRemoved: condensed.rowsRemoved };
+      summary.companionDocxItems.push({
+        qid: qid || `idx_${r.global_idx}`,
+        acct,
+        orig_len: rawRefAns.length,
+        condensed_len: finalRefAns.length,
+        strategy: condensed.strategy,
+      });
+    }
+    if (finalRefAns.length > summary.maxCellLenAfterCompact) summary.maxCellLenAfterCompact = finalRefAns.length;
+
+    const refCount = (Array.isArray(q.reference_files) ? q.reference_files.length : 0) + (needSplit ? 1 : 0);
+    if (refCount > summary.maxRefCount) summary.maxRefCount = refCount;
+
+    const expectedFields: Record<string, string> = {
+      "任务名称": String(q.task_name ?? "").trim(),
+      "任务类型": taskType,
+      "prompt": String(q.question ?? ""),
+      "考点rubric": formatDoubaoRubric(q.rubric),
+      "作答思路": String(q.answer_approach ?? ""),
+      "标准答案-文本": finalRefAns,
+    };
+    assertCleanExpectedFields(String(qid || r.global_idx), expectedFields);
+
+    const checksums = Object.fromEntries(
+      Object.entries(expectedFields).map(([k, v]) => [k, { length: v.length, sha256: sha256(v) }])
+    );
+    const item: any = {
+      global_idx: r.global_idx,
+      qid,
+      workflow_id: wf,
+      record_id: String(r.static["飞书record_id"] || ""),
+      expected_fields: expectedFields,
+      expected_field_checksums: checksums,
+      expected_input_files: [] as any[],
+      expected_ref_files: null as any[] | null,
+      expected_ref_policy: refCount > 0 ? "replace" : "skip",
+      expected_proof_files: null,
+      expected_proof_policy: "skip",
+      expected_protected_fields: {
+        "二级行业": String(r.static["二级行业"] || ""),
+        "L1职业簇": String(r.static["L1职业簇"] || ""),
+        "L2职业": String(r.static["L2职业"] || ""),
+      },
+      expected_completion_status: "待返修",
+      split_note: splitMeta,
+    };
+    item.manifest_sha256 = sha256(canonicalJson({
+      table: tableKey,
+      qid,
+      workflow_id: wf,
+      record_id: item.record_id,
+      expected_field_checksums: checksums,
+      input_layout: skipPdf ? "none" : combined ? "hybrid-combined" : "image-project",
+      reference_files: q.reference_files ?? [],
+      reference_sha256: sha256(rawRefAns),
+      office_properties_version: OFFICE_PROPERTIES_VERSION,
+      source_finished_at: sourceFinishedAt ?? null,
+      expected_protected_fields: item.expected_protected_fields,
+    }));
+
+    if (!dryRun) {
+      const qDir = path.join(outDir, safeSlug(acct), tableKey, qid || `idx_${r.global_idx}`, item.manifest_sha256.slice(0, 12));
+      const inDir = path.join(qDir, "input");
+      const refDir = path.join(qDir, "ref");
+      const fieldsBytes = Buffer.from(JSON.stringify({ ...expectedFields, _orig_reference_answer_len: rawRefAns.length }, null, 2) + "\n", "utf8");
+      pendingExports.push({ sourceFinishedAt, qDir, inDir, refDir, fieldsBytes, rawRefAns, needSplit, q, qid, globalIdx: r.global_idx, item });
+    }
+
+    if (!byAccount.has(acct)) byAccount.set(acct, new Map());
+    const tMap = byAccount.get(acct)!;
+    if (!tMap.has(tableKey)) tMap.set(tableKey, []);
+    tMap.get(tableKey)!.push(item);
+  }
+
+  if (!dryRun && pendingExports.length > 0) {
+    const legacyBundleSha = sha256(canonicalJson(pendingExports.map(e => e.item.manifest_sha256)));
+    prepareVersionedOutDir(outDir, legacyBundleSha);
+
+    for (const exp of pendingExports) {
+      fs.mkdirSync(exp.qDir, { recursive: true, mode: 0o700 });
+      writeFileVerified(path.join(exp.qDir, "fields.json"), exp.fieldsBytes, sha256(exp.fieldsBytes));
+      if (exp.needSplit) {
+        const fullBytes = Buffer.from(exp.rawRefAns, "utf8");
+        writeFileVerified(path.join(exp.qDir, "reference_answer_full.txt"), fullBytes, sha256(fullBytes));
+      }
+      if (!skipPdf) {
+        pdfJobs.push({ item: exp.item, wf: exp.item.workflow_id, inDir: exp.inDir, label: `${exp.qid || exp.globalIdx}` });
+      }
+      const sanitized = (exp.q.reference_files ?? []).map((item: any) => ({
         ...item,
         name: sanitizeFileName(item.name || "attachment"),
       }));
-      if (fs.readdirSync(refDir).filter(f => !f.startsWith(".") && f !== COMPANION_NAME).length === 0) {
-        const renderedFiles = await renderReferenceFiles(rawRefAns, sanitized);
+      const names = sanitized.flatMap((file:{name:string;pdf:boolean}) =>
+        file.pdf ? [file.name, file.name.slice(0,-5)+".pdf"] : [file.name]);
+      if (exp.needSplit) names.push(COMPANION_NAME);
+      const prior = resumeReferences(exp.qDir,exp.item.manifest_sha256,names);
+      if (prior) {
+        exp.item.expected_ref_files=prior;
+        exp.item.expected_ref_policy="replace";
+        continue;
+      }
+      const rendered: CachedFile[] = [];
+      if (sanitized.length) {
+        const renderedFiles = await renderReferenceFiles(exp.rawRefAns, sanitized, undefined, exp.sourceFinishedAt);
         for (const rf of renderedFiles) {
-          fs.writeFileSync(path.join(refDir, sanitizeFileName(rf.name)), rf.bytes);
+          const fname = sanitizeFileName(rf.name);
+          const p = path.join(exp.refDir, fname);
+          const digest = sha256(rf.bytes);
+          writeFileVerified(p, rf.bytes, digest);
+          rendered.push({ name: fname, path: p, size_bytes: rf.bytes.length, sha256: digest });
         }
       }
-      for (const name of fs.readdirSync(refDir).filter(f => !f.startsWith(".") && f !== COMPANION_NAME).sort()) {
-        const p = path.join(refDir, name);
-        const buf = fs.readFileSync(p);
-        rendered.push({ name, path: p, size_bytes: buf.length, sha256: sha256(buf) });
+      if (exp.needSplit) {
+        const docxPath = path.join(exp.refDir, COMPANION_NAME);
+        const source = preparedTextDocument(exp.rawRefAns, "reference");
+        const version = nextOfficeVersion(officeContentHash(source), undefined, exp.sourceFinishedAt);
+        const bytes = await buildDocx(source, {
+          attachment: {name: COMPANION_NAME, role: "标准答案-附件", version},
+        });
+        const digest = sha256(bytes);
+        writeFileVerified(docxPath, bytes, digest);
+        rendered.push({ name: COMPANION_NAME, path: docxPath, size_bytes: bytes.length, sha256: digest });
       }
-    }
-
-    if (needSplit) {
-      fs.mkdirSync(refDir, { recursive: true });
-      const docxPath = path.join(refDir, COMPANION_NAME);
-      if (!fs.existsSync(docxPath)) {
-        const bytes = await buildDocx(preparedTextDocument(rawRefAns, qid || `idx_${r.global_idx}`));
-        fs.writeFileSync(docxPath, bytes);
+      if (rendered.length) {
+        const receipt=Buffer.from(JSON.stringify({
+          version:exp.item.manifest_sha256,
+          office_properties_version:OFFICE_PROPERTIES_VERSION,
+          source_finished_at:exp.sourceFinishedAt ?? null,
+          files:rendered.map(({name,sha256})=>({name,sha256})),
+        }));
+        writeFileVerified(path.join(exp.qDir,".reference-files.json"),receipt,sha256(receipt));
       }
-      const buf = fs.readFileSync(docxPath);
-      rendered.push({ name: COMPANION_NAME, path: docxPath, size_bytes: buf.length, sha256: sha256(buf) });
+      exp.item.expected_ref_files = rendered.length > 0 ? rendered : null;
+      exp.item.expected_ref_policy = rendered.length > 0 ? "replace" : "skip";
     }
-    item.expected_ref_files = rendered.length > 0 ? rendered : null;
   }
 
-  if (!byAccount.has(acct)) byAccount.set(acct, new Map());
-  const tMap = byAccount.get(acct)!;
-  if (!tMap.has(tableKey)) tMap.set(tableKey, []);
-  tMap.get(tableKey)!.push(item);
-}
-
-if (!dryRun && pdfJobs.length > 0) {
-  let cursor = 0;
-  const failures: string[] = [];
-  const workers = Array.from({ length: Math.min(concurrency, pdfJobs.length) }, async () => {
-    while (cursor < pdfJobs.length) {
-      const idx = cursor++;
-      const job = pdfJobs[idx];
-      if (!fs.existsSync(job.inDir) || fs.readdirSync(job.inDir).filter(f => f.toLowerCase().endsWith(".pdf")).length === 0) {
-        const res = await runPdfExport(job.wf, job.inDir);
+  if (!dryRun && pdfJobs.length > 0) {
+    let cursor = 0;
+    const failures: string[] = [];
+    const workers = Array.from({ length: Math.min(concurrency, pdfJobs.length) }, async () => {
+      while (cursor < pdfJobs.length) {
+        const idx = cursor++;
+        const job = pdfJobs[idx];
+        const res = await runPdfExport(job.wf, job.inDir, combined);
         if (!res.ok) {
           failures.push(`${job.label} (${job.wf}): exit=${res.code} ${res.stderr.slice(0, 200)}`);
           continue;
         }
+        job.item.expected_input_files = res.files;
       }
-      job.item.expected_input_files = fs.readdirSync(job.inDir)
-        .filter(f => !f.startsWith(".") && f.toLowerCase().endsWith(".pdf"))
-        .sort()
-        .map(name => {
-          const p = path.join(job.inDir, name);
-          const buf = fs.readFileSync(p);
-          return { name, path: p, size_bytes: buf.length, sha256: sha256(buf) };
-        });
+    });
+    await Promise.all(workers);
+    if (failures.length > 0) {
+      throw new Error(`material-pdf 批量导出失败 (${failures.length} 项):\n${failures.join("\n")}`);
     }
-  });
-  await Promise.all(workers);
-  if (failures.length > 0) {
-    throw new Error(`material-pdf 批量导出失败 (${failures.length} 项):\n${failures.join("\n")}`);
   }
-}
 
-summary.autoBoundQidsCount = summary.autoBoundQids.length;
+  summary.autoBoundQidsCount = summary.autoBoundQids.length;
 
-for (const [acct, tMap] of [...byAccount.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-CN"))) {
-  const tables = [...tMap.entries()].map(([tKey, items]) => ({
-    ...TABLE_COORDS[tKey as keyof typeof TABLE_COORDS],
-    items,
-  }));
-  const rowTotal = tables.reduce((s, t) => s + t.items.length, 0);
-  const entry: any = { account_name: acct, tables: tables.length, rows: rowTotal };
-  if (!dryRun) {
-    fs.mkdirSync(outDir, { recursive: true });
-    const manifestPath = path.join(outDir, `account_${safeSlug(acct)}.json`);
+  for (const [acct, tMap] of [...byAccount.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-CN"))) {
+    const tables = [...tMap.entries()].map(([tKey, items]) => ({
+      ...TABLE_COORDS[tKey],
+      items,
+    }));
+    const rowTotal = tables.reduce((s, t) => s + t.items.length, 0);
+    const entry: any = { account_name: acct, tables: tables.length, rows: rowTotal };
     const login = resolveFeishuLogin(track, acct);
-    const manifest = {
-      schema: "feishu-account-submission-manifest-v2",
-      profile_id: track === "C" ? "Profile 1" : "Profile 3",
-      account_name: login.name,
-      account_title: login.title,
-      ledger_account_name: acct,
-      tables,
-    };
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
-    entry.manifest_path = manifestPath;
+    if (!dryRun) {
+      const manifestPath = path.join(outDir, `account_${safeSlug(acct)}.json`);
+      const manifest = {
+        schema: "feishu-account-submission-manifest-v2",
+        profile_id: track === "C" ? "Profile 1" : "Profile 3",
+        account_name: login.name,
+        account_title: login.title,
+        ledger_account_name: acct,
+        tables,
+      };
+      const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8");
+      writeFileVerified(manifestPath, bytes, sha256(bytes));
+      entry.manifest_path = manifestPath;
+    }
+    entry.feishu_login_name = login.name;
+    entry.feishu_login_title = login.title;
+    summary.accounts.push(entry);
   }
-  const login = resolveFeishuLogin(track, acct);
-  entry.feishu_login_name = login.name;
-  entry.feishu_login_title = login.title;
-  summary.accounts.push(entry);
+
+  console.log(JSON.stringify(summary, null, 2));
+  if (summary.genericTaskTypes.length > 0 || summary.step4NotSucceeded > 0 || summary.missingWorkflow > 0 || summary.unknownTable > 0) {
+    process.exit(2);
+  }
 }
 
-console.log(JSON.stringify(summary, null, 2));
-if (summary.genericTaskTypes.length > 0 || summary.step4NotSucceeded > 0 || summary.missingWorkflow > 0) {
-  process.exit(2);
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
 }

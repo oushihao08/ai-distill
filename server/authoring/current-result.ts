@@ -7,6 +7,7 @@ import type { Pool, PoolClient } from 'pg';
 export interface CurrentAuthoringResult {
   id: string;
   status: string;
+  finished_at?: Date | string | null;
   input: any;
   result: any;
 }
@@ -16,7 +17,7 @@ export async function readCurrentAuthoringResult(
   workflowId: string,
 ): Promise<CurrentAuthoringResult | undefined> {
   const result = await db.query<CurrentAuthoringResult>(
-    `SELECT a.id, a.status, a.input, a.result
+    `SELECT a.id, a.status, a.input, a.result, a.finished_at
      FROM ai_distill.steps s
      JOIN LATERAL (
        SELECT id, status FROM ai_distill.step_attempts

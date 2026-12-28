@@ -11,6 +11,7 @@ import {workflowStepDisplay} from '../utils/workflow-status';
 import { dateLabel, fileSize, numberedRubric } from '../utils/format';
 import { statusLabels, type Attempt, type DeliveryPackageMeta, type ProjectSkillOption, type WorkflowDetail, type Step, type RedactionProgress } from '../types/api';
 import WorkflowCustomSteps from '../components/WorkflowCustomSteps.vue';
+import ReferenceFilesPreview from '../components/ReferenceFilesPreview.vue';
 import WorkflowHookRecords from '../components/WorkflowHookRecords.vue';
 import MaterialRecordsTable from '../components/MaterialRecordsTable.vue';
 import MaterialPackageQuestionForm from '../components/MaterialPackageQuestionForm.vue';
@@ -23,7 +24,7 @@ const exportingDocx=shallowRef(false);
 const docxArchivePath=shallowRef('');
 const clearOpen=shallowRef(false);
 const withdrawArchiveOpen=shallowRef(false);
-const questionOpen=shallowRef(false);
+const questionView=shallowRef<'full'|'references'|null>(null);
 const directionOpen=shallowRef(false);
 const directionDraft=shallowRef('');
 const scenarioDraft=shallowRef('');
@@ -155,6 +156,7 @@ const deliveryPrerequisiteMessage=computed(()=>{
 const isWorkProject=computed(()=>data.value?.project.parent_name==='Work法律全场景');
 const isChuniuProject=computed(()=>data.value?.project.parent_name==='初牛');
 const isDoubaoProject=computed(()=>['豆包高经济价值','豆包高经济价值-医疗','豆包高经济价值-返修'].includes(data.value?.project.parent_name??''));
+const isDoubaoLegal=computed(()=>['豆包高经济价值','豆包高经济价值-返修'].includes(data.value?.project.parent_name??''));
 const archiveIdentityValid=computed(()=>(!archiveTaskId.value.trim()&&!archiveOrg.value.trim())||(/^LAW-\d{3,}$/.test(archiveTaskId.value.trim())&&/^[a-z0-9][a-z0-9-]{1,31}$/.test(archiveOrg.value.trim())));
 const attemptNames:Record<number,string>={1:'入库',2:'PDF文本提取（入库内部）',3:'旧规则绑定（历史）',4:'出题',8:'交付归档',9:'脱敏与检查'};
 function attemptStatusLabel(attempt:Attempt){
@@ -178,7 +180,7 @@ function questionSections(step:Step){
  const header=result.header&&typeof result.header==='object'?result.header as Record<string,unknown>:{};
  const labels:Record<string,string>={industry_l1:'一级行业',industry_l2:'二级行业',task_form:'任务形式',occupation_l1:'L1 职业簇',occupation_l2:'L2 职业'};
  const headerText=[`题目 ID：${text(result.question_id)}`,...Object.entries(labels).map(([key,label])=>`${label}：${header[key]==='single_round'?'单轮':text(header[key])}`)].join('\n');
- const rubric=['豆包高经济价值','豆包高经济价值-返修'].includes(data.value?.project.parent_name??'')?numberedRubric(result.rubric):Array.isArray(result.rubric)?result.rubric.map((item:Record<string,unknown>)=>{const m=item.metadata as Record<string,unknown>|undefined;return `${text(item.id)}（${m?.priority==='Veto'?'独立否决':`${typeof m?.score==='number'?m.score:typeof item.max_score==='number'?item.max_score:'—'}分`}）\n${text(m?.statement??item.criterion)}${item.rule?`\n${text(item.rule)}`:''}${m?`\n${JSON.stringify(m,null,2)}`:''}`;}).join('\n\n'):'';
+ const rubric=isDoubaoLegal.value?numberedRubric(result.rubric):Array.isArray(result.rubric)?result.rubric.map((item:Record<string,unknown>)=>{const m=item.metadata as Record<string,unknown>|undefined;return `${text(item.id)}（${m?.priority==='Veto'?'独立否决':`${typeof m?.score==='number'?m.score:typeof item.max_score==='number'?item.max_score:'—'}分`}）\n${text(m?.statement??item.criterion)}${item.rule?`\n${text(item.rule)}`:''}${m?`\n${JSON.stringify(m,null,2)}`:''}`;}).join('\n\n'):'';
  const workSections=result.content_contract==='work_legal_v1'?['task_metadata','input_files','deliverables','reference_outputs','research_records','task_requirements','content_status'].map((key,index)=>({title:['整题信息与等级依据','输入材料清单','成果清单','逐份完整标准成果','作者检索记录','任务能力要求','内容完成状态'][index]!,content:JSON.stringify(result[key],null,2)??'尚未保存'})):[];
  return [{title:'表头',content:headerText},{title:'任务名称',content:text(result.task_name)},{title:'任务类型',content:text(result.task_type)},{title:'题面 prompt',content:text(result.question)},{title:'考点 rubric',content:rubric||'尚未保存'},{title:'作答思路',content:text(result.answer_approach)},{title:'标准答案',content:text(result.reference_answer)},...workSections];
 }
@@ -224,9 +226,10 @@ async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArch
      <v-btn v-if="step.ordinal===1 && stepStatus(1)!=='succeeded'" color="primary" variant="flat" :loading="submitting" :disabled="submitting || data?.attempts.some(a=>[1,2].includes(a.ordinal) && ['waiting','running'].includes(a.status))" @click="intake">入库</v-btn>
      <v-btn v-if="step.ordinal===9" color="primary" variant="flat" :loading="submitting" :disabled="submitting || stepStatus(1)!=='succeeded' || stepStatus(9)==='succeeded' || data?.attempts.some(a=>a.ordinal===9 && ['waiting','running'].includes(a.status))" @click="redact">脱敏</v-btn>
         <Row v-if="step.ordinal===4 && step.status==='succeeded' && step.result" >
-      <v-btn color="secondary" variant="outlined" @click="questionOpen=true">查看完整题目</v-btn>
+      <v-btn color="secondary" variant="outlined" @click="questionView='full'">查看完整题目</v-btn>
       <v-btn color="primary" variant="outlined" @click="goToDelivery">前往交付</v-btn>
      </Row>
+  <v-btn v-if="step.ordinal===4 && isDoubaoLegal" color="secondary" variant="outlined" @click="questionView='references'">标准答案-附件</v-btn>
   <v-select v-if="step.ordinal===4 && projectSkills.length>1" v-model="selectedSkillPath" :items="projectSkills" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择本次出题 Skill" hide-details :disabled="authorDisabled" class="min-w-220px max-w-320px" />
   <v-btn v-if="step.ordinal===4" color="primary" variant="flat" :loading="submitting" :disabled="authorDisabled" @click="author">{{ hasSucceededAuthoring ? '重新生成题目' : '生成题目' }}</v-btn>
    <Column v-if="step.ordinal===8" :gap="8" class="w-full"><Row v-if="isWorkProject" stack-on-mobile :gap="8"><v-text-field v-model="archiveTaskId" label="Harbor task_id（选填）" placeholder="LAW-001" hint="生成Siriser五件套无需填写；仅额外转换Harbor时使用。" persistent-hint :disabled="submitting" /><v-text-field v-model="archiveOrg" label="Harbor org（选填）" placeholder="小写字母或数字" hint="与task_id成对填写；无值时留空。" persistent-hint :disabled="submitting" /></Row><Row wrap y="center" :gap="8"><v-btn color="primary" variant="flat" :loading="submitting" :disabled="publishDisabled||(isWorkProject&&!archiveIdentityValid)" @click="publish(false)">{{ step.status==='succeeded' ? '已归档' : '归档题目并执行项目交付' }}</v-btn><v-btn v-if="(deliveryMeta?.allow_pilot_skip_publish || isChuniuProject) && step.status!=='succeeded'" color="secondary" variant="outlined" :loading="submitting" :disabled="publishDisabled" @click="publish(true)">{{ isChuniuProject ? '按 L3 豁免实跑归档' : '豁免实跑试归档' }}</v-btn><v-btn v-if="isDoubaoProject && stepStatus(4)==='succeeded' && !archived" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu||activeTask" @click="syncFeishu('draft')">同步飞书草稿</v-btn><v-btn v-if="isDoubaoProject && step.status==='succeeded'" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu" @click="syncFeishu('archived')">补传飞书</v-btn><v-btn v-if="step.status==='succeeded'" color="error" variant="outlined" :disabled="submitting" @click="withdrawArchiveOpen=true">撤回归档</v-btn><v-btn v-if="step.status==='succeeded' && deliveryMeta?.has_package" :href="`/api/workflows/${data.workflow.id}/delivery-package`" color="primary" variant="outlined">{{ deliveryMeta.download_label }}</v-btn><v-btn v-else-if="isWorkProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/siriser-zip`" color="primary" variant="outlined">下载五件套 ZIP</v-btn><v-btn v-else-if="isChuniuProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/chuniu-zip`" color="primary" variant="outlined">下载初牛交付包 ZIP</v-btn><v-btn v-if="step.status==='succeeded' && step.result?.archive_workbook" :href="`/api/workflows/${data.workflow.id}/archive-xlsx`" color="secondary" variant="outlined">下载本题归档 Excel</v-btn><span v-if="step.status==='succeeded' && step.result?.delivery" class="text-xs text-muted">{{ deliveryLabel(step) }}</span></Row></Column>
@@ -276,18 +279,23 @@ async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArch
   </Row>
   <v-dialog v-model="clearOpen" max-width="560"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">重置整条工作流</h2><p class="text-sm text-muted">删除本题从入库到发布的处理数据：材料记录、提取与脱敏文本、规则绑定、全部步骤结果和执行历史，以及本机管理目录中的附件副本、产物和提取缓存。只含本题的导出也会删除；包含其他题目的导出会标记为过期，以免影响其他题目。项目题目目录中的原始文件和本题来源清单会保留，可重新入库；单独上传的材料需重新上传。运行中的任务未结束时不能重置。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="clearOpen=false">取消</v-btn><v-btn color="error" :loading="submitting" @click="clearGenerated">确认重置</v-btn></Row></Column></v-dialog>
   <v-dialog v-model="withdrawArchiveOpen" max-width="520"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">撤回当前归档</h2><p class="text-sm text-muted">撤回后本题不再显示为已归档，归档文件和归档历史会保留；需要时可以重新归档。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="withdrawArchiveOpen=false">取消</v-btn><v-btn color="error" :loading="submitting" @click="withdrawArchive">确认撤回</v-btn></Row></Column></v-dialog>
-  <v-dialog v-model="questionOpen" max-width="1100" scrollable>
-   <v-card v-if="authoredStep" class="surface-card">
-    <v-card-title><Row x="between" y="center" :gap="12"><h2 class="section-title">完整题目</h2><v-btn icon="$close" aria-label="关闭完整题目" variant="text" @click="questionOpen=false" /></Row></v-card-title>
+  <v-dialog :model-value="questionView!==null" @update:model-value="questionView=null" max-width="1100" scrollable>
+   <v-card v-if="authoredStep && questionView" class="surface-card">
+    <v-card-title><Row x="between" y="center" :gap="12"><h2 class="section-title">{{ questionView==='references' ? '标准答案-附件' : '完整题目' }}</h2><v-btn icon="$close" aria-label="关闭" variant="text" @click="questionView=null" /></Row></v-card-title>
     <v-card-text>
      <Column :gap="24">
-      <section v-for="section in questionSections(authoredStep)" :key="section.title">
+      <section v-for="section in questionView==='full' ? questionSections(authoredStep) : []" :key="section.title">
        <h3 class="text-base font-semibold text-ink-heading mb-8">{{ section.title }}</h3>
        <p class="text-sm whitespace-pre-wrap break-words">{{ section.content }}</p>
       </section>
+      <section v-if="isDoubaoLegal">
+       <h3 v-if="questionView==='full'" class="text-base font-semibold text-ink-heading mb-8">标准答案-附件</h3>
+       <ReferenceFilesPreview :detail="data" />
+       <v-btn v-if="stepStatus(8)==='succeeded' && deliveryMeta?.has_package" :href="`/api/workflows/${data.workflow.id}/delivery-package`" color="primary" variant="outlined" class="mt-12">{{ deliveryMeta.download_label }}</v-btn>
+      </section>
      </Column>
     </v-card-text>
-    <v-card-actions><v-spacer /><v-btn color="secondary" @click="questionOpen=false">关闭</v-btn></v-card-actions>
+    <v-card-actions><v-spacer /><v-btn color="secondary" @click="questionView=null">关闭</v-btn></v-card-actions>
    </v-card>
   </v-dialog>
   <v-dialog v-model="materialOpen" max-width="520"><MaterialEditor v-if="materialOpen" :workflow-id="data.workflow.id" @saved="refresh" @close="materialOpen=false" /></v-dialog>

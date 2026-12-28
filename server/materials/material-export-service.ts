@@ -8,6 +8,7 @@ import { lstat, readFile, realpath, rename, rm, writeFile } from 'node:fs/promis
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HTTPException } from 'hono/http-exception';
 import type { Pool } from 'pg';
+import { materialDocxLayout } from '../lifecycle/material-docx';
 import { buildDeterministicPreparedHybridPdfVolumes } from '../project-cage/deterministic-materials';
 import {
   COMBINED_MATERIAL_PDF_STEM,
@@ -18,6 +19,7 @@ import {
   exportCurrentMaterialDocx,
   questionResultDirectory,
   readCurrentRedactionForDocx,
+  sourceVolumeSections,
   resolveWorkflowExportQuestionLabel,
 } from './redacted-docx-export';
 
@@ -209,7 +211,8 @@ export async function exportCurrentMaterialPdf(
   if (redaction.preparation_applied && !redaction.prepared_documents?.length) {
     throw new HTTPException(409, { message: '材料整理结果没有可见文书，不能生成混合 PDF' });
   }
-  const preparedDocs =
+  const bySource = materialDocxLayout(wfRow) === 'source';
+  const preparedDocs = bySource ? sourceVolumeSections(redaction) :
     Array.isArray(redaction.prepared_documents) && redaction.prepared_documents.length > 0
       ? redaction.prepared_documents
       : [
@@ -224,6 +227,7 @@ export async function exportCurrentMaterialPdf(
     [{ id: workflowId, prepared_documents: preparedDocs }],
     {
       emptyErrorLabel: '导出合册混合 PDF 失败：可用材料正文为空',
+      ...(bySource ? { includeSectionHeadings: false } : {}),
       ...(options.hybridCacheDir ? { cacheDir: options.hybridCacheDir } : {}),
     },
   );

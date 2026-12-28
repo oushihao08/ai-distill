@@ -90,7 +90,7 @@ test('入库→脱敏→出题→项目交付顺序串联',async()=>{
  const {installLibraryBlob,readLibraryBlob}=await import('../material-library/storage');const {extractLocalDocument}=await import('../materials/document');
  const {runAuthoring}=await import('../authoring/executor');
  const {LifecycleRegistry}=await import('./registry');const {executeProjectDelivery}=await import('./project-delivery');const {completeProjectPublication}=await import('./publication');
- for(const projectKey of ['普通项目','豆包高经济价值','Work法律全场景']){
+ for(const projectKey of ['普通项目','豆包高经济价值','豆包高经济价值-返修','Work法律全场景']){
   const root=await mkdtemp(join(tmpdir(),'lifecycle-chain-')),events:string[]=[],registry=new LifecycleRegistry();
   for(const stage of ['intake','redact','authoring','delivery'])for(const event of ['before','committed'] as const)registry.register({id:`${stage}-${event}`,stage,event,project_key:projectKey,run:()=>{events.push(`${stage}.${event}`);}});
   async function step<T>(stage:string,run:()=>Promise<T>):Promise<T>{
@@ -112,7 +112,7 @@ test('入库→脱敏→出题→项目交付顺序串联',async()=>{
     await executeProjectDelivery(projectKey,{delivery:{mode:'noop',digest:'synthetic'},input:{question:author.draft} as any,outputDir:root,archive:{pool:{} as any,workflowId:'synthetic',storageRoot:root,frozen:{}},prepare:async()=>{prepared=true;},deliver:async()=>{expect(prepared).toBe(true);delivered=true;},checkpoint:async run=>{await run();}});
     expect(delivered).toBe(true);archived=true;
     await completeProjectPublication(projectKey,{pool:{} as any,workflowId:'synthetic',root,exportsRoot:root,signal:new AbortController().signal,sync:(async()=>{expect(archived).toBe(true);uploaded=true;return{status:'succeeded'};}) as any});
-    expect(uploaded).toBe(projectKey==='豆包高经济价值');
+    expect(uploaded).toBe(projectKey==='豆包高经济价值'||projectKey==='豆包高经济价值-返修');
    });
    expect(events).toEqual(['intake','redact','authoring','delivery'].flatMap(stage=>[`${stage}.before`,`${stage}.committed`]));
   }finally{await rm(root,{recursive:true,force:true});}

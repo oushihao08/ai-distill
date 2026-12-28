@@ -89,10 +89,11 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   workflow authoring restore --workflow UUID --attempt UUID | workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID
   workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)（豆包旧题缺分件声明时，用含 reference_files 的完整同源题包新增尝试）
   workflow publish --workflow UUID [--task-id ID --org ORG] [--pilot-skip-optional] | workflow archive withdraw --workflow UUID | workflow library-history --workflow UUID
-  workflow delivery-package meta --workflow UUID | workflow delivery-package download --workflow UUID --out 新路径
-  workflow public-input export --workflow UUID --out-dir 新目录（豆包送测只取题面与案卷，私有标答按出题时的结构在步骤 8 生成文件）
+  豆包法律普通与返修项目使用同一 workflow publish，按各期目标同步，独立核对 workflow delivery show。
+  workflow delivery-package meta --workflow UUID（豆包标答题版完成时间 metadata.authoring_finished_at、封包时间 metadata.packaged_at、分件来源 metadata.office_versions[].office.source_finished_at、属性版本 metadata.office_properties_version） | workflow delivery-package download --workflow UUID --out 新路径（步骤 8 按 internal_review 生成内部审改件）
+  workflow public-input export --workflow UUID [--combined] --out-dir 新目录（豆包法律及返修默认按冻结原附件分卷，显式合册；豆包送测只取题面与案卷，私有标答按出题时的结构在步骤 8 生成文件）
   workflow deleted-sources --project UUID --ids UUID,... | workflow restore-deleted --project UUID --deleted-after ISO --expected-count N
-  workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录] | workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录] | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
+  workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录]（逐件版本见 artifacts[].office） | workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录] | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
   custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] [--execution-timeout 2h|0 | --no-timeout] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
   workflow hooks show --workflow UUID | hook retry --hook UUID [--acknowledge-side-effects] | attempt resume-hooks --attempt UUID [--acknowledge-side-effects]
   material text --workflow UUID --material UUID --redacted-only | material download --material UUID --out 新路径
@@ -106,6 +107,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   step dispatch author_question | dispatch pipeline 所有项目的本地作者均以所选 Skill 目录为工作目录，--skill-path 可覆盖本次选择。
   --skill-path 选择出题 Skill，Codex / AGY 默认 highest 注入该目录全部 UTF-8 文本，二进制按路径与 SHA-256 引用。
   step dispatch author_question --authoring-mode 仅指定本次本地作者模式，默认 standard。goal 优先冻结主项目 GOAL.md，缺省沿用 SKILL.md。
+  macOS 本地 Codex 默认工作区由 Worker 自动优先使用可执行的 Homebrew Python 3.12，无需派发参数。
   ALE专家出题预演默认关闭阶段一红黄牌深审，直接执行盲测（日常单模 --preset pilot_platform_2slots，正式双模 --preset formal_platform_3slots；仅显式选 stage1_review_only / formal_platform_redteam_5slots 或传 enable_stage1_review:true 时启用红黄牌）。
   dispatch preview (--file 清单.json | --url https://清单地址) | dispatch start (--file 清单.json | --url https://清单地址) [--wait [--timeout 6h]] | dispatch wait --batch UUID [--timeout 6h]
   dispatch list | dispatch show --batch UUID [--summary | --state 状态] | dispatch stop|events --batch UUID [--after N] | dispatch limits --batch UUID --file 容量.json
@@ -129,8 +131,8 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   feishu draft-sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
   feishu sync --workflow UUID [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material]
   feishu sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
-  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开PDF目录 --answer-dir 标答目录 --out-dir 新快照目录
-  feishu local-check --manifest 快照目录/manifest.json
+  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开原生案卷目录 [--answer-dir 标答目录 | --plain-text-answer | --public-only] [--proof-dir 证明材料目录] [--max-input-bytes 15000000] --out-dir 新快照目录
+  feishu local-check --manifest 快照目录/manifest.json [--max-input-bytes 15000000]
   feishu local-sync --manifest 清单.json [--manifest-sha256 已确认的V2摘要] --out 新回执.json --base-token BASE --table TABLE
 `;
 
@@ -141,7 +143,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout'].includes(key)) flags.set(key,true);
+    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','public-only'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -262,7 +264,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'workflow authoring check-ale-draft':['workspace'],'workflow authoring restore':['workflow','attempt'],'workflow authoring select':['workflow','attempt','expected-latest-attempt'],'workflow authoring recover-draft':['workflow','attempt','inspect','file'],
       'workflow publish':['workflow','task-id','org','pilot-skip-optional'],'workflow archive withdraw':['workflow'],'workflow library-history':['workflow'],
       'workflow delivery-package meta':['workflow'],'workflow delivery-package download':['workflow','out'],
-      'workflow public-input export':['workflow','out-dir'],
+      'workflow public-input export':['workflow','combined','out-dir'],
       'workflow deleted-sources':['project','ids'],'workflow restore-deleted':['project','deleted-after','expected-count'],
       'workflow material-docx generate':['workflow','combined','out-dir'],'workflow material-pdf generate':['workflow','mode','combined','out-dir'],'workflow redacted-docx generate':['workflow'],
       'workflow material-image-docx download':['workflow','out','preparation'],
@@ -286,8 +288,8 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
-      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','out-dir'],
-      'feishu local-check':['manifest'],
+      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','public-only','max-input-bytes','out-dir'],
+      'feishu local-check':['manifest','max-input-bytes'],
       'feishu local-sync':['manifest','manifest-sha256','out','base-token','table'],
       'feishu table create':['project','name','base-token'],'feishu sync':['workflow','base-token','table','attachment-format','combined-material'],
       'feishu sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
@@ -358,13 +360,21 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       };
     };
     if(command==='feishu local-pack'){
+      const maxInputBytes=flags.has('max-input-bytes')?Number(required('max-input-bytes')):undefined;
       return {outcome:'complete',data:await packLocalQuestion({
         workflow:uuid('workflow'),attempt:uuid('attempt'),file:required('file'),
-        inputDir:required('input-dir'),answerDir:required('answer-dir'),outDir:required('out-dir'),
+        inputDir:required('input-dir'),
+        answerDir:flags.has('answer-dir')?required('answer-dir'):undefined,
+        proofDir:flags.has('proof-dir')?required('proof-dir'):undefined,
+        plainTextAnswer:flags.get('plain-text-answer')===true,
+        publicOnly:flags.get('public-only')===true,
+        maxInputBytes,
+        outDir:required('out-dir'),
       })};
     }
     if(command==='feishu local-check'){
-      return {outcome:'complete',data:await checkLocalQuestion(required('manifest'))};
+      const maxInputBytes=flags.has('max-input-bytes')?Number(required('max-input-bytes')):undefined;
+      return {outcome:'complete',data:await checkLocalQuestion(required('manifest'),{maxInputBytes})};
     }
     if(command==='feishu local-sync'){
       const target=feishuTarget(flags.get('base-token'),flags.get('table'));
@@ -529,7 +539,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       case 'workflow public-input export': {
         const workflow_id=uuid('workflow');
         const out=required('out-dir');
-        const bytes=await api.download(`/api/workflows/${workflow_id}/public-input`,signal,'POST');
+        const bytes=await api.download(`/api/workflows/${workflow_id}/public-input${flags.has('combined')?'?combined=true':''}`,signal,'POST');
         data={workflow_id,...await savePublicInput(bytes,out)};
         break;
       }

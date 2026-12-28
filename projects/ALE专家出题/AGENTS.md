@@ -23,6 +23,8 @@
      - `skills/life_science/`：生命科学科研垂类（覆盖官方 `"Biology"` `BIO-01..06` 与 `"Life"` `LIFE-01..06` 共 12 个二级子方向，按真实科研载体分流为原生 `.tsv/.csv` 矩阵 + 活公式 `.xlsx` + 科研 `.docx`，严格对齐 `生命科学垂类真人质检与红黄牌判定标准.md` 与纯 Python BGZF `.bam`/.tar.gz 解析能力）；
      - `skills/life_health/`：生命科学与医疗健康全栈垂类（精确映射官方 `"Health"` `HEA-01..07`、`"Life"` `LIFE-01..06`、`"Biology"` `BIO-01..06` 共 19 个二级子方向）；
      - `skills/manufacturing/`：制造与工业工程垂类（严禁填目录外 `"制造"`，按工程实质精确映射至官方 `"Robotics"` `ROB-01..05`、`"Electronic Engineering"` `EE-01..06`、`"Chemistry"` `CHE-03/05/06`、`"芯片"` `CHIP-01..06`、`"Math"` `MTH-02/03`、`"金融"` `FIN-02`、`"Life"` `LIFE-03`；单批 `1..5` 题严格锁定同一 `domain_l1`）。
+   - 本项目步骤 4 支持 `--authoring-mode goal`（冻结同级 [`GOAL.md`](GOAL.md)，Unicode 字符数控制在 `CODEX_GOAL_MAX_CHARS=4000` 内以兼容 Codex 与 AGY）；作者工作目录 `cwd` 为只读 Skill 源目录，输入清单与默认 `db_text` 附件（`input/attachments/附件N.txt`；切模/原件直通为 `input/raw/*`）位于 `delivery.json` 父目录 `<author_dir>`，唯一可写目录为 `<author_dir>/output/`。
+   - `skills/legal/` 当前为 `2026.12.27.42` 三层正交精简架构（`references/01-出题前方向激活.md` → `02-出题建构与公开边界.md` / `03-实件与分层原子评分.md` → `04-出题后质检与一次直改.md`），零时长/轮次配额，严守 `>=20` 条八栏单事实二元原子 100 分判据。
    - `materials/`（存放 [`ALE专家出题指南.html`](materials/ALE专家出题指南.html)）与 `skills/<垂类>/` 完整文件集参与任务指纹计算，**严禁**在其内部新建 `README.md`、草稿、测试产物或符号链接；`来源/` 仅存立项原始 Word 与解包备份，不进入任何题目附件或交付包。
    - `scripts/office_lint.py` 与各垂类 `skills/{legal,life_science,life_health,manufacturing}/assets/office_lint.py` 均由 `scripts/cage-tools.json` 从唯一母版 `server/project-cage/python/office_lint.py` 自动同步并逐字节核验同源一致。
 

@@ -8,6 +8,7 @@ import { api } from '../api/client';
 import { dateLabel, numberedRubric } from '../utils/format';
 import { statusLabels, type Material, type WorkflowDetail } from '../types/api';
 import StepResultTable from './StepResultTable.vue';
+import ReferenceFilesPreview from './ReferenceFilesPreview.vue';
 
 interface RedactedText { material:Material; redaction_status:'redacted'; redacted_text:string; redacted_pages?:{page:number;text:string}[] }
 const props=withDefaults(defineProps<{workflowId:string;title:string;detailLabel?:string}>(),{detailLabel:'题目详情'});
@@ -16,7 +17,7 @@ const open=shallowRef(true);
 const detail=shallowRef<WorkflowDetail>();
 const loading=shallowRef(false);
 const error=shallowRef('');
-const tab=shallowRef<'basic'|'attachments'|'question'|'other'>('basic');
+const tab=shallowRef<'basic'|'attachments'|'question'|'references'|'other'>('basic');
 const selectedMaterialId=shallowRef('');
 const attachment=shallowRef<RedactedText>();
 const attachmentBusy=shallowRef(false);
@@ -29,18 +30,19 @@ const attempts=computed(()=>detail.value?.attempts??[]);
 const executionHistory=computed(()=>attempts.value
  .filter(item=>[4,8].includes(item.ordinal))
  .sort((a,b)=>Date.parse(b.started_at)-Date.parse(a.started_at)));
+const isDoubaoLegal=computed(()=>['豆包高经济价值','豆包高经济价值-返修'].includes(detail.value?.project.parent_name??''));
 const questionSections=computed(()=>[
  {label:'表头',value:question.value.header??'尚未保存'},
  {label:'任务名称',value:question.value.task_name||'尚未保存'},
  {label:'任务类型',value:question.value.task_type||'尚未保存'},
  {label:'prompt',value:question.value.question||'尚未保存'},
- {label:'考点 rubric',value:(detail.value?.project.parent_name==='豆包高经济价值'?numberedRubric(question.value.rubric):question.value.rubric)??'尚未保存'},
+ {label:'考点 rubric',value:(isDoubaoLegal.value?numberedRubric(question.value.rubric):question.value.rubric)??'尚未保存'},
  {label:'作答思路',value:question.value.answer_approach||'尚未保存'},
  {label:'标准答案-文本',value:question.value.reference_answer||'尚未保存'},
 ]);
 const primaryQuestionFields=new Set(['header','task_name','task_type','question','rubric','answer_approach','reference_answer']);
 const otherQuestionInformation=computed(()=>Object.fromEntries(
- Object.entries(question.value).filter(([key,value])=>!primaryQuestionFields.has(key)&&value!==undefined&&value!==null&&value!==''),
+ Object.entries(question.value).filter(([key,value])=>!primaryQuestionFields.has(key)&&!(isDoubaoLegal.value&&key==='reference_files')&&value!==undefined&&value!==null&&value!==''),
 ));
 const stepNames:Record<number,string>={4:'出题',8:'交付归档'};
 function durationLabel(startedAt:string,finishedAt:string|null){
@@ -51,6 +53,7 @@ function durationLabel(startedAt:string,finishedAt:string|null){
  return `${minutes} 分 ${remaining} 秒`;
 }
 watch(()=>props.workflowId,async(workflowId,_previous,onCleanup)=>{
+ tab.value='basic';
  const controller=new AbortController();onCleanup(()=>controller.abort());
  try{loading.value=true;error.value='';detail.value=await api<WorkflowDetail>(`/workflows/${workflowId}`,{signal:controller.signal});selectedMaterialId.value=materials.value[0]?.id??'';}
  catch(cause){if(!controller.signal.aborted)error.value=cause instanceof Error?cause.message:'读取题目详情失败';}
@@ -74,7 +77,7 @@ watch(open,value=>{if(!value)emit('close');});
     <v-alert v-if="error" type="error" density="compact">{{ error }}</v-alert>
     <p v-else-if="loading&&!detail" class="text-sm text-muted">正在读取题目内容…</p>
     <template v-else-if="detail">
-     <v-tabs v-model="tab" color="primary" density="compact" class="mb-12"><v-tab value="basic">基础信息</v-tab><v-tab value="attachments">附件全文</v-tab><v-tab value="question">完整题目</v-tab><v-tab value="other">其他信息</v-tab></v-tabs>
+     <v-tabs v-model="tab" color="primary" density="compact" class="mb-12"><v-tab value="basic">基础信息</v-tab><v-tab value="attachments">附件全文</v-tab><v-tab value="question">完整题目</v-tab><v-tab v-if="isDoubaoLegal" value="references">标准答案-附件</v-tab><v-tab value="other">其他信息</v-tab></v-tabs>
      <Column v-if="tab==='basic'" class="max-h-[68vh] overflow-y-auto" :gap="16">
       <section class="surface-panel p-16">
        <h3 class="mb-12 text-sm font-semibold">当前记录</h3>
@@ -94,9 +97,10 @@ watch(open,value=>{if(!value)emit('close');});
       <p v-else-if="!materials.length" class="text-sm text-muted">此题目没有当前附件。</p>
       <Column v-else-if="attachment" class="surface-panel max-h-[62vh] overflow-y-auto p-16" :gap="12"><span class="text-xs text-muted">{{ attachment.material.original_name }} · 已脱敏</span><pre class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ attachment.redacted_text }}</pre></Column>
      </Column>
-     <Column v-else-if="tab==='question'" class="surface-panel max-h-[68vh] overflow-y-auto p-16" :gap="16">
-      <Column v-for="section in questionSections" :key="section.label" :gap="8"><h3 class="text-sm font-semibold">{{ section.label }}</h3><pre v-if="typeof section.value==='string'" class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ section.value }}</pre><StepResultTable v-else-if="section.value" :value="section.value" /></Column>
-      <p v-if="!questionSections.length" class="text-sm text-muted">当前没有已保存的完整题目包。</p>
+     <Column v-else-if="tab==='question'||tab==='references'" class="surface-panel max-h-[68vh] overflow-y-auto p-16" :gap="16">
+      <Column v-for="section in tab==='question' ? questionSections : []" :key="section.label" :gap="8"><h3 class="text-sm font-semibold">{{ section.label }}</h3><pre v-if="typeof section.value==='string'" class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ section.value }}</pre><StepResultTable v-else-if="section.value" :value="section.value" /></Column>
+      <h3 v-if="isDoubaoLegal && tab==='question'" class="text-sm font-semibold">标准答案-附件</h3>
+      <ReferenceFilesPreview v-if="isDoubaoLegal" :detail="detail" />
      </Column>
      <Column v-else-if="tab==='other'" class="surface-panel max-h-[68vh] overflow-y-auto p-16" :gap="12">
       <StepResultTable v-if="Object.keys(otherQuestionInformation).length" :value="otherQuestionInformation" />

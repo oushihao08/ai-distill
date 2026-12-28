@@ -3,6 +3,7 @@
  * 关键入口：`resolveProjectDelivery()` 固定脚本版本；`loadProjectArchive()`读取可选项目准备入口；`runProjectDelivery()`执行交付。
  * 使用场景：`publishWorkflow()` 在写入 ordinal 8 成功状态前调用；未配置脚本时直接返回，不生成项目专属产物。
  */
+import {DOUBAO_PROJECT_KEY,DOUBAO_REVISION_PROJECT_KEY} from '../lifecycle/projects/doubao';
 import {logEvent} from '../logging';
 import type {RedactedDocumentStructure} from '../materials/redacted-docx';
 import {spawn} from 'node:child_process';
@@ -23,7 +24,7 @@ export interface ProjectArchiveModule {
  readConfig?:(pool:Pick<Pool,'query'>,projectId:string,workflowId:string)=>Promise<{model:string;reasoning_effort:string}|null>;
  prepare?:(input:DeliveryInput,context:ProjectArchiveContext)=>Promise<void>;
 }
-export interface DeliveryInput {version:1;project_id:string;workflow_id:string;title:string;source_digest:string;delivery_digest:string;question_version:string;rubric_version:string;question:{content_contract?:string;task_metadata?:unknown;input_files?:unknown;deliverables?:unknown;reference_outputs?:unknown;research_records?:unknown;task_requirements?:unknown;content_status?:unknown;delivery_identity?:{task_id:string;org:string};task_name:unknown;task_type:unknown;header:unknown;question:unknown;attachment_ids:unknown;rubric:unknown;answer_approach:unknown;reference_answer:unknown;reference_files?:unknown;scoring_policy?:unknown};acceptance:unknown;attachments:{id:string;sha256:string;name:string;text:string;material_mode?:'redacted'|'original';selected_materials?:boolean;documents?:RedactedDocumentStructure[];prepared_documents?:{id:string;title:string;text:string;document?:RedactedDocumentStructure}[];original_files?:{name:string;sha256:string;content_base64:string}[]}[];simulation?:{deliverable_type:'F1'|'F2'|'F3'|'F4'|'F5';deliverable_title:string;deliverable_markdown:string;harbor_files:{path:string;markdown:string;sheets:{name:string;columns:string[];rows:(string|number|boolean)[][]}[]}[];research_entries:{id:string;query:string;title:string;url:string;finding:string;version_or_date:string;used_in:string}[];unresolved:string[];generated_at:string;model:string;reasoning_effort:string;actual_search_queries:string[];actually_opened_urls:string[]}}
+export interface DeliveryInput {version:1;authoring_finished_at?:string;project_id:string;workflow_id:string;title:string;source_digest:string;delivery_digest:string;question_version:string;rubric_version:string;question:{content_contract?:string;task_metadata?:unknown;input_files?:unknown;deliverables?:unknown;reference_outputs?:unknown;research_records?:unknown;task_requirements?:unknown;content_status?:unknown;delivery_identity?:{task_id:string;org:string};task_name:unknown;task_type:unknown;header:unknown;question:unknown;attachment_ids:unknown;rubric:unknown;answer_approach:unknown;reference_answer:unknown;reference_files?:unknown;scoring_policy?:unknown};acceptance:unknown;attachments:{id:string;sha256:string;name:string;text:string;material_mode?:'redacted'|'original';selected_materials?:boolean;documents?:RedactedDocumentStructure[];prepared_documents?:{id:string;title:string;text:string;document?:RedactedDocumentStructure}[];original_files?:{name:string;sha256:string;content_base64:string}[]}[];simulation?:{deliverable_type:'F1'|'F2'|'F3'|'F4'|'F5';deliverable_title:string;deliverable_markdown:string;harbor_files:{path:string;markdown:string;sheets:{name:string;columns:string[];rows:(string|number|boolean)[][]}[]}[];research_entries:{id:string;query:string;title:string;url:string;finding:string;version_or_date:string;used_in:string}[];unresolved:string[];generated_at:string;model:string;reasoning_effort:string;actual_search_queries:string[];actually_opened_urls:string[]}}
 
 async function deliveryFiles(projectRoot:string,entry:string){
  const files:{path:string;sha256:string}[]=[];
@@ -68,10 +69,10 @@ async function deliveryFiles(projectRoot:string,entry:string){
 export async function resolveProjectDelivery(parentName:unknown):Promise<ProjectDelivery>{
  const noop:ProjectDelivery={mode:'noop',digest:sha256('project-delivery-noop-v1')};
  if(typeof parentName!=='string'||!parentName||basename(parentName)!==parentName||parentName==='.'||parentName==='..')return noop;
- let root=join(projectsRoot,parentName);
- if(parentName==='ALE'||parentName==='豆包高经济价值-返修'){
+ let root=join(projectsRoot,parentName===DOUBAO_REVISION_PROJECT_KEY?DOUBAO_PROJECT_KEY:parentName);
+ if(parentName==='ALE'){
   try{await lstat(root);}catch(error){
-   if((error as NodeJS.ErrnoException).code==='ENOENT')root=join(projectsRoot,parentName==='ALE'?'阿里ALE':'豆包高经济价值');
+   if((error as NodeJS.ErrnoException).code==='ENOENT')root=join(projectsRoot,'阿里ALE');
    else throw error;
   }
  }

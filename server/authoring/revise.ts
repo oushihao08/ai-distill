@@ -1,4 +1,5 @@
 /** 职责：显式修订豆包题目开头措辞及分类；HTTP/CLI调用，保留原尝试和冻结来源，生成新版本并使后续结果失效。 */
+import {DOUBAO_LEGAL_PROJECT_KEYS} from '../lifecycle/projects/doubao';
 import type {Pool} from 'pg';
 import {HTTPException} from 'hono/http-exception';
 import {createHash,randomUUID} from 'node:crypto';
@@ -19,7 +20,7 @@ export async function reviseQuestionOpening(pool:Pool,workflowId:string,raw:unkn
   await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='2s'");
   const w=(await db.query(`SELECT w.project_id,w.title,p.parent_name FROM ai_distill.workflows w JOIN ai_distill.projects p ON p.id=w.project_id WHERE w.id=$1 AND w.deleted_at IS NULL AND p.deleted_at IS NULL AND w.workflow_kind='question' FOR UPDATE OF w`,[workflowId])).rows[0];
   if(!w)throw new HTTPException(404,{message:'题目不存在'});
-  if(w.parent_name!=='豆包高经济价值')throw new HTTPException(409,{message:'当前修订入口仅适用于豆包项目'});
+  if(!DOUBAO_LEGAL_PROJECT_KEYS.includes(w.parent_name))throw new HTTPException(409,{message:'当前修订入口仅适用于豆包项目'});
   // 同步与修订共用事务锁，防止外部写入期间题目变化。
   if(!(await db.query("SELECT pg_try_advisory_xact_lock(hashtext('feishu-workflow-v2'),hashtext($1)) AS locked",[workflowId])).rows[0]?.locked)throw new HTTPException(409,{message:'题目正在同步'});
   if((await db.query("SELECT 1 FROM ai_distill.steps WHERE workflow_id=$1 AND ordinal=8 AND status='succeeded'",[workflowId])).rowCount)throw new HTTPException(409,{message:'已归档题目须先撤回归档'});
@@ -36,7 +37,7 @@ export async function reviseQuestionOpening(pool:Pool,workflowId:string,raw:unkn
   })).digest('hex');
   const result={...q,question,task_type:taskType,question_version:version,manual_revision:{attempt_id:id,source_attempt_id:source.id,previous_question_version:q.question_version,previous_rubric_version:q.rubric_version,before:{question:q.question,task_type:q.task_type},reason:v.reason,created_at:new Date().toISOString()}};
   await db.query(`INSERT INTO ai_distill.step_attempts(id,workflow_id,ordinal,attempt,status,input,config,result,finished_at) SELECT $1,$2,4,COALESCE(MAX(attempt),0)+1,'succeeded',$3,$4,$5,now() FROM ai_distill.step_attempts WHERE workflow_id=$2 AND ordinal=4`,[id,workflowId,JSON.stringify(source.input),JSON.stringify({...source.config,execution_kind:'manual_revision'}),JSON.stringify(result)]);
-  const content=renderPublicQuestionPackage({question:w.title,project_name:'豆包高经济价值',source_files:source.input.source_files??[]},result);
+  const content=renderPublicQuestionPackage({question:w.title,project_name:w.parent_name,source_files:source.input.source_files??[]},result);
   await db.query(`INSERT INTO ai_distill.artifacts(id,workflow_id,attempt_id,kind,storage_path,sha256,size_bytes,content) VALUES($1,$2,$3,'authored_question',$4,$5,$6,$7)`,[randomUUID(),workflowId,id,`${workflowId}/${id}/authored_question.md`,createHash('sha256').update(content).digest('hex'),Buffer.byteLength(content),content]);
   await db.query("UPDATE ai_distill.steps SET result=$2,error=NULL,finished_at=now() WHERE workflow_id=$1 AND ordinal=4",[workflowId,JSON.stringify(result)]);
   await db.query("UPDATE ai_distill.steps SET status='waiting',result=NULL,error=NULL,started_at=NULL,finished_at=NULL WHERE workflow_id=$1 AND ordinal=8",[workflowId]);

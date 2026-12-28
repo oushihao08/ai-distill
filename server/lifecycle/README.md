@@ -16,7 +16,7 @@
 | `scripts.ts` | 原 `before/after` 配置的同步适配、持久记录和主调用检查点（直接复用 `runLifecycleTask`，不创建临时注册表实例） |
 | `project-delivery.ts` | 归档前准备/交付统一入口，复用原项目脚本和检查点 |
 | `publication.ts` | 本地归档后的项目交付统一入口 |
-| `material-docx.ts` | 项目级材料 DOCX 默认布局策略注册（`separate` / `combined`） |
+| `material-docx.ts` | 项目级材料 DOCX 默认布局策略注册（`source` / `separate` / `combined`） |
 | `projects/` | [各项目独立注册位置](projects/README.md)，保存项目规则与适配 |
 | `registry.test.ts`、`project-registry.test.ts` | 注册、分派、顺序、隔离、异常、取消和跳过用例 |
 | `flow.test.ts`、`fixtures/flow-baseline.json` | 合成输入、固定输出及出题/交付策略回归；不是业务输入 |
@@ -91,4 +91,4 @@ Work 必需五件套失败不提交归档。豆包飞书在本地归档后执行
 
 ## 材料 DOCX 布局
 
-`material-docx.ts` 提供同步纯策略，材料导出器调用 `materialDocxLayout(identity)`。默认逐文书 `separate`，Work 及未注册项目沿用此默认；`projects/doubao-materials.ts` 将豆包高经济价值注册为 `separate`（逐文书真实文件名），仅旧名豆包高经保留历史 `combined` 兼容。新项目可通过 `registerMaterialDocxLayout(key, layout)` 注册差异；布局不改变脱敏、来源模式或业务步骤。逐份文件名使用分册名称及序号，正文不增加标题；合并由公共组合器处理边界标题。
+`material-docx.ts` 提供同步纯策略，材料导出器调用 `materialDocxLayout(identity)`。默认逐文书 `separate`，Work 及未注册项目沿用此默认；`projects/doubao-materials.ts` 将豆包高经济价值及返修注册为 `source`（按冻结原附件分卷，受限题只用可见投影），仅旧名豆包高经保留历史 `combined` 兼容。新项目可通过 `registerMaterialDocxLayout(key, layout)` 注册差异；布局不改变脱敏、来源模式或业务步骤。`source` 使用中性卷名，合册也不插入整理标题。

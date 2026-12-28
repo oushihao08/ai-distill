@@ -1,6 +1,18 @@
-# 飞书多维表返修提交流程套件（`submission-kit` v2.2）
+# 飞书多维表返修提交流程套件（`submission-kit` v2.3）
 
-> 沉淀自多期 C/B 端全量返修实测复盘（第六、七期已提交部分：C 端 `71/71` 题、B 端 `142/142` 题均闭环），支持混表 `search_jump` 相邻行快通道、多表 `doneStatus` 解耦、`fastMode` 高速一体化批跑（`fill_and_mark` + `accountManifestPaths` 单空间多账号连跑）、单批零心智盲审及跨期通用「3 字段」极速浏览器终验。
+> 沉淀自多期 C/B 端全量返修实测复盘（第六、七期已提交部分：C 端 `71/71` 题、B 端 `142/142` 题均闭环），并按 `[CODEX-R21]` 加固九期核准单源链路（`--approved-manifests`）、显式表坐标（`B9`/`C9C1`/`C9C2`）、精确枚举保护、写前保护列与证明附件防覆盖、先核后标、`manifest_sha256` 续跑绑定与分表逐行回账。
+
+## v2.3 九期核准单源与安全加固增量（`2026-12-27`）
+
+- **显式表坐标与精确状态枚举（`preflight_export.ts` + `feishu_roster_scan.mjs`）**：移除“非六期 B 落 B7、C 落 C7”猜测；新增 `B9`（`JVsNbPbOCaH458sQMS7cWw6anih / tbl3BE5WVTTqIeDT`，实表 `题目是否完成` 仅有 `未完成/已完成/待返修`，**严禁默认 `返修完成`**）、`C9C1`（`AtinbATzGaq2CMs3swicBUK3nQc / tblSzrRIaZ8ruBDQ`）、`C9C2`（`MXyxbnGBZawZBqs6vh0c6Wxvnnf / tblXDBeWz9CjXQ3F`）。`feishu_roster_scan.mjs` 补读 `1226题目状态` / `1226质检结果` / `题目通过状态` / `1226一次质检结果`；`preflight_export.ts` 将 `includes("通过")` 改为精确枚举（`题目通过`/`一次通过`/`通过`），未匹配、空状态、申诉、`done !== "待返修"` 或未授权行一律拦出可写清单。
+- **`--approved-manifests` 核准单源模式（禁与 `--skip-pdf` 混用）**：直接复用 `cli/feishu-local-pack.ts` 原子绑定同一核准版的 6 项正文 + `rubric` + 原生 `inputs`（`<=15MB`）+ `answers` + 可选隔离 `proofs`，绝不从 DB 步骤 4 混拼旧文本，纯人工包不虚造步骤 4；核准后超格/拆卷/改名一律拦截。强制独占版本化 `outDir`（`.preflight_version.json` + SHA-256），拒绝复用无版本或不同版本的旧目录。
+- **写前保护、证明列接入与先核后标（`feishu_submit.mjs` + `feishu_blind_audit.mjs`）**：
+  - 将 `二级行业`/`L1职业簇`/`L2职业`（含空值相等检查）与 `题目是否完成 === "待返修"` 核对前移到写第一格之前，写前预检全部本地附件路径/非空/权限/SHA-256；`replaceAttachments` 删前将既有远端附件名写入 `state.recovery` 恢复记录，任一步失败停在 `待返修`，**默认拒绝覆盖既有证明附件**。
+  - 续跑跳过键与整表完成键均绑定 `manifest_sha256`，防跨版本误跳。
+  - `fill_and_mark` 改为先完成整表写入并保持 `待返修` → 重载完整回读 PASS → 复核保护列后才改目标状态 → 再次重载全核；`mark_done` 改状态前强制核对同版 6 文本 + 附件 + 保护列，不再跳过内容核查。
+  - 接入三表统一长名 `AI证明材料（返修时可提供对应数据原始资料截图）`（`B9 fld7vOsGx3` / `C9_1 fldqZq4Uc3` / `C9_2 fldGTx9gox`，短名 `'AI证明材料'` 仅作实表兼容）；`feishu_blind_audit.mjs` 区分 `expect_empty`（远端冲突旧件计入 `diffs`）与 `skip`（本次不改）；回执如实标注 `verification_scope: "browser_attachment_names_only_not_remote_bytes_sha256"`（网页端仅比对附件名而非远端字节 SHA-256）。`feishu_fast_verify.mjs` 保持 3 字段快查职责不变。
+- **独立台账与逐行回执核对（`sync_account_ledger.py`）**：禁止把九期 manifest 回写进六/七期 `返修材料包执行台账.json`；支持 `--ledger`、`--done-status-map`、`--receipt`（非旧台账必填）与 `--audit`，按 `(table_id, qid, manifest_sha256, target_status)` 逐行核对，跳过/失败项绝不将整账号标为已提交（存在失败返回退出码 `2`）。
+- **验证边界**：本地单测与沙盒回归已覆盖逻辑分支（`submission-kit.test.ts`、`test_sync_account_ledger.py`），**未连线上飞书表实测**。
 
 ## v2.2 高速批跑与加固增量（`2026-12-23`）
 
@@ -14,7 +26,7 @@
 
 1. **先全员只读摸底，再一次预检冻结**：用 `feishu_roster_scan.mjs` 一次性摸清线上 `已完成` / `申诉` / `NO_ROWS` / 缺失记录与 B7 真实 `BGJ7xpert*` 题号，传入 `preflight_export.ts --live-roster` 自动剔除保护行并绑定题号。
 2. **单账号一次闭环**：同一名律师名下所有子表（如 C6+C7 或 B6+B7）在同一已核验登录会话内顺序完成：`预检导出 → 填表+刷新自查 → 45s 零心智盲审 → 按表配置 doneStatus 改状态+复核 → 回账`。
-3. **开跑前一次全量预检**：先把 `\t` 扩容、超 `58k` 字无损拆附件、非法文件名清洗、`task_type` 泛化校验和 B6/B7 账号租户映射全部拦在开跑前，并支持 `--concurrency` 并发导出合并 PDF。
+3. **开跑前一次全量预检**：先把 `\t` 扩容、超 `58k` 字无损拆附件、非法文件名清洗、`task_type` 泛化校验和 B6/B7 账号租户映射全部拦在开跑前，并支持 `--concurrency` 并发导出输入 PDF。
 4. **双层独立核查 + 拟人底线**：每列与状态变更严格 `2.15–2.90s`（底线 `>= 2.0s`）；盲审子 Agent 仅审查并执行只读脚本 [feishu_blind_audit.mjs](feishu_blind_audit.mjs)（`Model: "flash"`，实测 ~45–73s/账号），零先验结论污染。
 5. **最高红线**：严禁删行删列、严禁动保护列与保护行（`已完成` / `申诉`）、严禁改共享筛选器、抽屉内严禁按 `Escape`、绝不关闭用户原有 `(user)` 标签页。
 
@@ -23,11 +35,11 @@
 | 文件 | 职责 | 副作用边界 |
 | --- | --- | --- |
 | [feishu_roster_scan.mjs](feishu_roster_scan.mjs) | 严格只读全员在线状态摸底（`drawer_scan` / `search_jump`），增量落盘支持续扫 | 零写入飞书；仅写 `cfg.outPath`；`finally` 必关自身空间 |
-| [preflight_export.ts](preflight_export.ts) | 全量预检 + `--live-roster` 实扫联动 + 有界并发 `hybrid` 合并 PDF (`--concurrency`) + `reference_files` 渲染 + 超长文本无损导出 `完整标准答案文本.docx` + 生成单账号中性 manifest (`account_<slug>.json`) | 只写 `--out-dir`；绝不改 PG/SQLite/原件 |
-| [feishu_submit.mjs](feishu_submit.mjs) | 单账号多表统一执行器（`fill_and_selfcheck` / `mark_done`），支持可配置 `doneStatus`（空值 fail-fast）、`search_jump` 相邻行抽屉翻页快通道与 DOM/Canvas 轮询（`0/0` 快速失败）、切账号容错重试、断点续传 `statePath` | 仅改 8 白名单字段 + 批准后的 `题目是否完成` |
+| [preflight_export.ts](preflight_export.ts) | 全量预检 + `--live-roster` 实扫联动 + 有界并发导出项目布局 `image` PDF (`--concurrency`) + `reference_files` 渲染 + 超长文本无损导出 `完整标准答案文本.docx` + 生成单账号中性 manifest (`account_<slug>.json`) | 只写 `--out-dir`；绝不改 PG/SQLite/原件 |
+| [feishu_submit.mjs](feishu_submit.mjs) | 单账号多表统一执行器（`fill_and_selfcheck` / `mark_done` / `fill_and_mark`），写前校验保护列与附件防覆盖、删前留存首次远端附件名、先核后标、`manifest_sha256`+`target_status` 续跑键 | 仅改 9 白名单字段（6 文本 + 输入/标答/AI证明材料）+ 批准后的 `题目是否完成` |
 | [feishu_blind_audit.mjs](feishu_blind_audit.mjs) | 严格只读盲审引擎（供零心智 `feishu-blind-auditor` 审阅直跑），同步内置相邻行快通道与 `cfg.expectedCompletion` 校验 | 零写入；`finally` 必关自身 TaskSpace |
 | [feishu_fast_verify.mjs](feishu_fast_verify.mjs) | 跨期通用只读「3 字段」极速终验引擎：配置驱动，统一支持混表免切号连扫（`shared_tables`）与隔离表按人「切一次扫多表」（`isolated_accounts`），仅抓 `{ qid, feishuAcct, title, done }` | 零写入；仅写 `cfg.outPath`；`finally` 必关自身空间 |
-| [sync_account_ledger.py](sync_account_ledger.py) | 单账号幂等回账（支持 `--done-status`）并自动触发 `sync_repair_ledger.py --rebuild --verify` | 仅更新台账 JSON 并重建双端 Excel/CSV/MD |
+| [sync_account_ledger.py](sync_account_ledger.py) | 单账号幂等回账（v2.3：防九期误写旧台账、支持 `--ledger`/`--done-status-map`/`--receipt`/`--audit` 逐行核对清单摘要与状态） | 仅更新目标台账 JSON（旧默认台账自动重建双端报表） |
 
 ## 三、标准 5 步闭环命令
 
@@ -56,12 +68,15 @@ ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/
 
 ### 1. 开跑前全量预检与导出（仅跑 1 次）
 
+传统台账同版本重试时，按题目录的 `.reference-files.json` 核对标答名称、顺序和 SHA-256，输入 PDF 按当前 CLI 回执校验；缺件、错件或旧包冲突时改用全新输出目录并重新预检。私有回执不进入附件列。核准原件模式继续使用核准清单。 传统台账自动生成的标答只在步骤 4 完成时间能与成功记录对齐时将来源版本时间写入私有 `.reference-files.json`（含超长文本补件），不写入交付附件，该时间与 Office 属性版本共同参与导出缓存身份，升级后使用新输出目录。核准件继续原样复制。
+
 ```sh
 # 先干跑预检（0 文件写入，联动实扫结果检查保护行排除、B7 题号绑定、异常账号阻断与超长题）
 bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
   --track B --live-roster <roster_b7.json>[,<roster_b6.json>] --dry-run
 
-# 正式导出单账号中性 manifest 与附件（--concurrency 默认 4 并发导出合并 PDF）
+# 传统台账默认按项目布局分件，按 CLI 回执顺序入包。显式 --combined 使用 hybrid 合册，不能与 --skip-pdf 或 --approved-manifests 同用。
+# 正式导出单账号中性 manifest 与附件（--concurrency 默认 4 并发导出输入 PDF）
 bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
   --track B --live-roster <roster_b7.json>[,<roster_b6.json>] \
   --concurrency 4 --out-dir <导出目录> [--accounts 刘中兵,赵华容]
@@ -110,10 +125,20 @@ ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/
 将 `.active_submit.json` 改为 `"mode": "mark_done"`（保留相同 `statePath`）。**B7 默认 `done_status: "返修完成"`；B6 因无 `返修完成` 选项，manifest 中 `done_status: ""`，必须显式设置 `"doneStatus"`（如 `"已完成"`）才会执行，防止误写。** 重跑 `feishu_submit.mjs`，确认 `ALL PASS` 后执行：
 
 ```sh
+# 六/七期旧台账（保持兼容）
 python3 projects/豆包高经济价值/返修数据/submission-kit/sync_account_ledger.py \
   --manifest <导出目录>/account_刘中兵.json \
   --auditor-id <盲审子Agent_conversationId> \
   --done-status <返修完成|已完成>
+
+# 九期独立台账（强制显式 --ledger、--receipt 与分表 --done-status-map，推荐附 --audit）
+python3 projects/豆包高经济价值/返修数据/submission-kit/sync_account_ledger.py \
+  --manifest <导出目录>/account_刘中兵.json \
+  --ledger <九期独立台账.json> \
+  --receipt <导出目录>/state_刘中兵.json \
+  --audit <导出目录>/audit_刘中兵.json \
+  --auditor-id <盲审子Agent_conversationId> \
+  --done-status-map B9=已完成,C9C1=返修完成
 ```
 
 ## 四、B6 / B7 与 C 端关键差异备忘

@@ -28,6 +28,7 @@ if(mode==='silent_pause'){await Bun.sleep(220);}
 const text=mode==='malformed'?'invalid json':JSON.stringify({ok:true});
 if(mode!=='missing')await Bun.write(out,text);
 if(mode==='file_result'){
+ await Bun.write(out+'.python',Bun.which('python3')??'');
  const instructions=args.find(arg=>arg.startsWith('model_instructions_file='));
  if(instructions)fs.copyFileSync(JSON.parse(instructions.slice('model_instructions_file='.length)),out+'.instructions');
  await Bun.write(path.join(path.dirname(out),'result.json'),JSON.stringify({ok:true}));
@@ -56,6 +57,7 @@ test('Codex run records events and validates a real result file under a named re
   const events=await readFile(result.events_path,'utf8');expect(events).toContain('turn.completed');
   const request=JSON.parse(await readFile(join(f.options.directory,'output','result.json.request.json'),'utf8'));
   expect(request.secrets).toEqual([]);expect(request.args).toContain('--ignore-user-config');expect(request.args).toContain('--ephemeral');expect(request.args).toContain('features.memories=false');expect(request.args).not.toContain('--sandbox');
+  expect(request.args).not.toContain('allow_login_shell=false');
   expect(request.ancestorAgentFile).toBe(false);expect(request.cwd).not.toBe(f.options.directory);
   expect(request.args[request.args.indexOf('--output-last-message')+1]).toBe(join(request.cwd,'output','result.json'));
   expect(request.args).toContain('default_permissions="distill_role"');expect(request.args).toContain('model_reasoning_effort="high"');expect(request.prompt).toBe(f.options.prompt);
@@ -150,6 +152,23 @@ test('fresh authoring uses the project cwd and writes a dedicated result without
   const request=JSON.parse(await readFile(join(f.options.directory,'output','completion.txt.request.json'),'utf8'));
   expect(request.cwd).toBe(await import('node:fs/promises').then(fs=>fs.realpath(f.root)));
   expect(request.ancestorAgentFile).toBe(true);
+  const prefix=process.arch==='arm64'?'/opt/homebrew':'/usr/local';
+  const python=join(prefix,'opt/python@3.12/libexec/bin/python3');
+  if(process.platform==='darwin'&&Bun.which(python)){
+   expect(request.args).toContain('allow_login_shell=false');
+   expect(request.args).toContain('features.shell_snapshot=false');
+   const resolved=await readFile(join(f.options.directory,'output','completion.txt.python'),'utf8');
+   expect(resolved).toBe(python);
+   const source='\n'.repeat(6)+'s= "'+'汉字合同'.repeat(2000)+'"\nprint(len(s))\n';
+   await writeFile(join(f.root,'long.py'),source);
+   for(const input of ['long.py','-']){
+    const proc=Bun.spawnSync([resolved,'-B',input],{cwd:f.root,stdin:Buffer.from(source),stdout:'pipe',stderr:'pipe'});
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stdout.toString().trim()).toBe('8000');
+   }
+  }else{
+   expect(request.args).not.toContain('allow_login_shell=false');
+  }
   expect(request.args).not.toContain('--ignore-user-config');expect(request.args).not.toContain('--ignore-rules');
   expect(request.args).not.toContain('--output-schema');expect(request.args).not.toContain('permissions.distill_role.network.enabled=false');
   expect(request.args).toContain('--dangerously-bypass-approvals-and-sandbox');

@@ -487,6 +487,7 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
     emptyErrorLabel?: string;
     cacheDir?: string;
     selectionVersion?: HybridScanSelectionVersion;
+    includeSectionHeadings?: boolean;
   },
 ): Promise<PreparedHybridPdfVolumeItem[]> {
   const errLabel = options?.emptyErrorLabel ?? '构建合册混合 PDF 失败：文书正文为空';
@@ -610,6 +611,7 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
               }
               return s;
             }),
+            options?.includeSectionHeadings,
           );
           const rawFlowDocx = await buildDocx(combinedStruct, { pagination: 'flow', materialMath: true });
           segBytes = normalizeDocxZipDeterministic(rawFlowDocx);

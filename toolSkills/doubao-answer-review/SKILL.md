@@ -13,7 +13,7 @@ description: 豆包高经济内部实验直接送测、正式提交前独审、�
 
 正式、返修和版本验证均由作者从可见卷宗立意。仅在明确交办或跨期复用确需指定时传入有依据的方向、场景或角色。禁止从历史整理建议、旧题名代填 `--direction`、`--scenario`、`--role`。核对 `output/request.json` 的 `cwd` 指向本次选定的 Skill 目录，作者私有目录应无 `input/material-scope.json`。 作者按实际业务填写 `answer_requirements`，作答端工具开关留在队列快照。临时高档派发用 `--provider codex --model gpt-6.3-astra --reasoning-effort high`，日常默认 medium。
 
-**送测用 Worker 出题与交付导出件。** 豆包高经济新题、返修题与 Skill 版本验证统一通过系统 Worker 步骤 4 出题（`step dispatch author_question` / `dispatch pipeline`，默认 `privilege_tier: highest` + `solution_anchors: true`，禁止用脱离 Worker 的本地独立 `codex exec` 脚本或 `gemini-web` 替代系统出题）。步骤 4 成功后执行 `bun run ai-distill workflow public-input export --workflow <UUID> --out-dir <公开新目录> --json`，将返回的文件顺序与 SHA-256 留在私有记录。作答端只发送该目录的题面和案卷。核准范围若不同，修正来源并重新导出，禁止自行删改卷页后仍沿用旧版本。步骤 8 的标答 ZIP、工作台阅读稿和飞书整行均含私有信息。
+**送测用 Worker 出题与交付导出件（或核准本地快照 `公开/`）。** 豆包高经济新题、返修题与 Skill 版本验证统一通过系统 Worker 步骤 4 出题（`step dispatch author_question` / `dispatch pipeline`，默认 `privilege_tier: highest` + `solution_anchors: true`，禁止用脱离 Worker 的本地独立 `codex exec` 脚本或 `gemini-web` 替代系统出题）。步骤 4 成功后执行 `bun run ai-distill workflow public-input export --workflow <UUID> --out-dir <公开新目录> --json`（或使用已核准的 `feishu local-pack --public-only` 本地快照内 `公开/`），法律及返修默认按冻结原附件分卷，严守已选范围，仅合册交付时追加 `--combined`。将返回的文件顺序与 SHA-256 留在私有记录。作答端只发送该目录的题面和案卷（严禁混入 `证明材料/`、`标答附件/` 或清单）。核准范围若不同，修正来源并重新导出，禁止自行删改卷页后仍沿用旧版本。步骤 8 的标答 ZIP、工作台阅读稿和飞书整行均含私有信息。
 
 **内部实验。** 新题、返修题和跨轮复测逐题核准版本与外发范围后，直接[启动豆包](#重出后逐题启动豆包)。不派独审、不等审稿、不在试前改题。收齐首答及附件后另开会话盲评。按冻结契约提供同版标答正文、分件声明和原判据，直接按声明核对标答，不提前生成标答文件。逐件核验作答方提交的实件，争议留到复盘。
 

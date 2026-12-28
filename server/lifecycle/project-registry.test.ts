@@ -41,17 +41,17 @@ test('准备失败不交付，交付失败不吞掉，取消不执行项目代�
  const abort=new AbortController();abort.abort();c.archive.signal=abort.signal;order.length=0;
  await expect(executeProjectDelivery('Work法律全场景',c)).rejects.toThrow();expect(order).toEqual([]);
 });
-test('豆包才执行飞书且等待回执，Work与未知项目不调用飞书',async()=>{
+test.each(['豆包高经济价值','豆包高经济价值-返修'])('%s 执行飞书且等待回执，Work与未知项目不调用飞书',async key=>{
  let calls=0,release!:()=>void,entered!:()=>void,returned=false;
  const gate=new Promise<void>(r=>release=r),started=new Promise<void>(r=>entered=r);
  const c={pool:{} as Pool,workflowId:'w',root:'/tmp',exportsRoot:'/tmp',signal:new AbortController().signal,
   sync:(async()=>{calls++;entered();await gate;return {status:'succeeded'};}) as any};
  await completeProjectPublication('Work法律全场景',c);await completeProjectPublication('其他项目',c);expect(calls).toBe(0);
- const pending=completeProjectPublication('豆包高经济价值',c).then(()=>{returned=true;});
+ const pending=completeProjectPublication(key,c).then(()=>{returned=true;});
  await started;expect(returned).toBe(false);release();await pending;expect(calls).toBe(1);expect(returned).toBe(true);
 });
-test('飞书失败、远端删除、进行中、不适用都不能冒充交付成功',async()=>{
+test.each(['豆包高经济价值','豆包高经济价值-返修'])('%s 飞书失败、远端删除、进行中、不适用都不能冒充交付成功',async key=>{
  for(const status of ['failed','remote_deleted','in_progress','not_applicable']){
-  await expect(completeProjectPublication('豆包高经济价值',{pool:{} as Pool,workflowId:'w',root:'/tmp',exportsRoot:'/tmp',signal:new AbortController().signal,sync:async()=>({status}) as any})).rejects.toThrow('未完成');
+  await expect(completeProjectPublication(key,{pool:{} as Pool,workflowId:'w',root:'/tmp',exportsRoot:'/tmp',signal:new AbortController().signal,sync:async()=>({status}) as any})).rejects.toThrow('未完成');
  }
 });

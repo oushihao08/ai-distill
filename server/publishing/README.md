@@ -1,5 +1,7 @@
 # 题目交付归档
 
+带标答分件的交付使用有效成功尝试的 `finished_at` 作为 `authoring_finished_at`。重新选择历史题版时沿用原尝试完成时间。豆包归档同时记录 ZIP 封包时间和分件内容来源，参见[逐件版本](../document-generation/README.md#逐件版本)。
+
 材料交付名称统一经 `shared/material-filenames.ts` 净化，DOCX与PDF均去掉传入旧名称中的哈希/UUID片段；清理后重名以顺序号区分，并避让已有同名序号。CLI的PDF交付复用同一入口。缺少文书名时仅用“材料”，不从未知正文猜造文种。内部内容校验摘要和私有转换缓存不进入交付名称。此规则只作用于重新导出／上传，不自动改写远端附件。
 
 当前执行绑定以项目、题目、任务、材料包、revision和附件ID为准。已派发任务不再因正文/配置/提示词/整理结果的内容摘要或环境指纹变化而被拒绝；保留任务取消、最新任务归属、材料集合完整性、结构格式和路径边界检查。摘要字段仍用于历史记录、内容寻址及缓存，不作为上述业务执行前后的版本准入门槛。本段覆盖下文历史指纹绑定描述。
@@ -73,9 +75,11 @@ HTTP归档入口只持久派发并返回任务ID（202），通过attempt接口/
 
 ## 豆包飞书交付
 
-**送测与正式交付共用输入。** `POST /api/workflows/:id/public-input` 通过 `public-input.ts` 读取当前有效出题尝试，按该尝试材料绑定生成合册，复用正式同步的默认格式、PDF 分册与缓存。导出结束复查尝试和版本，仅返回题面与案卷 ZIP。该入口适用于合册交付，显式更换交付格式、切换题目或材料版本均须重新核对。只含公开文件的结构不代表业务内容已经取得外发许可。
+豆包步骤 8 通过同题的上一份有效回执核验标答 ZIP，再按声明核对各分件及版本。元数据位于 `delivery-package meta` 的 `metadata.office_versions`，送测 ZIP 不含私有版本账。
 
-**步骤 8 标答。** `jobs.ts` 将同版 `reference_answer`、`reference_files` 传入项目脚本。豆包法律主项目及没有独立项目目录的同名返修项目共用脚本。只在成果目录产生标答 ZIP 及其标准回执，数据库保留结构化数据与状态。已归档的 `feishu.ts` 校验并读取原 ZIP，按声明逐件上传「标准答案-附件」。同题旧草稿先核文字、身份和输入附件字节，只向空标答栏补件并同步升级状态。非空答案须与归档一致。已有完成行只核验，冲突或缺件停止，按原回执处理。未声明分件时只走文字与输入附件路径。归档可能自动同步，需交标答附件的题先补全同版数据。
+**送测与正式交付共用输入。** `POST /api/workflows/:id/public-input` 通过 `public-input.ts` 读取当前有效出题尝试，按该尝试材料绑定与项目布局生成输入件，复用正式同步的默认格式、PDF 分册与缓存。导出结束复查尝试和版本，仅返回题面与案卷 ZIP。法律和返修默认按冻结原附件分卷，`?combined=true` 显式合册；显式更换交付格式、切换题目或材料版本均须重新核对。只含公开文件的结构不代表业务内容已经取得外发许可。
+
+**步骤 8 标答。** `jobs.ts` 将同版 `reference_answer`、`reference_files` 传入项目脚本。豆包法律与返修固定共用同一脚本、材料布局及归档后飞书回调。各自按本期目标同步，返修未配置且无冻结目标时不回退到普通同名期次。只在成果目录产生标答 ZIP 及其标准回执，数据库保留结构化数据与状态。已归档的 `feishu.ts` 校验并读取原 ZIP，按声明逐件上传「标准答案-附件」。同题旧草稿先核文字、身份和输入附件字节，只向空标答栏补件并同步升级状态。非空答案须与归档一致。已有完成行只核验，冲突或缺件停止，按原回执处理。未声明分件时只走文字与输入附件路径。普通与返修归档后自动发起同步，需交标答附件的题先补全同版数据。
 
 交付核心逻辑收敛在共用模块 `feishu-delivery.ts`（`deliverQuestionToFeishu()`、`createFeishuDeliverySession()`、`uploadFeishuAttachments()`），由工作流同步 `feishu.ts`、`batch-dispatch` 与本地清单同步 `cli/feishu-local.ts` 共同复用；底层传输直接调用进程内 `createAppClient()`（保留原 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 应用身份，进程内缓存 `tenant_access_token` 并在单会话内并发上传附件、支持超 20MB 分片上传，避免逐题启停 CLI 子进程与临时文件复制）。字段定义、防重、空行备份清理、版本/正文/附件核对和逐目标回执仍在本模块统一维护。官方用户CLI通道独立可选，不改变后台身份；常驻进程需重载后加载最新源码。
 
@@ -113,8 +117,8 @@ HTTP归档入口只持久派发并返回任务ID（202），通过attempt接口/
 PDF转换的LibreOffice查找顺序为`LIBREOFFICE_PATH`、macOS的`/Applications/LibreOffice.app`或`LibreOfficeDev.app`、当前服务用户`~/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/libreoffice-headless/libreoffice/LibreOfficeDev.app/Contents/MacOS/soffice`，最后由Python脚本使用服务PATH查找。自动候选须可执行；不自动安装依赖或修改服务环境。`PYTHON3_PATH`仍可指定转换用Python。代码更新需要API重载后生效，CLI启动环境不会改变已运行服务。
 
 1. 先取当前有效出题attempt的冻结输入与题目版本。材料导出器核对来源版本、材料身份、数量、大小和摘要；不从当前目录另挑材料，也不跨题混合。草稿须出题成功且尚未归档；正式同步须当前归档和达标有效。
-2. 有可用材料整理结果时，依其中**可见文书及其顺序**生成；否则按该题原件顺序取冻结正文/结构。普通材料预览仍按[材料导出模块](../materials/README.md#材料docx布局与来源顺序)的项目布局；豆包高经济价值法律与返修主项目未显式配置时默认`attachment_format=pdf`，且飞书交付**一题一份合册**：全部可见文书按冻结顺序合成一个图像版PDF，文件名固定为`案卷材料.pdf`；显式`attachment_format=docx`时仍为合册`材料.docx`。医疗主项目默认继续分件DOCX；显式`combined_material:true`时先合册后转换。整理结果存在但没有可见文书时拒绝导出，不回退整包正文。
-3. 按实际导出件顺序读取DOCX字节。分件DOCX交付使用导出的脱敏文书文件名（如`001-民事起诉状.docx`）；分件PDF去除`001-`序号前缀（如`民事起诉状.pdf`，重名为`送达回证（2）.pdf`）；合册PDF为`案卷材料.pdf`。文件名不含哈希、UUID、补零页码或“脱敏/合并”等加工用语。PDF由现有`scripts/runtime/docx-to-image-pdf.py`转换图像版（清空临时页标题；经pdfunite/qpdf拼接切分后不含Title、Producer、Creator及创建时间字段，只清空不伪造），缓存于`<STORAGE_DIR>/feishu-material-pdfs/<workflow_id>/`，依赖本机`soffice`，逐份上传取得飞书`file_token`。所有token填入目标表内**同一workflow UUID对应记录**的“输入附件”字段；“题目ID”和隐藏“系统同步ID”也使用该UUID。先按这两个稳定ID查现有记录，拒绝同表多行命中；不凭任务名称或材料文件名猜测题目归属。
+2. 有可用材料整理结果时，依其中**可见文书及其顺序**生成；否则按该题原件顺序取冻结正文/结构。普通材料预览仍按[材料导出模块](../materials/README.md#材料docx布局与来源顺序)的项目布局；豆包高经济价值法律与返修主项目未显式配置时默认`attachment_format=pdf`，按冻结原附件顺序分卷，限域题仅使用可见正文。显式要求合册时，PDF 使用`案卷材料.pdf`，DOCX 使用`材料.docx`。医疗主项目默认继续分件DOCX；显式`combined_material:true`时先合册后转换。整理结果存在但没有可见文书时拒绝导出，不回退整包正文。
+3. 按实际导出件顺序读取DOCX字节。法律与返修使用中性卷名，分册不跨卷。逐文书布局的分件DOCX交付使用导出的脱敏文书文件名（如`001-民事起诉状.docx`）；分件PDF去除`001-`序号前缀（如`民事起诉状.pdf`，重名为`送达回证（2）.pdf`）；合册PDF为`案卷材料.pdf`。文件名不含哈希、UUID、补零页码或“脱敏/合并”等加工用语。PDF由现有`scripts/runtime/docx-to-image-pdf.py`转换图像版（清空临时页标题；经pdfunite/qpdf拼接切分后不含Title、Producer、Creator及创建时间字段，只清空不伪造），缓存于`<STORAGE_DIR>/feishu-material-pdfs/<workflow_id>/`，依赖本机`soffice`，逐份上传取得飞书`file_token`。所有token填入目标表内**同一workflow UUID对应记录**的“输入附件”字段；“题目ID”和隐藏“系统同步ID”也使用该UUID。先按这两个稳定ID查现有记录，拒绝同表多行命中；不凭任务名称或材料文件名猜测题目归属。
    DOCX 分件超过100份时用本机`python3`的`zipfile`将原分件逐件装入`分件材料（N份）.zip`作为单个附件，内部中文文件名使用UTF-8；ZIP 内的独立文书文件名、顺序和字节不变。压缩失败即停止同步，不回退合册或删减分件。
 4. 新建记录后回读本次上传token、附件数量和题目字段；已有记录按当前生成文件的真实名称、数量和顺序核对附件，同时逐字符核对题目ID及六项业务字段；题目ID及六项业务字段完全一致而既有附件为另一种格式或历史`材料-<摘要>`哈希名时，允许原地替换为当前真实名称附件。远端差异或来源在过程中变化则停止并记录失败。这里**不下载远端附件逐字节复核**；`succeeded`表示本次远端记录和附件关联回读通过，不等于平台后续人工验收。
 

@@ -173,11 +173,11 @@ try {
       }
       const title = getText(byName("任务名称")).replace(/\s+/g, " ").trim();
       const done = getSelect(byName("题目是否完成"), "题目是否完成");
-      const passField = ["是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"].find(n => !!byName(n));
+      const passField = ["1226题目状态", "1226质检结果", "题目通过状态", "1226一次质检结果", "是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"].find(n => !!byName(n));
       const passStatus = passField ? getSelect(byName(passField), passField) : "";
       const acctRow = byName("飞书账号");
       const feishuAcct = acctRow ? getSelect(acctRow, "飞书账号") : "";
-      return { qid, title, done, passStatus, feishuAcct, found: true };
+      return { qid, title, done, passStatus, passField: passField || "", feishuAcct, found: true };
     });
   }
 

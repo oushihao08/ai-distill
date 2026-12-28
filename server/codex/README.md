@@ -1,6 +1,8 @@
 <!-- 文件职责：说明 Codex 执行客户端、模型能力和系统配置边界。 -->
 # Codex 执行与设置
 
+macOS 默认工作区的 `fresh_authoring` 在 Homebrew 的 `opt/python@3.12/libexec/bin/python3` 可执行时，优先用它解析长中文脚本。仅对这个子进程关闭登录 shell 和 shell 快照，避免 `path_helper` 把系统 Python 排回首位。standard、Goal、Fork 共用此设置。缺少该解释器时沿用原环境。重启 Worker 后新会话生效，可在新会话内用 `python3 -c "import sys; print(sys.executable)"` 核实。仅在登录脚本中配置的工具需核对 Worker 继承的 PATH。
+
 本地出题选 `goal` 或 `fork` 时，`authoring-session.ts` 经 App Server 使用 `thread/goal/set` 与 `thread/goal/get` 或 `thread/fork`，本次私有线程仅供本题使用。见[派发限制](../authoring/README.md#原生作者会话)。
 
 原生 Goal/Fork 的 `thread/tokenUsage/updated` 另映射为私有 `distill.usage_delta`，按线程累计差额记录到达时间及所属轮次。Fork 继承父线程计数基准。汇总只用 `turn.completed`。详见[用量对账](../authoring/README.md#本地作者工具)。

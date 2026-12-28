@@ -1628,7 +1628,14 @@ class ExcelEvaluator:
             nums: list[float] = []
             for a in args:
                 v = self._eval_node(a, sh, coord, env)
-                nums.extend(self._iter_numbers_from_arg(v, isinstance(v, RangeValue)))
+                is_ref = isinstance(a, tuple) and bool(a) and a[0] == "ref"
+                if is_ref and not isinstance(v, RangeValue):
+                    if is_excel_error(v):
+                        raise ExcelError(str(v))
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        nums.append(float(v))
+                else:
+                    nums.extend(self._iter_numbers_from_arg(v, isinstance(v, RangeValue)))
             if fn == "SUM":
                 return float(sum(nums))
             if fn == "PRODUCT":
@@ -1686,7 +1693,14 @@ class ExcelEvaluator:
             nums = []
             for a in args:
                 v = self._eval_node(a, sh, coord, env)
-                nums.extend(self._iter_numbers_from_arg(v, isinstance(v, RangeValue)))
+                is_ref = isinstance(a, tuple) and bool(a) and a[0] == "ref"
+                if is_ref and not isinstance(v, RangeValue):
+                    if is_excel_error(v):
+                        raise ExcelError(str(v))
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        nums.append(float(v))
+                else:
+                    nums.extend(self._iter_numbers_from_arg(v, isinstance(v, RangeValue)))
             if fn in ("GEOMEAN", "HARMEAN"):
                 if not nums or any(x <= 0.0 for x in nums):
                     raise ExcelError("#NUM!")

@@ -8,6 +8,9 @@ import {link,lstat,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/pro
 import {isAbsolute,join} from 'node:path';
 import {canonicalJson} from '../../../shared/workflow-config';
 import {buildZip} from '../../../server/document-generation/xlsx';
+import type {PreviousReference} from '../../../server/document-generation/reference-files';
+import {OFFICE_PROPERTIES_VERSION,type OfficeVersion} from '../../../server/document-generation/office-properties';
+import {listZipEntries} from '../../../server/materials/raw-package-inspector';
 import {DELIVERY_PACKAGE_MANIFEST_FILENAME,type StandardDeliveryPackageManifest} from '../../../server/project-cage/contract';
 import type {DeliveryInput} from '../../../server/publishing/project-delivery';
 
@@ -37,6 +40,30 @@ function ownReceipt(bytes:Buffer,input:DeliveryInput){
  return record;
 }
 
+/** 先验整包，再按原回执验单件。只从同题的上版 ZIP 取件，不能扫描目录补件。 */
+function previousReference(record:StandardDeliveryPackageManifest, bytes:Buffer|null, renderer:string):PreviousReference {
+ const metadata=record.metadata!;
+ const versions=new Map<string,OfficeVersion>();
+ if(Array.isArray(metadata.office_versions)){
+  for(const item of metadata.office_versions)versions.set(item.name,item.office);
+ }
+ const entries=bytes && listZipEntries(bytes,512*1024*1024);
+ return {
+  versions, sameRenderer:metadata.delivery_digest===renderer && metadata.office_properties_version===OFFICE_PROPERTIES_VERSION,
+  propertiesVersion:typeof metadata.office_properties_version==='number'?metadata.office_properties_version:1,
+  read(name){
+   const read=entries?.get('标准答案附件/'+name);
+   if(!read)return;
+   const file=read();
+   const receipt=Array.isArray(metadata.files) && metadata.files.find(item=>item.name===name);
+   if(!receipt || receipt.sha256!==digest(file) || receipt.size_bytes!==file.length){
+    throw new Error('上版标答分件校验失败');
+   }
+   return file;
+  },
+ };
+}
+
 async function writeReferencePackage(parent:string,input:DeliveryInput){
  const {workflow_id,project_id,source_digest,delivery_digest,question_version,rubric_version}=input;
  const {reference_answer,reference_files}=input.question;
@@ -48,27 +75,28 @@ async function writeReferencePackage(parent:string,input:DeliveryInput){
  const input_sha256=digest(canonicalJson({reference_answer,reference_files}));
  const target=join(parent,DELIVERY_PACKAGE_MANIFEST_FILENAME);
  const previous=await readExisting(target);
+ let prior:PreviousReference|undefined;
  if(previous){
   const record=ownReceipt(previous,input);
   if(record.source_digest===source_digest){
    if(record.question_version!==question_version||record.rubric_version!==rubric_version||record.metadata?.input_sha256!==input_sha256){
     throw new Error('同一归档来源的标答输入或版本发生变化');
    }
-   if(record.metadata.delivery_digest===delivery_digest){
-    const bytes=await readExisting(join(parent,record.artifact_relative_path),512*1024*1024);
-    if(bytes){
-     if(bytes.length!==record.size_bytes||digest(bytes)!==record.sha256)throw new Error('已有标答 ZIP 校验失败');
-     return;
-    }
-   }
   }
+  const bytes=await readExisting(join(parent,record.artifact_relative_path),512*1024*1024);
+  if(bytes){
+   if(bytes.length!==record.size_bytes||digest(bytes)!==record.sha256)throw new Error('已有标答 ZIP 校验失败');
+   if(record.source_digest===source_digest && record.metadata?.delivery_digest===delivery_digest &&
+      record.metadata.office_properties_version===OFFICE_PROPERTIES_VERSION)return;
+  }
+  prior=previousReference(record,bytes,delivery_digest);
  }
 
  const [{renderReferenceFiles},{writeStandardDeliveryManifest}]=await Promise.all([
   import('../../../server/document-generation/reference-files'),
   import('../../../server/project-cage/delivery-receipt'),
  ]);
- const files=await renderReferenceFiles(reference_answer,reference_files);
+ const files=await renderReferenceFiles(reference_answer,reference_files,prior,input.authoring_finished_at);
  if(!files.length)throw new Error('标答文件为空');
  // renderReferenceFiles 校验声明与派生文件名，buildZip 校验容器内条目。
  if(files.some(file=>!file.bytes.length))throw new Error('标答附件缺少文件内容');
@@ -81,23 +109,33 @@ async function writeReferencePackage(parent:string,input:DeliveryInput){
   const receipt=await writeStandardDeliveryManifest(staging,{
    ...binding,artifact_relative_path,filename:`标准答案附件-${source_digest.slice(0,12)}.zip`,
    download_label:'下载标准答案附件 ZIP',
-   metadata:{kind:packageKind,project_id,delivery_digest,input_sha256,
+   metadata:{kind:packageKind,project_id,delivery_digest,input_sha256,office_properties_version:OFFICE_PROPERTIES_VERSION,
+    authoring_finished_at:input.authoring_finished_at??null, packaged_at:new Date().toISOString(),
+    office_versions:files.flatMap(file=>file.office?[{name:file.name,office:file.office}]:[]),
     files:files.map(({name,bytes})=>({name,sha256:digest(bytes),size_bytes:bytes.length}))},
   });
-  // ZIP 按内容寻址并独占发布。标准回执最后切换，失败时旧回执仍指向旧 ZIP。
-  const destination=join(parent,artifact_relative_path);
-  try{await link(stagedZip,destination);}
-  catch(error){
-   if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
-   const existing=await readExisting(destination,receipt.size_bytes);
-   if(!existing||digest(existing)!==receipt.sha256)throw new Error('标答 ZIP 路径已被其他文件占用');
-  }
+  // 仅串行化最后的回执切换，避免两个进程同时通过旧回执检查后相互覆盖。
   const stagedReceipt=join(staging,DELIVERY_PACKAGE_MANIFEST_FILENAME);
-  if(previous){
-   if(!(await readExisting(target))?.equals(previous))throw new Error('归档回执已变化，请重新核对');
-   await rename(stagedReceipt,target);
-  }else{
-   await link(stagedReceipt,target);
+  const guard=join(parent,'.标答回执发布中');
+  try{await link(stagedReceipt,guard);}
+  catch(error){
+   if((error as NodeJS.ErrnoException).code==='EEXIST')throw new Error('另一份标答回执正在发布，请核对后重试');
+   throw error;
+  }
+  try{
+   const latest=await readExisting(target);
+   if(previous ? !latest?.equals(previous) : latest!==null)throw new Error('归档回执已变化，请重新核对');
+   const destination=join(parent,artifact_relative_path);
+   try{await link(stagedZip,destination);}
+   catch(error){
+    if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+    const existing=await readExisting(destination,receipt.size_bytes);
+    if(!existing||digest(existing)!==receipt.sha256)throw new Error('标答 ZIP 路径已被其他文件占用');
+   }
+   if(previous)await rename(stagedReceipt,target);
+   else await link(stagedReceipt,target);
+  }finally{
+   await rm(guard,{force:true});
   }
  }finally{await rm(staging,{recursive:true,force:true});}
 }

@@ -38,6 +38,19 @@ test('DOCX rejects an empty redacted source',async()=>{
  await expect(buildRedactedDocx(' \n ')).rejects.toThrow('脱敏文本为空');
 });
 
+test('附件段落属性基于实际正文结构，含跨行续格、表注与分页段',async()=>{
+ const attachment={name:'材料.docx',role:'输入附件'} as const;
+ const word=await buildRedactedDocx({format:'redacted-structure-v1',pages:[
+  {page:1,blocks:[{id:'t',kind:'table',caption:'表题',rows:[
+   {cells:[{text:'甲',rowSpan:2},{text:'乙'}]},{cells:[{text:'丙'}]},
+  ],footnotes:['注']}]},
+  {page:2,blocks:[{id:'p',kind:'paragraph',text:'正文'}]},
+ ]},{attachment,pagination:'source'});
+ expect(docxParts(word).get('docProps/app.xml')).toContain('<Paragraphs>8</Paragraphs>');
+ const markdown=await buildRedactedDocx('标题\n\n|甲|乙|\n|---|---|\n|a|b|',{attachment});
+ expect(docxParts(markdown).get('docProps/app.xml')).toContain('<Paragraphs>5</Paragraphs>');
+});
+
 test('structured DOCX keeps exact text in headings, lists, tables and footnotes without image content',async()=>{
  const document={format:'redacted-structure-v1',pages:[
   {page:1,blocks:[
