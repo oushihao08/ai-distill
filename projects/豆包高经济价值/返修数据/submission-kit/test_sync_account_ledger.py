@@ -4,6 +4,8 @@ import json
 import sys
 import tempfile
 import unittest
+import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 KIT_DIR = Path(__file__).resolve().parent
@@ -16,6 +18,65 @@ class SyncAccountLedgerTest(unittest.TestCase):
         raw = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         path.write_bytes(raw)
         return raw
+
+    def test_zip_legacy_requires_receipt_recomputed_item_and_verified_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger, receipt, manifest = root / "ledger.json", root / "state.json", root / "manifest.json"
+            untouched = self._write_json(ledger, {"records": [{"global_idx": 1, "exec_status": "已重出待提交"}]})
+            path = root / "tmp.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("案卷.pdf", b"pdf")
+            digest = sal.sha256_file(path)
+            path = path.rename(root / f"输入附件-{digest[:16]}.zip")
+            file = {"name": path.name, "size_bytes": path.stat().st_size, "sha256": digest}
+            source = "1" * 64
+            archive_info = {
+                **file, "format": "input-zip-v1", "source_kind": "workflow_pdf",
+                "members": [{"name": "案卷.pdf", "size_bytes": 3, "sha256": hashlib.sha256(b"pdf").hexdigest()}],
+            }
+            payload = {"input_archive": archive_info, "source_manifest_sha256": source, "answers": [], "proofs": []}
+            item_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            item = {
+                "global_idx": 1, "qid": "Q1", "source_manifest_sha256": source, "manifest_sha256": item_sha,
+                "input_archive": archive_info, "expected_input_files": [{**file, "path": str(path)}],
+            }
+            account = {"account_name": "甲", "tables": [{"table_id": "B7", "items": [item]}]}
+            account_sha = hashlib.sha256(self._write_json(manifest, account)).hexdigest()
+            status = "返修完成"
+            state = {"marked_done": {f"B7:Q1@{item_sha}": {"manifest_sha256": item_sha, "target_status": status}}}
+
+            def sync(receipt_path=receipt):
+                with patch.object(sal, "DEFAULT_LEDGER", ledger):
+                    return sal.sync_account_ledger(manifest, "audit", ledger_path=ledger, receipt_path=receipt_path, run_legacy_rebuild=False)
+
+            with self.assertRaisesRegex(ValueError, "--receipt"):
+                sync(None)
+            for malformed in ("null", "{}", "[]"):
+                receipt.write_text(malformed)
+                with self.assertRaisesRegex(ValueError, "--receipt"):
+                    sync()
+            self._write_json(receipt, state)
+            self.assertEqual(sync()[1]["failed"][0]["reason"], "FINAL_VERIFICATION_MISSING_OR_MISMATCH")
+            key = f"B7@{account_sha}@{status}"
+            final = {"manifest_sha256": "e" * 64, "target_status": status}
+            state["verified_accounts"] = {"甲": {key: final}}
+            self._write_json(receipt, state)
+            self.assertEqual(sync()[0], 2)
+            final["manifest_sha256"] = account_sha
+            self._write_json(receipt, state)
+            item["manifest_sha256"] = "f" * 64
+            self._write_json(manifest, account)
+            self.assertIn("INVALID_INPUT_ARCHIVE", sync()[1]["failed"][0]["reason"])
+            item["manifest_sha256"] = item_sha
+            self._write_json(manifest, account)
+            original = path.read_bytes()
+            path.write_bytes(b"x" * len(original))
+            self.assertIn("INVALID_INPUT_ARCHIVE", sync()[1]["failed"][0]["reason"])
+            self.assertEqual(ledger.read_bytes(), untouched)
+            path.write_bytes(original)
+            self.assertEqual(sync()[0], 0)
+            self.assertEqual(json.loads(ledger.read_bytes())["records"][0]["submitted_manifest_sha256"], item_sha)
 
     def test_rejects_phase9_manifest_against_legacy_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,7 +105,7 @@ class SyncAccountLedgerTest(unittest.TestCase):
                 sal.sync_account_ledger(m, "aud-1", ledger_path=ledger, done_status_map={"B9": "已完成"})
             self._write_json(receipt, {"marked_done": {}})
             with self.assertRaisesRegex(ValueError, "不允许目标状态"):
-                sal.sync_account_ledger(m, "aud-1", ledger_path=ledger, done_status_map={"B9": "返修完成"}, receipt_path=receipt)
+                sal.sync_account_ledger(m, "aud-1", ledger_path=ledger, done_status_map={"B9": "废弃"}, receipt_path=receipt)
 
     def test_per_row_receipt_and_audit_version_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,7 +217,7 @@ class SyncAccountLedgerTest(unittest.TestCase):
             })
             with self.assertRaisesRegex(ValueError, "不允许目标状态"):
                 sal.sync_account_ledger(
-                    m_b9_lower, "aud-1", ledger_path=ledger, done_status_map={"b9": "返修完成"}, receipt_path=receipt
+                    m_b9_lower, "aud-1", ledger_path=ledger, done_status_map={"b9": "废弃"}, receipt_path=receipt
                 )
 
 

@@ -1,5 +1,7 @@
 # 题目交付归档
 
+`AI_DISTILL_ATTACHMENT_REVIEW=1` 仅在豆包普通与返修项目归档后同步飞书、实际准备输入 ZIP 时，复核本次输入分件和标答附件。结果保存在 `<STORAGE_DIR>/attachment-reviews/`。失败记 `publication.attachment_review_failed`，按原鉴权、校验和交付逻辑继续。可用同版核准快照独立复核。草稿、出题和单独归档不触发。
+
 带标答分件的交付使用有效成功尝试的 `finished_at` 作为 `authoring_finished_at`。重新选择历史题版时沿用原尝试完成时间。豆包归档同时记录 ZIP 封包时间和分件内容来源，参见[逐件版本](../document-generation/README.md#逐件版本)。
 
 材料交付名称统一经 `shared/material-filenames.ts` 净化，DOCX与PDF均去掉传入旧名称中的哈希/UUID片段；清理后重名以顺序号区分，并避让已有同名序号。CLI的PDF交付复用同一入口。缺少文书名时仅用“材料”，不从未知正文猜造文种。内部内容校验摘要和私有转换缓存不进入交付名称。此规则只作用于重新导出／上传，不自动改写远端附件。
@@ -13,7 +15,8 @@ Skill Dependency 的出题后本地直交另由 `GET /api/workflows/:id/skill-de
 
 | 文件 | 职责与入口 |
 | --- | --- |
-| `feishu-delivery.ts` | 飞书多维表格题目交付的唯一共用核心模块：导出 `createFeishuDeliverySession()`、`uploadFeishuAttachments()`（有界并发上传并严格保序）与 `deliverQuestionToFeishu()`（查重、远端附件一致时跳过PDF转换与上传、可选写锁临界区及逐字符回读核验），供 `feishu.ts`、`batch-dispatch` 与 `cli/feishu-local.ts` 共同复用。 |
+| `input-archives.ts` | 法律与返修交付时把同题公开材料封成一个标准 ZIP，核本次交付的附件总量。 |
+| `feishu-delivery.ts` | 飞书多维表格题目交付的唯一共用核心模块：导出 `createFeishuDeliverySession()`、`uploadFeishuAttachments()`（有界并发上传并严格保序）与 `deliverQuestionToFeishu()`（查重、按项目核实附件版本、可选写锁临界区及逐字符回读核验），供 `feishu.ts`、`batch-dispatch` 与 `cli/feishu-local.ts` 共同复用。 |
 | `feishu.ts` | 工作流出题草稿上传及已归档题目同步（调用共用 `deliverQuestionToFeishu()`）；直接复用 `exportCurrentMaterialDocx()` 返回的已核验内存字节与本地快照索引，避免重复跨网拉取大JSON；进程内同表写队列配合跨进程有界等待 `feishu-table-write` 咨询锁避免并发交付互拒。 |
 | `material-pdf.ts` | HTTP交付与本地CLI共用的材料DOCX到图像PDF转换、15MB连续页分册与已校验分册落盘缓存（`peekCachedMaterialPdfNames()` / `materialPdfAttachments()`）；`scripts/runtime/docx-to-image-pdf.py` 多页栅格化按连续页块跨CPU多核并行执行。 |
 | `feishu-verification.ts` | 六字段固定投影、逐字符差异和材料身份校验的纯函数；新记录考点复用豆包普通数字投影，旧版标签仅用于同版旧值核验。 |
@@ -79,6 +82,8 @@ HTTP归档入口只持久派发并返回任务ID（202），通过attempt接口/
 
 **送测与正式交付共用输入。** `POST /api/workflows/:id/public-input` 通过 `public-input.ts` 读取当前有效出题尝试，按该尝试材料绑定与项目布局生成输入件，复用正式同步的默认格式、PDF 分册与缓存。导出结束复查尝试和版本，仅返回题面与案卷 ZIP。法律和返修默认按冻结原附件分卷，`?combined=true` 显式合册；显式更换交付格式、切换题目或材料版本均须重新核对。只含公开文件的结构不代表业务内容已经取得外发许可。
 
+**飞书输入 ZIP。** 法律普通及返修项目草稿、归档、批量同步自动将有序公开分件放进 `输入附件-<ZIP SHA-256 前16位>.zip` 根目录。`attachment_format` 是包内格式。容器目录使用 ZIP 最小有效日期用于可复现打包，不能据此判断原件形成时间。只核本次发送的附件，合计按 2,000,000,000 字节封顶。API 分片上传仍对应一个文件。`feishu local-sync --input-zip` 显式复用此逻辑。标答、题面及私有凭据均不入包。核对 `verification.input_archive` 的完整 SHA-256、名称及大小。
+
 **步骤 8 标答。** `jobs.ts` 将同版 `reference_answer`、`reference_files` 传入项目脚本。豆包法律与返修固定共用同一脚本、材料布局及归档后飞书回调。各自按本期目标同步，返修未配置且无冻结目标时不回退到普通同名期次。只在成果目录产生标答 ZIP 及其标准回执，数据库保留结构化数据与状态。已归档的 `feishu.ts` 校验并读取原 ZIP，按声明逐件上传「标准答案-附件」。同题旧草稿先核文字、身份和输入附件字节，只向空标答栏补件并同步升级状态。非空答案须与归档一致。已有完成行只核验，冲突或缺件停止，按原回执处理。未声明分件时只走文字与输入附件路径。普通与返修归档后自动发起同步，需交标答附件的题先补全同版数据。
 
 交付核心逻辑收敛在共用模块 `feishu-delivery.ts`（`deliverQuestionToFeishu()`、`createFeishuDeliverySession()`、`uploadFeishuAttachments()`），由工作流同步 `feishu.ts`、`batch-dispatch` 与本地清单同步 `cli/feishu-local.ts` 共同复用；底层传输直接调用进程内 `createAppClient()`（保留原 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 应用身份，进程内缓存 `tenant_access_token` 并在单会话内并发上传附件、支持超 20MB 分片上传，避免逐题启停 CLI 子进程与临时文件复制）。字段定义、防重、空行备份清理、版本/正文/附件核对和逐目标回执仍在本模块统一维护。官方用户CLI通道独立可选，不改变后台身份；常驻进程需重载后加载最新源码。
@@ -118,13 +123,13 @@ PDF转换的LibreOffice查找顺序为`LIBREOFFICE_PATH`、macOS的`/Application
 
 1. 先取当前有效出题attempt的冻结输入与题目版本。材料导出器核对来源版本、材料身份、数量、大小和摘要；不从当前目录另挑材料，也不跨题混合。草稿须出题成功且尚未归档；正式同步须当前归档和达标有效。
 2. 有可用材料整理结果时，依其中**可见文书及其顺序**生成；否则按该题原件顺序取冻结正文/结构。普通材料预览仍按[材料导出模块](../materials/README.md#材料docx布局与来源顺序)的项目布局；豆包高经济价值法律与返修主项目未显式配置时默认`attachment_format=pdf`，按冻结原附件顺序分卷，限域题仅使用可见正文。显式要求合册时，PDF 使用`案卷材料.pdf`，DOCX 使用`材料.docx`。医疗主项目默认继续分件DOCX；显式`combined_material:true`时先合册后转换。整理结果存在但没有可见文书时拒绝导出，不回退整包正文。
-3. 按实际导出件顺序读取DOCX字节。法律与返修使用中性卷名，分册不跨卷。逐文书布局的分件DOCX交付使用导出的脱敏文书文件名（如`001-民事起诉状.docx`）；分件PDF去除`001-`序号前缀（如`民事起诉状.pdf`，重名为`送达回证（2）.pdf`）；合册PDF为`案卷材料.pdf`。文件名不含哈希、UUID、补零页码或“脱敏/合并”等加工用语。PDF由现有`scripts/runtime/docx-to-image-pdf.py`转换图像版（清空临时页标题；经pdfunite/qpdf拼接切分后不含Title、Producer、Creator及创建时间字段，只清空不伪造），缓存于`<STORAGE_DIR>/feishu-material-pdfs/<workflow_id>/`，依赖本机`soffice`，逐份上传取得飞书`file_token`。所有token填入目标表内**同一workflow UUID对应记录**的“输入附件”字段；“题目ID”和隐藏“系统同步ID”也使用该UUID。先按这两个稳定ID查现有记录，拒绝同表多行命中；不凭任务名称或材料文件名猜测题目归属。
-   DOCX 分件超过100份时用本机`python3`的`zipfile`将原分件逐件装入`分件材料（N份）.zip`作为单个附件，内部中文文件名使用UTF-8；ZIP 内的独立文书文件名、顺序和字节不变。压缩失败即停止同步，不回退合册或删减分件。
-4. 新建记录后回读本次上传token、附件数量和题目字段；已有记录按当前生成文件的真实名称、数量和顺序核对附件，同时逐字符核对题目ID及六项业务字段；题目ID及六项业务字段完全一致而既有附件为另一种格式或历史`材料-<摘要>`哈希名时，允许原地替换为当前真实名称附件。远端差异或来源在过程中变化则停止并记录失败。这里**不下载远端附件逐字节复核**；`succeeded`表示本次远端记录和附件关联回读通过，不等于平台后续人工验收。
+3. 按实际导出件顺序读取DOCX字节。法律与返修使用中性卷名，分册不跨卷。逐文书布局的分件DOCX交付使用导出的脱敏文书文件名（如`001-民事起诉状.docx`）；分件PDF去除`001-`序号前缀（如`民事起诉状.pdf`，重名为`送达回证（2）.pdf`）；合册PDF为`案卷材料.pdf`。文件名不含哈希、UUID、补零页码或“脱敏/合并”等加工用语。PDF由现有`scripts/runtime/docx-to-image-pdf.py`转换图像版（清空临时页标题；经pdfunite/qpdf拼接切分后不含Title、Producer、Creator及创建时间字段，只清空不伪造），缓存于`<STORAGE_DIR>/feishu-material-pdfs/<workflow_id>/`，依赖本机`soffice`，法律与返修按 ZIP 上传，其他项目按其配置上传取得飞书`file_token`。所有token填入目标表内**同一workflow UUID对应记录**的“输入附件”字段；“题目ID”和隐藏“系统同步ID”也使用该UUID。先按这两个稳定ID查现有记录，拒绝同表多行命中；不凭任务名称或材料文件名猜测题目归属。
+   其他项目 DOCX 分件超过100份时用本机`python3`的`zipfile`将原分件逐件装入`分件材料（N份）.zip`作为单个附件，内部中文文件名使用UTF-8；ZIP 内的独立文书文件名、顺序和字节不变。压缩失败即停止同步，不回退合册或删减分件。
+4. 法律 ZIP 新上传核回读名称与 token，复用时下载对照 SHA-256。普通同步只有在旧行未完成、正文同版且旧散件的名称、顺序、字节与当前成员一致时才升级。已完成旧行或异版件发生差异时停止。显式指名替换沿用独立授权契约。其他项目按各自的附件名、格式升级及回读规则执行。`succeeded` 表示交付核对成功，正式验收以项目方回执为准。
 
 ### 回执、失败与验证边界
 
-步骤8及对应当前归档attempt的`result.feishu_sync`保留最近同步回执；`result.feishu_deliveries[base_token/table_id]`按目标保存回执，不用新表提交覆盖旧表提交记录。已有记录的附件按真实文件名、数量与顺序核对并复用；新建记录的创建请求使用独立随机幂等键。改默认配置不会把历史题目自动补传到新表。
+步骤8及对应当前归档attempt的`result.feishu_sync`保留最近同步回执；`result.feishu_deliveries[base_token/table_id]`按目标保存回执，不用新表提交覆盖旧表提交记录。已有记录的附件按上节身份校验后复用；新建记录的创建请求使用独立随机幂等键。改默认配置不会把历史题目自动补传到新表。
 
 凭证缺失、权限、字段冲突、来源变化、重复记录和网络不明响应均保留失败，不盲重试未知写请求。显式事务内的事务级advisory lock兼容PgBouncer事务池；材料导出先归还连接，再进入远端同步事务，期间复用同一连接。并发建表竞争只报告本次请求冲突，不创建重复表。
 
@@ -164,14 +169,16 @@ CLI等待仅确认本地归档attempt终态。`workflow delivery show`通过工�
 
 草稿同步可携带 `revision_attempt_id`，必须与当前题包 `manual_revision.attempt_id` 一致。主体名称修订会在本地尝试中同时冻结修订前后的六项题目字段、材料绑定和旧材料 DOCX 真实文件名（兼容既有记录中的历史`材料-<摘要>`哈希名）；既有记录只有完整匹配旧字段及旧附件时，才上传新附件并把发生变化的题目字段精确迁移到新值。远端已是完整新值时只回读核对；出现新旧混合状态、缺少旧附件证据或未知写入时停止，不自动重发。更新后回读全部字段并拒绝无关字段变化；普通同步继续拒绝远端正文差异。飞书账号允许既有人员字段或文本字段，本同步不写该字段。
 
+法律 ZIP 修订仅允许未完成行。旧正文改动先对当前 ZIP 核字节。主体改名不能仅凭旧散件名确认变更前内容，需要授权后用指名记录替换。`replace_record_id` 为独立显式操作，保持原完成状态。写前再次核对远端记录，身份冲突即停。
+
 脱敏建题显式 copy_originals=false 的冻结来源使用 original_copy=omitted 标记；交付按冻结 library_file_id/revision 和库原件摘要/大小核对，不要求不存在的本机原件副本。旧快照无该标记仍遵循原校验。
 
-材料PDF上传统一经`materialPdfAttachments()`生成带名称的附件列表：本系统单份上限为15,000,000字节（飞书平台上限18MB，留出余量），超限复用`server/materials/pdf-split.ts`按连续页平均无损拆分，每份实测大小不超限才采用；分片缓存内部仍按页码命名用于校验，**交付名改为册序**，如`案卷材料（第一册）.pdf`、`案卷材料（第二册）.pdf`；未超限为`<文书名>.pdf`。回读数量按分册列表校验。缓存键包含上限值，改上限后自动重新切分；单页仍超限则失败，不压缩降质、不省略页。CLI立即使用当前源码，HTTP须运行实例加载新代码后生效。
+材料PDF上传统一经`materialPdfAttachments()`生成带名称的附件列表：本系统单份上限为15,000,000字节（仅限包内 PDF 分册），超限复用`server/materials/pdf-split.ts`按连续页平均无损拆分，每份实测大小不超限才采用；分片缓存内部仍按页码命名用于校验，**交付名改为册序**，如`案卷材料（第一册）.pdf`、`案卷材料（第二册）.pdf`；未超限为`<文书名>.pdf`。法律项目核一件 ZIP，分册按成员列表校验。缓存键包含上限值，改上限后自动重新切分；单页仍超限则失败，不压缩降质、不省略页。CLI立即使用当前源码，HTTP须运行实例加载新代码后生效。
 
 ### 交付效率与当前限制
 
 1. **避免重复跨网拉取多MB材料索引**：`readCurrentRedactionForDocx()` 复用 `readQuestionMaterialsWithIndex()` 已从本地快照缓存校验读取的 `snapshot_manifest` 与 `parsed_index`；`exportCurrentMaterialDocx()` 直接随返回值附带已核验内存 `files` 并在全部附件与唯一 manifest 未变时跳过无变更数据库写往返，`feishu.ts` 不再二次回查材料索引与 artifact 表。
-2. **进程内会话、惰性转换与并发上传**：`feishu-api.ts` 使用进程内应用客户端缓存 `tenant_access_token`，不再逐文件重启 CLI 子进程；`deliverQuestionToFeishu()` 在远端已有同题记录且附件名已匹配（如命中 `peekCachedMaterialPdfNames()` 分册缓存或草稿升正式归档）时直接跳过 PDF 转换与媒体上传；需要上传多份分件/分册时通过 `uploadFeishuAttachments()` 默认 4 并发上传并按原索引保序。
+2. **进程内会话、惰性转换与并发上传**：`feishu-api.ts` 使用进程内应用客户端缓存 `tenant_access_token`，不再逐文件重启 CLI 子进程；`deliverQuestionToFeishu()` 在旧散件路径远端已有同题记录且附件名已匹配（如命中 `peekCachedMaterialPdfNames()` 分册缓存或草稿升正式归档）时直接跳过 PDF 转换与媒体上传；需要上传多份分件/分册时通过 `uploadFeishuAttachments()` 默认 4 并发上传并按原索引保序。
 3. **PDF 分册缓存与多核栅格化**：`material-pdf.ts` 按输入 DOCX 字节摘要与分册上限持久化已校验分册清单缓存，同源重复交付或草稿升正式交付直接毫秒级命中；冷启动转换时 `scripts/runtime/docx-to-image-pdf.py` 在校验内嵌中文字体后按连续页块跨多核并行栅格化合并。
 4. **同表并发安全**：慢速 DOCX 导出、PDF 转换与飞书素材上传均在数据库事务外并发执行；最终记录写阶段经进程内同表队列与有界等待的 `feishu-table-write` 咨询锁串行进入，CLI `feishu draft-sync-batch` / `sync-batch` 与 `batch-dispatch` 交付池默认支持 4 并发而不互相争锁报错。
 

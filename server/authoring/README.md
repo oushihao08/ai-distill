@@ -2,7 +2,7 @@
 
 ## 本地作者工具套装
 
-本地步骤 4 的 standard、Goal、Fork 由 `runAuthoring` 统一挂载 `input/author_work.py` 与 `input/_ooxml_verifier_core.py`，6 大模块速查随环境提示置顶传入（原生 Goal/Fork 会话把跨题一致的静态工具说明置于每题动态路径之前），项目无需声明。网页作者不挂载。工具只依赖 Python 3 标准库，仅做确定性计算与物理/结构核验，绝不评判内容语义或硬编码法条利率。
+本地步骤 4 的 standard、Goal、Fork 由 `runAuthoring` 统一挂载 `input/author_work.py` 与 `input/_ooxml_verifier_core.py`（`0400` 只读，零改项目 Skill），6 大模块速查随环境提示传入（原生 Goal/Fork 会话把跨题一致的静态工具说明置于每题动态路径之前），项目无需声明。网页作者不挂载。工具只依赖 Python 3 标准库，仅做确定性计算与物理/结构核验（`guide` 直接提供 `book`/`DocPack`/`probe` 精确签名，`verify` 输出附带 Rubric 分项总分与工作簿表头摘要），绝不评判内容语义或硬编码法条利率。
 
 1. **读卷、分页索引、抽表与检索（CLI + Python）**：
    - `python3 -B input/author_work.py init`：一次返回清单、交付契约、附件 SHA-256 核验、行数/页数/HTML 表格标记、备忘录路径与 `toolkit_quickstart` 速查；`guide` 打印完整命令与 Python 签名速查。

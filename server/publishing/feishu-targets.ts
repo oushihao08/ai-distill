@@ -15,6 +15,10 @@ const DEFAULT_BASE='DuizblJJwavfGjsB4KJcPH0TnRg',
  REVISION_GROUP='95e1e1d7-a567-4d48-90a6-3191821d93d6';
 /** 豆包法律、医疗与返修主项目共用同一套同步实现，但期次目标按主项目分别冻结，不互相回退。 */
 const ENABLED_GROUPS=new Set([LEGAL_GROUP,MEDICAL_GROUP,REVISION_GROUP]);
+/** 仅豆包法律普通、返修使用统一的飞书输入封装；目标表覆盖不改变材料所属项目。 */
+export function usesLegalInputArchive(group:unknown){
+ return group===LEGAL_GROUP||group===REVISION_GROUP;
+}
 export interface FeishuTarget {base_token:string;table_id:string}
 export type FeishuAttachmentFormat='docx'|'pdf';
 export interface FrozenFeishuTarget extends FeishuTarget {name:string}
@@ -62,7 +66,7 @@ async function project(pool:Pick<Pool,'query'>,id:string){
 export async function readFeishuDeliveryConfig(pool:Pick<Pool,'query'>,projectId:string):Promise<{default_target:DefaultTarget|null;source:'phase_default'|'configured'|'unconfigured';attachment_format:FeishuAttachmentFormat}|null>{
  const row=await project(pool,projectId);if(!row)return null;
  const group=String(row.project_group_id??'');
- const defaultFormat:FeishuAttachmentFormat=group===LEGAL_GROUP||group===REVISION_GROUP?'pdf':'docx';
+ const defaultFormat:FeishuAttachmentFormat=usesLegalInputArchive(group)?'pdf':'docx';
  const attachmentFormat=row.settings?.attachment_format===undefined?defaultFormat:validateFeishuAttachmentFormat(row.settings.attachment_format);
  if(row.settings?.default_target)return{default_target:validateFeishuTarget(row.settings.default_target),source:'configured',attachment_format:attachmentFormat};
  if(!ENABLED_GROUPS.has(group))return{default_target:null,source:'unconfigured',attachment_format:attachmentFormat};

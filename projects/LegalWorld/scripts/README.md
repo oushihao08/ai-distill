@@ -5,7 +5,7 @@
 
 | 文件 | 职责与主要入口 |
 | --- | --- |
-| [`contracts.ts`](contracts.ts) | 官方精确枚举、`legalworld_litigation.v1` 类型定义（含 `mock_fixtures`、`attachment_index`/`doc_index`、`xlsx_sheets`）、`extractLegalWorldPackage()`、`validateLegalWorldPackageContract()`、`serializeYaml()` |
+| [`contracts.ts`](contracts.ts) | 官方精确枚举、`legalworld_litigation.v1` 类型定义（含 `blueprint.stage_scope_note`/`workflow_stages`、`mock_fixtures`（含可选 `available_from`/`effective_date`）、`reference_tool_trace`、`evaluation_manifest.runtime_verification_notes`、`attachment_index`/`doc_index`、`xlsx_sheets`）、`extractLegalWorldPackage()`、`validateLegalWorldPackageContract()`、`serializeYaml()` |
 | [`verify-package.ts`](verify-package.ts) | `materializeAndVerifyLegalWorldPackage()`：生成官方 `case_LXX/` 7 组件目录树（真 `.docx`/`.xlsx`/`.pdf` 渲染 + `package_manifest.json`）并打包校验 `<case_id>.zip` 及包内全部 Office 二进制 |
 | [`check-author-draft.ts`](check-author-draft.ts) | 只读草稿确定性检查 CLI（支持 `--workspace <dir>` 沙盒模式与 `--draft <result.json>` 模式，同步核验顶层 `header`、`reference_files` 与内嵌 JSON） |
 | [`archive.ts`](archive.ts) | 工作台第 8 步归档准备入口（委托 `server/project-cage/archive-helper.ts` 加载核验冻结附件） |

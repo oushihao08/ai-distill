@@ -1,24 +1,42 @@
 {
   "profile_id": "Profile 3",
-  "spaceName": "roster-scan-tjs-b6",
-  "table_id": "B6",
-  "target_url": "https://bytedance.larkoffice.com/base/XQQrby4nNaD8IusCyjOcV920nWb?table=tblTQmffBokxPSBt&view=vewerxGufK",
-  "locate_mode": "search_jump",
-  "resume": false,
-  "outPath": "/Users/jack/.gemini/antigravity/brain/b45fa75f-4c66-4be1-918e-e7daa29cc4c2/scratch/tangjingsong_b6_roster.json",
+  "spaceName": "b9-roster-6accts-r3",
+  "table_id": "B9",
+  "target_url": "https://bytedance.larkoffice.com/base/JVsNbPbOCaH458sQMS7cWw6anih?table=tbl3BE5WVTTqIeDT&view=vewgflIgSb",
+  "sidebar_table_name": "1226一次质检结果表",
+  "locate_mode": "drawer_scan",
+  "resume": true,
+  "outPath": "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/roster_b9_6accts.json",
   "accounts": [
     {
-      "real": "唐靖松",
-      "login": "EGW-九盈-唐靖松",
-      "title": "豆包账号",
-      "target_qids": [
-        "BGJ6xpert3435",
-        "BGJ6xpert3436",
-        "BGJ6xpert3437",
-        "BGJ6xpert3438",
-        "BGJ6xpert3439",
-        "BGJ6xpert3440"
-      ]
+      "real": "刘润润",
+      "login": "EGW-九盈-刘润润",
+      "title": "豆包账号"
+    },
+    {
+      "real": "曹安卉",
+      "login": "EGW-九盈-曹安卉",
+      "title": "豆包账号"
+    },
+    {
+      "real": "曹金红",
+      "login": "EGW-九盈-曹金红",
+      "title": "豆包账号"
+    },
+    {
+      "real": "梁丽婷",
+      "login": "EGW-九盈-梁丽婷",
+      "title": "豆包账号"
+    },
+    {
+      "real": "陈媛媛",
+      "login": "EGW-九盈-陈媛媛",
+      "title": "豆包账号"
+    },
+    {
+      "real": "黄途",
+      "login": "途途show",
+      "title": "豆包账号"
     }
   ]
 }

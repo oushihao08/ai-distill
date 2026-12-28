@@ -1,0 +1,8 @@
+{
+  "profileId": "Profile 3",
+  "taskSpaceName": "b9-check-lrr",
+  "targetUrl": "https://bytedance.larkoffice.com/base/JVsNbPbOCaH458sQMS7cWw6anih?table=tbl3BE5WVTTqIeDT&view=vewgflIgSb",
+  "sidebarTableName": "1226一次质检结果表",
+  "accounts": ["EGW-九盈-刘润润"],
+  "outPath": "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/probe_lrr.json"
+}

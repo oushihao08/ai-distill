@@ -1,4 +1,4 @@
-// 飞书多维表返修提交统一执行器（供 ego-browser nodejs 运行，v2.3）。
+// 飞书多维表返修提交执行器（ego-browser nodejs）。新清单每题仅上传一个输入 ZIP，旧清单按原分件续跑。
 // 职责：支持单账号（accountManifestPath）与多账号单空间顺序批跑（accountManifestPaths），
 //       支持 mode="fill_and_selfcheck"、"mark_done" 及高速一体化 "fill_and_mark"（填完当场改状态 + 每账号 1 次 reload 全量校验）；
 //       支持 fastMode=true（去掉 2s/列人工死等，保留每列逐字核对、附件精确文件名匹配、reload 落盘校验与 qid 升序排列）；
@@ -13,10 +13,12 @@ const PROOF_FIELD_NAMES = [PROOF_FIELD_LONG_NAME, "AI证明材料"];
 const ALLOWED_DONE_STATUS_BY_TABLE = {
   B6: ["未完成", "已完成", "待返修", "废弃", "放弃返修"],
   B7: ["未完成", "已完成", "待返修", "返修完成", "修改中"],
-  B9: ["未完成", "已完成", "待返修"],
+  B9: ["未完成", "已完成", "待返修", "返修完成"],
   C6C1: ["未完成", "已完成", "待返修", "返修完成"],
   C7C1: ["未完成", "已完成", "待返修", "返修完成"],
   C7C2: ["未完成", "已完成", "待返修", "返修完成"],
+  C8C1: ["未完成", "已完成", "待返修", "返修完成", "放弃返修"],
+  C8C2: ["未完成", "已完成", "待返修", "返修完成", "放弃返修"],
   C9C1: ["未完成", "已完成", "待返修", "返修完成"],
   C9C2: ["未完成", "已完成", "待返修", "返修完成"],
 };
@@ -34,9 +36,13 @@ const resolveProofFieldName = (fieldNames, preferredName = "") => {
 const checkProtectedFields = (actualSelects, expectedProtected, sqFn) => {
   const bad = [];
   if (!expectedProtected || typeof expectedProtected !== "object") return bad;
+  const normEmpty = (v) => {
+    const s = sqFn(v ?? "");
+    return s === "请选择选项" ? "" : s;
+  };
   for (const [pk, pv] of Object.entries(expectedProtected)) {
-    const act = sqFn(actualSelects?.[pk] ?? "");
-    const exp = sqFn(pv ?? "");
+    const act = normEmpty(actualSelects?.[pk]);
+    const exp = normEmpty(pv);
     if (act !== exp) bad.push(`${pk}(${JSON.stringify(act)}!=${JSON.stringify(exp)})`);
   }
   return bad;
@@ -63,6 +69,52 @@ const validateLocalAttachmentFiles = (entries, label) => {
     checked.push({ path: fp, sha256: expectedSha });
   }
   return checked;
+};
+
+// 与 preflight_export.ts 的 buildInputDelivery 同一摘要契约。按键排序，保持成员与附件顺序。
+const orderedJsonValue = value => {
+  if (Array.isArray(value)) return value.map(orderedJsonValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, orderedJsonValue(value[key])]));
+  }
+  return value;
+};
+
+// 旧分件清单沿用原键。新 ZIP 在使用续跑记录之前核对附件及交付版本。
+const validateInputArchive = (item) => {
+  const archive = item.input_archive;
+  const files = item.expected_input_files;
+  const hasZip = files?.some(f => /\.zip$/i.test(f?.name) || /\.zip$/i.test(f?.path ?? f));
+  if (!hasZip && archive === undefined && item.source_manifest_sha256 === undefined) return;
+  const zip = files?.[0];
+  if (archive?.format !== "input-zip-v1" || !Array.isArray(archive.members) || !archive.members.length
+    || !Array.isArray(files) || files.length !== 1 || !zip?.path
+    || !/^[a-f0-9]{64}$/.test(zip.sha256) || archive.sha256 !== zip.sha256
+    || archive.size_bytes !== zip.size_bytes || archive.name !== zip.name || path.basename(zip.path) !== zip.name
+    || zip.name !== `输入附件-${zip.sha256.slice(0, 16)}.zip`
+    || !/^[a-f0-9]{64}$/.test(item.source_manifest_sha256)) {
+    throw new Error(`INVALID_INPUT_ARCHIVE ${item.qid}: 输入 ZIP 与交付清单不符`);
+  }
+  const refs = item.expected_ref_files ?? [];
+  const proofs = item.expected_proof_files ?? [];
+  const describe = ({name, size_bytes, sha256}) => ({name, size_bytes, sha256});
+  const digest = sha256Hex(JSON.stringify(orderedJsonValue({
+    source_manifest_sha256: item.source_manifest_sha256,
+    input_archive: archive,
+    answers: refs.map(describe),
+    proofs: proofs.map(describe),
+  })));
+  if (item.manifest_sha256 !== digest) {
+    throw new Error(`INVALID_INPUT_ARCHIVE ${item.qid}: 交付摘要不符`);
+  }
+  const attachments = [zip, ...refs, ...proofs];
+  for (const file of attachments) {
+    if (path.basename(file.path) !== file.name || !/^[a-f0-9]{64}$/.test(file.sha256)
+      || fs.lstatSync(file.path).size !== file.size_bytes) {
+      throw new Error(`INVALID_INPUT_ARCHIVE ${item.qid}: 本地附件名、大小或摘要无效`);
+    }
+  }
+  validateLocalAttachmentFiles(attachments, item.qid);
 };
 
 const getItemResumeKey = (tableId, it, manifestSha) => `${tableId}:${it.qid}@${it.manifest_sha256 || manifestSha}`;
@@ -158,11 +210,11 @@ async function openAvatarMenuAndReadAccount() {
   });
   const alreadyOpen = await readPopName();
   if (alreadyOpen) return alreadyOpen;
-  for (let retry = 0; retry < 3; retry++) {
+  for (let retry = 0; retry < 10; retry++) {
     const avatarBox = await page.evaluate(() => {
-      const imgs = [...document.querySelectorAll("img")].filter(el => {
+      const imgs = [...document.querySelectorAll("._pp-header-avatar, ._pp-header-avatar-box, img")].filter(el => {
         const r = el.getBoundingClientRect();
-        return r.x > window.innerWidth - 100 && r.y < 70 && r.width >= 20 && r.height >= 20;
+        return r.x > window.innerWidth - 120 && r.y < 70 && r.width >= 20 && r.height >= 20;
       });
       imgs.sort((a, b) => b.getBoundingClientRect().x - a.getBoundingClientRect().x);
       if (!imgs.length) return null;
@@ -170,7 +222,7 @@ async function openAvatarMenuAndReadAccount() {
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     });
     if (!avatarBox) {
-      if (retry < 2) { await sleep(700); continue; }
+      if (retry < 9) { await sleep(800); continue; }
       throw new Error("Avatar not found");
     }
     await page.mouse.click(avatarBox.x, avatarBox.y);
@@ -219,10 +271,20 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
             listReady = true;
             break;
           }
-          if (wi === 4 || wi === 8) {
-            await page.mouse.move(sw.x - 10, sw.y);
+          if (wi === 4) {
+            await page.mouse.move(sw.x - 12, sw.y);
             await sleep(120);
             await page.mouse.move(sw.x, sw.y);
+            await page.evaluate(() => {
+              const el = [...document.querySelectorAll("*")].find(e => e.childElementCount === 0 && (e.textContent || "").trim() === "切换账号" && e.getBoundingClientRect().width > 0);
+              if (el) {
+                for (const t of ["pointerenter", "mouseenter", "mouseover", "mousemove"]) {
+                  el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true }));
+                }
+              }
+            });
+          } else if (wi === 8) {
+            await page.mouse.click(sw.x, sw.y);
           }
         }
         if (!listReady) {
@@ -892,9 +954,12 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
       await page.setInputFiles("css=#attachment-upload", chunk);
 
       let lastState = { titles: [], loading: -1 };
-      const maxPolls = FAST_MODE ? 240 : 60;
+      // 大卷 ZIP 单次上传可能超过原分件的 84 秒窗口。仅延长等待，不重发。
+      const pollMs = FAST_MODE ? 350 : 1400;
+      const timeoutMs = chunk.some(file => file.endsWith(".zip")) ? 600_000 : 84_000;
+      const maxPolls = Math.ceil(timeoutMs / pollMs);
       for (let i = 0; i < maxPolls; i++) {
-        await sleep(FAST_MODE ? 350 : 1400);
+        await sleep(pollMs);
         lastState = await page.evaluate((fname) => {
           const d = document.querySelector(".ud__drawer__content__wrapper");
           const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
@@ -962,7 +1027,10 @@ async function markDoneCurrentDrawer(qid, targetStatus = "返修完成") {
   const t0 = Date.now();
   const val = await getRowSelectValue("题目是否完成");
   if (val === targetStatus) { log(`  [SKIP] ${qid} already ${targetStatus}`); return; }
-  if (val !== "待返修") throw new Error(`Protected/unexpected status on ${qid}: ${val}`);
+  const allowedBeforeList = Array.isArray(job.expectedCurrentStatus)
+    ? job.expectedCurrentStatus.map(x => String(x || "").trim())
+    : [String(job.expectedCurrentStatus || "待返修").trim()];
+  if (!allowedBeforeList.includes(val)) throw new Error(`Protected/unexpected status on ${qid}: ${val}`);
   const info = await page.evaluate(() => {
     const d = document.querySelector(".ud__drawer__content__wrapper");
     const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === "题目是否完成");
@@ -970,7 +1038,7 @@ async function markDoneCurrentDrawer(qid, targetStatus = "返修完成") {
     const ed = row.querySelector(".bitable-card-edit-cell-editor-SingleSelect");
     const er = ed.getBoundingClientRect();
     const lb = row.querySelector(".bitable-card-field-label__name").getBoundingClientRect();
-    return { tx: Math.round(er.left + Math.min(80, er.width / 2)), ty: Math.round(er.top + er.height / 2), lx: Math.round(lb.left + lb.width / 2), ly: Math.round(lb.top + lb.height / 2) };
+    return { tx: Math.round(er.right - Math.min(24, er.width / 4)), ty: Math.round(er.top + er.height / 2), lx: Math.round(lb.left + lb.width / 2), ly: Math.round(lb.top + lb.height / 2) };
   });
   await page.mouse.click(info.tx, info.ty);
   await sleep(FAST_MODE ? 200 : 350);
@@ -1012,6 +1080,7 @@ try {
     let accountVerified = false;
     for (let ti = 0; ti < activeTables.length; ti++) {
       const tbl = activeTables[ti];
+      for (const item of tbl.items) validateInputArchive(item);
       const acctKey = `${account.account_name}`;
       const configuredTargetStatus = job.mode === "fill_and_selfcheck"
         ? "待返修"
@@ -1021,6 +1090,14 @@ try {
       if (job.mode === "fill_and_mark" && job.resume && !hasSkippedRows && isStateDoneForManifest(state.verified_accounts?.[acctKey]?.[tableResumeKey], manifestSha, configuredTargetStatus)) {
         log(`=== SKIP VERIFIED ACCOUNT ${acctKey}/${tableResumeKey} ===`);
         continue;
+      }
+      // 实际重入同一版表即撤销旧终核（含切换目标状态）。导航、写入或刷新失败都不能沿用旧通过记录。
+      const verified = state.verified_accounts[acctKey];
+      const tableVersion = getTableResumeKey(tbl.table_id, manifestSha);
+      const previous = Object.keys(verified ?? {}).filter(key => key === tableVersion || key.startsWith(tableVersion + "@"));
+      if (previous.length) {
+        for (const key of previous) delete verified[key];
+        saveState();
       }
       log(`=== ACCOUNT ${mi + 1}/${manifestPaths.length}: ${acctKey} (${tbl.table_id}, ${tbl.items.length} rows, mode=${job.mode}, fast=${FAST_MODE}, manifest=${manifestSha.slice(0, 12)}) ===`);
       await ensureAccountAndTable(tbl.target_url, tbl.sidebar_table_name, !accountVerified);
@@ -1184,8 +1261,13 @@ try {
             log(`  [SKIP] ${resumeKey} already ${targetStatus} (same manifest & target)`);
             continue;
           }
-          // 改状态前必须完整核对同版 6 文本 + 附件 + 保护字段（修复跳过内容核查漏洞）
-          const preBad = evaluateItemDiffs(curSnap, tbl, it, "待返修", true);
+          // 改状态前必须完整核对同版 6 文本 + 附件 + 保护字段（支持显式指定 expectedCurrentStatus 用于回退 返修完成->待返修）
+          const allowedBeforeList = Array.isArray(job.expectedCurrentStatus)
+            ? job.expectedCurrentStatus.map(x => String(x || "").trim())
+            : [String(job.expectedCurrentStatus || "待返修").trim()];
+          const curDoneVal = sq(curSnap.selects["题目是否完成"] ?? "");
+          const expectedBefore = allowedBeforeList.includes(curDoneVal) ? curDoneVal : allowedBeforeList[0];
+          const preBad = evaluateItemDiffs(curSnap, tbl, it, expectedBefore, true);
           if (preBad.length > 0) {
             throw new Error(`PRE_MARK_CONTENT_MISMATCH ${it.qid}: ${preBad.join(", ")}`);
           }

@@ -18,6 +18,7 @@ import {
  clearFeishuDeliverySessionCache,
  createFeishuDeliverySession,
  deliverQuestionToFeishu,
+ prepareInputArchive,
  uploadFeishuAttachments,
 } from './feishu-delivery';
 import {readFeishuDeliveryConfig} from './feishu-targets';
@@ -90,18 +91,20 @@ describe('deliverQuestionToFeishu 共用函数核心行为',()=>{
       for(const key of ['输入附件','标准答案-附件'])for(const f of fields[key])f.name=f.file_token;
      }else if(method==='PUT'){
       updates++;
-      expect(Object.keys(body.fields).sort()).toEqual(['标准答案-附件','题目是否完成'].sort());
+      const changed=['标准答案-附件','题目是否完成'];
+      if(body.fields['输入附件'])changed.push('输入附件');
+      expect(Object.keys(body.fields).sort()).toEqual(changed.sort());
       Object.assign(fields,body.fields);
-      for(const f of fields['标准答案-附件'])f.name=f.file_token;
+      for(const key of ['输入附件','标准答案-附件'])for(const f of fields[key])f.name=f.file_token;
      }else if(method!=='GET')throw Error('不应改写');
      return {record:{record_id:'rec1',fields}};
     },
    },
   };
-  const send=(stage:'draft'|'archived'='draft')=>deliverQuestionToFeishu({
+  const send=(stage:'draft'|'archived'='draft',bundle=false)=>deliverQuestionToFeishu({
    workflowId:WF_A,stage,sourceDigest:stage==='archived'?'a'.repeat(64):undefined,
    target:{base_token:BASE,table_id:TABLE},question:SAMPLE_QUESTION,attachmentFormat:'pdf',session,
-   attachments:{knownCurrentNames:['卷.pdf'],prepare:async()=>({
+   attachments:bundle?{prepare:async()=>prepareInputArchive([{name:'卷.pdf',bytes:new Uint8Array([1])}])}:{knownCurrentNames:['卷.pdf'],prepare:async()=>({
     currentNames:['卷.pdf'],payloads:[{name:'卷.pdf',bytes:new Uint8Array([1]),mimeType:'application/pdf'}],isUpgradeableAttachmentFormat:()=>false,
    })},
    referenceAnswers:[{name:'标答.pdf',bytes:new Uint8Array([2]),mimeType:'application/pdf'}],
@@ -119,6 +122,21 @@ describe('deliverQuestionToFeishu 共用函数核心行为',()=>{
   expect(fields['题目是否完成']).toBe('已完成');
   expect(updates).toBe(1);
   expect(creates).toBe(1);
+  // 已完成散件不迁移。未完成的同版旧稿核过散件后，一次更新输入 ZIP、标答和完成状态。
+  await expect(send('archived',true)).rejects.toMatchObject({code:'feishu_record_readback_mismatch'});
+  expect(updates).toBe(1);
+  fields['题目是否完成']='未完成';
+  files.set('标答.pdf',new Uint8Array([3]));
+  await expect(send('archived',true)).rejects.toMatchObject({code:'feishu_snapshot_attachment_mismatch'});
+  expect(updates).toBe(1);
+  fields['标准答案-附件']=[];
+  const result=await send('archived',true);
+  expect(result.verification.attachment_identity).toBe('names_and_upload_tokens');
+  expect(fields['输入附件'][0].name).toBe(result.verification.input_archive.name);
+  expect(fields['标准答案-附件'][0].name).toBe('标答.pdf');
+  expect(updates).toBe(2);
+  expect((await send('archived',true)).verification.attachment_identity).toBe('download_sha256');
+  expect(updates).toBe(2);
  });
  test('远端已有同题草稿且附件名匹配时，升为归档直接跳过 PDF prepare 与媒体上传，仅更新完成状态',async()=>{
   clearFeishuDeliverySessionCache();
@@ -588,6 +606,12 @@ describe('多项目目标路由、大文件分片上传与本地快照零跨网�
    expect(authCalls).toBe(1);
    expect(fieldCalls).toBe(1);
    expect(result.data.reconciliation).toMatchObject({missing:[],duplicates:[],non_pdf:[]});
+   tableRows.clear();
+   const asZip=await syncLocalFeishu(manifestPath,join(root,'zipped.json'),{base_token:BASE,table_id:TABLE},undefined,undefined,true);
+   expect(asZip.outcome).toBe('complete');
+   expect(asZip.data.reconciliation.attachment_mismatch).toEqual([]);
+   const expectedZip=prepareInputArchive([{name:'借款合同.pdf',bytes:fakePdf}]);
+   expect([...tableRows.values()].map(row=>row['输入附件'].map((f:any)=>f.name))).toEqual([expectedZip.currentNames,expectedZip.currentNames]);
   }finally{
    server.stop(true);
    if(prevId===undefined)delete process.env.FEISHU_APP_ID;else process.env.FEISHU_APP_ID=prevId;

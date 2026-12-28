@@ -14,7 +14,7 @@ import {batchSize,batchView,createBatch,readBatch,skipBatch} from './batches';
 import {exportPreparedMaterials} from './material-export';
 import {feishuAttachmentFormat,feishuTarget,readFeishuConfig,syncFeishuBatch,FEISHU_CONFIG_TIMEOUT_MS,FEISHU_REQUEST_TIMEOUT_MS} from './feishu';
 import {syncLocalFeishu} from './feishu-local';
-import {checkLocalQuestion,packLocalQuestion} from './feishu-local-pack';
+import {checkLocalQuestion,loadLocalQuestion,packLocalQuestion} from './feishu-local-pack';
 import {savePublicInput} from './public-input';
 import {loadPackageIntoProject,onboardProjectMaterials} from './project-onboard';
 import {runDispatchPipeline,waitDispatchBatch} from './dispatch-pipeline';
@@ -131,9 +131,11 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   feishu draft-sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
   feishu sync --workflow UUID [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material]
   feishu sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
-  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开原生案卷目录 [--answer-dir 标答目录 | --plain-text-answer | --public-only] [--proof-dir 证明材料目录] [--max-input-bytes 15000000] --out-dir 新快照目录
+  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开原生案卷目录 [--answer-dir 标答目录 | --plain-text-answer | --public-only] [--proof-dir 证明材料目录] [--max-input-bytes 15000000] --out-dir 新快照目录 [--review-dir 私有复核库]
+  feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库（按工作流对照上一份附件，不上传）
   feishu local-check --manifest 快照目录/manifest.json [--max-input-bytes 15000000]
-  feishu local-sync --manifest 清单.json [--manifest-sha256 已确认的V2摘要] --out 新回执.json --base-token BASE --table TABLE
+  feishu local-sync --manifest 清单.json [--manifest-sha256 已确认的V2摘要] [--input-zip] --out 新回执.json --base-token BASE --table TABLE
+  豆包法律普通及返修项目同步时自动将公开输入封为一个标准 ZIP；无项目上下文的 local-sync 用 --input-zip。
 `;
 
 function parse(args: string[]) {
@@ -143,7 +145,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','public-only'].includes(key)) flags.set(key,true);
+    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','public-only','input-zip'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -288,9 +290,10 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
-      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','public-only','max-input-bytes','out-dir'],
+      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','public-only','max-input-bytes','out-dir','review-dir'],
+      'feishu local-review':['manifest','review-dir'],
       'feishu local-check':['manifest','max-input-bytes'],
-      'feishu local-sync':['manifest','manifest-sha256','out','base-token','table'],
+      'feishu local-sync':['manifest','manifest-sha256','input-zip','out','base-token','table'],
       'feishu table create':['project','name','base-token'],'feishu sync':['workflow','base-token','table','attachment-format','combined-material'],
       'feishu sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
       'feishu draft-sync':['workflow','base-token','table','revision-attempt','replace-record-id','attachment-format','combined-material'],'feishu draft-sync-batch':['project','ids','out','base-token','table','attachment-format','combined-material','concurrency'],
@@ -359,9 +362,21 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         ...(thinking!==undefined?{enable_thinking:thinking==='on'}:{}),
       };
     };
-    if(command==='feishu local-pack'){
+    if(command==='feishu local-review'||command==='feishu local-pack'){
+      const review=async(manifest:string,excluded:string[],digest?:string)=>{
+        const root=required('review-dir');
+        const snapshot=await loadLocalQuestion(manifest,digest);
+        const {reviewAttachments}=await import('../server/document-generation/attachment-review');
+        return reviewAttachments({
+          root,workflow:snapshot.workflow_id,version:snapshot.summary.manifest_sha256,
+          inputs:snapshot.inputs,answers:snapshot.answers,excludeDirs:[dirname(resolve(manifest)),...excluded],
+        });
+      };
+      if(command==='feishu local-review'){
+        return {outcome:'complete',data:await review(required('manifest'),[])};
+      }
       const maxInputBytes=flags.has('max-input-bytes')?Number(required('max-input-bytes')):undefined;
-      return {outcome:'complete',data:await packLocalQuestion({
+      const packed=await packLocalQuestion({
         workflow:uuid('workflow'),attempt:uuid('attempt'),file:required('file'),
         inputDir:required('input-dir'),
         answerDir:flags.has('answer-dir')?required('answer-dir'):undefined,
@@ -370,7 +385,11 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         publicOnly:flags.get('public-only')===true,
         maxInputBytes,
         outDir:required('out-dir'),
-      })};
+      });
+      if(!flags.has('review-dir'))return {outcome:'complete',data:packed};
+      const sources=['input-dir','answer-dir','proof-dir'].filter(key=>flags.has(key)).map(key=>required(key));
+      const receipt=await review(packed.manifest,sources,packed.manifest_sha256);
+      return {outcome:'complete',data:{...packed,review:receipt}};
     }
     if(command==='feishu local-check'){
       const maxInputBytes=flags.has('max-input-bytes')?Number(required('max-input-bytes')):undefined;
@@ -379,7 +398,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
     if(command==='feishu local-sync'){
       const target=feishuTarget(flags.get('base-token'),flags.get('table'));
       if(!target)throw new CliError('本地交付须明确提供 --base-token 和 --table');
-      return await syncLocalFeishu(required('manifest'),required('out'),target,signal,flags.has('manifest-sha256')?required('manifest-sha256'):undefined);
+      return await syncLocalFeishu(required('manifest'),required('out'),target,signal,flags.has('manifest-sha256')?required('manifest-sha256'):undefined,flags.has('input-zip'));
     }
     const api=client??new ApiClient(flags.has('api')?required('api'):process.env.AI_DISTILL_API_URL);
     const get=(path:string)=>api.json(path,'GET',undefined,signal);

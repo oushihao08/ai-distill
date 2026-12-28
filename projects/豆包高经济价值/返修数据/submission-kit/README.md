@@ -1,10 +1,22 @@
-# 飞书多维表返修提交流程套件（`submission-kit` v2.3）
+# 飞书多维表返修提交流程套件（`submission-kit`）
 
 > 沉淀自多期 C/B 端全量返修实测复盘（第六、七期已提交部分：C 端 `71/71` 题、B 端 `142/142` 题均闭环），并按 `[CODEX-R21]` 加固九期核准单源链路（`--approved-manifests`）、显式表坐标（`B9`/`C9C1`/`C9C2`）、精确枚举保护、写前保护列与证明附件防覆盖、先核后标、`manifest_sha256` 续跑绑定与分表逐行回账。
 
+## 新导出按题封装输入 ZIP
+
+`preflight_export.ts` 的核准清单和传统台账导出均可选 `--review-dir 私有复核库`。实际导出时复核输入分件和标答附件，跳过证明件。与 `--skip-pdf` 互斥，`--dry-run` 不写复核库。复核失败按导出错误处理，修复后换新导出目录，沿用原私有库。目录与依赖见 [CLI](../../../../cli/README.md#附件复核)。
+
+- [九期规则](../../README.md)禁止 AI 出题和 AI 脱敏。正式写入或续传前，按同一题版和实交附件核实专家原创、材料授权与脱敏方式。证明策略 `skip` 会保留远端旧证明，须核对旧件是否仍与本版对应。发现不对应时，按项目方补正指示处置。
+- 两条导出路径都用**新输出目录**。传统台账按 CLI 回执顺序保留 15,000,000 字节上限的 PDF 分册，核准模式按原清单保留原生输入。每题 `input/` 继续保存分件，只有 `upload/输入附件-<ZIP SHA-256 前 16 位>.zip` 进入飞书输入列。ZIP 根目录平铺原文件，`ref/` 标答和 `proof/` 证明分别交到对应列。三列本次发送的附件合计按 2,000,000,000 字节封顶。单件 15 MB 约束仅用于分册或核准输入默认值。
+- 私有账号清单的 `source_manifest_sha256` 是核准快照原摘要，传统路径取本次导出源配置摘要并保留工作流返回的 `question_material_origin`（缺失时为空）。`input_archive` 记录来源类型、按序成员及 ZIP 的名、字节数、SHA-256。`workflow_pdf` 可能是重排导出件，`approved_inputs` 表示核准快照提供的输入。来源类型和核准索引的 `source_type` 均不能单独证明原创或人工脱敏。
+- 逐题 `manifest_sha256` 绑定来源、ZIP 及标答和证明文件摘要，供提交、盲审、回账一致使用。旧账号清单仍按原分件与旧键续跑，不自动补传或覆盖已完成行。ZIP 上传等待最多约 10 分钟，超时后按原记录核对。网页核验范围仍限附件名。
+- 提交与回账各自重算 ZIP 交付摘要并核本地附件。ZIP 回账一律提供非空对象 `--receipt`，包括六七期旧台账。逐题 `marked_done` 要匹配表、题号、交付摘要及目标状态，整表 `verified_accounts` 要匹配账号、表、账号清单文件 SHA-256 和目标状态。仅有改状态记录或跳过部分行时，须先完成同版整表刷新核验再回账。
+- 实际重入同账号、同表、同版清单时，先撤销该表这一版的旧终核记录。仅完整刷新通过后恢复终核，失败时保留逐题标记供续核。整表已验证且直接跳过的续跑保留原回执。
+- 离线测试使用独立 ZIP 解压器检查成员顺序、大小及字节摘要，并在模拟页面核对分列上传与完成状态。真实飞书大文件接收、评测端解压与质检结果需单独核验。
+
 ## v2.3 九期核准单源与安全加固增量（`2026-12-27`）
 
-- **显式表坐标与精确状态枚举（`preflight_export.ts` + `feishu_roster_scan.mjs`）**：移除“非六期 B 落 B7、C 落 C7”猜测；新增 `B9`（`JVsNbPbOCaH458sQMS7cWw6anih / tbl3BE5WVTTqIeDT`，实表 `题目是否完成` 仅有 `未完成/已完成/待返修`，**严禁默认 `返修完成`**）、`C9C1`（`AtinbATzGaq2CMs3swicBUK3nQc / tblSzrRIaZ8ruBDQ`）、`C9C2`（`MXyxbnGBZawZBqs6vh0c6Wxvnnf / tblXDBeWz9CjXQ3F`）。`feishu_roster_scan.mjs` 补读 `1226题目状态` / `1226质检结果` / `题目通过状态` / `1226一次质检结果`；`preflight_export.ts` 将 `includes("通过")` 改为精确枚举（`题目通过`/`一次通过`/`通过`），未匹配、空状态、申诉、`done !== "待返修"` 或未授权行一律拦出可写清单。
+- **显式表坐标与精确状态枚举（`preflight_export.ts` + `feishu_roster_scan.mjs`）**：移除“非六期 B 落 B7、C 落 C7”猜测；显式支持 `C8C1`（`FzedbFHhQaUqrVsK084c3BVpnqe / tbl0DnIxWB64hSx6`，实测侧栏 `1216一次质检结果表`，允许 `返修完成`）、`C8C2`（`BHjAb6XnGaN8E1sR2ahcw6fJnUc / tblT4meB61Cqh1ox`，实测侧栏 `1226一次质检结果表`，允许 `返修完成`）、`B9`（`JVsNbPbOCaH458sQMS7cWw6anih / tbl3BE5WVTTqIeDT`，实测侧栏 `1226一次质检结果表`，默认 `返修完成`）、`C9C1`（`AtinbATzGaq2CMs3swicBUK3nQc / tblSzrRIaZ8ruBDQ`）、`C9C2`（`MXyxbnGBZawZBqs6vh0c6Wxvnnf / tblXDBeWz9CjXQ3F`，实测侧栏 `1226一次质检结果表`）。`feishu_roster_scan.mjs` 补读 `1226题目状态` / `1226质检结果` / `题目通过状态` / `1226一次质检结果`；`preflight_export.ts` 将 `includes("通过")` 改为精确枚举（`题目通过`/`一次通过`/`通过`），未匹配、空状态、申诉、`done !== "待返修"` 或未授权行一律拦出可写清单。
 - **`--approved-manifests` 核准单源模式（禁与 `--skip-pdf` 混用）**：直接复用 `cli/feishu-local-pack.ts` 原子绑定同一核准版的 6 项正文 + `rubric` + 原生 `inputs`（`<=15MB`）+ `answers` + 可选隔离 `proofs`，绝不从 DB 步骤 4 混拼旧文本，纯人工包不虚造步骤 4；核准后超格/拆卷/改名一律拦截。强制独占版本化 `outDir`（`.preflight_version.json` + SHA-256），拒绝复用无版本或不同版本的旧目录。
 - **写前保护、证明列接入与先核后标（`feishu_submit.mjs` + `feishu_blind_audit.mjs`）**：
   - 将 `二级行业`/`L1职业簇`/`L2职业`（含空值相等检查）与 `题目是否完成 === "待返修"` 核对前移到写第一格之前，写前预检全部本地附件路径/非空/权限/SHA-256；`replaceAttachments` 删前将既有远端附件名写入 `state.recovery` 恢复记录，任一步失败停在 `待返修`，**默认拒绝覆盖既有证明附件**。
@@ -25,7 +37,7 @@
 ## 一、核心设计原则
 
 1. **先全员只读摸底，再一次预检冻结**：用 `feishu_roster_scan.mjs` 一次性摸清线上 `已完成` / `申诉` / `NO_ROWS` / 缺失记录与 B7 真实 `BGJ7xpert*` 题号，传入 `preflight_export.ts --live-roster` 自动剔除保护行并绑定题号。
-2. **单账号一次闭环**：同一名律师名下所有子表（如 C6+C7 或 B6+B7）在同一已核验登录会话内顺序完成：`预检导出 → 填表+刷新自查 → 45s 零心智盲审 → 按表配置 doneStatus 改状态+复核 → 回账`。
+2. **全程按人头一次闭环（先定人头 → 聚合该人全部期次题目 → 切一次号一并跑完）**：严禁“先找题再找人”或按表反复切换同一账号。同一名律师名下所有期次子表（如 C8+C9、C6+C7 或 B6+B7）全部归集到同一账号条目，在同一已核验登录会话内一次切换账号顺序跑完其全部子表：`按人头摸底 → 预检导出 → 切一次号一并填完该人全部期次并改目标状态+刷新核实 → 零心智盲审 → 回账`。
 3. **开跑前一次全量预检**：先把 `\t` 扩容、超 `58k` 字无损拆附件、非法文件名清洗、`task_type` 泛化校验和 B6/B7 账号租户映射全部拦在开跑前，并支持 `--concurrency` 并发导出输入 PDF。
 4. **双层独立核查 + 拟人底线**：每列与状态变更严格 `2.15–2.90s`（底线 `>= 2.0s`）；盲审子 Agent 仅审查并执行只读脚本 [feishu_blind_audit.mjs](feishu_blind_audit.mjs)（`Model: "flash"`，实测 ~45–73s/账号），零先验结论污染。
 5. **最高红线**：严禁删行删列、严禁动保护列与保护行（`已完成` / `申诉`）、严禁改共享筛选器、抽屉内严禁按 `Escape`、绝不关闭用户原有 `(user)` 标签页。
@@ -75,6 +87,10 @@ ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/
 bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
   --track B --live-roster <roster_b7.json>[,<roster_b6.json>] --dry-run
 
+# 核准清单导出（--dry-run 只核来源和字段，实际导出时才封 ZIP 并核最终总量）
+bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
+  --track B --approved-manifests <核准索引.json> --out-dir <新导出目录>
+
 # 传统台账默认按项目布局分件，按 CLI 回执顺序入包。显式 --combined 使用 hybrid 合册，不能与 --skip-pdf 或 --approved-manifests 同用。
 # 正式导出单账号中性 manifest 与附件（--concurrency 默认 4 并发导出输入 PDF）
 bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
@@ -122,12 +138,13 @@ ego-browser nodejs < projects/豆包高经济价值/返修数据/submission-kit/
 
 ### 4. 按表目标状态改完成 + 刷新核实 + 回账
 
-将 `.active_submit.json` 改为 `"mode": "mark_done"`（保留相同 `statePath`）。**B7 默认 `done_status: "返修完成"`；B6 因无 `返修完成` 选项，manifest 中 `done_status: ""`，必须显式设置 `"doneStatus"`（如 `"已完成"`）才会执行，防止误写。** 重跑 `feishu_submit.mjs`，确认 `ALL PASS` 后执行：
+将 `.active_submit.json` 改为 `"mode": "mark_done"`（保留相同 `statePath`）。**B7、B9 默认 `done_status: "返修完成"`；B6 因无 `返修完成` 选项，manifest 中 `done_status: ""`，必须显式设置 `"doneStatus"`（如 `"已完成"`）才会执行，防止误写。** 重跑 `feishu_submit.mjs`，确认 `ALL PASS` 后执行：
 
 ```sh
-# 六/七期旧台账（保持兼容）
+# 六/七期旧台账（ZIP 必须传 --receipt，旧分件保留原用法）
 python3 projects/豆包高经济价值/返修数据/submission-kit/sync_account_ledger.py \
   --manifest <导出目录>/account_刘中兵.json \
+  --receipt <导出目录>/state_刘中兵.json \
   --auditor-id <盲审子Agent_conversationId> \
   --done-status <返修完成|已完成>
 
@@ -138,13 +155,14 @@ python3 projects/豆包高经济价值/返修数据/submission-kit/sync_account_
   --receipt <导出目录>/state_刘中兵.json \
   --audit <导出目录>/audit_刘中兵.json \
   --auditor-id <盲审子Agent_conversationId> \
-  --done-status-map B9=已完成,C9C1=返修完成
+  --done-status-map B9=返修完成,C9C1=返修完成
 ```
 
-## 四、B6 / B7 与 C 端关键差异备忘
+## 四、B6 / B7 / B9 与 C 端关键差异备忘
 
 - **浏览器 Profile 硬隔离**：C 端 → `Profile 1 (jack)`；B 端 → `Profile 3 (jac)`。操作期间避免在同 Profile 手动切飞书账号（共享 Cookie 会串号）。
 - **`题目是否完成` 下拉选项差异（实测）**：
+  - **B9**：`未完成 / 已完成 / 待返修 / 返修完成`。仅对获准的 `待返修` 行核验后标记 `返修完成`，保护原 `已完成` 行。回账时目标状态须与同版回执一致。见[提交配置](preflight_export.ts#L162)和[九期对账记录](../B端/B端_九期提交对账记录.md)。
   - **B7**：`未完成 / 已完成 / 待返修 / 返修完成 / 修改中`（支持 `返修完成`）。
   - **B6**：`未完成 / 已完成 / 待返修 / 废弃 / 放弃返修`（**无 `返修完成`**；`preflight_export.ts` 将 B6 `done_status` 留空，须确认后显式传 `doneStatus`）。
 - **B6（`1219质检结果`，2,224 行全机构混表）**：已设为 `locate_mode: "search_jump"`：

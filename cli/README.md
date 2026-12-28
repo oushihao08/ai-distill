@@ -1,5 +1,11 @@
 # 本机与远程工作流 CLI
 
+## 附件复核
+
+已有 `feishu local-pack` 快照可离线执行 `bun run ai-distill feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库 --json`。新建快照时也可以直接给 `feishu local-pack` 增加 `--review-dir`。父目录需已存在，复核库存放在材料、标答、证明、快照和上传目录之外，权限 0700。复核失败时保留已成功封装的快照，排除原因后对该快照单独执行 `local-review`。
+
+回执含报告路径、是否复用、对照稿路径及表格告警数。按同一工作流、同一复核库的调用顺序比较，依次提交旧版和新版。首次建基线，历史版本须真实存在。依赖与检查边界见[生成模块](../server/document-generation/README.md)。
+
 macOS 本地 Codex 作者解释器由 [Worker 选择](../server/codex/README.md)，沿用原派发参数。
 
 `step dispatch author_question` 可加 `--authoring-mode standard|goal|fork`，仅本地 Codex、AGY，传入 `authoring_settings.authoring_mode`。指定 `goal` 时由服务端冻结主项目 `GOAL.md`，缺省沿用 Skill 入口。详见[限制与恢复](../server/authoring/README.md#原生作者会话)。
@@ -294,6 +300,8 @@ bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-i
 
 普通和返修项目用 `workflow publish --workflow UUID` 归档，系统按分件声明生成标答文件，自动同步本期目标。用 `workflow delivery show --workflow UUID` 查远端回执。返修除第六期冻结目标外，须配置本期目标；本地已归档后缺目标或同步失败，核对目标再走 `feishu sync` 补传。指定原行返修另按审批清单办理。
 
+法律普通及返修项目 `draft-sync` / `sync`（含批量）自动按题封一个标准 ZIP。`--attachment-format` 选择包内材料格式，`--combined-material` 控制卷内合册。单卷 PDF 上限 15,000,000 字节，输入 ZIP、标答和证明本次交付总量按 2,000,000,000 字节核对。旧服务须先加载新代码，核回执 `verification.input_archive`。正式操作先核[当期资格与来源](../projects/豆包高经济价值/质检与评分规范/完备性与AI率检查规范.md)。
+
 复用共用飞书交付函数 `server/publishing/feishu-delivery.ts`（豆包各主项目自带冻结期次默认目标，其他主项目可通过 `feishu config set` 配置默认目标或在命令中显式指定 `--base-token` 与 `--table`；需运行服务加载最新代码，安装 `soffice` 方可转图像版 PDF）：
 
 ```sh
@@ -324,14 +332,14 @@ bun run ai-distill feishu local-sync --manifest <清单.json> --out <新回执.j
 # 前两条仅本地读写；最后一条仅兼容纯 PDF + 非空标答的旧版草稿上传，九期原行返修请走 submission-kit。
 bun run ai-distill feishu local-pack --workflow <UUID> --attempt <UUID> --file <审定题包.json> --input-dir <公开原生案卷目录> [--answer-dir <标答附件目录> | --plain-text-answer | --public-only] [--proof-dir <证明材料目录>] [--max-input-bytes 15000000] --out-dir <新快照目录> --json
 bun run ai-distill feishu local-check --manifest <快照目录/manifest.json> [--max-input-bytes 15000000] --json
-bun run ai-distill feishu local-sync --manifest <快照目录/manifest.json> --manifest-sha256 <已审清单摘要> --out <新回执.json> --base-token <BASE> --table <TABLE> --json
+bun run ai-distill feishu local-sync --input-zip --manifest <快照目录/manifest.json> --manifest-sha256 <已审清单摘要> --out <新回执.json> --base-token <BASE> --table <TABLE> --json
 ```
 
 `public-input export` 请求 `POST /api/workflows/:id/public-input`，按有效出题版本、项目布局与默认交付格式导出 `题面.txt`、`案卷/`，返回各件顺序、大小及 SHA-256。豆包法律与返修默认按冻结原附件分卷。选材题只导出已选正文，单卷超过 15 MB 时按卷续分 PDF。送测 `--combined` 对应 `?combined=true`，同步同样合册需同时指定 `--attachment-format pdf|docx --combined-material`，格式与送测一致。核对送测权限与冻结输入后只给答题端这两项。出题时同步保存标答正文和私有分件声明，交付时生成文件。只有旧题缺少所需声明时才在归档前用 `workflow authoring recover-draft --workflow <UUID> --attempt <最新尝试UUID> --inspect` 核对来源，再将 `--inspect` 换为 `--file <同源恢复请求.json>`。请求须含 `expected_input_digest`、`reason`、完整 `draft`（内含 `reference_answer` 与非空 `reference_files`）。按[制作与核验](../toolSkills/doubao-answer-review/references/标答制作与交付.md)核对新增尝试及新版本，重新核验下游。带 `reference_files` 的豆包题在步骤 8 自动生成可下载标答 ZIP，已归档的 `feishu sync` 从该 ZIP 分件上传，端到端取件不需本地再封包。
 
-V1 沿用 DOCX 输入清单。V2 支持原生案卷 PDF/DOCX/XLSX/PNG/JPG/JPEG（`.docx` 验 `word/document.xml`、`.xlsx` 验 `xl/workbook.xml`、图片验魔数头，单件默认上限 `15,000,000` 字节，超限报错不静默改写）、独立标答 DOCX/XLSX/PDF（禁止图片作标答）及可选隔离的 `证明材料/`（`.png`/`.jpg`/`.jpeg`/`.pdf`，严格置于 `公开/` 外）。`--plain-text-answer` / `--public-only` 允许 `answers: []` 避免提前伪造标答附件；无 `proofs`/`answer_mode` 的历史 V2 清单保持兼容。父目录须存在，快照独占创建。清单含私有答案和判据，仅 `公开/` 用于答题。含非 PDF 原生输入、`证明材料/` 或空标答实件的快照会被 `feishu local-sync` 拒绝（仅限本地核对/试答或九期 `submission-kit` 原行返修）；纯 PDF + 非空标答 V2 仍走旧版草稿上传并核对两列附件与摘要。按[标答核验指引](../toolSkills/doubao-answer-review/references/标答制作与交付.md)另验内容、功能和版式。此路径不写业务库或推进归档。
+V1 沿用 DOCX 输入清单。V2 支持原生案卷 PDF/DOCX/XLSX/PNG/JPG/JPEG（`.docx` 验 `word/document.xml`、`.xlsx` 验 `xl/workbook.xml`、图片验魔数头，单件默认上限 `15,000,000` 字节，超限报错不静默改写）、独立标答 DOCX/XLSX/PDF（禁止图片作标答）及可选隔离的 `证明材料/`（`.png`/`.jpg`/`.jpeg`/`.pdf`，严格置于 `公开/` 外）。`--plain-text-answer` / `--public-only` 允许 `answers: []` 避免提前伪造标答附件；无 `proofs`/`answer_mode` 的历史 V2 清单保持兼容。父目录须存在，快照独占创建。清单含私有答案和判据，仅 `公开/` 用于答题。含非 PDF 原生输入、`证明材料/` 或空标答实件的快照会被 `feishu local-sync` 拒绝（仅限本地核对/试答或九期 `submission-kit` 原行返修）；本地清单 V1、纯 PDF + 非空标答 V2 均可加 `--input-zip` 将 PDF 封为单 ZIP 并核对回执；本地命令没有项目上下文，省略时仍传散件。按[标答核验指引](../toolSkills/doubao-answer-review/references/标答制作与交付.md)另验内容、功能和版式。此路径不写业务库或推进归档。
 
-批次命令仅接受明确 `--ids`（无 `--all`），支持 `--concurrency 1..8`（CLI 默认 `4`），每题发送前落盘 `dispatching`，遇到任一 `failed` / `in_progress` / `unknown` 立即停止领取后续 `pending` 项并等待在途请求正常落盘，**绝不中断或自动重试**（合册 DOCX 草稿异常时仅做一次只读远端字段/token 对账恢复）。补传前必须先核实远端记录与 `workflow delivery show` 回执。
+批次命令仅接受明确 `--ids`（无 `--all`），支持 `--concurrency 1..8`（CLI 默认 `4`），每题发送前落盘 `dispatching`，遇到任一 `failed` / `in_progress` / `unknown` 立即停止领取后续 `pending` 项并等待在途请求正常落盘，**绝不中断或自动重试**（非法律 ZIP 项目的合册 DOCX 草稿异常时仅做一次只读远端字段/token 对账恢复）。补传前必须先核实远端记录与 `workflow delivery show` 回执。
 
 ## 5. 定向测试验证
 

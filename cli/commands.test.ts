@@ -6,7 +6,9 @@ import {tmpdir} from 'node:os';
 import {ApiClient} from './client';
 import {HELP,runCommand} from './commands';
 import {deliverySources,publicInputZip} from '../server/publishing/public-input';
-import {buildZip} from '../server/document-generation/xlsx';
+import {buildXlsx,buildZip} from '../server/document-generation/xlsx';
+import {buildDocx} from '../server/document-generation/docx';
+import {listZipEntries} from '../server/materials/raw-package-inspector';
 import {sha256Hex} from './shared';
 import {validateManifest} from '../server/batch-dispatch/manifest';
 
@@ -24,6 +26,48 @@ function fixture(reply: (url: URL, init?: RequestInit) => unknown) {
 }
 
 describe('命令范围和结果', () => {
+  test('私有附件复核：同工作流不同角色隔离、实际两版正文差异、重复复用、缓存对账和防篡改',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'review-cli-'));
+    const input=join(root,'input'),answer=join(root,'answer'),file=join(root,'question.json'),store=join(root,'review');
+    const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
+    try{
+      await Promise.all([mkdir(input),mkdir(answer),writeFile(file,JSON.stringify({
+        task_name:'核对',task_type:'法律',question:'核准',rubric:['核对'],reference_answer:'说明',answer_approach:'复算',
+      }))]);
+      const workbook=buildXlsx([{name:'核对',columns:['金额','对照'],rows:[
+        {金额:12,对照:{formula:'A2*2',cached_value:24}},{金额:2,对照:{formula:'A3+2',cached_value:5}},
+      ]}]);
+      const first=await buildDocx('原金额 10');
+      const last=await buildDocx('新金额 12');
+      await Promise.all([writeFile(join(input,'意见.docx'),first),writeFile(join(answer,'意见.docx'),first),
+        writeFile(join(answer,'试算.xlsx'),workbook)]);
+      const pack=(dir:string,id:string)=>runCommand(['feishu','local-pack','--workflow',question,'--attempt',id,
+        '--file',file,'--input-dir',input,'--answer-dir',answer,'--out-dir',join(root,dir),'--review-dir',store],client);
+      const one=(await pack('v1',attempt)).data.review;
+      expect(one).toMatchObject({reused:false,redlines:[],warnings:1});
+      const firstReport=JSON.parse(await readFile(one.report,'utf8'));
+      expect(firstReport.files[2].workbook.issues).toEqual([{sheet:'核对',cell:'B3',reason:'数值与缓存不一致'}]);
+      await writeFile(join(answer,'意见.docx'),last);
+      const two=(await pack('v2',second)).data;
+      expect(two.review.redlines).toHaveLength(1);
+      const diff=listZipEntries(await readFile(two.review.redlines[0])).get('word/document.xml')!().toString();
+      expect(diff).toContain('<w:delText xml:space="preserve">原金额 10</w:delText>');
+      expect(diff).toContain('<w:t xml:space="preserve">新金额 12</w:t>');
+      expect(diff).toContain('w:author="系统版本比较"');
+      const report=JSON.parse(await readFile(two.review.report,'utf8'));
+      expect(report.files.map((item:any)=>item.status)).toEqual(['unchanged','changed','unchanged']);
+      expect(sha256Hex(await readFile(join(root,'v2','标答附件','意见.docx')))).toBe(sha256Hex(last));
+      expect((await readdir(join(root,'v2','公开','案卷')))).toEqual(['意见.docx']);
+      const retry=['feishu','local-review','--manifest',two.manifest,'--review-dir'];
+      const runs=await Promise.all([runCommand([...retry,store],client),runCommand([...retry,store],client)]);
+      for(const run of runs)expect(run.data).toMatchObject({reused:true,report:two.review.report});
+      await expect(runCommand([...retry,join(root,'v2','公开','bad')],client)).rejects.toThrow('分开');
+      await writeFile(two.review.redlines[0],'changed');
+      await expect(runCommand([...retry,store],client)).rejects.toThrow('校验失败');
+      expect(await readdir(store)).toEqual([question]);
+      expect(calls).toHaveLength(0);
+    }finally{await rm(root,{recursive:true,force:true});}
+  });
   test('作者用量仅投影本地数值，区分增量、轮合计、AGY 原始回执和缺失记录', async () => {
     const root=await mkdtemp(join(tmpdir(),'usage-cli-'));
     const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
@@ -164,6 +208,8 @@ describe('命令范围和结果', () => {
       expect((await runCommand(['feishu','local-check','--manifest',manifest])).data).toEqual(packed.data);
       expect(await readFile(join(out,'公开','题面.txt'),'utf8')).toBe('核数');
       expect(packed.data.answers[0].name).toBe('意见.pdf');
+      expect(HELP).toContain('--input-zip');
+      await expect(runCommand(['feishu','local-sync','--input-zip','--manifest',manifest,'--base-token','baseTestToken12345','--table','tblTestTable12345','--out',join(root,'r.json')])).rejects.toThrow('manifest-sha256');
       await expect(runCommand(['feishu','local-sync','--manifest',manifest,'--base-token','baseTestToken12345','--table','tblTestTable12345','--out',join(root,'r.json')])).rejects.toThrow('manifest-sha256');
       const stray=join(out,'公开','内部说明.txt');
       await writeFile(stray,'未登记');

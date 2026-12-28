@@ -443,6 +443,7 @@ test('author_work 支持 init、clean 无损精简、check/recalc/probe/verify/a
    repeatedLine,
   ].join('\n');
   const task=options(root,async call=>{
+   expect(call.prompt).not.toContain('research-sources');
    const input=join(call.directory,'input');
    const run=(...args:string[])=>Bun.spawnSync(['python3','-B',...args],{cwd:input,stdout:'pipe',stderr:'pipe'});
 
@@ -453,6 +454,8 @@ test('author_work 支持 init、clean 无损精简、check/recalc/probe/verify/a
    expect(initJson.attachments[0]).toMatchObject({index:1,lines:5,has_html_table:true});
    expect(initJson.delivery.solution_anchors).toBe(true);
    expect(initJson.delivery.memo_path).toContain('design-memo-');
+   expect('research_sources_readme' in initJson).toBe(false);
+   expect(await Bun.file(join(input,'research-sources','README.md')).exists()).toBe(false);
 
    // 2. clean 展开 HTML 表并折叠完全同文重扫，保留全部物理行号与唯一事实
    const cleanRes=run('author_work.py','clean','1:1-5');
@@ -500,6 +503,8 @@ test('author_work 支持 init、clean 无损精简、check/recalc/probe/verify/a
    expect(asmRes.exitCode).toBe(0);
    const asmJson=JSON.parse(asmRes.stdout.toString());
    expect(asmJson.ok).toBe(true);
+   expect(asmJson.check.summary.rubric.items).toEqual([{id:'R1',max_score:100}]);
+   expect(asmJson.check.summary.reference_files[1].sheet_headers).toEqual([{name:'明细',columns:['项目','本金','已付','余额'],rows:2}]);
    expect(asmJson.recalc.workbooks[0]).toMatchObject({formula_count:4,matched:4,mismatch_count:0,error_count:0});
    expect(asmJson.probe.cases[0].results[0]).toMatchObject({target:'明细!D2',before:800,after:700,delta:-100,changed:true});
    expect(asmJson.probe.cases[0].watch).toEqual(asmJson.probe.cases[0].results);
@@ -543,7 +548,10 @@ assert case['watch'][0]['after'] == 700`);
 
    // 6. 6 模块套装：pages/tables/grep/guide + 数学原语 + w.book/fill_cache + w.DocPack
    expect(initJson.toolkit_quickstart['1_read']).toContain('pages');
-   expect(run('author_work.py','guide').stdout.toString()).toContain('w.DocPack');
+   const guideOut=run('author_work.py','guide').stdout.toString();
+   expect(guideOut).toContain('w.book(name: str');
+   expect(guideOut).toContain('p.add_doc(name: str');
+   expect(guideOut).toContain('probe.json 格式');
    const tblRes=run('author_work.py','tables','1','--json');
    expect(tblRes.exitCode).toBe(0);
    expect(JSON.parse(tblRes.stdout.toString())[0].rows).toEqual([['项目','金额'],['工程款','100000']]);

@@ -1,5 +1,7 @@
 # 服务端与 worker
 
+豆包普通与返修项目的归档后飞书同步可用 `AI_DISTILL_ATTACHMENT_REVIEW=1` 开启[本地附件复核](publishing/README.md)，默认关闭。
+
 步骤 4 通过 `authoring_settings.authoring_mode` 选择本地原生会话。Goal 模式单独冻结主项目可选的 `GOAL.md`，Worker 使用派发时的目标。见[原生作者会话](authoring/README.md#原生作者会话)。
 
 本地作者从 [共用执行器](authoring/README.md#本地作者工具) 获取批读工具和本次尝试的私有底稿。用量查询读取本机事件，沿用既有步骤结果契约。
@@ -187,7 +189,7 @@ readActiveConcurrencyLimit的只读SQLite连接沿用槽位写连接的5秒busy_
 
 [双附件本地草稿](publishing/README.md#豆包飞书交付)由 CLI 显式调用共用交付函数，独立于 HTTP 自动归档。核验以本地清单摘要、飞书草稿回执及远端回读为准。
 
-豆包法律及返修共用第 8 步归档、按期同步及独立回执。两者通过 `POST /api/workflows/:id/public-input` 按项目布局生成公开送测包，默认按冻结原附件分卷，`?combined=true` 合册。步骤 4 同版保存完整文本标答与分件声明，私有 `reference_files` 仅在详情中加载。声明分件时步骤 8 将私有数据交给项目脚本，按[公用文件生成契约](document-generation/README.md#标答文件)生成标答，复用标准交付包下载。材料与标答逐件核对版本和文件摘要，详见[Office 版本](document-generation/README.md#逐件版本)。正式同步从同一 ZIP 取件，详情见[发布模块](publishing/README.md#豆包飞书交付)。 标答回执 `metadata.office_properties_version` 记录容器属性版本，版本 3 起分件来源时间仅存于私有回执。
+豆包法律及返修共用第 8 步归档、按期同步及独立回执。两者通过 `POST /api/workflows/:id/public-input` 按项目布局生成公开送测包，默认按冻结原附件分卷，`?combined=true` 合册。步骤 4 同版保存完整文本标答与分件声明，私有 `reference_files` 仅在详情中加载。声明分件时步骤 8 将私有数据交给项目脚本，按[公用文件生成契约](document-generation/README.md#标答文件)生成标答，复用标准交付包下载。材料与标答逐件核对版本和文件摘要，详见[Office 版本](document-generation/README.md#逐件版本)。正式同步从标答归档 ZIP 提取答案，公开材料由 `publishing/input-archives.ts` 另封一份输入 ZIP，详情见[发布模块](publishing/README.md#豆包飞书交付)。 标答回执 `metadata.office_properties_version` 记录容器属性版本，版本 3 起分件来源时间仅存于私有回执。
 
 `workflow-archive-guard.ts` 在派发事务中锁定工作流并检查当前归档状态：已归档题目拒绝再次出题和归档（HTTP 409），不创建新尝试或清空结果。批量入口返回 `already_archived` 并继续其他题目；显式撤回归档后可返修，下载和辅助导出不受影响。
 

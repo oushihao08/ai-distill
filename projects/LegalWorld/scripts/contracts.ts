@@ -120,11 +120,23 @@ export interface LegalWorldXlsxSheet {
   rows: LegalWorldXlsxCell[][];
 }
 
+export interface LegalWorldWorkflowStage {
+  day: string;
+  trigger: string;
+  inputs: string[];
+  tasks: string[];
+  deliverables_and_state: string;
+  branches_and_recovery: string;
+}
+
 export interface LegalWorldBlueprint {
   role: string;
   client_stance: string;
   virtual_timeline_summary: string;
   workflow_overview: string;
+  stage_scope_note?: string;
+  runtime_boundary?: string;
+  workflow_stages?: LegalWorldWorkflowStage[];
   target_capabilities: string[];
   boundaries: string[];
 }
@@ -173,6 +185,8 @@ export interface LegalWorldToolMockFixture {
   response_body: string;
   state_mutation: string;
   audit_log_entry: string;
+  available_from?: string;
+  effective_date?: string;
 }
 
 export interface LegalWorldToolSpecEntry {
@@ -210,9 +224,19 @@ export interface LegalWorldRevisionLedgerEntry {
   must_preserve: string[];
 }
 
+export interface LegalWorldToolTraceStep {
+  day: string;
+  tool_id: LegalWorldToolId;
+  operation: string;
+  target: string;
+  outcome_summary: string;
+  state_change: string;
+}
+
 export interface LegalWorldReferenceCompletion {
   deliverables_summary: LegalWorldDeliverableSummary[];
   reference_trajectory: string[];
+  reference_tool_trace?: LegalWorldToolTraceStep[];
   alternative_paths: string[];
   revision_ledger?: LegalWorldRevisionLedgerEntry[];
 }
@@ -251,6 +275,10 @@ export interface LegalWorldEvaluationManifest {
   metrics: LegalWorldMetric[];
   efficiency_metrics?: string[];
   state_invariants?: string[];
+  required_stages?: string[];
+  proactive_actions?: string[];
+  measurement?: string;
+  runtime_verification_notes?: string;
 }
 
 export interface LegalWorldAuthorPackage {
@@ -565,6 +593,35 @@ export function validateLegalWorldPackageContract(
     if (!Array.isArray(bp.boundaries) || bp.boundaries.length === 0 || !isStringArray(bp.boundaries)) {
       fail('blueprint.boundaries', '必须为非空字符串数组');
     }
+    if (bp.stage_scope_note !== undefined && !isNonEmptyString(bp.stage_scope_note)) {
+      fail('blueprint.stage_scope_note', '如提供须为非空字符串');
+    }
+    if (bp.runtime_boundary !== undefined && !isNonEmptyString(bp.runtime_boundary)) {
+      fail('blueprint.runtime_boundary', '如提供须为非空字符串');
+    }
+    if (bp.workflow_stages !== undefined) {
+      if (!Array.isArray(bp.workflow_stages) || bp.workflow_stages.length === 0) {
+        fail('blueprint.workflow_stages', '如提供须为非空数组');
+      } else {
+        for (const [si, rawStage] of bp.workflow_stages.entries()) {
+          const st = rawStage as Record<string, unknown>;
+          if (!st || typeof st !== 'object' || Array.isArray(st)) {
+            fail(`blueprint.workflow_stages[${si}]`, '必须为对象');
+            continue;
+          }
+          for (const sk of ['day', 'trigger', 'deliverables_and_state', 'branches_and_recovery']) {
+            if (!isNonEmptyString(st[sk])) {
+              fail(`blueprint.workflow_stages[${si}].${sk}`, '不能为空');
+            }
+          }
+          for (const ak of ['inputs', 'tasks']) {
+            if (!Array.isArray(st[ak]) || st[ak].length === 0 || !isStringArray(st[ak]) || !st[ak].every((v: string) => isNonEmptyString(v))) {
+              fail(`blueprint.workflow_stages[${si}].${ak}`, '必须为非空字符串数组且不含空项');
+            }
+          }
+        }
+      }
+    }
   }
 
   // 03 Instructions（确定性结构：至少 2 个不同时点）
@@ -775,6 +832,12 @@ export function validateLegalWorldPackageContract(
                 fail(`tools[${i}].mock_fixtures[${fi}].${fk}`, '不能为空');
               }
             }
+            if (fix.available_from !== undefined && !isNonEmptyString(fix.available_from)) {
+              fail(`tools[${i}].mock_fixtures[${fi}].available_from`, '如提供须为非空字符串');
+            }
+            if (fix.effective_date !== undefined && !isNonEmptyString(fix.effective_date)) {
+              fail(`tools[${i}].mock_fixtures[${fi}].effective_date`, '如提供须为非空字符串');
+            }
           }
         }
       }
@@ -829,6 +892,27 @@ export function validateLegalWorldPackageContract(
     }
     if (!Array.isArray(ref.alternative_paths) || !isStringArray(ref.alternative_paths)) {
       fail('reference_completion.alternative_paths', '必须为字符串数组');
+    }
+    if (ref.reference_tool_trace !== undefined) {
+      if (!Array.isArray(ref.reference_tool_trace)) {
+        fail('reference_completion.reference_tool_trace', '必须为数组');
+      } else {
+        for (const [ti, rawStep] of ref.reference_tool_trace.entries()) {
+          const step = rawStep as Record<string, unknown>;
+          if (!step || typeof step !== 'object' || Array.isArray(step)) {
+            fail(`reference_completion.reference_tool_trace[${ti}]`, '必须为对象');
+            continue;
+          }
+          if (!LEGALWORLD_TOOL_IDS.includes(step.tool_id as LegalWorldToolId)) {
+            fail(`reference_completion.reference_tool_trace[${ti}].tool_id`, `非法工具枚举: ${String(step.tool_id)}`);
+          }
+          for (const tk of ['day', 'operation', 'target', 'outcome_summary', 'state_change']) {
+            if (!isNonEmptyString(step[tk])) {
+              fail(`reference_completion.reference_tool_trace[${ti}].${tk}`, '不能为空');
+            }
+          }
+        }
+      }
     }
   }
 
@@ -992,6 +1076,9 @@ export function validateLegalWorldPackageContract(
           fail('evaluation_manifest.metrics', `缺少官方指标 ${reqMetric}`);
         }
       }
+    }
+    if (em.runtime_verification_notes !== undefined && !isNonEmptyString(em.runtime_verification_notes)) {
+      fail('evaluation_manifest.runtime_verification_notes', '如提供须为非空字符串');
     }
   }
 

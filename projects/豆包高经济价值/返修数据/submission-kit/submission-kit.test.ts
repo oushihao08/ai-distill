@@ -5,6 +5,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { deflateRawSync } from 'node:zlib';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -12,7 +13,9 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { packLocalQuestion } from '../../../../cli/feishu-local-pack';
 import { sha256Hex } from '../../../../cli/shared';
+import { buildDocx as renderDocx } from '../../../../server/document-generation/docx';
 import {
+  buildInputDelivery,
   materialPdfArgs,
   orderedPdfs,
   resumeReferences,
@@ -27,6 +30,52 @@ import {
 
 const KIT_DIR = resolve(import.meta.dir);
 const WF_ID = '11111111-1111-4111-8111-111111111111';
+function readZipMembers(file: string) {
+  const result = spawnSync('python3', ['-I', '-B', '-c', [
+    'import hashlib, json, sys, zipfile',
+    'with zipfile.ZipFile(sys.argv[1]) as z:',
+    '    print(json.dumps([dict(name=m.filename, size_bytes=m.file_size, sha256=hashlib.sha256(z.read(m)).hexdigest()) for m in z.infolist()]))',
+  ].join('\n'), file], {encoding: 'utf8'});
+  if (result.error) throw result.error;
+  if (result.status !== 0 || !result.stdout) {
+    throw new Error(`ZIP 解压校验失败：${result.status} ${result.signal} ${result.stderr}`);
+  }
+  return JSON.parse(result.stdout);
+}
+
+test('传统分册按导出顺序封成单 ZIP，源件保留，版本绑定输入和标答，三列合计限额', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'repair-zip-'));
+  try {
+    const dir = join(root, 'input');
+    await mkdir(dir);
+    const files = await Promise.all(['第二卷.pdf', '第一卷.pdf'].map(async name => {
+      const bytes = Buffer.from('%PDF-' + name);
+      await writeFile(join(dir, name), bytes);
+      return {filename: name, sha256: sha256Hex(bytes)};
+    }));
+    const inputs = orderedPdfs(files, dir);
+    const source = {manifest_sha256: '1'.repeat(64)};
+    const delivery = buildInputDelivery(root, 'workflow_pdf', source, inputs);
+    expect(delivery.source_manifest_sha256).toBe(source.manifest_sha256);
+    expect(delivery.manifest_sha256).not.toBe(source.manifest_sha256);
+    expect(delivery.expected_input_files).toHaveLength(1);
+    const [zip] = delivery.expected_input_files;
+    expect(zip.name).toBe(`输入附件-${sha256Hex(await readFile(zip.path)).slice(0, 16)}.zip`);
+    expect(readZipMembers(zip.path)).toEqual(inputs.map(({name, size_bytes, sha256}) => ({name, size_bytes, sha256})));
+    expect(delivery.input_archive.members).toEqual(readZipMembers(zip.path));
+    expect(buildInputDelivery(root, 'workflow_pdf', source, inputs)).toEqual(delivery);
+    expect(buildInputDelivery(root, 'workflow_pdf', source, inputs.slice(1)).manifest_sha256).not.toBe(delivery.manifest_sha256);
+    const ref = {...inputs[0], name: '标答.pdf'};
+    expect(buildInputDelivery(root, 'workflow_pdf', {...source, expected_ref_files: [ref]}, inputs).manifest_sha256).not.toBe(delivery.manifest_sha256);
+    expect(() => buildInputDelivery(root, 'workflow_pdf', {
+      ...source, expected_ref_files: [ref], expected_proof_files: [{...ref, size_bytes: 2_000_000_000 - zip.size_bytes}],
+    }, inputs)).toThrow('2 GB');
+    await writeFile(inputs[0].path, 'changed');
+    expect(() => buildInputDelivery(root, 'workflow_pdf', source, inputs)).toThrow('输入分件已变化');
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
 test('返修只采用能对上成功出题记录的时间，历史重选和缺失时不回填',()=>{
   const finished_at = '2025-01-09T09:20:30.000Z';
   const step = {finished_at};
@@ -184,8 +233,9 @@ describe('E3-1 选表、精确状态枚举与 B9 目标状态保护', () => {
     expect(classifyRowEligibility({ found: true, done: '待返修', passStatus: 'AI率不通过', authorized: false }).eligible).toBe(false);
   });
 
-  test('B9 禁止默认或写入 返修完成，roster_scan 补读 1226 状态列', () => {
-    expect(() => validateTargetDoneStatus('B9', '返修完成')).toThrow('不允许状态');
+  test('B9 实测支持 返修完成 并拦截未登记状态，roster_scan 补读 1226 状态列', () => {
+    expect(validateTargetDoneStatus('B9', '返修完成')).toBe('返修完成');
+    expect(() => validateTargetDoneStatus('B9', '废弃')).toThrow('不允许状态');
     expect(validateTargetDoneStatus('B9', '已完成')).toBe('已完成');
     expect(validateTargetDoneStatus('C9C1', '返修完成')).toBe('返修完成');
     const scanSrc = readFileSync(join(KIT_DIR, 'feishu_roster_scan.mjs'), 'utf8');
@@ -212,9 +262,10 @@ describe('E3-2 核准单源模式与独占版本化 outDir', () => {
       const ansDir = join(root, 'ans');
       const proofDir = join(root, 'proof');
       const qFile = join(root, 'q.json');
+      const reviewDocx = Buffer.from(await renderDocx('审定版'));
       await Promise.all([mkdir(inDir), mkdir(ansDir), mkdir(proofDir)]);
-      await writeFile(join(inDir, '案卷.docx'), VALID_DOCX);
-      await writeFile(join(ansDir, '标答.docx'), VALID_DOCX);
+      await writeFile(join(inDir, '案卷.docx'), reviewDocx);
+      await writeFile(join(ansDir, '标答.docx'), reviewDocx);
       await writeFile(join(proofDir, '原件截图.png'), PNG_BYTES);
       await writeFile(qFile, JSON.stringify({
         task_name: '九期核准题',
@@ -258,17 +309,29 @@ describe('E3-2 核准单源模式与独占版本化 outDir', () => {
         track: 'C',
         approvedManifestsPath: idxPath,
         outDir,
+        reviewDir: join(root,'私有复核'),
         dryRun: false,
         maxCellChars: 58000,
       });
+      const history = join(root, '私有复核', WF_ID);
+      const pointer = JSON.parse(await readFile(join(history, 'latest.json'), 'utf8'));
+      const review = JSON.parse(await readFile(join(history,pointer.id,'report.json'),'utf8'));
+      expect(review.files.map((entry:any)=>entry.role)).toEqual(['inputs','answers']);
       expect(summary.accounts).toHaveLength(1);
       const acctManifest = JSON.parse(await readFile(summary.accounts[0]!.manifest_path!, 'utf8'));
       const item = acctManifest.tables[0].items[0];
       expect(item.expected_fields['prompt']).toBe('核准题面正文');
-      expect(item.expected_input_files[0].name).toBe('案卷.docx');
+      expect(item.source_manifest_sha256).toBe(packed.manifest_sha256);
+      expect(item.manifest_sha256).not.toBe(packed.manifest_sha256);
+      expect(item.expected_input_files).toHaveLength(1);
+      const [archive] = item.expected_input_files;
+      expect(archive.name).toBe(`输入附件-${sha256Hex(await readFile(archive.path)).slice(0, 16)}.zip`);
+      expect(readZipMembers(archive.path)).toEqual([{name:'案卷.docx', size_bytes:reviewDocx.length, sha256:sha256Hex(reviewDocx)}]);
+      expect(item.input_archive.source_kind).toBe('approved_inputs');
+      expect(item.input_archive.members).toEqual(readZipMembers(archive.path));
       expect(item.expected_ref_files[0].name).toBe('标答.docx');
-      expect(await readFile(item.expected_ref_files[0].path)).toEqual(VALID_DOCX);
-      expect(await readFile(item.expected_input_files[0].path)).toEqual(VALID_DOCX);
+      expect((await readFile(item.expected_ref_files[0].path)).equals(reviewDocx)).toBe(true);
+      expect((await readFile(resolve(archive.path, '../../input/案卷.docx'))).equals(reviewDocx)).toBe(true);
       expect(item.expected_proof_files[0].name).toBe('原件截图.png');
       expect(item.expected_protected_fields['L2职业']).toBe('');
       expect(item.proof_field_name).toBe(PROOF_FIELD_LONG_NAME);
@@ -862,7 +925,11 @@ describe('E3-3 & E3-4 feishu_submit 与 feishu_blind_audit 真实脚本沙盒回
       const mPos = join(root, 'm_pos.json');
       const sPos = join(root, 'state_pos.json');
       const cPos = join(root, 'cfg_pos.json');
-      const itemSha1 = '1'.repeat(64);
+      const proof = { name: '新证明.png', path: proofFile, size_bytes: PNG_BYTES.length, sha256: sha256Hex(PNG_BYTES) };
+      const delivery = buildInputDelivery(root, 'approved_inputs', {
+        manifest_sha256: '1'.repeat(64), expected_proof_files: [proof],
+      }, [{name: '案卷.docx', path: inFile, size_bytes: VALID_DOCX.length, sha256: sha256Hex(VALID_DOCX)}]);
+      const itemSha1 = delivery.manifest_sha256;
       await writeFile(mPos, JSON.stringify({
         profile_id: 'Profile 1',
         account_name: '陈媛媛',
@@ -875,12 +942,11 @@ describe('E3-3 & E3-4 feishu_submit 与 feishu_blind_audit 真实脚本沙盒回
           proof_field_name: PROOF_FIELD_LONG_NAME,
           items: [{
             qid: 'CGJ9xpert10',
-            manifest_sha256: itemSha1,
+            ...delivery,
             expected_fields: expectedTexts,
-            expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }],
             expected_ref_files: [],
             expected_ref_policy: 'expect_empty',
-            expected_proof_files: [{ name: '新证明.png', path: proofFile, sha256: sha256Hex(PNG_BYTES) }],
+            expected_proof_files: [proof],
             expected_proof_policy: 'replace',
             expected_protected_fields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
           }],
@@ -898,10 +964,29 @@ describe('E3-3 & E3-4 feishu_submit 与 feishu_blind_audit 真实脚本沙盒回
         statePath: sPos,
       }));
       const posPage = makeStatefulMockPage([makeRow('CGJ9xpert10', ['旧卷.pdf'])]);
+      const stale = JSON.parse(await readFile(mPos, 'utf8'));
+      const original = stale.tables[0].items[0];
+      const rejectStale = async () => {
+        await writeFile(mPos, JSON.stringify(stale));
+        await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cPos }, async () => ({
+          page: () => posPage, finish: async () => {},
+        }))).rejects.toThrow('INVALID_INPUT_ARCHIVE');
+      };
+      original.manifest_sha256 = delivery.source_manifest_sha256;
+      await rejectStale();
+      original.manifest_sha256 = 'f'.repeat(64);
+      await rejectStale();
+      original.manifest_sha256 = itemSha1;
+      original.input_archive.members[0].name = '换件.docx';
+      await rejectStale();
+      original.input_archive.members[0].name = '案卷.docx';
+      expect(posPage.events).toEqual([]);
+      await writeFile(mPos, JSON.stringify(stale));
       await runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cPos }, async () => ({
         page: () => posPage,
         finish: async () => {},
       }));
+      expect(posPage.rows[0].atts['输入附件']).toEqual([delivery.input_archive.name]);
       const gotoIdxBeforeMark = posPage.events.indexOf('mark:CGJ9xpert10:返修完成');
       expect(gotoIdxBeforeMark).toBeGreaterThan(0);
       const reloadCountBeforeMark = posPage.events.slice(0, gotoIdxBeforeMark).filter(e => e.startsWith('goto:')).length;
@@ -914,6 +999,40 @@ describe('E3-3 & E3-4 feishu_submit 与 feishu_blind_audit 真实脚本沙盒回
       expect(savedPos.filled[rk1]?.manifest_sha256).toBe(itemSha1);
       expect(savedPos.marked_done[rk1]).toMatchObject({ manifest_sha256: itemSha1, target_status: '返修完成' });
       expect(savedPos.verified_accounts['陈媛媛'][`C9C2@${mPosSha}@返修完成`]?.target_status).toBe('返修完成');
+
+      // 用真实导出件与模拟页面生成的状态跨语言核账，避免两端各自自洽但摘要口径不一致。
+      const ledger = join(root, 'ledger.json');
+      const pendingLedger = JSON.stringify({records: [
+        {table_id: 'C9C2', qid: 'CGJ9xpert10', exec_status: '已重出待提交'},
+      ]});
+      await writeFile(ledger, pendingLedger);
+      const syncLedger = () => spawnSync('python3', ['-I', '-B', join(KIT_DIR, 'sync_account_ledger.py'),
+        '--manifest', mPos, '--ledger', ledger, '--receipt', sPos, '--auditor-id', 'sandbox',
+      ], {encoding: 'utf8'});
+      const result = syncLedger();
+      if (result.status !== 0) throw new Error(result.stderr + result.stdout);
+      expect(JSON.parse(await readFile(ledger, 'utf8')).records[0].submitted_manifest_sha256).toBe(itemSha1);
+
+      // 同版重新终核时，逐行标记仍在，但页面附件变化后刷新失败，旧通过记录不能用于回账。
+      await writeFile(ledger, pendingLedger);
+      const repeatCfg = JSON.parse(await readFile(cPos, 'utf8'));
+      repeatCfg.mode = 'mark_done';
+      await writeFile(cPos, JSON.stringify(repeatCfg));
+      const repeatMark = () => runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cPos }, async () => ({
+        page: () => posPage, finish: async () => {},
+      }));
+      posPage.rows[0].atts['输入附件'] = ['已替换.zip'];
+      await expect(repeatMark()).rejects.toThrow('Self-check failed');
+      const afterFailure = JSON.parse(await readFile(sPos, 'utf8'));
+      expect(afterFailure.marked_done[rk1]).toEqual(savedPos.marked_done[rk1]);
+      expect(afterFailure.verified_accounts['陈媛媛'][`C9C2@${mPosSha}@返修完成`]).toBeUndefined();
+      const denied = syncLedger();
+      expect(denied.status).toBe(2);
+      expect(JSON.parse(denied.stdout).failed[0].reason).toBe('FINAL_VERIFICATION_MISSING_OR_MISMATCH');
+      expect(await readFile(ledger, 'utf8')).toBe(pendingLedger);
+      posPage.rows[0].atts['输入附件'] = [delivery.input_archive.name];
+      await repeatMark();
+      expect(syncLedger().status).toBe(0);
 
       // (b) 不同 target_status 续跑绝不因 verified_accounts 被误跳（以已完成为新目标，应因行已非待返修而显式拦停而非静默跳过）
       await writeFile(cPos, JSON.stringify({

@@ -108,7 +108,8 @@ async function authorWorkTools(options:AuthoringOptions,directory:string){
   '【内置作者工具套装（已预装在交付契约同目录，直接复用，勿每题重写 read.py/audit.py/verify.py/pack.py）】',
   '1. 读卷与抽表（CLI：`python3 -B <交付契约所在目录>/author_work.py`）：`init` 一次取清单/契约/SHA核验/行数页数/备忘录路径及速查；`pages [附件号]` 建全卷页码与标题目录；`clean 1:1-200 2` 无损精简读（展开HTML表/散标签并折叠完全同文重扫，保留全部原行号）；`tables 1:100-300 --json` 抽结构化二维表；`grep 词 [--att 1] [--regex]` 跨卷检索；原样批读仍支持 `1:1-50 2`；`guide` 打印完整 API 速查。',
   '2. 确定性算账与成稿构造（Python：`sys.path.insert(0, "<交付契约所在目录>"); import author_work as w`）：数学原语 `w.round_half_up`、`w.days_between`、`w.date_segments(本金,起,止,利率表)`（一次出合并/分段四舍五入双口径）、`w.tiered_fee`、`w.waterfall`；工作簿 `w.book`/`w.sheet`/`w.F` + `w.fill_cache(wb)`（内存 Excel AST 自动回填全部公式 `cached_value`，免手算）；分件 `w.DocPack()` 自动拼接 `reference_answer`、生成精确 1-based `paragraphs`、独立 `internal_review` 批注段并隔离尾节；`w.batch(...)` 并行核算、`w.save("v1", data)`/`w.load("v1")` 独占底稿。',
-  '3. 一键核验与锚点合步：`author_work.py verify [result.json] [--probe probe.json]` 一次完成完整 JSON Schema、锚点冻结、65 函数、段号防自引用、纯 Python 内存 Excel AST 全表重算与多场景动态扰动；`recalc --write-cache` 回写缓存、`project` 预览分件、`assemble --verify` 原子合并并验收；`solution_anchors.py save --focus [ID ...]` 同轮保存并回读卡片。长文截断须接续读全，原件核验仍按项目要求。',
+  '3. 一键核验与锚点合步：`author_work.py verify [result.json] [--probe probe.json]` 一次完成完整 JSON Schema、Rubric 分项与总分汇总、工作簿表头与公式计数、锚点冻结、65 函数、段号防自引用、纯 Python 内存 Excel AST 全表重算与多场景动态扰动；`recalc --write-cache` 回写缓存、`project` 预览分件、`assemble --verify` 原子合并并验收；`solution_anchors.py save --focus [ID ...]` 同轮保存并回读卡片。长文截断须接续读全，原件核验仍按项目要求。',
+  '4. 减少无意义碎步（严禁为此削减核验或精修）：独立的网页法条/利率/日期检索可同轮并行发起；写完构建脚本可在同一条命令中紧跟运行并接 `author_work.py verify [--probe ...]`，直接从其返回中核对 Rubric 总分、表头与公式结果，减少单独开轮查源码或计数；发现实质缺陷照常复核修订。',
  ].join('\n');
 }
 

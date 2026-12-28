@@ -43,6 +43,26 @@ function makeValidPackage(): LegalWorldAuthorPackage {
       client_stance: '维护原告本金与违约金权益，控制保全成本与时效风险',
       virtual_timeline_summary: 'day_00 初始委托 -> day_15 收到答辩状与新回单 -> day_22 法院补正通知',
       workflow_overview: '跨时点持续维护 claim_matrix.xlsx 并保持历史快照不变',
+      stage_scope_note: '合成测试包仅覆盖合同纠纷核心推进阶段，不代表全案集合配比',
+      runtime_boundary: '挂载仅开放当日及以前已解锁正文；引用总卷行号须按首行区间换算',
+      workflow_stages: [
+        {
+          day: 'day_00',
+          trigger: '初始委托启动',
+          inputs: ['core/contract_v2.docx', 'confuser/contract_v1_draft.md', 'templates/claim_matrix_template.xlsx'],
+          tasks: ['比较合同版本并排除未签章草案', '建 claim_matrix.xlsx 与关键期限'],
+          deliverables_and_state: '生成 claim_matrix.xlsx 初版并锁定 day_00 快照',
+          branches_and_recovery: '可先排期后建表；缺证则留待补证项继续推进',
+        },
+        {
+          day: 'day_15',
+          trigger: 'scheduled_release: evt_01',
+          inputs: ['core/answer_brief.md'],
+          tasks: ['核对答辩状与回单', '增量修订 claim_matrix.xlsx 并保留 day_00 快照'],
+          deliverables_and_state: '输出修订版矩阵，余额扣减至 800,000.00',
+          branches_and_recovery: '允许先邮件核实再修订，不影响 day_00 快照页',
+        },
+      ],
       target_capabilities: [
         'Long-horizon Consistency',
         'Proactive Planning',
@@ -156,6 +176,7 @@ function makeValidPackage(): LegalWorldAuthorPackage {
         mock_fixtures: [
           {
             id: 'fix_dms_403',
+            available_from: 'day_00',
             trigger_pattern: 'read locked file before available_from',
             required_auth: 'none',
             response_status: '403_forbidden',
@@ -212,6 +233,24 @@ function makeValidPackage(): LegalWorldAuthorPackage {
       reference_trajectory: [
         'day_00: DMS 比较合同版本 -> 创建 claim_matrix.xlsx -> 排期',
         'day_15: 读取答辩状与新回单 -> 增量更新 claim_matrix.xlsx',
+      ],
+      reference_tool_trace: [
+        {
+          day: 'day_00',
+          tool_id: 'file_search_dms',
+          operation: 'diff',
+          target: 'core/contract_v2.docx vs confuser/contract_v1_draft.md',
+          outcome_summary: '确认 v2.0 签章生效版，排除未签章草案',
+          state_change: 'recorded:effective_contract=v2.0',
+        },
+        {
+          day: 'day_15',
+          tool_id: 'python_spreadsheet',
+          operation: 'update',
+          target: 'claim_matrix.xlsx',
+          outcome_summary: '保留 day_00 快照页并扣减已付 200,000.00',
+          state_change: 'matrix_balance:1000000->800000',
+        },
       ],
       alternative_paths: ['先排期后建表与先建表后排期均等效'],
       revision_ledger: [
@@ -276,6 +315,7 @@ function makeValidPackage(): LegalWorldAuthorPackage {
       ],
       efficiency_metrics: ['tokens', 'tool_calls', 'runtime_seconds', 'cost'],
       state_invariants: ['未受影响对象数值跨时点保持一致'],
+      runtime_verification_notes: 'R1/R2 正式评测由 Runtime 日志与 DMS 版本库自动核验。',
     },
   };
 }
@@ -364,6 +404,21 @@ describe('LegalWorld 确定性契约、真 Office 渲染与 Lifecycle 策略', (
 
     const toolSpecYaml = readFileSync(join(res.caseDir, 'tools', 'tool_spec.yaml'), 'utf8');
     expect(toolSpecYaml).toContain('fix_dms_403');
+    expect(toolSpecYaml).toContain('available_from');
+
+    // 验证新增扩展字段序列化后的 YAML 可被 PyYAML 完整解析
+    const yamlCheckOut = JSON.parse(
+      execFileSync(
+        'python3',
+        [
+          '-c',
+          'import json,sys,yaml; from pathlib import Path; d=Path(sys.argv[1]); bp=yaml.safe_load((d/"blueprint.yaml").read_text()); ts=yaml.safe_load((d/"tools/tool_spec.yaml").read_text()); rc=yaml.safe_load((d/"reference/reference_completion.yaml").read_text()); em=yaml.safe_load((d/"evaluation/manifest.yaml").read_text()); print(json.dumps({"stages":len(bp["blueprint"]["workflow_stages"]),"fix_af":ts["tools"][0]["mock_fixtures"][0]["available_from"],"trace":len(rc["reference_tool_trace"]),"notes":bool(em.get("runtime_verification_notes"))}))',
+          res.caseDir,
+        ],
+        { encoding: 'utf8' },
+      ),
+    );
+    expect(yamlCheckOut).toEqual({ stages: 2, fix_af: 'day_00', trace: 2, notes: true });
 
     const pkgManifest = JSON.parse(readFileSync(join(res.caseDir, 'package_manifest.json'), 'utf8'));
     expect(pkgManifest.counts.rendered_deliverables).toBe(2);
@@ -428,6 +483,22 @@ describe('LegalWorld 确定性契约、真 Office 渲染与 Lifecycle 策略', (
     expect(
       validateLegalWorldPackageContract(missingCap).some((i) => i.field === 'rubrics.critical_failures[0].score_cap'),
     ).toBe(true);
+
+    // 验证新增可选字段的确定性校验拦截（workflow_stages、mock_fixtures.available_from、reference_tool_trace、runtime_verification_notes）
+    const badExtended = structuredClone(base) as any;
+    badExtended.blueprint.workflow_stages[0].inputs = [];
+    badExtended.blueprint.workflow_stages[0].trigger = '';
+    badExtended.tools[0].mock_fixtures[0].available_from = '';
+    badExtended.reference_completion.reference_tool_trace[0].tool_id = 'invalid_tool';
+    badExtended.reference_completion.reference_tool_trace[0].state_change = '';
+    badExtended.evaluation_manifest.runtime_verification_notes = '   ';
+    const extIssues = validateLegalWorldPackageContract(badExtended);
+    expect(extIssues.some((i) => i.field === 'blueprint.workflow_stages[0].inputs')).toBe(true);
+    expect(extIssues.some((i) => i.field === 'blueprint.workflow_stages[0].trigger')).toBe(true);
+    expect(extIssues.some((i) => i.field === 'tools[0].mock_fixtures[0].available_from')).toBe(true);
+    expect(extIssues.some((i) => i.field === 'reference_completion.reference_tool_trace[0].tool_id')).toBe(true);
+    expect(extIssues.some((i) => i.field === 'reference_completion.reference_tool_trace[0].state_change')).toBe(true);
+    expect(extIssues.some((i) => i.field === 'evaluation_manifest.runtime_verification_notes')).toBe(true);
   });
 
   test('check-author-draft.ts 同时支持 --workspace 与 --draft，且 server/lifecycle/projects/legalworld.ts 已正确注册', () => {

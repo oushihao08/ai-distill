@@ -2,11 +2,14 @@
 import {ApiClient} from './client';
 import {feishuClient} from '../server/publishing/feishu-api';
 import {findFeishuWorkflowRecords} from '../server/publishing/feishu-records';
+import {usesLegalInputArchive} from '../server/publishing/feishu-targets';
 import {feishuTextFields,compareFeishuText,hasFeishuAttachmentNames} from '../server/publishing/feishu-verification';
 import type {FeishuCliTarget,FeishuCliAttachmentFormat} from './feishu';
 export async function reconcileFeishuDraft(api:ApiClient,id:string,projectId:string,target:FeishuCliTarget,format:FeishuCliAttachmentFormat,signal?:AbortSignal){
  if(signal?.aborted)return null;
  const before=await api.json(`/api/workflows/${id}`,'GET',undefined,signal);
+ // 法律题的合册 DOCX 只是 ZIP 成员。旧散件不能证明刚才的写请求成功。
+ if(usesLegalInputArchive(before.project?.project_group_id))return null;
  const author=before.steps?.find((s:any)=>s.ordinal===4),archived=before.steps?.find((s:any)=>s.ordinal===8);
  if(before.workflow?.project_id!==projectId||author?.status!=='succeeded'||archived?.status==='succeeded')return null;
  const question=author.result;if(!question?.question_version||!question?.rubric_version)return null;

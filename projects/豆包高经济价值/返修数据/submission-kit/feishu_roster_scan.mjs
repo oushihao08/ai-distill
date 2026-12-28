@@ -38,11 +38,11 @@ try {
     });
     const already = await readPopName();
     if (already) return already;
-    for (let retry = 0; retry < 3; retry++) {
+    for (let retry = 0; retry < 10; retry++) {
       const avatarBox = await page.evaluate(() => {
-        const imgs = [...document.querySelectorAll("img")].filter(el => {
+        const imgs = [...document.querySelectorAll("._pp-header-avatar, ._pp-header-avatar-box, img")].filter(el => {
           const r = el.getBoundingClientRect();
-          return r.x > window.innerWidth - 100 && r.y < 70 && r.width >= 20 && r.height >= 20;
+          return r.x > window.innerWidth - 120 && r.y < 70 && r.width >= 20 && r.height >= 20;
         });
         imgs.sort((a, b) => b.getBoundingClientRect().x - a.getBoundingClientRect().x);
         if (!imgs.length) return null;
@@ -50,7 +50,7 @@ try {
         return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
       });
       if (!avatarBox) {
-        if (retry < 2) { await sleep(700); continue; }
+        if (retry < 9) { await sleep(800); continue; }
         throw new Error("Avatar not found");
       }
       await page.mouse.click(avatarBox.x, avatarBox.y);
@@ -173,7 +173,7 @@ try {
       }
       const title = getText(byName("任务名称")).replace(/\s+/g, " ").trim();
       const done = getSelect(byName("题目是否完成"), "题目是否完成");
-      const passField = ["1226题目状态", "1226质检结果", "题目通过状态", "1226一次质检结果", "是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"].find(n => !!byName(n));
+      const passField = ["1226题目通过状态", "1226题目状态", "1226质检结果", "题目通过状态", "1226一次质检结果", "是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"].find(n => !!byName(n));
       const passStatus = passField ? getSelect(byName(passField), passField) : "";
       const acctRow = byName("飞书账号");
       const feishuAcct = acctRow ? getSelect(acctRow, "飞书账号") : "";

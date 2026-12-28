@@ -1,7 +1,7 @@
 /**
  * 职责：工作流题目的飞书草稿上传及达标归档后交付；复用共用交付引擎 feishu-delivery.ts，校验冻结材料DOCX并按需转换图像PDF后同步目标表。
  * 入口：syncAuthoredWorkflowToFeishu()供显式草稿上传，syncArchivedWorkflowToFeishu()供归档worker与显式补传；另导出共用交付函数供跨模块调用。
- * 边界：默认目标按主项目配置/冻结路由解析，显式 target 支持任意已配置或指定目标表的项目；失败不改写出题或本地归档状态。
+ * 边界：默认目标按主项目配置/冻结路由解析；可选附件复核只写私有目录，失败不改写出题或本地归档状态。
  */
 import type {Pool,PoolClient} from 'pg';
 import {createHash} from 'node:crypto';
@@ -18,13 +18,14 @@ import {listZipEntries} from '../materials/raw-package-inspector';
 import {parseReferenceFiles} from '../../shared/reference-files';
 import {deliverySources} from './public-input';
 import {SyncError,createFeishuTable} from './feishu-api';
-import {readFeishuDeliveryConfig,validateFeishuTarget,type FeishuTarget,type FeishuAttachmentFormat} from './feishu-targets';
+import {readFeishuDeliveryConfig,usesLegalInputArchive,validateFeishuTarget,type FeishuTarget,type FeishuAttachmentFormat} from './feishu-targets';
 import {materialPdfAttachments,peekCachedMaterialPdfNames,materialPdfBaseNames,materialCleanPdfBaseNames,isLegacyHashAttachmentList} from './material-pdf';
 import {
  clearFeishuDeliverySessionCache,
  createFeishuDeliverySession,
  deliverQuestionToFeishu,
  hasExactAttachmentNames,
+ prepareInputArchive,
  uploadFeishuAttachments,
  type FeishuDeliverySession,
  type DeliverQuestionToFeishuOptions,
@@ -219,7 +220,26 @@ async function syncWorkflowToFeishu(
   const matchesSplitPdfStems=(value:unknown)=>Array.isArray(value)&&value.length>0&&value.every((file:any)=>typeof file?.name==='string'&&allPdfStems.some(stem=>file.name===`${stem}.pdf`||(file.name.startsWith(`${stem}-页`)&&file.name.endsWith('.pdf'))||(file.name.startsWith(`${stem}（第`)&&file.name.endsWith('册）.pdf'))));
   const isUpgradeableAttachmentFormat=(filesField:unknown)=>hasExactAttachmentNames(filesField,alternateAttachmentNames)||(attachmentFormat==='pdf'&&(isCombinedDocxAttachment(filesField)||matchesSplitPdfStems(filesField)))||(attachmentFormat==='docx'&&matchesSplitPdfStems(filesField))||isLegacyHashAttachmentList(filesField);
 
-  const knownCurrentNames=attachmentFormat==='docx'
+  // 法律题的外层文件名绑定最终 ZIP 字节，不能用缓存的卷名跳过封装。
+  const archiveInputs=usesLegalInputArchive(context.project_group_id);
+  const prepareLegalInputs=async(inputs:{name:string;bytes:Uint8Array}[])=>{
+   const prepared=prepareInputArchive(inputs);
+   if(stage==='archived'&&process.env.AI_DISTILL_ATTACHMENT_REVIEW==='1'){
+    try{
+     const {reviewAttachments}=await import('../document-generation/attachment-review');
+     const result=await reviewAttachments({
+      root:join(storageRoot,'attachment-reviews'),workflow:workflowId,version:initial.archive.source_digest,
+      inputs,answers:referenceAnswers??[],excludeDirs:[],
+     });
+     logEvent('publication.attachment_review',{workflow_id:workflowId,warnings:result.warnings,reused:result.reused});
+    }catch{
+     // 附加的离线观察不改变送件字节或同步状态，日志中不写案卷路径、内容或人员信息。
+     logEvent('publication.attachment_review_failed',{level:'warn',workflow_id:workflowId,reason_code:'review_unavailable'});
+    }
+   }
+   return prepared;
+  };
+  const knownCurrentNames=archiveInputs?undefined:attachmentFormat==='docx'
    ?(files.length>100?[`分件材料（${docxNames.length}份）.zip`]:docxNames)
    :await peekCachedMaterialPdfNames(pdfSourceFiles,workflowId,storageRoot);
 
@@ -243,12 +263,14 @@ async function syncWorkflowToFeishu(
     async prepare(){
      if(attachmentFormat==='pdf'){
       const pdfAttachments=await materialPdfAttachments(pdfSourceFiles,workflowId,storageRoot);
+      if(archiveInputs)return prepareLegalInputs(pdfAttachments);
       return{
        currentNames:pdfAttachments.map(file=>file.name),
        payloads:pdfAttachments.map(file=>({name:file.name,bytes:file.bytes,mimeType:'application/pdf'})),
        isUpgradeableAttachmentFormat,
       };
      }
+     if(archiveInputs)return prepareLegalInputs(files.map((file,index)=>({name:docxNames[index]!,bytes:file.bytes})));
      if(files.length>100){
       const zipped=await bundleDocxParts(files,docxNames);
       return{

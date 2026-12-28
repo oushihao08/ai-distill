@@ -936,26 +936,32 @@ def cmd_init() -> dict[str, Any]:
 def cmd_guide() -> str:
     return "\n".join([
         "=== author_work.py 6 模块工具套装速查（零业务判断，纯确定性计算与结构核验）===",
-        "1. 读卷与抽表（CLI）:",
-        "   python3 -B input/author_work.py init                       # 一次取清单、契约、SHA核验、行数/页数与备忘录路径",
-        "   python3 -B input/author_work.py pages [1]                  # 列出所有【第N页】起止行号与首行摘要",
-        "   python3 -B input/author_work.py clean 1:1-200 1:350-500 2  # 无损精简读：展开HTML表/散标签+折叠完全同文重扫并留原行号",
-        "   python3 -B input/author_work.py tables 1:100-300 --json    # 把HTML表直接抽成二维数组 JSON",
-        "   python3 -B input/author_work.py grep 金额 [--att 1] [--regex] [--context 1]",
-        "2. 高精度财务与日期数学（Python: sys.path.insert(0, '<input目录>'); import author_work as w）:",
+        "1. 读卷与抽表（CLI：`python3 -B input/author_work.py <子命令>`）:",
+        "   init                       # 一次取清单、契约、SHA核验、行数/页数与备忘录路径",
+        "   pages [1]                  # 列出所有【第N页】起止行号与首行摘要",
+        "   clean 1:1-200 1:350-500 2  # 无损精简读：展开HTML表/散标签+折叠完全同文重扫并留原行号",
+        "   tables 1:100-300 --json    # 把HTML表直接抽成二维数组 JSON",
+        "   grep 金额 [--att 1] [--regex] [--context 1]",
+        "2. 高精度财务与日期数学（Python：`sys.path.insert(0, '<input目录>'); import author_work as w`）:",
         "   w.round_half_up(x, 2) | w.days_between(d1, d2, inclusive=False) | w.add_days(d, n)",
         "   w.date_segments(principal, start, end, [(eff_date, annual_rate), ...], basis=365)  # 返回 sum_then_round & round_then_sum 双口径",
         "   w.tiered_fee(amount, [(cap, rate, fixed), ...]) | w.waterfall(principal, events, order=('fee','interest','principal'))",
-        "3. 工作簿构造与自动缓存回填（Python）:",
-        "   wb = w.book('债权核算', w.sheet('明细', '项目 本金 余额', [[..., w.F('=B2-C2')]]), pdf=False)",
-        "   w.fill_cache(wb)   # 用内置 Excel AST 引擎自动算准全部 cached_value，遇错误立即抛错",
-        "4. 分件正文与段号自动索引（Python）:",
-        "   p = w.DocPack().add_doc('法律意见.docx', text).add_doc('审改稿.docx', text2, track_changes=True, comments=[(2, '批注')])",
-        "   p.add_trailing_note(workbook_note_text); reference_answer, docx_files = p.build()",
-        "5. 组装与一键全量核验（CLI）:",
-        "   python3 -B input/author_work.py assemble --parts draft.json --verify --probe probe.json",
-        "   python3 -B input/author_work.py verify [output/result.json] [--probe probe.json]  # Schema+锚点+65函数+AST重算+动态扰动",
-        "   python3 -B input/author_work.py recalc --write-cache | project [文件名]",
+        "3. 工作簿构造与自动缓存回填（精确签名，无需翻源码）:",
+        "   w.sheet(name: str, columns: list[str] | str, rows: list[list[Any]]) -> dict",
+        "   w.F(formula: str, cached_value: Any = None) -> dict   # 自动补前导 '='",
+        "   w.book(name: str, *sheets: dict, pdf: bool = False, internal_review: dict | None = None) -> dict  # 自动补 .xlsx；有 internal_review 时 pdf 须为 False",
+        "   w.fill_cache(books: dict | list[dict]) -> {'ok': True, 'filled_formulas': int}  # 内存 Excel AST 自动填满 cached_value，遇 #REF!/#DIV/0! 等立即抛错",
+        "4. 分件正文与段号自动索引（精确签名，无需翻源码）:",
+        "   p = w.DocPack()",
+        "   p.add_doc(name: str, content: str | list[str], *, pdf: bool = False, track_changes: bool = False, comments: list[tuple[int, str]] | None = None)",
+        "     # 自动补 .docx；comments 中段号为本件 1-based 段号；track_changes 或 comments 非空时 pdf 须为 False",
+        "   p.add_trailing_note(content: str | list[str])  # 工作簿等尾节说明，自动隔离在所有 docx 段号之后",
+        "   reference_answer, docx_files = p.build()",
+        "5. 组装、一键全量核验与扰动探针（CLI）:",
+        "   verify [output/result.json] [--probe probe.json]  # Schema+Rubric分项与总分+工作簿表头+锚点+65函数+AST重算+扰动",
+        "   assemble --parts draft.json --verify --probe probe.json | recalc --write-cache | project [文件名]",
+        "   probe.json 格式: [{\"name\": \"场景名\", \"file\": \"表名.xlsx\", \"overrides\": {\"表名!B2\": 0}, \"watch\": [\"表名!D10\"]}]",
+        "     # 单工作簿可省 file；overrides/watch 省略表名时默认首张表",
         "6. 解题锚点合步（CLI）:",
         "   python3 -B input/solution_anchors.py save --focus C1 C2 < patch.json  # 私记见 memo['notes']，当前版见 memo['solution_anchors'][-1]",
     ])
@@ -1179,6 +1185,7 @@ def check_result(result_path: Path | None = None, payload: dict[str, Any] | None
             errors.append("rubric 不能为空")
         seen_rids: set[str] = set()
         scores: list[int | float] = []
+        rubric_items_summary: list[dict[str, Any]] = []
         has_max_score = any(isinstance(r, dict) and "max_score" in r for r in rubric)
         for idx, item in enumerate(rubric, 1):
             if not isinstance(item, dict):
@@ -1197,6 +1204,7 @@ def check_result(result_path: Path | None = None, payload: dict[str, Any] | None
                     errors.append(f"rubric[{rid or idx}] max_score 非数值: {ms!r}")
                 else:
                     scores.append(ms)
+                    rubric_items_summary.append({"id": str(rid or idx), "max_score": ms})
                     if not float(ms).is_integer():
                         errors.append(f"rubric[{rid or idx}] max_score 非整数: {ms}")
                     elif ms < 3 or ms > 12:
@@ -1206,6 +1214,7 @@ def check_result(result_path: Path | None = None, payload: dict[str, Any] | None
             rubric_summary["sum"] = total_score
             rubric_summary["min"] = min(scores)
             rubric_summary["max"] = max(scores)
+            rubric_summary["items"] = rubric_items_summary
             if abs(total_score - 100) > 1e-9:
                 errors.append(f"rubric 总分={total_score}，须等于 100")
 
@@ -1410,6 +1419,15 @@ def check_result(result_path: Path | None = None, payload: dict[str, Any] | None
                         "type": "xlsx",
                         "pdf": pdf,
                         "sheets": len(sheets),
+                        "sheet_headers": [
+                            {
+                                "name": s["name"],
+                                "columns": s["columns"],
+                                "rows": len(s["rows"]),
+                            }
+                            for s in sheets
+                            if isinstance(s, dict) and isinstance(s.get("name"), str) and isinstance(s.get("columns"), list) and isinstance(s.get("rows"), list)
+                        ],
                         "formulas": formula_cnt,
                         "internal_review": has_review,
                     })

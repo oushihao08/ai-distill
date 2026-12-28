@@ -5,6 +5,8 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 
 # ai-distill 工作流操作规则
 
+豆包本地快照需要附件复核时用 [feishu local-review](../cli/README.md#附件复核)。复核库含历史敏感内容，须隔离保存，禁止作为提交件、专家签审凭据或送测输入。
+
 本地步骤 4 默认 `standard`。明确指定原生目标或分支时，使用 `step dispatch author_question --authoring-mode goal|fork`。Goal 先核对主项目根的 `GOAL.md`，缺省使用所选 Skill 入口。见[适用范围与长度](../server/authoring/README.md#原生作者会话)。
 
 排查本地出题用量时，按本次尝试定位作者目录，执行 `workflow authoring usage --workspace <author目录> --json`。增量只用于核对轮合计，详见[用量口径](../server/authoring/README.md#本地作者工具)。
@@ -28,6 +30,8 @@ ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/RE
 本地步骤 4 的 `solution_anchors` 缺省关闭，`豆包高经济价值`、`豆包高经济价值-返修`、`ALE专家出题` 默认启用（豆包法律及返修统一走系统 Worker 出题，禁用 `gemini-web` 及脱离 Worker 的本地裸 `codex exec` 手搓出题）。期次出题设置可选跟随主项目、启用或关闭。只影响新派发的本地作者。用 `project settings show --project <UUID> --json` 看 `solution_anchors.local_author` 和本期覆盖。验收须对照作者私有 `delivery.json`、记事本版本和实际事件，检查先解后评与分组回读。`focus` 返回空卡时按 `next` 选组。ALE 专家法律题另查实物取证是否在判分之前、是否从公开输入反查未入卡事项。不得把底稿交给答题或独审 Agent。[作者工具](../server/authoring/README.md)
 
 ## 1. 优先级、协作耦合与硬边界
+
+正式交付或续传前核对当期规则及同版来源。九期禁止 AI 出题和 AI 脱敏，确认命中的版本限内部研究。核准原稿、案卷和来源证明按[交付质检规范](../projects/豆包高经济价值/质检与评分规范/完备性与AI率检查规范.md)核对。飞书输入单题单 ZIP，只收公开案卷。
 
 豆包法律普通及返修项目依[标答制作与交付](../toolSkills/doubao-answer-review/references/标答制作与交付.md)执行。步骤 4 同版保存 `reference_answer` 和 `reference_files`，出题与实验按结构核对标答，送测用 `workflow public-input export` 导出的题面及案卷（默认项目布局，`--combined` 合册）（或独立核准的本地快照 `公开/`），核对同版与外发范围。仅旧题缺少所需分件声明时用 `workflow authoring recover-draft` 补入同源完整题包并核对新版本。步骤 8 按声明渲染，`workflow delivery-package download` 下载，归档后自动从同一 ZIP 取件同步本期目标，按 `workflow delivery show` 核对飞书回执。离线原生快照支持 `feishu local-pack`（含 `--proof-dir` 隔离证明与 `--plain-text-answer`/`--public-only`）、`local-check`；仅纯 PDF+非空标答走旧 `local-sync` 草稿上传，九期原行返修统一走 `projects/豆包高经济价值/返修数据/submission-kit`（`--approved-manifests`）。
 
@@ -91,7 +95,7 @@ ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/RE
 
 | 主项目 | 门控与单波槽位 | 交付与组包入口 |
 | --- | --- | --- |
-| 豆包法律/改题/医疗 | 法律/返修默认按冻结原附件分卷，限域只导可见正文，合册时指定格式和 `combined_material:true`；医疗逐份真实文书名 | `feishu [draft-]sync[-batch]`（必验 `status=succeeded` 且 `verification.status=passed`）；`workflow delivery show --project <UUID> --all` |
+| 豆包法律/改题/医疗 | 法律/返修默认按冻结原附件分卷，飞书上传按题封 ZIP，限域只导可见正文，合册时指定格式和 `combined_material:true`；医疗逐份真实文书名 | `feishu [draft-]sync[-batch]`（必验 `status=succeeded` 且 `verification.status=passed`）；`workflow delivery show --project <UUID> --all` |
 | Work / Skill Dep. | Work 一包一题五件套；Skill Dep. 步骤4组包 | `workflow delivery-package download` / `skill-dependency download` |
 | ALE | `--skill-path legal\|life_science\|manufacturing`（法律 / 生命科学与医疗 / 制造）→ `ale_verify_gate`(0槽) → `ale_calibrate_8plus1`(默认 `formal_5`=5槽，`sample_3`=3槽) | 第8步生成 `<taskId>/` + `<taskId>.zip`；整批 `bun projects/阿里ALE/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | ALE专家出题 | `ale_expert_pre_authoring_lock`（默认 `db_text` 直读数据库材料包与豆包一致，原件 `raw_passthrough`，支持 `[input_mode=db_text\|combined_docx\|prepared_docx\|prepared_pdf_hybrid\|image_pdf]` 按题切换）+ `--skill-path legal\|life_science\|life_health\|manufacturing`（分行业 `skills/*` + Step 4 单次第 1 级特权成稿）+ 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`；唯一阻断归档门禁)；`dispatch pipeline` 默认直达第 8 步，传 `--preset` 时可选跑 `ale_expert_platform_eval`(日常 `pilot_platform_2slots`，正式双模显式 `formal_platform_3slots`，双模不拒收死线 `x<80, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>_网页直交包.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |

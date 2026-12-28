@@ -1,5 +1,7 @@
 # ai-distill
 
+豆包交付可选[本地附件复核](cli/README.md#附件复核)，复核库单独保存历史 DOCX、正文对照稿和核验报告。默认关闭。
+
 豆包法律普通与返修项目的标答附件按件记录[题版来源与实体生成时间](server/document-generation/README.md#逐件版本)，归档后用 `workflow delivery-package meta --workflow UUID --json` 核对。 自动导出件在应用字段记录生成工具，署名留空，分件来源时间仅存私有回执。
 
 步骤 4 本地出题可选 `--authoring-mode goal|fork`，默认 `standard`。仅 Goal 派发时读取可选的 `projects/<主项目>/GOAL.md`。见[原生作者会话](server/authoring/README.md#原生作者会话)。
@@ -29,6 +31,8 @@ ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](
 ## 阅读入口
 
 豆包法律普通及返修项目共用第 8 步归档和飞书自动同步，分别按本期目标核对回执。步骤 4 同版保存完整文本标答和私有分件声明 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷，沿用项目布局（法律与返修默认按冻结原附件分卷，`--combined` 可合册）。新生成的材料 DOCX 与标答 DOCX/XLSX 按件追踪系统首建、内容修改、修订号和实际封装时间，相同版本校验后复用。详见[文件版本](server/document-generation/README.md#逐件版本)。也可离线交接（用 `feishu local-pack --public-only` 导出的隔离 `公开/`，证明材料置于 `公开/` 之外）。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，内部稿可用 `internal_review` 引用正文意见生成原生批注。归档 ZIP 供下载及飞书取件；九期原行返修走 `projects/豆包高经济价值/返修数据/submission-kit`（`--approved-manifests`）。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
+
+豆包法律普通与返修的飞书「输入附件」按题封成一个标准 ZIP。包内只放公开材料，15 MB 继续用于 PDF 分册。正式交付前核当期原创、脱敏与授权条件，见[交付质检](projects/豆包高经济价值/质检与评分规范/完备性与AI率检查规范.md#三ai-率检查与正式候选资格)。
 
 | 入口 | 用途 |
 | --- | --- |

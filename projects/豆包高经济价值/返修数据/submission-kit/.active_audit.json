@@ -1,8 +1,12 @@
 {
-  "accountManifestPath": "/Users/jack/.gemini/antigravity/brain/72c82016-f8ef-4406-9638-fb209f8233da/scratch/submit_liang/account_梁丽婷.json",
-  "spaceName": "b7-audit-llt",
-  "expectedCompletionByTable": {
-    "B7": "返修完成"
-  },
-  "outPath": "/Users/jack/.gemini/antigravity/brain/72c82016-f8ef-4406-9638-fb209f8233da/scratch/submit_liang/audit_梁丽婷.json"
+  "accountManifestPaths": [
+    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/export_v1/account_EGW-九盈-陈媛媛.json",
+    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/export_v1/account_EGW-九盈-刘润润.json",
+    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/export_v1/account_EGW-九盈-曹安卉.json",
+    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/export_v1/account_EGW-九盈-曹金红.json",
+    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/export_v1/account_EGW-九盈-黄途.json"
+  ],
+  "spaceName": "b9-blind-audit-5accts",
+  "expectedCompletion": "返修完成",
+  "outPath": "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/b9_submit_20261228/audit_b9_5accounts.json"
 }

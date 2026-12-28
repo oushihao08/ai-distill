@@ -19,6 +19,8 @@ OCR 抽查脚本的若干汇总会写入仓库内 `docs/evidence/`；其中审�
 
 当 `question.reference_files` 为非空数组，子进程将冻结的 `reference_answer` 与文件声明交给 [renderReferenceFiles](../../../server/document-generation/reference-files.ts)。DOCX 使用指定段号或全文，XLSX 使用工作表数据，`pdf:true` 另转同版 PDF。内部审改件的 `internal_review` 引用正文意见段，使用原生批注且不直接转 PDF。标答文件只写进 ZIP 内的 `标准答案附件/<文件名>`。作答者使用独立导出的公开题面与材料。这个 ZIP 仅供标答交付，禁止作为作答端输入。
 
+飞书「输入附件」由[发布层](../../../server/publishing/input-archives.ts)在上传时独立封装，只取该题公开材料。归档标答 ZIP、含题面的送测 ZIP 和来源证明均不得放进输入包。
+
 成果目录先独占写入 `标准答案附件-<ZIP SHA-256>.zip`，再发布 `delivery-package.json`。回执绑定工作流、来源、题面与评分版本，`metadata` 保存项目、脚本摘要、结构化标答摘要及每件文件的名称、大小、SHA-256。原输入重试时校验已有 ZIP 后复用。变更来源时只切换同一项目、同一工作流的自有回执，保留原 ZIP。遇到回执归属冲突、同来源不同输入或文件损坏，先核对归档身份与文件，再重试。渲染失败直接报错。
 
 `metadata.office_properties_version` 标识 Office 属性格式，版本 3 仅在应用字段标明导出服务，署名留空，分件来源时间只保存在回执里。旧回执缺此字段或属性版本较早时，下次归档重建文件，内容未变时保留原首建、修改时间和修订号。

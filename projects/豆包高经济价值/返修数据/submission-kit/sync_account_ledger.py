@@ -1,4 +1,6 @@
-"""单账号闭环回账工具（v2.3：支持显式 --ledger、分表 --done-status-map、清单版本与逐行回执/盲审核对；严禁把九期误写进六/七期台账或把跳过/失败项标为整账号已提交）。"""
+"""单账号闭环回账。ZIP 交付须核本地附件、逐行回执和整表刷新结果，仅回写匹配的台账行。"""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -11,7 +13,7 @@ ROOT = Path("/Users/jack/Documents/codes/lvgou/ai-distill")
 DEFAULT_LEDGER = ROOT / "projects/豆包高经济价值/返修数据/返修材料包执行台账.json"
 SYNC_SCRIPT = ROOT / "projects/豆包高经济价值/返修数据/sync_repair_ledger.py"
 LEGACY_TABLES = {"B6", "B7", "C6C1", "C7C1", "C7C2"}
-PHASE9_TABLES = {"B9", "C9C1", "C9C2"}
+PHASE9_TABLES = {"B9", "C8C1", "C8C2", "C9C1", "C9C2"}
 TABLE_ALIAS = {
     "B6": "B6",
     "B7": "B7",
@@ -19,6 +21,10 @@ TABLE_ALIAS = {
     "C6C1": "C6C1",
     "C7C1": "C7C1",
     "C7C2": "C7C2",
+    "C8C1": "C8C1",
+    "C8C2": "C8C2",
+    "C8_1": "C8C1",
+    "C8_2": "C8C2",
     "C9C1": "C9C1",
     "C9C2": "C9C2",
     "C9_1": "C9C1",
@@ -27,10 +33,12 @@ TABLE_ALIAS = {
 ALLOWED_DONE_BY_TABLE = {
     "B6": {"未完成", "已完成", "待返修", "废弃", "放弃返修"},
     "B7": {"未完成", "已完成", "待返修", "返修完成", "修改中"},
-    "B9": {"未完成", "已完成", "待返修"},
+    "B9": {"未完成", "已完成", "待返修", "返修完成"},
     "C6C1": {"未完成", "已完成", "待返修", "返修完成"},
     "C7C1": {"未完成", "已完成", "待返修", "返修完成"},
     "C7C2": {"未完成", "已完成", "待返修", "返修完成"},
+    "C8C1": {"未完成", "已完成", "待返修", "返修完成", "放弃返修"},
+    "C8C2": {"未完成", "已完成", "待返修", "返修完成", "放弃返修"},
     "C9C1": {"未完成", "已完成", "待返修", "返修完成"},
     "C9C2": {"未完成", "已完成", "待返修", "返修完成"},
 }
@@ -55,7 +63,54 @@ def parse_done_status_map(raw: str) -> dict[str, str]:
 
 
 def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def is_zip_delivery(item: dict) -> bool:
+    if "input_archive" in item or "source_manifest_sha256" in item:
+        return True
+    for entry in item.get("expected_input_files") or []:
+        names = (entry.get("name"), entry.get("path")) if isinstance(entry, dict) else (entry,)
+        if any(str(name).lower().endswith(".zip") for name in names):
+            return True
+    return False
+
+
+def verify_zip_delivery(item: dict) -> None:
+    """按 buildInputDelivery 的字段和顺序重建摘要，避免用旧回执核销新附件。"""
+    archive = item.get("input_archive")
+    files = item.get("expected_input_files") or []
+    source = item.get("source_manifest_sha256")
+    if (not isinstance(archive, dict) or archive.get("format") != "input-zip-v1"
+            or not isinstance(archive.get("members"), list) or not archive["members"]
+            or not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict)
+            or not isinstance(source, str) or len(source) != 64 or any(c not in "0123456789abcdef" for c in source)):
+        raise ValueError("输入 ZIP 清单不完整")
+    fields = ("name", "size_bytes", "sha256")
+    zipped = files[0]
+    if (any(zipped.get(k) != archive.get(k) for k in fields)
+            or zipped.get("name") != f"输入附件-{str(archive.get('sha256'))[:16]}.zip"):
+        raise ValueError("输入附件与 ZIP 清单不一致")
+    refs = item.get("expected_ref_files") or []
+    proofs = item.get("expected_proof_files") or []
+    payload = {
+        "source_manifest_sha256": item["source_manifest_sha256"],
+        "input_archive": archive,
+        "answers": [{k: f[k] for k in fields} for f in refs],
+        "proofs": [{k: f[k] for k in fields} for f in proofs],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(encoded).hexdigest() != item.get("manifest_sha256"):
+        raise ValueError("ZIP 交付摘要不符")
+    for entry in [zipped, *refs, *proofs]:
+        path = Path(entry["path"])
+        if (path.name != entry["name"] or path.is_symlink() or not path.is_file()
+                or path.stat().st_size != entry["size_bytes"] or sha256_file(path) != entry["sha256"]):
+            raise ValueError("交付附件名、大小或摘要不符")
 
 
 def load_audit_index(audit_path: Path | None) -> dict[tuple[str, str], dict]:
@@ -107,11 +162,16 @@ def sync_account_ledger(
     if is_legacy_ledger and (is_phase9_manifest or not table_ids.issubset(LEGACY_TABLES)):
         raise ValueError(f"拒绝把九期/非六七期 manifest ({sorted(table_ids)}) 回写进六/七期旧台账 {ledger_path}；请显式指定 --ledger")
 
-    if not is_legacy_ledger and not receipt_path:
-        raise ValueError("非旧台账（含九期）回账必须提供 --receipt <state.json> 以逐行核验提交回执与清单版本")
+    has_zip = any(is_zip_delivery(item) for table in tables for item in table.get("items", []))
+    if (has_zip or not is_legacy_ledger) and not receipt_path:
+        raise ValueError("ZIP 交付或非旧台账回账必须提供 --receipt <state.json>")
 
     receipt_state = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path else None
-    marked_done_map = (receipt_state or {}).get("marked_done", {}) if isinstance(receipt_state, dict) else {}
+    if receipt_path and (not isinstance(receipt_state, dict) or not receipt_state):
+        raise ValueError("--receipt 必须是非空 JSON 对象")
+    marked_done_map = (receipt_state or {}).get("marked_done", {})
+    if not isinstance(marked_done_map, dict):
+        raise ValueError("--receipt 的 marked_done 必须是对象")
     audit_index = load_audit_index(audit_path)
     norm_status_map = {normalize_table_id(k): v for k, v in (done_status_map or {}).items()}
 
@@ -154,6 +214,13 @@ def sync_account_ledger(
             item_sha = str(it.get("manifest_sha256") or manifest_sha).strip().lower()
             resume_key = f"{raw_tid}:{qid}@{item_sha}"
             norm_resume_key = f"{tid}:{qid}@{item_sha}"
+            zip_delivery = is_zip_delivery(it)
+            if zip_delivery:
+                try:
+                    verify_zip_delivery(it)
+                except (KeyError, TypeError, ValueError, OSError) as exc:
+                    failed.append({"table_id": tid, "qid": qid, "reason": f"INVALID_INPUT_ARCHIVE:{exc}"})
+                    continue
 
             if receipt_state is not None:
                 mark_entry = marked_done_map.get(resume_key) or marked_done_map.get(norm_resume_key)
@@ -166,6 +233,15 @@ def sync_account_ledger(
                 if str(mark_entry.get("target_status", "")).strip() != target_status:
                     failed.append({"table_id": tid, "qid": qid, "reason": f"RECEIPT_STATUS_MISMATCH:{mark_entry.get('target_status')}"})
                     continue
+                if zip_delivery:
+                    verified = receipt_state.get("verified_accounts", {})
+                    account = verified.get(manifest.get("account_name")) if isinstance(verified, dict) else None
+                    table_key = f"{raw_tid}@{manifest_sha}@{target_status}"
+                    final = account.get(table_key) if isinstance(account, dict) else None
+                    if (not isinstance(final, dict) or final.get("manifest_sha256") != manifest_sha
+                            or final.get("target_status") != target_status):
+                        failed.append({"table_id": tid, "qid": qid, "reason": "FINAL_VERIFICATION_MISSING_OR_MISMATCH"})
+                        continue
 
             if audit_path is not None:
                 comp = audit_index.get((tid, qid))
@@ -195,10 +271,13 @@ def sync_account_ledger(
                     continue
                 r["exec_status"] = "已提交飞书"
                 r["exec_updated_by"] = "submission-kit-v2"
+                if zip_delivery:
+                    r["submitted_manifest_sha256"] = item_sha
+                audit_label = "盲审编号" if zip_delivery and not audit_path else "盲审PASS"
                 r["exec_evidence_note"] = (
                     (r.get("exec_evidence_note") or "")
                     + f" | {tid}已提交={target_status}({manifest.get('profile_id')}/{manifest.get('account_name')}/{qid})"
-                    + f" | sha={item_sha[:12]} | 盲审PASS={auditor_id}{extra} | {now_iso[:10]}"
+                    + f" | sha={item_sha[:12]} | {audit_label}={auditor_id}{extra} | {now_iso[:10]}"
                 )
                 r["exec_updated_at"] = now_iso
                 updated.append({"table_id": tid, "qid": qid, "global_idx": idx, "done_status": target_status, "manifest_sha256": item_sha})
@@ -258,7 +337,7 @@ def main() -> int:
     ap.add_argument("--ledger", default=str(DEFAULT_LEDGER), help="目标台账 JSON（九期必须显式指定独立台账，禁写六/七期旧台账）")
     ap.add_argument("--done-status", default="", help="单表回退目标状态（多表/B9 建议显式使用 --done-status-map）")
     ap.add_argument("--done-status-map", default="", help="分表目标状态映射，如 B9=已完成,C9C1=返修完成")
-    ap.add_argument("--receipt", default="", help="feishu_submit.mjs 生成的 state.json（非旧台账必填）")
+    ap.add_argument("--receipt", default="", help="feishu_submit.mjs 生成的 state.json（ZIP 或非旧台账必填）")
     ap.add_argument("--audit", default="", help="可选 feishu_blind_audit.mjs 盲审输出 JSON，核验同版 PASS、清单摘要与预期状态")
     ap.add_argument("--note", default="", help="可选附加备注")
     args = ap.parse_args()

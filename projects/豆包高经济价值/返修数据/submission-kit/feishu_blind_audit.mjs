@@ -543,8 +543,10 @@ try {
         }
 
         for (const [pk, pv] of Object.entries(it.expected_protected_fields || {})) {
-          const act = sq(live.selects[pk] ?? "");
-          const exp = sq(pv ?? "");
+          const rawAct = sq(live.selects[pk] ?? "");
+          const act = rawAct === "请选择选项" ? "" : rawAct;
+          const rawExp = sq(pv ?? "");
+          const exp = rawExp === "请选择选项" ? "" : rawExp;
           if (act !== exp) diffs.push(`${pk}(${JSON.stringify(act)}!=${JSON.stringify(exp)})`);
         }
         const expectedDone = String(cfg.expectedCompletionByTable?.[tbl.table_id] || cfg.expectedCompletion || tbl.expected_completion || it.expected_completion_status || "待返修").trim();

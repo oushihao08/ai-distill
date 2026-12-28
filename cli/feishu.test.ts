@@ -89,6 +89,7 @@ test('合册 DOCX 草稿断连时经 reconcileFeishuDraft 只读远端对账恢�
   reference_answer:'标准审查意见。',
  };
  let remoteAttachmentName='材料.docx';
+ let projectGroupId:string|undefined;
  const expectedFields=feishuTextFields(id1,sampleQuestion,'未完成');
  const server=Bun.serve({
   hostname:'127.0.0.1',
@@ -115,7 +116,7 @@ test('合册 DOCX 草稿断连时经 reconcileFeishuDraft 只读远端对账恢�
    const url=String(input);
    if(url.endsWith('/feishu-delivery'))return Response.json({capabilities:{target_override:true,draft_sync:true,attachment_format:true,combined_material:true},default_target:{base_token:'base1234567890',table_id:'tbl123456789'}});
    if(url.endsWith('/feishu-draft-sync'))throw new Error('simulated network drop after remote write');
-   if(url.includes(`/workflows/${id1}`))return Response.json({workflow:{id:id1,project_id:'project-1',workflow_kind:'question'},steps:[{ordinal:4,status:'succeeded',result:sampleQuestion}]});
+   if(url.includes(`/workflows/${id1}`))return Response.json({project:{project_group_id:projectGroupId},workflow:{id:id1,project_id:'project-1',workflow_kind:'question'},steps:[{ordinal:4,status:'succeeded',result:sampleQuestion}]});
    return Response.json({workflows:[{id:id1,workflow_kind:'question'}],workflow_status:{[id1]:{steps:[{ordinal:4,status:'succeeded'}]}}});
   });
 
@@ -131,6 +132,11 @@ test('合册 DOCX 草稿断连时经 reconcileFeishuDraft 只读远端对账恢�
   expect(badRes.outcome).toBe('partial');
   expect(badRes.data.verified).toBe(0);
   expect(badRes.data.items[0].status).toBe('unknown');
+  // 法律项目即使看到旧版同名合册，也不能把本次 ZIP 上传记为成功。
+  remoteAttachmentName='材料.docx';
+  projectGroupId='95e1e1d7-a567-4d48-90a6-3191821d93d6';
+  const oldFile=await syncFeishuBatch(client,'project-1',[id1],join(root,'old.json'),{base_token:'base1234567890',table_id:'tbl123456789'},undefined,'draft','docx',true,1);
+  expect(oldFile.data.items[0].status).toBe('unknown');
  }finally{
   clearFeishuAuthTokenCache();
   await server.stop(true);

@@ -1,12 +1,12 @@
-// 飞书多维表返修提交全量预检与导出工具（v2.3：支持 --approved-manifests 核准单源模式 + 九期显式表坐标 + 精确状态枚举 + 独占版本化目录）。
+// 飞书多维表返修预检导出。两种来源均留存分件、按题封装一个输入 ZIP，标答和证明各自独立。
 // 职责：
 //   1. --approved-manifests 模式（九期及核准包主路径，禁与 --skip-pdf 混用）：直接复用 cli/feishu-local-pack.ts 核验同一核准版的
 //      全部 6 项正文、rubric、原生 inputs（.pdf/.docx/.xlsx/.png/.jpg/.jpeg，<=15MB）、answers 与可选 proofs（隔离在 公开/ 外），
 //      绝不从 DB 步骤 4 混拼旧文本，纯人工包不虚造步骤 4；核准后超格/改名一律拦截。
 //   2. 传统台账模式（六/七期兼容，支持 --ledger 覆盖）：移除非六期默认落 B7/C7 的猜测逻辑，精确枚举匹配 1226题目状态 / 1219质检状态，
-//      禁止跨表按标题猜行，B9 绝不默认 "返修完成"。
+//      禁止跨表按标题猜行，B9 核准待返修行目标为 "返修完成"。
 //   3. 强制独占版本化 outDir（.preflight_version.json + SHA-256 绑定），拒绝静默复用旧目录或无版本残留文件。
-// 副作用：仅写 --out-dir；绝不修改 PostgreSQL、SQLite 或原始材料包。
+// 副作用：写 --out-dir，显式 --review-dir 时另写隔离的私有附件复核库。
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -15,6 +15,7 @@ import { buildDocx, preparedTextDocument } from "../../../../server/document-gen
 import { renderReferenceFiles } from "../../../../server/document-generation/reference-files.ts";
 import { nextOfficeVersion, officeContentHash, OFFICE_PROPERTIES_VERSION } from "../../../../server/document-generation/office-properties.ts";
 import { formatDoubaoRubric } from "../../../../server/lifecycle/projects/doubao-projection.ts";
+import { assertAttachmentBudget, packInputArchive } from "../../../../server/publishing/input-archives.ts";
 import { loadLocalQuestion, MAX_NATIVE_INPUT_BYTES } from "../../../../cli/feishu-local-pack.ts";
 import { canonicalJson } from "../../../../shared/workflow-config.ts";
 
@@ -23,6 +24,7 @@ const DEFAULT_LEDGER_PATH = path.join(ROOT, "projects/豆包高经济价值/返�
 const API_BASE = "http://127.0.0.1:3700";
 const COMPANION_NAME = "完整标准答案文本.docx";
 const VERSION_MARKER = ".preflight_version.json";
+const INPUT_PACKAGING = "input-zip-v1";
 export const PROOF_FIELD_LONG_NAME = "AI证明材料（返修时可提供对应数据原始资料截图）";
 export const PROOF_FIELD_COMPAT_NAMES = [PROOF_FIELD_LONG_NAME, "AI证明材料"] as const;
 
@@ -43,6 +45,7 @@ export const REPAIRABLE_STATUSES = new Set([
   "难度不通过",
   "完备性不通过",
   "完备性和AI率都不通过",
+  "AI率和完备性都不通过",
   "AI率不通过（需返修）",
   "AI率不通过（待返修）",
   "难度不通过（需返修）",
@@ -56,7 +59,7 @@ export const REPAIRABLE_STATUSES = new Set([
 export interface TableCoord {
   table_id: string;
   track: "B" | "C";
-  phase: "6" | "7" | "9";
+  phase: "6" | "7" | "8" | "9";
   profile_id: string;
   base_token?: string;
   bitable_table_id?: string;
@@ -104,6 +107,36 @@ export const TABLE_COORDS = {
     done_status: "返修完成",
     allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
   },
+  C8C1: {
+    table_id: "C8C1",
+    track: "C",
+    phase: "8",
+    profile_id: "Profile 1",
+    base_token: "FzedbFHhQaUqrVsK084c3BVpnqe",
+    bitable_table_id: "tbl0DnIxWB64hSx6",
+    view_id: "vewgflIgSb",
+    target_url: "https://bytedance.larkoffice.com/base/FzedbFHhQaUqrVsK084c3BVpnqe?table=tbl0DnIxWB64hSx6&view=vewgflIgSb",
+    sidebar_table_name: "1216一次质检结果表",
+    locate_mode: "drawer_scan",
+    done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成", "放弃返修"],
+    proof_field_name: PROOF_FIELD_LONG_NAME,
+  },
+  C8C2: {
+    table_id: "C8C2",
+    track: "C",
+    phase: "8",
+    profile_id: "Profile 1",
+    base_token: "BHjAb6XnGaN8E1sR2ahcw6fJnUc",
+    bitable_table_id: "tblT4meB61Cqh1ox",
+    view_id: "vewgflIgSb",
+    target_url: "https://bytedance.larkoffice.com/base/BHjAb6XnGaN8E1sR2ahcw6fJnUc?table=tblT4meB61Cqh1ox&view=vewgflIgSb",
+    sidebar_table_name: "1226一次质检结果表",
+    locate_mode: "drawer_scan",
+    done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成", "放弃返修"],
+    proof_field_name: PROOF_FIELD_LONG_NAME,
+  },
   B6: {
     table_id: "B6",
     track: "B",
@@ -135,10 +168,10 @@ export const TABLE_COORDS = {
     bitable_table_id: "tbl3BE5WVTTqIeDT",
     view_id: "vewgflIgSb",
     target_url: "https://bytedance.larkoffice.com/base/JVsNbPbOCaH458sQMS7cWw6anih?table=tbl3BE5WVTTqIeDT&view=vewgflIgSb",
-    sidebar_table_name: "九B高经九出题表",
+    sidebar_table_name: "1226一次质检结果表",
     locate_mode: "drawer_scan",
-    done_status: "", // B9 实表 题目是否完成 仅有 ['未完成','已完成','待返修']，严禁默认 '返修完成'
-    allowed_done_statuses: ["未完成", "已完成", "待返修"],
+    done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
     proof_field_name: PROOF_FIELD_LONG_NAME,
     proof_field_id: "fld7vOsGx3",
   },
@@ -167,7 +200,7 @@ export const TABLE_COORDS = {
     bitable_table_id: "tblXDBeWz9CjXQ3F",
     view_id: "vewgflIgSb",
     target_url: "https://bytedance.larkoffice.com/base/MXyxbnGBZawZBqs6vh0c6Wxvnnf?table=tblXDBeWz9CjXQ3F&view=vewgflIgSb",
-    sidebar_table_name: "C2高经九出题表",
+    sidebar_table_name: "1226一次质检结果表",
     locate_mode: "drawer_scan",
     done_status: "返修完成",
     allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成"],
@@ -185,6 +218,10 @@ const TABLE_ALIAS: Record<string, TableKey> = {
   C6C1: "C6C1",
   C7C1: "C7C1",
   C7C2: "C7C2",
+  C8C1: "C8C1",
+  C8C2: "C8C2",
+  C8_1: "C8C1",
+  C8_2: "C8C2",
   C9C1: "C9C1",
   C9C2: "C9C2",
   C9_1: "C9C1",
@@ -193,8 +230,11 @@ const TABLE_ALIAS: Record<string, TableKey> = {
 
 const B_ACCOUNT_MAP: Record<string, { name: string; title: string }> = {
   "杨梦然": { name: "然也", title: "豆包账号" },
+  "EGW-九盈-杨梦然": { name: "然也", title: "豆包账号" },
   "黄途": { name: "途途show", title: "豆包账号" },
+  "EGW-九盈-黄途": { name: "途途show", title: "豆包账号" },
   "唐桂英": { name: "九盈-唐桂英", title: "豆包账号" },
+  "EGW-九赢-唐桂英": { name: "九盈-唐桂英", title: "豆包账号" },
   "梁丽婷": { name: "EGW-九盈-梁丽婷", title: "豆包账号" },
   "唐龙": { name: "EGW-九盈-唐龙", title: "用户845197的组织" },
   "唐纯长": { name: "EGW-九盈-唐纯长", title: "飞书用户1782RB的组织" },
@@ -202,6 +242,8 @@ const B_ACCOUNT_MAP: Record<string, { name: string; title: string }> = {
 
 const C_ACCOUNT_MAP: Record<string, { name: string; title: string }> = {
   "杨政": { name: "杨政律师", title: "豆包账号" },
+  "张静": { name: "张静律师", title: "豆包账号" },
+  "李娜": { name: "85后李律师在重庆", title: "豆包账号" },
   "陈媛媛 内部": { name: "陈媛媛", title: "豆包账号" },
 };
 
@@ -252,6 +294,11 @@ export function inferTableKey(rec: any): TableKey | null {
       if (src.includes("C1") || src.includes("tblu18QtZqY9xoSF")) return "C7C1";
       return null;
     }
+    if (ph.includes("八")) {
+      if (src.includes("C8C2") || src.includes("C8_2") || src.includes("C2") || src.includes("tblT4meB61Cqh1ox")) return "C8C2";
+      if (src.includes("C8C1") || src.includes("C8_1") || src.includes("C1") || src.includes("tbl0DnIxWB64hSx6")) return "C8C1";
+      return null;
+    }
     if (ph.includes("九")) {
       if (src.includes("C9C2") || src.includes("C9_2") || src.includes("C2") || src.includes("tblXDBeWz9CjXQ3F")) return "C9C2";
       if (src.includes("C9C1") || src.includes("C9_1") || src.includes("C1") || src.includes("tblSzrRIaZ8ruBDQ")) return "C9C1";
@@ -280,6 +327,8 @@ export function classifyRowEligibility(liveRow: any): { eligible: boolean; reaso
 
 function printHelp(): void {
   console.log(`用法:
+  # 两种模式均保留原分件，输入附件按题打一个 ZIP。标答和证明单列。请用新输出目录。
+  # 可选 --review-dir <私有复核库> 隔离记录附件版本，不进入上传清单。
   # 核准版单源模式（推荐，九期主路径；禁止与 --skip-pdf 混用）:
   bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \\
     --track <C|B> --approved-manifests <核准索引.json> --out-dir <全新输出目录> \\
@@ -293,7 +342,7 @@ function printHelp(): void {
 
 function parseArgs(argv: string[]) {
   const opts: Record<string, string | boolean> = {};
-  const valueFlags = new Set(["track", "approved-manifests", "out-dir", "ledger", "accounts", "live-roster", "concurrency", "max-cell-chars", "max-input-bytes"]);
+  const valueFlags = new Set(["track", "approved-manifests", "out-dir", "review-dir", "ledger", "accounts", "live-roster", "concurrency", "max-cell-chars", "max-input-bytes"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") return { help: true };
@@ -530,6 +579,52 @@ export function materialPdfArgs(wf: string, inDir: string | undefined, combined:
 
 type CachedFile = { name: string; path: string; size_bytes: number; sha256: string };
 
+/** 输入仅取核准或导出回执中有序列出的文件，不扫描题目录。源清单与实交版本分别留存。 */
+export function buildInputDelivery(
+  qDir: string,
+  sourceKind: "approved_inputs" | "workflow_pdf",
+  item: {
+    manifest_sha256: string;
+    expected_ref_files?: CachedFile[] | null;
+    expected_proof_files?: CachedFile[] | null;
+  },
+  files: CachedFile[],
+) {
+  const sourceManifestSha = item.manifest_sha256;
+  const inputs = files.map(({ name, path: filePath, size_bytes, sha256: expected }) => {
+    const bytes = fs.readFileSync(filePath);
+    if (bytes.length !== size_bytes || sha256(bytes) !== expected) {
+      throw new Error(`打包前输入分件已变化：${name}`);
+    }
+    return { name, bytes };
+  });
+  const zip = packInputArchive(inputs);
+  const refs = item.expected_ref_files ?? [];
+  const proofs = item.expected_proof_files ?? [];
+  assertAttachmentBudget([zip, ...refs, ...proofs]);
+  const describe = ({ name, size_bytes, sha256 }: CachedFile) => ({ name, size_bytes, sha256 });
+  const file = { name: zip.name, size_bytes: zip.bytes.length, sha256: sha256(zip.bytes) };
+  const archive = {
+    format: INPUT_PACKAGING,
+    source_kind: sourceKind,
+    members: files.map(describe),
+    ...file,
+  };
+  const dest = path.join(qDir, "upload", zip.name);
+  writeFileVerified(dest, zip.bytes, archive.sha256);
+  return {
+    source_manifest_sha256: sourceManifestSha,
+    input_archive: archive,
+    expected_input_files: [{ ...file, path: dest }],
+    manifest_sha256: sha256(canonicalJson({
+      source_manifest_sha256: sourceManifestSha,
+      input_archive: archive,
+      answers: refs.map(describe),
+      proofs: proofs.map(describe),
+    })),
+  };
+}
+
 function verifiedFile(dir: string, name: string, expected: string): CachedFile {
   if (!name || path.basename(name)!==name || name.includes("\\") || !fs.lstatSync(dir).isDirectory()) {
     throw new Error("导出件路径无效");
@@ -634,6 +729,7 @@ export interface ApprovedManifestRunOptions {
   track: "B" | "C";
   approvedManifestsPath: string;
   outDir: string;
+  reviewDir?: string;
   dryRun: boolean;
   maxCellChars: number;
   maxInputBytes?: number;
@@ -849,6 +945,7 @@ export async function runApprovedManifestsMode(opts: ApprovedManifestRunOptions)
 
   const bundleSha = sha256(canonicalJson({
     schema: "feishu-approved-export-v1",
+    input_packaging: INPUT_PACKAGING,
     track: opts.track,
     items: prepared.map(p => ({
       table: p.tableKey,
@@ -868,6 +965,11 @@ export async function runApprovedManifestsMode(opts: ApprovedManifestRunOptions)
 
   if (!opts.dryRun && prepared.length > 0) {
     prepareVersionedOutDir(opts.outDir, bundleSha);
+    if (opts.reviewDir) {
+      // 在第一题落库前同时排除本批次的其他核准目录。
+      const {prepareReviewRoot} = await import("../../../../server/document-generation/attachment-review");
+      await prepareReviewRoot(opts.reviewDir, [opts.outDir, ...prepared.map(p => path.dirname(p.item.manifest_path))]);
+    }
   }
 
   const byAccount = new Map<string, { loginName: string; loginTitle: string; ledgerAcct: string; tables: Map<TableKey, { doneStatus: string; items: any[] }> }>();
@@ -881,11 +983,12 @@ export async function runApprovedManifestsMode(opts: ApprovedManifestRunOptions)
       const fieldsBytes = Buffer.from(JSON.stringify(p.item.expected_fields, null, 2) + "\n", "utf8");
       writeFileVerified(fieldsPath, fieldsBytes, sha256(fieldsBytes));
 
+      const inputFiles: CachedFile[] = [];
       for (const f of p.loaded.inputs) {
         const dest = path.join(inDir, f.name);
         const expectedDigest = sha256(f.bytes);
         writeFileVerified(dest, f.bytes, expectedDigest);
-        p.item.expected_input_files.push({ name: f.name, path: dest, size_bytes: f.bytes.length, sha256: expectedDigest });
+        inputFiles.push({ name: f.name, path: dest, size_bytes: f.bytes.length, sha256: expectedDigest });
       }
       if (p.loaded.answers.length > 0) {
         for (const f of p.loaded.answers) {
@@ -902,6 +1005,15 @@ export async function runApprovedManifestsMode(opts: ApprovedManifestRunOptions)
           writeFileVerified(dest, f.bytes, expectedDigest);
           p.item.expected_proof_files.push({ name: f.name, path: dest, size_bytes: f.bytes.length, sha256: expectedDigest });
         }
+      }
+      Object.assign(p.item, buildInputDelivery(qDir, "approved_inputs", p.item, inputFiles));
+      if (opts.reviewDir) {
+        const {reviewAttachments} = await import("../../../../server/document-generation/attachment-review");
+        await reviewAttachments({
+          root: opts.reviewDir, workflow: p.loaded.workflow_id, version: p.item.source_manifest_sha256,
+          inputs: p.loaded.inputs, answers: p.loaded.answers,
+          excludeDirs: [opts.outDir, path.dirname(p.item.manifest_path)],
+        });
       }
     }
     if (!byAccount.has(p.acctKey)) {
@@ -964,6 +1076,8 @@ export async function main(argv = process.argv.slice(2)) {
   const maxInputBytes = parsePositiveIntArg(args["max-input-bytes"], MAX_NATIVE_INPUT_BYTES, "max-input-bytes");
   const concurrency = parsePositiveIntArg(args["concurrency"], 4, "concurrency");
   const outDir = args["out-dir"] ? path.resolve(String(args["out-dir"])) : "";
+  const reviewDir = args["review-dir"] ? path.resolve(String(args["review-dir"])) : undefined;
+  if (reviewDir && skipPdf) throw new Error("附件复核需要完整输入，不能与 --skip-pdf 混用");
   const liveRosterArg = args["live-roster"] ? String(args["live-roster"]) : "";
 
   if (args["approved-manifests"]) {
@@ -972,6 +1086,7 @@ export async function main(argv = process.argv.slice(2)) {
       track,
       approvedManifestsPath: String(args["approved-manifests"]),
       outDir,
+      reviewDir,
       dryRun,
       maxCellChars,
       maxInputBytes,
@@ -1170,6 +1285,7 @@ export async function main(argv = process.argv.slice(2)) {
       qid,
       workflow_id: wf,
       record_id: String(r.static["飞书record_id"] || ""),
+      question_material_origin: w.question_material_origin ?? null,
       expected_fields: expectedFields,
       expected_field_checksums: checksums,
       expected_input_files: [] as any[],
@@ -1190,6 +1306,7 @@ export async function main(argv = process.argv.slice(2)) {
       qid,
       workflow_id: wf,
       record_id: item.record_id,
+      question_material_origin: item.question_material_origin,
       expected_field_checksums: checksums,
       input_layout: skipPdf ? "none" : combined ? "hybrid-combined" : "image-project",
       reference_files: q.reference_files ?? [],
@@ -1214,7 +1331,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (!dryRun && pendingExports.length > 0) {
-    const legacyBundleSha = sha256(canonicalJson(pendingExports.map(e => e.item.manifest_sha256)));
+    const legacyBundleSha = sha256(canonicalJson({
+      input_packaging: skipPdf ? "none" : INPUT_PACKAGING,
+      items: pendingExports.map(e => e.item.manifest_sha256),
+    }));
     prepareVersionedOutDir(outDir, legacyBundleSha);
 
     for (const exp of pendingExports) {
@@ -1288,7 +1408,25 @@ export async function main(argv = process.argv.slice(2)) {
           failures.push(`${job.label} (${job.wf}): exit=${res.code} ${res.stderr.slice(0, 200)}`);
           continue;
         }
-        job.item.expected_input_files = res.files;
+        try {
+          const delivery = buildInputDelivery(path.dirname(job.inDir), "workflow_pdf", job.item, res.files);
+          Object.assign(job.item, delivery);
+          if (reviewDir) {
+            const {reviewAttachments} = await import("../../../../server/document-generation/attachment-review");
+            const readPart = (file: CachedFile) => {
+              const bytes = fs.readFileSync(file.path);
+              if (sha256(bytes) !== file.sha256) throw new Error("复核分件已变化");
+              return {name: file.name, bytes};
+            };
+            await reviewAttachments({
+              root: reviewDir, workflow: job.wf, version: delivery.manifest_sha256,
+              inputs: res.files.map(readPart), answers: (job.item.expected_ref_files ?? []).map(readPart),
+              excludeDirs: [outDir],
+            });
+          }
+        } catch (error) {
+          failures.push(`${job.label} (${job.wf}): ${String(error)}`);
+        }
       }
     });
     await Promise.all(workers);
