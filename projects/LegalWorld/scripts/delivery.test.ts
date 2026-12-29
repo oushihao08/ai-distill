@@ -591,4 +591,45 @@ describe('LegalWorld 确定性契约、真 Office 渲染与 Lifecycle 策略', (
     );
     expect(parsed).toEqual({ matrix: [[1, 'two']], 'a: b': 'val' });
   });
+
+  test('交付物化时自动净化 workspace .md 与 .docx 中的 OCR 噪声并保持 manifest/ZIP 摘要一致', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'lw-purify-'));
+    tempDirs.push(tmp);
+    const pkg = makeValidPackage();
+    pkg.workspace_files[1]!.content = '草案总价 1,200,000.00 元。\n[Illegible]\n(No text to output)\nThe image contains a barcode. Therefore, the correct OCR output is an empty string.';
+    const draft = makeDraft(pkg);
+    const out = await deliverFromWorkbench(
+      {
+        workflow_id: 'wf-lw-purify',
+        title: pkg.title,
+        question: draft,
+        attachments: [
+          {
+            id: 'att-1',
+            source_names: ['合同.pdf'],
+            content: '生效合同正文 1,000,000.00 元。\n[Code Image]\n(No text to output)',
+            prepared_documents: [{ title: '答辩状 原文', text: '答辩正文 200,000.00 元。\n[Illegible]' }],
+          },
+        ],
+        acceptance: { decision: 'accepted' },
+      },
+      tmp,
+    );
+    const mdText = readFileSync(join(out.caseDir, 'workspace', 'confuser', 'contract_v1_draft.md'), 'utf8');
+    expect(mdText).toContain('1,200,000.00');
+    expect(mdText).not.toContain('[Illegible]');
+    expect(mdText).not.toContain('No text to output');
+    expect(mdText).not.toContain('correct OCR output');
+
+    const briefText = readFileSync(join(out.caseDir, 'workspace', 'core', 'answer_brief.md'), 'utf8');
+    expect(briefText).toContain('200,000.00');
+    expect(briefText).not.toContain('[Illegible]');
+
+    const docxPath = join(out.caseDir, 'workspace', 'core', 'contract_v2.docx');
+    const docXml = execFileSync('unzip', ['-p', docxPath, 'word/document.xml'], { encoding: 'utf8' });
+    expect(docXml).toContain('1,000,000.00');
+    expect(docXml).not.toContain('Code Image');
+    expect(docXml).not.toContain('No text to output');
+    expect(existsSync(out.zipPath)).toBe(true);
+  });
 });

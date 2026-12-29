@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { purifyMaterialText } from '../../shared/scan-noise';
 import type { CustomStepRegistry } from '../custom-steps/registry';
 import type { InlineBeforeGateContext, InlineBeforeGateOutput } from '../custom-steps/contract';
 import {
@@ -229,7 +230,7 @@ export async function runCagedPreAuthoringLock(
 
   if (effectiveMode === 'db_text') {
     const lockedTextInputs = effectiveMaterials.map((mat, idx) => {
-      const plainText = extractMaterialPlainText(mat);
+      const plainText = purifyDbText(extractMaterialPlainText(mat));
       if (!plainText.trim()) {
         throw new Error(`${config.projectLabel} 出题前检查未通过：第 ${idx + 1} 份数据库材料正文为空`);
       }
@@ -250,6 +251,7 @@ export async function runCagedPreAuthoringLock(
     return {
       frozen_metadata: {
         input_mode: 'db_text',
+        text_purified: true,
         [config.lockedArrayKey]: lockedTextInputs,
         locked_at: new Date().toISOString(),
       },
@@ -545,6 +547,11 @@ export async function materializeRegisteredBeforeGateInputs(
   }
 }
 
+function purifyDbText(raw: string): string {
+  const purified = purifyMaterialText(raw, { englishOnlyParagraphs: false });
+  return purified.trim() ? purified : raw;
+}
+
 /**
  * Worker 在 `db_text` 模式下按冻结步骤键查项目材料投影清洗数据库文本，并逐项校验与 `before:4` 前置锁相同的 SHA-256。
  * 不渲染 `input/raw/` 二进制文件，作者直接读 `input/attachments/附件N.txt`。
@@ -586,6 +593,7 @@ export function resolveRegisteredBeforeGateTextMaterials<
     });
   }
 
+  const shouldPurify = gate.text_purified === true;
   const verify = (candidates: ReadonlyArray<T>): T[] => {
     if (candidates.length !== lockedItems.length) {
       throw Object.assign(new Error('db_text material count mismatch'), {
@@ -593,7 +601,8 @@ export function resolveRegisteredBeforeGateTextMaterials<
       });
     }
     return candidates.map((mat, idx) => {
-      const plainText = extractMaterialPlainText(mat);
+      const rawText = extractMaterialPlainText(mat);
+      const plainText = shouldPurify ? purifyDbText(rawText) : rawText;
       const calcSha = sha256Hex(plainText);
       const item = lockedItems[idx];
       if (!item || calcSha !== item.sha256) {

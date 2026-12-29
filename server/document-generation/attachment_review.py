@@ -272,10 +272,25 @@ def review(job):
     lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        folder, report, reused = publish(root, data)
+        if (job / "metadata.json").exists():
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from attachment_metadata import metadata_only
+            return metadata_only(job, root, data)
+        if (job / "returned.docx").exists():
+            folder, report = baseline(root, data["workflow"])
+            if not report or report["version"] != data["version"]:
+                raise ValueError("审阅单须对应当前复核版本，旧单不可沿用")
+            reused = True
+        else:
+            folder, report, reused = publish(root, data)
+        extra = {}
+        if (job / "expert.json").exists():
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from expert_review import process_review
+            extra["expert"] = process_review(job, folder, report)
     finally:
         os.close(lock)
-    return {"report": str(folder / "report.json"), "reused": reused,
+    return {**extra, "report": str(folder / "report.json"), "reused": reused,
             "warnings": sum(len(item.get("workbook", {}).get("issues", [])) for item in report["files"]),
             "redlines": [str(folder / item["redline"]["file"]) for item in report["files"] if "redline" in item]}
 

@@ -159,7 +159,7 @@ PDF/DOCX/图片外部提取按需逐文件执行，每份冻结30分钟预算，
 - `GET /processing-defaults`：当前系统默认，仅显式应用到共用设置草稿。
 - `GET /files/:id/content`：下载原件；`GET /files/:id/preview`：原文件内嵌预览。先核对file→revision→package、执行端、路径、摘要和大小。DOCX预览依赖已安装的LibreOffice（可通过LIBREOFFICE_PATH指定）；不上传第三方，不调用模型。生成副本的分页可能受可用字体和渲染器影响，原件始终保留。
 - `GET /revisions/:id/documents?extraction_job_id=...`：成功同集合提取任务的文件摘要/识别问题；加file_id按需读取单文件正文。
-- `GET /redactions/:id/preview`：成功脱敏全文；加file_id返回该文件页文本，并返回实际extraction_job_id，前端对照读取这个提取来源。
+- `GET /redactions/:id/preview`：成功脱敏全文（一并返回 `package_name`）；加file_id返回该文件页文本，并返回实际extraction_job_id，前端对照读取这个提取来源。
 - `GET /packages?ready_only=true`：在分页前按全部历史可用脱敏结果过滤；`archived_only=true` 列出已逻辑归档包，默认仅返回使用中的包。`page_size`上限500，普通页面仍按需读取30条；每页的包资料、总数和材料使用轻量摘要（主项目、所属期、使用中/已提交）由同一条SQL返回，不带事件详情；新文件版本失败不隐藏旧成功版；POST加载/PATCH选版在包/项目事务锁内再次验证非空且有效的选择。
 - `DELETE /packages/:id`：按 `If-Match` 版本逻辑归档；若仍有运行中或排队的材料处理任务则拒绝。不会删除原件、历史、项目加载关系、题目私有快照或归档事件。`POST /packages/:id/restore` 可恢复已归档包。
 - `GET /packages/:id/usage`：加载项目与归档/撤回事件。界面按题目汇总当前状态，事件历史保留；移除引用和删除项目不改变全局库包。

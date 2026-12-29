@@ -91,10 +91,14 @@ export function materialMarkupEdits(source:string,options:{preserveEscapes?:bool
   const inMath=(pos:number)=>mathSpans.some(span=>pos>=span.start&&pos<span.end);
   // 路径规范分隔符，不把路径中的\n、\t误解为换行/制表符。
   for(const match of text.matchAll(/\b[A-Za-z]:\\[^\s<>"'；，。]+/g))add(match.index!,match.index!+match[0].length,match[0].replace(/\\+/g,'/'));
+  const latexNrtCommands=new Set(['text','textbf','textit','textrm','textsf','texttt','textup','textsl','textsc','textnormal','textcircled','textstyle','textregistered','texttrademark','textcopyright','textbar','textbackslash','textless','textgreater','textasciitilde','textasciicircum','textellipsis','textemdash','textendash','textquotedblleft','textquotedblright','textquoteleft','textquoteright','times','tag','to','top','tau','theta','tilde','tiny','triangle','triangledown','triangleleft','triangleright','triangleq','therefore','tfrac','tbinom','thickapprox','thicksim','twoheadrightarrow','twoheadleftarrow','tan','tanh','tab','neq','ne','nabla','nu','not','notin','ni','natural','neg','newline','noindent','normalsize','nless','ngtr','nleq','ngeq','nmid','nparallel','nsim','ncong','napprox','nvdash','nmodels','nsubseteq','nsupseteq','nrightarrow','nleftarrow','nRightarrow','nLeftarrow','nleftrightarrow','nLeftrightarrow','nonumber','notag','nthroot','newcommand','newpage','right','rightarrow','Rightarrow','rightleftharpoons','rightharpoonup','rightharpoondown','rightrightarrows','rightleftarrows','rangle','rceil','rfloor','rho','rm','rule','ref','rhd','rbrace','rbrack','renewcommand','raggedright','raggedleft']);
   for(const match of text.matchAll(/\\+([nrt"'\/\\*_#%\[\]`{}()~!|])/g)){
    const value=match[1]!,after=text[match.index!+match[0].length]??'';
-   // 保护 \times、\tag、\text、\neq、\right 等 LaTeX 命令，绝不把 \t/\n/\r+字母 毁为控制字符。
-   if((value==='n'||value==='r'||value==='t')&&/[A-Za-z]/.test(after))continue;
+   // 保护 \times、\tag、\text、\neq、\right 等 LaTeX 命令（含带花括号的控制词如 \textcolor{...}），正文里的 \n/\t/\r 仍还原。
+   if((value==='n'||value==='r'||value==='t')&&/[A-Za-z]/.test(after)){
+    const cmdMatch=text.slice(match.index!+match[0].length-1).match(/^([A-Za-z]+)(\{)?/);
+    if(cmdMatch&&(latexNrtCommands.has(cmdMatch[1]!)||Boolean(cmdMatch[2])))continue;
+   }
    if(inMath(match.index!))continue;
    // 保护 LaTeX 换行符 \\ 或 \\[4pt]。
    if(value==='\\'&&(after===''||/[\s\r\n\[]/.test(after)))continue;

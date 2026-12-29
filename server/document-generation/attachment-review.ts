@@ -17,13 +17,18 @@ export type ReviewRequest = {
   inputs:readonly ReviewFile[];
   answers:readonly ReviewFile[];
   excludeDirs:string[];
+  metadata?:{attempt:string;receipt?:Uint8Array};
+  expert?:{attempt:string;question:unknown;proofs:readonly ReviewFile[];returned?:Uint8Array};
 };
 export type ReviewReceipt = {
   report:string;
   reused:boolean;
   redlines:string[];
   warnings:number;
+  expert?:{status:'template';form:string;text:string}
+    | {status:'recorded';receipt:string;claimed_decision:'通过'|'退改';reused:boolean};
 };
+type MetadataReceipt = {report:string;mode:'metadata-only';reused:boolean};
 
 const script = fileURLToPath(new URL('./attachment_review.py',import.meta.url));
 const run=promisify(execFile);
@@ -52,7 +57,9 @@ export async function prepareReviewRoot(path:string, excluded:string[]) {
   return root;
 }
 
-export async function reviewAttachments(request:ReviewRequest):Promise<ReviewReceipt> {
+export function reviewAttachments(request:ReviewRequest & {metadata?:undefined}):Promise<ReviewReceipt>;
+export function reviewAttachments(request:ReviewRequest):Promise<ReviewReceipt|MetadataReceipt>;
+export async function reviewAttachments(request:ReviewRequest):Promise<ReviewReceipt|MetadataReceipt> {
   if(!/^[a-zA-Z0-9_-]+$/.test(request.workflow) || !request.version) {
     throw new Error('附件复核缺少工作流或版本');
   }
@@ -77,12 +84,24 @@ export async function reviewAttachments(request:ReviewRequest):Promise<ReviewRec
       }
     }
     if(!files.length)throw new Error('没有可复核的附件');
+    if(request.metadata){
+      if(request.expert)throw new Error('元数据快验与专家审阅互斥');
+      const {attempt,receipt}=request.metadata;
+      await writeFile(join(job,'metadata.json'),JSON.stringify({attempt}),{mode:0o600,flag:'wx'});
+      if(receipt)await writeFile(join(job,'office.json'),receipt,{mode:0o600,flag:'wx'});
+    }
+    if(request.expert){
+      const {attempt,question,proofs,returned}=request.expert;
+      const refs=proofs.map(({name,bytes})=>({name,role:'proofs',sha256:sha256(bytes)}));
+      await writeFile(join(job,'expert.json'),JSON.stringify({attempt,question,proofs:refs}),{mode:0o600,flag:'wx'});
+      if(returned)await writeFile(join(job,'returned.docx'),returned,{mode:0o600,flag:'wx'});
+    }
     const input=JSON.stringify({workflow:request.workflow,version:request.version,files});
     await writeFile(join(stage,'request.json'),input,{mode:0o600,flag:'wx'});
     await run(process.env.PYTHON3_PATH || 'python3',['-I','-B',script,job]);
     const receipt=JSON.parse(await readFile(join(job,'result.json'),'utf8'));
     if(receipt.error)throw new Error('附件复核失败：'+receipt.error);
-    return receipt as ReviewReceipt;
+    return receipt;
   } finally {
     await rm(job,{recursive:true,force:true});
   }

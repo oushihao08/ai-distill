@@ -40,6 +40,9 @@ test.each([
  [String.raw`$5\% \sim 10\%$`,String.raw`$5\% \sim 10\%$`],
  ['https://api.example.com/cb?a=1&lt=2&gt=3&amp=4&foo=bar','https://api.example.com/cb?a=1&lt=2&gt=3&amp=4&foo=bar'],
  ['公司名称：Tom&Jerry; 部门：A&company; 缩写：R&D;','公司名称：Tom&Jerry; 部门：A&company; 缩写：R&D;'],
- [String.raw`Fee is $100 (at 5\%) and cap is $200.`,String.raw`Fee is $100 (at 5%) and cap is $200.`],
+ ['Fee is $100 (at 5\\%) and cap is $200.','Fee is $100 (at 5%) and cap is $200.'],
  ['合同约定首期付款$1000（占比5\\%），尾款$2000。','合同约定首期付款$1000（占比5%），尾款$2000。'],
+ ['正文a\\nb','正文a\nb'],
+ ['Party A\\nParty B\\tCol2','Party A\nParty B\tCol2'],
+ ['\\textcolor{red}{x} \\times \\tag{1} \\neq \\right','\\textcolor{red}{x} \\times \\tag{1} \\neq \\right'],
 ])('technical text residue %s becomes readable text', (input,expected)=>{expect(clean(input)).toBe(expected);expect(clean(expected)).toBe(expected);});

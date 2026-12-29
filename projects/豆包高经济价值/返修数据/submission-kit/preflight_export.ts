@@ -13,6 +13,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { buildDocx, preparedTextDocument } from "../../../../server/document-generation/docx.ts";
 import { renderReferenceFiles } from "../../../../server/document-generation/reference-files.ts";
+import { boundDelivery, renderBoundReferences, type BoundDelivery } from "../../../../server/document-generation/office-delivery.ts";
 import { verifyOfficeCore } from "../../../../server/document-generation/office-evidence.ts";
 import { nextOfficeVersion, officeContentHash, OFFICE_PROPERTIES_VERSION } from "../../../../server/document-generation/office-properties.ts";
 import { formatDoubaoRubric } from "../../../../server/lifecycle/projects/doubao-projection.ts";
@@ -335,7 +336,7 @@ function printHelp(): void {
     --track <C|B> --approved-manifests <核准索引.json> --out-dir <全新输出目录> \\
     [--live-roster path1[,path2]] [--max-cell-chars 58000] [--max-input-bytes 15000000] [--verify-api] [--dry-run]
 
-  # 传统六/七期台账模式:
+  # 传统六/七期台账模式（默认按脱敏分类逐份导出 <文书名>.pdf，无分册；--combined 合并为单文件 案卷材料.pdf；image 分册已废弃）:
   bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \\
     --track <C|B> --out-dir <全新输出目录> [--ledger <台账.json>] [--accounts 账号1,账号2] \\
     [--live-roster path1[,path2]] [--concurrency 4] [--max-cell-chars 58000] [--skip-pdf|--combined] [--dry-run] [--include-unassigned]`);
@@ -573,9 +574,9 @@ export function referenceSourceTime(step: {finished_at?: string | null}, attempt
   return new Date(stamp).toISOString();
 }
 
-export function materialPdfArgs(wf: string, inDir: string | undefined, combined: boolean) {
-  const layout = combined ? ["--mode", "hybrid", "--combined"] : ["--mode", "image"];
-  return ["run", "ai-distill", "workflow", "material-pdf", "generate", "--workflow", wf, ...layout, ...(inDir ? ["--out-dir",inDir] : []), "--json"];
+export function materialPdfArgs(wf: string, inDir: string | undefined, combined = false) {
+  const layout = combined ? ["--mode", "hybrid", "--combined"] : ["--mode", "hybrid"];
+  return ["run", "ai-distill", "workflow", "material-pdf", "generate", "--workflow", wf, ...layout, ...(inDir ? ["--out-dir", inDir] : []), "--json"];
 }
 
 type CachedFile = { name: string; path: string; size_bytes: number; sha256: string };
@@ -675,7 +676,7 @@ export function resumeReferences(dir:string, version:string, names:string[], sou
 /** 从已冻结题版生成标答。逐件来源仅存私有回执，交付清单仍只返回文件描述。 */
 export async function exportReferences(
   dir: string, version: string, answer: string, files: {name:string; pdf:boolean}[],
-  needSplit: boolean, sourceFinishedAt?: string,
+  needSplit: boolean, sourceFinishedAt?: string, author?: BoundDelivery,
 ): Promise<CachedFile[]> {
   const specs = files.map(file => ({ ...file, name: sanitizeFileName(file.name || "attachment") }));
   const names = specs.flatMap(file => file.pdf ? [file.name, file.name.slice(0,-5)+".pdf"] : [file.name]);
@@ -683,10 +684,15 @@ export async function exportReferences(
   if (new Set(names.map(n => n.normalize("NFC").toLowerCase())).size !== names.length) {
     throw new Error("标答附件或完整文本补件重名");
   }
+  if(author && (await boundDelivery(author.workflow,author.store))?.fingerprint!==author.fingerprint){
+    throw new Error("作者绑定已变化，请重新预检");
+  }
   const prior = resumeReferences(dir, version, names, sourceFinishedAt);
   if (prior) return prior;
-  const rendered = await renderReferenceFiles(answer, specs, undefined, sourceFinishedAt);
-  if (needSplit) {
+  const rendered = author
+    ? await renderBoundReferences(author,answer,needSplit?[...specs,{name:COMPANION_NAME,pdf:false,paragraphs:[]}]:specs,sourceFinishedAt)
+    : await renderReferenceFiles(answer, specs, undefined, sourceFinishedAt);
+  if (needSplit && !author) {
     const source = preparedTextDocument(answer, "reference");
     const office = nextOfficeVersion(officeContentHash(source), undefined, sourceFinishedAt);
     const bytes = await buildDocx(source, {
@@ -1209,7 +1215,7 @@ export async function main(argv = process.argv.slice(2)) {
   const pdfJobs: Array<{ item: any; wf: string; inDir: string; label: string }> = [];
   const byAccount = new Map<string, Map<TableKey, any[]>>();
 
-  const pendingExports: Array<{ sourceFinishedAt?:string; qDir: string; inDir: string; fieldsBytes: Buffer; rawRefAns: string; needSplit: boolean; q: any; qid: string; globalIdx: number; item: any }> = [];
+  const pendingExports: Array<{ author?:BoundDelivery; sourceFinishedAt?:string; qDir: string; inDir: string; fieldsBytes: Buffer; rawRefAns: string; needSplit: boolean; q: any; qid: string; globalIdx: number; item: any }> = [];
 
   for (const r of candidates) {
     const wf = String(r.exec_new_workflow_id || "").trim();
@@ -1368,14 +1374,16 @@ export async function main(argv = process.argv.slice(2)) {
       expected_completion_status: "待返修",
       split_note: splitMeta,
     };
+    const author = refCount ? await boundDelivery(wf) : undefined;
     item.manifest_sha256 = sha256(canonicalJson({
+      ...(author ? { author_binding: author.fingerprint } : {}),
       table: tableKey,
       qid,
       workflow_id: wf,
       record_id: item.record_id,
       question_material_origin: item.question_material_origin,
       expected_field_checksums: checksums,
-      input_layout: skipPdf ? "none" : combined ? "hybrid-combined" : "image-project",
+      input_layout: skipPdf ? "none" : combined ? "hybrid-combined" : "hybrid-classified",
       reference_files: q.reference_files ?? [],
       reference_sha256: sha256(rawRefAns),
       office_properties_version: OFFICE_PROPERTIES_VERSION,
@@ -1387,7 +1395,7 @@ export async function main(argv = process.argv.slice(2)) {
       const qDir = path.join(outDir, safeSlug(acct), tableKey, qid || `idx_${r.global_idx}`, item.manifest_sha256.slice(0, 12));
       const inDir = path.join(qDir, "input");
       const fieldsBytes = Buffer.from(JSON.stringify({ ...expectedFields, _orig_reference_answer_len: rawRefAns.length }, null, 2) + "\n", "utf8");
-      pendingExports.push({ sourceFinishedAt, qDir, inDir, fieldsBytes, rawRefAns, needSplit, q, qid, globalIdx: r.global_idx, item });
+      pendingExports.push({ author, sourceFinishedAt, qDir, inDir, fieldsBytes, rawRefAns, needSplit, q, qid, globalIdx: r.global_idx, item });
     }
 
     if (!byAccount.has(acct)) byAccount.set(acct, new Map());
@@ -1415,7 +1423,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       const rendered = await exportReferences(
         exp.qDir, exp.item.manifest_sha256, exp.rawRefAns, exp.q.reference_files ?? [],
-        exp.needSplit, exp.sourceFinishedAt,
+        exp.needSplit, exp.sourceFinishedAt, exp.author,
       );
       exp.item.expected_ref_files = rendered.length > 0 ? rendered : null;
       exp.item.expected_ref_policy = rendered.length > 0 ? "replace" : "skip";

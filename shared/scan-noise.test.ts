@@ -418,4 +418,19 @@ test('unifies [code]/[json]/[xml] wrappers, [Code Image], stripAllFenceLines and
  expect(rep.text).toBe('\r\n\r\n\r\n{"a":1}\r\n\r\n');
  expect(purifyMaterialText(raw,{stripAllFenceLines:true})).toBe(rep.text);
  expect(purifyMaterialTextWithReport(rep.text,{stripAllFenceLines:true}).changed).toBe(false);
+
+ // stripAllFenceLines 剥离围栏后，合法单行与多行 JSON 再次重跑须严格幂等，且围栏外占位符仍被清理
+ const jsonSingle='```json\n{"msg":"<b>100</b>","p":"a\\nb","pct":"5\\\\%","qr":"[QR Code]"}\n```\n正文<b>200</b>\n[NO TEXT]';
+ const jsonSingleR1=purifyMaterialTextWithReport(jsonSingle,{stripAllFenceLines:true});
+ expect(jsonSingleR1.text).toBe('\n{"msg":"<b>100</b>","p":"a\\nb","pct":"5\\\\%","qr":"[QR Code]"}\n\n正文200\n');
+ const jsonSingleR2=purifyMaterialTextWithReport(jsonSingleR1.text,{stripAllFenceLines:true});
+ expect(jsonSingleR2.changed).toBe(false);
+ expect(jsonSingleR2.edit_count).toBe(0);
+
+ const jsonMulti='```json\n{\n  "msg": "<b>100</b>",\n  "note": "[QR Code]",\n  "pct": "5\\\\%"\n}\n```\n[QR Code]\n结尾';
+ const jsonMultiR1=purifyMaterialTextWithReport(jsonMulti,{stripAllFenceLines:true});
+ expect(jsonMultiR1.text).toBe('\n{\n  "msg": "<b>100</b>",\n  "note": "[QR Code]",\n  "pct": "5\\\\%"\n}\n\n\n结尾');
+ const jsonMultiR2=purifyMaterialTextWithReport(jsonMultiR1.text,{stripAllFenceLines:true});
+ expect(jsonMultiR2.changed).toBe(false);
+ expect(jsonMultiR2.edit_count).toBe(0);
 });

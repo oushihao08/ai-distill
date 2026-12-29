@@ -16,9 +16,12 @@ interface WordReview {
 interface SheetReview {
   comments: {sheet:string; row:number; column:number; note_paragraph:number}[];
 }
-export type ReferenceFile =
-  | { name: string; pdf: boolean; paragraphs: number[]; internal_review?:WordReview }
-  | { name: string; pdf: boolean; sheets: ReferenceSheet[]; internal_review?:SheetReview };
+/** 仅含可随分件公开的业务属性。人员由交付时按题绑定，时间由文件引擎记录。 */
+export type ReferenceProperties = {title:string; subject?:string; description?:string};
+export type ReferenceFile = {name:string; pdf:boolean; properties?:ReferenceProperties} & (
+  | { paragraphs: number[]; internal_review?:WordReview }
+  | { sheets: ReferenceSheet[]; internal_review?:SheetReview }
+);
 
 const text = {type:'string', minLength:1};
 const list = (items:unknown) => ({type:'array', items, minItems:1});
@@ -38,8 +41,7 @@ export const referenceFilesSchema = {
   items:{anyOf:[object(docFields),object(bookFields)]},
 };
 // Only authoring plans explicitly opting into internal review expose these variants.
-export const reviewReferenceFilesSchema = {
-  type:'array', items:{anyOf:[
+const reviewVariants = [
     ...referenceFilesSchema.items.anyOf,
     object({...docFields,pdf:{type:'boolean',enum:[false]},internal_review:object({
       track_changes:{type:'boolean'},
@@ -48,6 +50,12 @@ export const reviewReferenceFilesSchema = {
     object({...bookFields,pdf:{type:'boolean',enum:[false]},internal_review:object({
       comments:list(object({sheet:text,row:position,column:position,note_paragraph:position})),
     })}),
+];
+const businessFields = {title:text,subject:text,description:text};
+export const reviewReferenceFilesSchema = {
+  type:'array', items:{anyOf:[
+    ...reviewVariants,
+    ...reviewVariants.map(variant=>object({...variant.properties,properties:object(businessFields)})),
   ]},
 };
 
@@ -167,6 +175,28 @@ function sheetReview(raw:unknown,parts:string[],sheets:ReferenceSheet[]):SheetRe
   return {comments};
 }
 
+function publicProperties(value:unknown):ReferenceProperties {
+  if(value!==null && typeof value==='object' && !Array.isArray(value)){
+    const keys=Object.keys(value);
+    const allowed=new Set(Object.keys(businessFields));
+    if(keys.every(k=>allowed.has(k)) && Object.hasOwn(value,'title')){
+      const obj=value as Record<string,unknown>;
+      const validLine=(v:unknown)=>nonempty(v) && !/[\p{C}\p{Zl}\p{Zp}]/u.test(v);
+      if(validLine(obj.title)){
+        const result:ReferenceProperties={title:obj.title.trim()};
+        for(const opt of ['subject','description'] as const){
+          if(Object.hasOwn(obj,opt) && obj[opt]!==undefined){
+            if(!validLine(obj[opt]))throw new Error('标答 properties 只接受非空单行 title，可选 subject、description');
+            result[opt]=obj[opt].trim();
+          }
+        }
+        return result;
+      }
+    }
+  }
+  throw new Error('标答 properties 只接受非空单行 title，可选 subject、description');
+}
+
 export function parseReferenceFiles(raw:unknown,referenceAnswer:string):ReferenceFile[] {
   if(!Array.isArray(raw))throw new Error('reference_files 应为数组');
   const parts=referenceParagraphs(referenceAnswer);
@@ -174,7 +204,9 @@ export function parseReferenceFiles(raw:unknown,referenceAnswer:string):Referenc
   return raw.map((value):ReferenceFile=>{
     const review=value!=null && Object.hasOwn(value,'internal_review');
     const fields=review?['name','pdf','internal_review']:['name','pdf'];
+    if(value!=null && Object.hasOwn(value,'properties'))fields.push('properties');
     if(!record(value,[...fields,'paragraphs']) && !record(value,[...fields,'sheets']))throw new Error('标答文件字段无效');
+    const metadata=Object.hasOwn(value,'properties')?{properties:publicProperties(value.properties)}:{};
     if(review && value.pdf!==false) throw new Error('内部审改件不直接输出 PDF，请另列清稿');
     const doc=Object.hasOwn(value,'paragraphs');
     const {name,pdf}=value;
@@ -190,11 +222,11 @@ export function parseReferenceFiles(raw:unknown,referenceAnswer:string):Referenc
       const {paragraphs}=value;
       if(!parts.length || !Array.isArray(paragraphs)
         || !paragraphs.every(i=>Number.isInteger(i) && i>=1 && i<=parts.length))throw new Error('标答正文段号越界');
-      return {name,pdf,paragraphs,...(review?{internal_review:wordReview(value.internal_review,parts,paragraphs)}:{})};
+      return {name,pdf,paragraphs,...metadata,...(review?{internal_review:wordReview(value.internal_review,parts,paragraphs)}:{})};
     }
     if(!Array.isArray(value.sheets) || !value.sheets.length || value.sheets.length>200)throw new Error('标答工作簿需有 1 至 200 张工作表');
     const sheetNames=new Set<string>();
     const sheets=value.sheets.map((s:unknown)=>parseSheet(s,sheetNames));
-    return {name,pdf,sheets,...(review?{internal_review:sheetReview(value.internal_review,parts,sheets)}:{})};
+    return {name,pdf,sheets,...metadata,...(review?{internal_review:sheetReview(value.internal_review,parts,sheets)}:{})};
   });
 }

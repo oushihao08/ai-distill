@@ -1,5 +1,5 @@
 /**
- * 职责：通用交付前/交付期工作流材料 PDF 导出服务（支持 `image` 去留白纯图像 PDF 与 `hybrid` 去留白流式矢量+扫描凭证合册混合 PDF）。
+ * 职责：通用交付前/交付期工作流材料 PDF 导出服务（默认按脱敏分类文书逐份导出 `<文书名>.pdf`，无 15MB 分册；显式 `combined: true` 合并为单文件 `案卷材料.pdf`；`image` 分册已废弃，仅保留显式参数兼容）。
  * 主要公开入口：`exportCurrentMaterialPdf()`。
  * 使用场景：工作流只要具备已核验的可用材料（共享材料库原文/脱敏/整理或传统第 9 步脱敏完成），无需等待出题、评分、达标或第 8 步归档即可调用，供交付前审阅、容器/数据室前置验证、CLI 导出及交付复用。不修改工作流步骤状态。
  */
@@ -9,7 +9,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { HTTPException } from 'hono/http-exception';
 import type { Pool } from 'pg';
 import { materialDocxLayout } from '../lifecycle/material-docx';
-import { buildDeterministicPreparedHybridPdfVolumes } from '../project-cage/deterministic-materials';
+import {
+  buildDeterministicPreparedDocumentPdfs,
+  buildDeterministicPreparedHybridPdfVolumes,
+} from '../project-cage/deterministic-materials';
 import {
   COMBINED_MATERIAL_PDF_STEM,
   MaterialPdfRenderError,
@@ -96,7 +99,7 @@ export async function exportCurrentMaterialPdf(
   projectExportsRoot: string,
   options: ExportCurrentMaterialPdfOptions = {},
 ): Promise<ExportCurrentMaterialPdfResult> {
-  const mode: MaterialPdfExportMode = options.mode ?? 'image';
+  const mode: MaterialPdfExportMode = options.mode ?? 'hybrid';
   const combined = options.combined === true;
 
   if (mode === 'image') {
@@ -212,9 +215,11 @@ export async function exportCurrentMaterialPdf(
     throw new HTTPException(409, { message: '材料整理结果没有可见文书，不能生成混合 PDF' });
   }
   const bySource = materialDocxLayout(wfRow) === 'source';
-  const preparedDocs = bySource ? sourceVolumeSections(redaction) :
-    Array.isArray(redaction.prepared_documents) && redaction.prepared_documents.length > 0
-      ? redaction.prepared_documents
+  const hasPreparedDocs = Array.isArray(redaction.prepared_documents) && redaction.prepared_documents.length > 0;
+  const preparedDocs = hasPreparedDocs
+    ? redaction.prepared_documents!
+    : bySource
+      ? sourceVolumeSections(redaction)
       : [
           {
             id: `doc-${workflowId.slice(0, 8)}`,
@@ -223,14 +228,23 @@ export async function exportCurrentMaterialPdf(
           },
         ];
 
-  const volumes = await buildDeterministicPreparedHybridPdfVolumes(
-    [{ id: workflowId, prepared_documents: preparedDocs }],
-    {
-      emptyErrorLabel: '导出合册混合 PDF 失败：可用材料正文为空',
-      ...(bySource ? { includeSectionHeadings: false } : {}),
-      ...(options.hybridCacheDir ? { cacheDir: options.hybridCacheDir } : {}),
-    },
-  );
+  const volumes = combined
+    ? await buildDeterministicPreparedHybridPdfVolumes(
+        [{ id: workflowId, prepared_documents: preparedDocs }],
+        {
+          emptyErrorLabel: '导出合册混合 PDF 失败：可用材料正文为空',
+          singleVolume: true,
+          ...(bySource && !hasPreparedDocs ? { includeSectionHeadings: false } : {}),
+          ...(options.hybridCacheDir ? { cacheDir: options.hybridCacheDir } : {}),
+        },
+      )
+    : await buildDeterministicPreparedDocumentPdfs(
+        [{ id: workflowId, prepared_documents: preparedDocs }],
+        {
+          emptyErrorLabel: '导出分类文书 PDF 失败：可用材料正文为空',
+          ...(options.hybridCacheDir ? { cacheDir: options.hybridCacheDir } : {}),
+        },
+      );
   if (!volumes.length) {
     throw new HTTPException(409, { message: '当前题目没有可导出的有效材料正文' });
   }
@@ -242,7 +256,7 @@ export async function exportCurrentMaterialPdf(
   for (const vol of volumes) {
     const targetPath = join(resultDir, vol.name);
     if (!isBeneath(resultDir, targetPath)) {
-      throw new HTTPException(409, { message: '合册混合 PDF 文件名越界' });
+      throw new HTTPException(409, { message: '材料 PDF 文件名越界' });
     }
     const buf = Buffer.from(vol.bytes);
     const diskReused = await atomicWriteVerifiedFile(targetPath, vol.bytes, vol.sha256);
@@ -261,11 +275,11 @@ export async function exportCurrentMaterialPdf(
     });
   }
 
-  const manifestFilename = 'material-hybrid-pdf-manifest.json';
+  const manifestFilename = combined ? 'material-hybrid-pdf-manifest.json' : 'material-classified-pdf-manifest.json';
   const manifestObj = {
     format: 'material-pdf-manifest-v1',
     mode: 'hybrid',
-    combined: true,
+    combined,
     source_sha256: redaction.redacted_sha256,
     artifacts,
   };
@@ -274,7 +288,7 @@ export async function exportCurrentMaterialPdf(
 
   return {
     mode: 'hybrid',
-    combined: true,
+    combined,
     reused: allDiskReused,
     archive_path: archivePath,
     manifest_filename: manifestFilename,

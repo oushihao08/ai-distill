@@ -292,6 +292,36 @@ function purifyMaterialTextOnce(text:string,options:ScanNoiseOptions={}):PurifyM
    i=closeIdx;
   }
  }
+ // 确定性保护独立合法 JSON 对象/数组行及多行块，保证 stripAllFenceLines 剥离围栏后二次重跑仍不误伤 JSON。
+ const isValidJsonContainer=(candidate:string)=>{
+  if(candidate.length>65536)return false;
+  try{
+   const parsed=JSON.parse(candidate);
+   return parsed!==null&&typeof parsed==='object';
+  }catch{
+   return false;
+  }
+ };
+ for(let i=0;i<lines.length;i++){
+  if(kinds[i]==='code')continue;
+  const t=lines[i]!.trim();
+  if(((t.startsWith('{')&&t.endsWith('}'))||(t.startsWith('[')&&t.endsWith(']')))&&isValidJsonContainer(t)){
+   kinds[i]='code';
+   continue;
+  }
+  if(t==='{'||t==='['){
+   const closeChar=t==='{'?'}':']';
+   const maxJ=Math.min(lines.length-1,i+200);
+   for(let j=i+1;j<=maxJ;j++){
+    if(kinds[j]==='code')break;
+    if(lines[j]!.trim()===closeChar&&isValidJsonContainer(lines.slice(i,j+1).join('\n'))){
+     for(let k=i;k<=j;k++)kinds[k]='code';
+     i=j;
+     break;
+    }
+   }
+  }
+ }
  // 标记单行与多行 $$...$$ 显示公式。
  let inFormula=false;
  for(let i=0;i<lines.length;i++){

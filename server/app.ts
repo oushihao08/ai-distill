@@ -962,7 +962,7 @@ export function createApp(pool: Pool, storageRoot: string, assetExportRoot=proje
    catch{throw new HTTPException(400,{message:'请提交有效JSON对象'});}
   }
   if(Object.keys(body).some(k=>!['mode','combined'].includes(k)))throw new HTTPException(400,{message:'只允许指定mode与combined'});
-  const mode=body.mode===undefined?'image':body.mode;
+  const mode=body.mode===undefined?'hybrid':body.mode;
   if(mode!=='image'&&mode!=='hybrid')throw new HTTPException(400,{message:'mode须为image或hybrid'});
   if(body.combined!==undefined&&typeof body.combined!=='boolean')throw new HTTPException(400,{message:'combined须为布尔值'});
   const {files:_omitFiles,...payload}=await exportCurrentMaterialPdf(pool,workflowId,storageRoot,assetExportRoot,{mode,combined:body.combined===true});

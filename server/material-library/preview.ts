@@ -56,7 +56,7 @@ export async function readLibraryDocuments(pool:Pool,revisionId:string,jobId:str
 }
 
 export async function readLibraryRedactionPreview(pool:Pool,redactionId:string,fileId?:string,metadataOnly=false){
- const row=(await pool.query(`SELECT r.id,r.package_id,r.revision_id,r.extraction_job_id,r.redaction_job_id,r.validation_report,r.output_digest,${metadataOnly||fileId?'NULL AS text_content,NULL AS sha256':'b.text_content,b.sha256'},
+ const row=(await pool.query(`SELECT r.id,r.package_id,p.name AS package_name,r.revision_id,r.extraction_job_id,r.redaction_job_id,r.validation_report,r.output_digest,${metadataOnly||fileId?'NULL AS text_content,NULL AS sha256':'b.text_content,b.sha256'},
   ${fileId?'i.text_content AS index_content,i.sha256 AS index_sha256':'NULL AS index_content,NULL AS index_sha256'}
   FROM ai_distill.library_redactions r JOIN ai_distill.library_packages p ON p.id=r.package_id AND p.deleted_at IS NULL
   JOIN ai_distill.library_jobs j ON j.id=r.redaction_job_id AND j.kind='redact' AND j.status='succeeded'

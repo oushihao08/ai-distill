@@ -16,7 +16,7 @@ export interface DocumentStructure {
  review?:{trackChanges:boolean;comments:{blockIndex:number;text:string}[]};
 }
 export type RedactedDocumentStructure=DocumentStructure;
-export const DOCX_RENDERER_VERSION='redacted-structure-docx-v16';
+export const DOCX_RENDERER_VERSION='redacted-structure-docx-v17';
 export const REDACTED_DOCX_RENDERER_VERSION=DOCX_RENDERER_VERSION;
 
 /** 已提取页文本的保真结构：保留换行和制表符列，不推断表头或恢复不存在的合并单元格。 */
@@ -123,7 +123,7 @@ function reviewOptions(source:DocumentStructure,attachment?:AttachmentInfo){
    throw new Error('批注目标未能定位到正文或表格');
   }
   anchors.set(target,id);
-  return {id,author:officeReviewAuthor,date:new Date(attachment.version?.modified_at??Date.now()),
+  return {id,author:attachment.author?.trim()||officeReviewAuthor,date:new Date(attachment.version?.modified_at??Date.now()),
    children:text.split('\n').map(line=>new Paragraph({text:line}))};
  });
  return {anchors,options:{

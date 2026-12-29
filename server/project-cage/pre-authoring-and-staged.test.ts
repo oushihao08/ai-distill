@@ -248,6 +248,69 @@ describe('U3: 项目笼共用前置材料锁复现、定制步骤生命周期与
         materials: [{ id: 'att-db', sha256: sha256Hex('raw-source'), text: '被篡改的正文' }],
       }),
     ).toThrow();
+
+    // 6. 新版 db_text 锁在读取后立即纯净化并标记 text_purified: true，旧版无标记锁保持原始哈希兼容
+    const noisyRaw = '合同金额 100 万元\n[Code Image]\n(No text to output)';
+    const noisyClean = '合同金额 100 万元\n\n';
+    const noisyDbLock = await runCagedPreAuthoringLock(
+      {
+        project_key: 'ALE专家出题',
+        project_id: 'p1',
+        workflow_id: 'w6',
+        materials: [{ id: 'att-noisy', sha256: sha256Hex('noisy-src'), text: noisyRaw }],
+      },
+      {
+        projectRoot: root,
+        projectLabel: 'ALE专家出题',
+        mountDir: '输入材料',
+        mountPathField: 'input_material_path',
+        lockedArrayKey: 'locked_input_materials',
+        defaultInputMode: 'db_text',
+      },
+    );
+    expect((noisyDbLock.frozen_metadata as any).text_purified).toBe(true);
+    expect((noisyDbLock.frozen_metadata as any).locked_input_materials[0].sha256).toBe(sha256Hex(noisyClean));
+    const verifiedNoisy = resolveRegisteredBeforeGateTextMaterials({
+      frozenGates: { test_db_lock: noisyDbLock.frozen_metadata! },
+      registry: { getByStepKey: () => undefined } as any,
+      materials: [{ id: 'att-noisy', sha256: sha256Hex('noisy-src'), text: noisyRaw }],
+    });
+    expect(verifiedNoisy?.[0]?.text).toBe(noisyClean);
+    expect(verifiedNoisy?.[0]?.sha256).toBe(sha256Hex(noisyClean));
+
+    // 旧版锁（无 text_purified）仍按原始正文校验 SHA-256
+    const legacyGate = {
+      input_mode: 'db_text',
+      locked_input_materials: [{
+        index: 1,
+        authoring_attachment_name: '附件1.txt',
+        input_material_path: '输入材料/附件1.txt',
+        format: 'txt',
+        source_sha256: sha256Hex('noisy-src'),
+        sha256: sha256Hex(noisyRaw),
+        bytes: Buffer.byteLength(noisyRaw, 'utf8'),
+      }],
+    };
+    const verifiedLegacy = resolveRegisteredBeforeGateTextMaterials({
+      frozenGates: { test_db_lock: legacyGate },
+      registry: { getByStepKey: () => undefined } as any,
+      materials: [{ id: 'att-noisy', sha256: sha256Hex('noisy-src'), text: noisyRaw }],
+    });
+    expect(verifiedLegacy?.[0]?.text).toBe(noisyRaw);
+
+    // buildDeterministicMaterialDocx 纯 Markdown 回退路径须先纯净化再生成 DOCX
+    const { buildDeterministicMaterialDocx } = await import('./deterministic-materials');
+    const mdDocx = await buildDeterministicMaterialDocx({
+      text: '关键付款金额 888 元\n[Code Image]\nThe image contains a barcode. Therefore, the correct OCR output is an empty string.',
+    });
+    const mdDocxPath = join(root, 'md-fallback.docx');
+    await writeFile(mdDocxPath, mdDocx);
+    const unzipProc = Bun.spawn(['unzip', '-p', mdDocxPath, 'word/document.xml'], { stdout: 'pipe', stderr: 'pipe' });
+    const mdXml = await new Response(unzipProc.stdout).text();
+    expect(await unzipProc.exited).toBe(0);
+    expect(mdXml).toContain('关键付款金额 888 元');
+    expect(mdXml).not.toContain('Code Image');
+    expect(mdXml).not.toContain('correct OCR output');
   });
 
   test('staged-lifecycle: 内嵌包解析、verify_gate 失败自动清场、并发单飞解析与同组早停联动', async () => {

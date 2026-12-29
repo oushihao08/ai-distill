@@ -8,7 +8,8 @@ import {mkdtemp,readFile,readdir,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {listZipEntries} from '../../../server/materials/raw-package-inspector';
-import {verifyOfficeCore} from '../../../server/document-generation/office-evidence';
+import {verifyOfficeCore,savedOfficeVersion} from '../../../server/document-generation/office-evidence';
+import {boundDelivery,officeDelivery,renderBoundReferences} from '../../../server/document-generation/office-delivery';
 import {buildZip} from '../../../server/document-generation/xlsx';
 import {parseReferenceFiles} from '../../../shared/reference-files';
 import {resolveProjectDelivery,runProjectDelivery,type DeliveryInput} from '../../../server/publishing/project-delivery.ts';
@@ -68,9 +69,12 @@ test('同题跨版按件复用，内容回退也递增，竞争写入与破损�
     expect(parts.get('_rels/.rels')!().toString()).not.toContain('Target="docProps/custom.xml"');
    }
   }
-  const oldCore=listZipEntries(initial.get('清稿.docx')).get('docProps/core.xml')!();
+  const oldParts=listZipEntries(initial.get('清稿.docx'));
+  const oldCore=oldParts.get('docProps/core.xml')!();
+  const oldApp=oldParts.get('docProps/app.xml')!();
   const legacy=buildZip([
    {name:'docProps/core.xml',data:oldCore},
+   {name:'docProps/app.xml',data:oldApp},
    {name:'docProps/custom.xml',data:`<Properties><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="来源版本完成时间"><vt:filetime>${sourceTime(1)}</vt:filetime></property></Properties>`},
   ]);
   expect(verifyOfficeCore(legacy,initial.versions[0],2)).toBe(true);
@@ -82,16 +86,16 @@ test('同题跨版按件复用，内容回退也递增，竞争写入与破损�
   expect(second.versions.map((v:any)=>v.source_finished_at)).toEqual([sourceTime(1),sourceTime(1),sourceTime(2)]);
   expect(second.get('清稿.docx')).toEqual(initial.get('清稿.docx'));
   expect(second.get('审查稿.docx')).toEqual(initial.get('审查稿.docx'));
-  expect(second.versions[2]).toMatchObject({revision:2,created_at:initial.versions[2].created_at});
+  expect(second.versions[2]).toMatchObject({revision:initial.versions[2].revision+1,created_at:initial.versions[2].created_at});
   expect(verifyOfficeCore(second.get('核算.xlsx'),second.versions[2])).toBe(true);
   const third=await archive(3,100,'复核稿');
   expect(third.versions.map((v:any)=>v.source_finished_at)).toEqual([sourceTime(1),sourceTime(3),sourceTime(3)]);
   expect(listZipEntries(third.get('核算.xlsx')).has('docProps/custom.xml')).toBe(false);
   expect(third.get('清稿.docx')).toEqual(initial.get('清稿.docx'));
-  expect(third.versions[1].revision).toBe(2);
-  expect(third.versions[2]).toMatchObject({revision:3,content_sha256:initial.versions[2].content_sha256});
+  expect(third.versions[1].revision).toBe(initial.versions[1].revision+1);
+  expect(third.versions[2]).toMatchObject({revision:initial.versions[2].revision+2,content_sha256:initial.versions[2].content_sha256});
   const core=listZipEntries(third.get('核算.xlsx')).get('docProps/core.xml')!().toString();
-  expect(core).toContain('<cp:revision>3</cp:revision>');
+  expect(core).toContain(`<cp:revision>${third.versions[2].revision}</cp:revision>`);
   expect(core).toContain(initial.versions[2].created_at);
   await expect(runProjectDelivery(delivery,{...version(4,999,'变更'),authoring_finished_at:'2099-01-01T00:00:00.000Z'},root)).rejects.toThrow();
   expect(JSON.parse(await readFile(target,'utf8'))).toEqual(third.receipt);
@@ -127,7 +131,7 @@ test('审改意见按原段号进入 Word 和 Excel，改意见只更新关联�
   }
   const first=await publish('初核','1');
   const next=await publish('核对 <原件> & 回执','2');
-  expect(next.versions).toEqual([2,2,1]);
+  expect(next.versions).toEqual([first.versions[0]+1,first.versions[1]+1,first.versions[2]]);
   expect(first.file(clean.name)).toEqual(next.file(clean.name));
   const word=listZipEntries(next.file(review.name));
   expect(word.get('word/comments.xml')!().toString()).toContain('核对 &lt;原件&gt; &amp; 回执');
@@ -210,7 +214,9 @@ test('标答 ZIP 只含声明的文件，绑定当前题版，重复归档保留
    expect(core).not.toContain(input.workflow_id);
    const app=parts.get('docProps/app.xml')!().toString();
    expect(app).toContain('<Application>文档导出服务</Application>');
-   expect(app).not.toContain('TotalTime');
+   const totalTime=Number(app.match(/<TotalTime>(\d+)<\/TotalTime>/)?.[1]);
+   expect(totalTime).toBeGreaterThanOrEqual(18);
+   expect(totalTime).toBeLessThanOrEqual(165);
    if(name.endsWith('.xlsx')){
     expect(app).toContain('<vt:i4>2</vt:i4>');
     expect(app).toContain('<vt:lpstr>金额</vt:lpstr><vt:lpstr>本金&amp;费用</vt:lpstr>');
@@ -283,3 +289,74 @@ test('公式单元格支持数值、文本、布尔与 null 离线缓存直显�
   expect(sheetXml).toContain('<f>A3*2</f></c>');
  }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('renderBoundReferences 统一作者/最后修改人/批注人并写入随机元数据与派生 PDF',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'doubao-bound-unified-'));
+ const store=join(root,'private');
+ const workflow='f7b4c9a1-2e83-4d61-9a10-3b5c7d9e0f12';
+ try{
+  await officeDelivery(store,{action:'set',bindings:[{workflow,author:'张三丰'}]});
+  const binding=await boundDelivery(workflow,store);
+  expect(binding).toBeDefined();
+  const answer='签发条款\n\n核对原始凭证后再外发\n\n标题';
+  const specs=[
+   {name:'清稿.docx',pdf:true,paragraphs:[3,1]},
+   {name:'审改.docx',pdf:false,paragraphs:[3,1],internal_review:{track_changes:true,comments:[{paragraph:1,note_paragraph:2}]}},
+   {name:'明细.xlsx',pdf:false,sheets:[{name:'明细',columns:['数量','合计'],rows:[[12,{formula:'A2*2',cached_value:24}]]}],internal_review:{comments:[{sheet:'明细',row:2,column:2,note_paragraph:2}]}},
+  ];
+  const files=await renderBoundReferences(binding!,answer,specs,'2025-01-01T00:00:00.000Z');
+  expect(files.map(f=>f.name)).toEqual(['清稿.docx','清稿.pdf','审改.docx','明细.xlsx']);
+  const pdfFile=files.find(f=>f.name==='清稿.pdf')!;
+  expect(Buffer.from(pdfFile.bytes.subarray(0,5)).toString()).toBe('%PDF-');
+  expect(pdfFile.bytes.byteLength).toBeGreaterThan(500);
+  for(const officeName of ['清稿.docx','审改.docx','明细.xlsx']){
+   const item=files.find(f=>f.name===officeName)!;
+   const buf=Buffer.from(item.bytes);
+   const parts=listZipEntries(buf);
+   const core=parts.get('docProps/core.xml')!().toString();
+   expect(core).toContain('<dc:creator>张三丰</dc:creator>');
+   expect(core).toContain('<cp:lastModifiedBy>张三丰</cp:lastModifiedBy>');
+   expect(core).not.toContain('ai-distill 文档处理程序');
+   expect(core).not.toContain('标准答案附件');
+   expect(core).not.toContain(`<dc:description>${officeName}</dc:description>`);
+   const rev=Number(core.match(/<cp:revision>(\d+)<\/cp:revision>/)?.[1]);
+   expect(rev).toBeGreaterThanOrEqual(2);
+   expect(rev).toBeLessThanOrEqual(12);
+   const created=Date.parse(core.match(/<dcterms:created[^>]*>([^<]+)<\/dcterms:created>/)?.[1]??'');
+   const modified=Date.parse(core.match(/<dcterms:modified[^>]*>([^<]+)<\/dcterms:modified>/)?.[1]??'');
+   expect(Number.isFinite(created)&&Number.isFinite(modified)&&created<modified).toBe(true);
+   const app=parts.get('docProps/app.xml')!().toString();
+   expect(app).not.toContain('LibreOfficeDev');
+   expect(app).not.toContain('alpha0');
+   const totalTime=Number(app.match(/<TotalTime>(\d+)<\/TotalTime>/)?.[1]);
+   expect(totalTime).toBeGreaterThanOrEqual(18);
+   expect(totalTime).toBeLessThanOrEqual(165);
+   expect(modified-created).toBeGreaterThanOrEqual(totalTime*60*1000);
+   const savedVer=savedOfficeVersion(buf);
+   expect(savedVer).toMatchObject({revision:rev,editing_minutes:totalTime});
+   expect(item.office).toMatchObject({revision:rev,editing_minutes:totalTime});
+   expect(verifyOfficeCore(buf,item.office!)).toBe(true);
+   if(officeName==='审改.docx'){
+    const comments=parts.get('word/comments.xml')!().toString();
+    expect(comments).toContain('w:author="张三丰"');
+    expect(comments).not.toContain('审校');
+    expect(comments).not.toContain('ai-distill');
+   }
+   if(officeName==='明细.xlsx'){
+    expect(parts.has('xl/calcChain.xml')).toBe(true);
+    expect(parts.get('[Content_Types].xml')!().toString()).toContain('/xl/calcChain.xml');
+    expect(parts.get('xl/_rels/workbook.xml.rels')!().toString()).toContain('calcChain.xml');
+    const comments=parts.get('xl/comments1.xml')!().toString();
+    expect(comments).toContain('<author>张三丰</author>');
+    expect(comments).not.toContain('审校');
+    expect(comments).not.toContain('ai-distill');
+   }
+  }
+  const pdfTmp=join(root,'check.pdf');
+  await writeFile(pdfTmp,pdfFile.bytes);
+  const infoOut=Bun.spawnSync(['pdfinfo',pdfTmp]).stdout.toString();
+  expect(infoOut).not.toContain('标准答案附件');
+  expect(infoOut).not.toContain('LibreOfficeDev');
+  expect(infoOut).not.toContain('alpha0');
+ }finally{await rm(root,{recursive:true,force:true});}
+},120000);

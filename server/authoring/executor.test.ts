@@ -406,6 +406,7 @@ test('内部设计选择元数据不进入公开或完整题包正文',async()=>
 });
 
 test('豆包法律主项目及返修隐藏作答端配置，保留工具名和必填的需求及标答附件',async()=>{
+ const file={name:'意见.docx',pdf:true,paragraphs:[1],properties:{title:'意见',subject:'核对',description:'供当事人核对'}};
  for(const project_key of ['豆包高经济价值','豆包高经济价值-返修']){
   const root=await mkdtemp(join(tmpdir(),'author-doubao-ref-'));
   try{
@@ -421,12 +422,12 @@ test('豆包法律主项目及返修隐藏作答端配置，保留工具名和�
     expect(delivery.schema.properties).toHaveProperty('reference_files');
     expect(delivery.schema.required).toContain('reference_files');
     expect(call.prompt).toContain('reference_files');
-    const withRefs={...draft,reference_files:[{name:'意见.docx',pdf:true,paragraphs:[1]}]};
+    const withRefs={...draft,reference_files:[file]};
     return{result:call.validate(withRefs),session_id:'fixture',usage:null,duration_ms:1};
    });
    const res=await runAuthoring({...task,project_key,answer_capabilities:{server_tools:[],local_tools:[]}});
    expect(res.draft as any).toBeDefined();
-   expect((res.draft as any).reference_files).toEqual([{name:'意见.docx',pdf:true,paragraphs:[1]}]);
+   expect((res.draft as any).reference_files).toEqual([file]);
   }finally{await rm(root,{recursive:true,force:true});}
  }
 });
@@ -487,7 +488,8 @@ test('author_work 支持 init、clean 无损精简、check/recalc/probe/verify/a
     rubric:[{id:'R1',criterion:'主计算',max_score:100}],
     reference_answer:'第一段正文\n\n第二段正文\n\n第三段意见',
     reference_files:[
-     {name:'审改稿.docx',pdf:false,paragraphs:[1,2],internal_review:{track_changes:true,comments:[{paragraph:1,note_paragraph:3}]}},
+     {name:'审改稿.docx',pdf:false,paragraphs:[1,2],properties:{title:'审改稿',subject:'核算',description:'内部复核'},
+      internal_review:{track_changes:true,comments:[{paragraph:1,note_paragraph:3}]}},
      {name:'台账.xlsx',pdf:false,sheets:[
       {name:'明细',columns:['项目','本金','已付','余额'],rows:[
        ['工程款',1000,200,{formula:'=B2-C2',cached_value:800}],

@@ -14,8 +14,8 @@ import {batchSize,batchView,createBatch,readBatch,skipBatch} from './batches';
 import {exportPreparedMaterials} from './material-export';
 import {feishuAttachmentFormat,feishuTarget,readFeishuConfig,syncFeishuBatch,FEISHU_CONFIG_TIMEOUT_MS,FEISHU_REQUEST_TIMEOUT_MS} from './feishu';
 import {syncLocalFeishu} from './feishu-local';
-import {checkLocalQuestion,loadLocalQuestion,packLocalQuestion,processOfficeCopies} from './feishu-local-pack';
-import {officeDelivery,OfficeDeliveryError} from '../server/document-generation/office-delivery';
+import {checkLocalQuestion,loadLocalQuestion,packLocalQuestion,processOfficeCopies,readRegular} from './feishu-local-pack';
+import {doubaoOfficeDir,officeDelivery,OfficeDeliveryError} from '../server/document-generation/office-delivery';
 import {savePublicInput} from './public-input';
 import {loadPackageIntoProject,onboardProjectMaterials} from './project-onboard';
 import {runLibraryPurify} from './purify';
@@ -61,7 +61,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   library batch plan --kind intake|extract|redact|prepare[暂时废弃] (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json [--execution-timeout 30m|0 | --no-timeout]
   library documents show --revision UUID --extraction-job UUID [--file UUID] | library documents export --plan JSON --out 新目录 | library documents import --plan JSON --request-key UUID
   library redaction show --redaction UUID [--file UUID] [--metadata-only] | library redaction revalidate --redaction UUID | library file download --file UUID --out 新路径
-  library purify (--in 文件或目录 | --redaction UUID | --project UUID) [--out 新文件 | --out-dir 新目录] [--limit N] [--drop-english-paragraphs] [--strip-all-fences]  主动执行统一材料纯净化并输出审计报告（与提取完/脱敏完/导出自动清理共用同一规则）
+  library purify (--in 文件或目录 | --redaction UUID | --package UUID | --project UUID | --all | --source-batch 批次) [--q 关键词] [--limit N] [--out 新文件 | --out-dir 新目录] [--drop-english-paragraphs] [--strip-all-fences]  零重启主动执行统一材料纯净化并输出审计报告（默认干跑；--strip-all-fences 保护合法 JSON 块，勿对已剥围栏非 JSON 代码重复执行）
   library name-revision source --redaction UUID --project UUID | library name-revision review --file JSON | library name-revision preview --redaction UUID --project UUID --review-call-id ID | library name-revision apply --redaction UUID --file JSON
   library bundle templates | library bundle inspect --packages UUID,... [--project UUID] [--source-mode original]
   library bundle compose --file 组包方案.json --out-dir 新目录 [--source-dir 本地原件根目录 | --project 期次UUID] [--source-mode original]  仅用未脱敏原文生成多档候选
@@ -96,7 +96,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   workflow delivery-package meta --workflow UUID（豆包标答题版完成时间 metadata.authoring_finished_at、封包时间 metadata.packaged_at、分件来源 metadata.office_versions[].office.source_finished_at、属性版本 metadata.office_properties_version） | workflow delivery-package download --workflow UUID --out 新路径（步骤 8 按 internal_review 生成内部审改件）
   workflow public-input export --workflow UUID [--combined] --out-dir 新目录（豆包法律及返修默认按冻结原附件分卷，显式合册；豆包送测只取题面与案卷，私有标答按出题时的结构在步骤 8 生成文件）
   workflow deleted-sources --project UUID --ids UUID,... | workflow restore-deleted --project UUID --deleted-after ISO --expected-count N
-  workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录]（逐件版本见 artifacts[].office） | workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录] | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
+  workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录]（逐件版本见 artifacts[].office） | workflow material-pdf generate --workflow UUID [--mode hybrid|image] [--combined] [--out-dir 新目录]（默认按脱敏分类逐份导出 <文书名>.pdf，无分册；--combined 合并为单文件 案卷材料.pdf；--mode image 分册已废弃） | workflow redacted-docx generate --workflow UUID | workflow material-image-docx download --workflow UUID --out 新路径 [--preparation UUID] | workflow archive-xlsx download --workflow UUID --out 新路径
   custom-step list --workflow UUID | custom-step run --workflow UUID --step KEY [--file JSON] [--execution-timeout 2h|0 | --no-timeout] | custom-step wait --workflow UUID --step KEY [--timeout 1h] | custom-step cancel --workflow UUID --step KEY | custom-step repair-evaluation --workflow UUID --step KEY --file JSON
   workflow hooks show --workflow UUID | hook retry --hook UUID [--acknowledge-side-effects] | attempt resume-hooks --attempt UUID [--acknowledge-side-effects]
   material text --workflow UUID --material UUID --redacted-only | material download --material UUID --out 新路径
@@ -136,11 +136,17 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   feishu sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
   feishu author-set --office-dir 私有库 (--workflow UUID [--author 作者] [--account 账号] [--reviewer 审核人] [--qid 题号] | --ids UUID,... --author 作者 | --file 绑定表.json | --ledger 台账.json --ids 题号,...)
   feishu author-show --office-dir 私有库 (--workflow UUID | --ids UUID,... | --qid 已登记题号)
+    author-set / author-show 可用 --doubao 代替 --office-dir，指定普通和返修共用的交付作者库。登记后下次生成标答附件启用 Office 核验。
   feishu office-process --office-dir 私有库 (--workflow UUID [--input-dir 案卷目录] [--answer-dir 标答目录] [--office-plan 计划.json] --out-dir 新目录 | --file 批次.json)
+    feishu office-process 可独立执行。回执 documents[].processing_session 记录处理程序、会话及本次新增修订，缓存保留原记录。见 projects/豆包高经济价值/附件署名与修订流程.md。
+    标答 DOCX 的 edits 可用 old/new 替换、new 以 old 开头时追加、delete 删除唯一原文。实改全文修订稿见回执 documents[].tracked_copy，仅供内部审阅。
     retained 为原字节保留件数（无修改无字段的 DOCX、重算缓存未变的 XLSX），reused 为命中缓存的件数。
     --office-plan 可给每份标答 Office 设置 properties（title、subject、description，可选 author:"binding"）、内部 DOCX 的 comments（anchor、text）。现有件须绑定 sha256。审批记录和原件作者独立。
   feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开原生案卷目录 [--answer-dir 标答目录 | --render-answers | --plain-text-answer | --public-only] [--proof-dir 证明材料目录] [--max-input-bytes 15000000] --out-dir 新快照目录 [--review-dir 私有复核库] [--office-dir 私有库 [--office-plan 计划.json]]
-  feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库（核对 Office 声明属性与上版附件，报告仅本地保存）
+    feishu local-pack --render-answers 可加 --use-bound-author，使用题包分件 properties 与本题私有库已确认作者生成署名标答。输入原件保留原署名。已有文件可独立用 feishu office-process。
+    --office-plan 每件可选 source_record（绑定 sha256，必填 evidence，可填含时区的 created、modified 与 editing_minutes），仅入私有回执。
+  feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库 [--metadata-only [--office-receipt 回执.json] | --expert-sheet | --review-file 本人填写的审阅单.docx]（离线复核，回执仅记录填报，不授权发布）
+    feishu local-review --metadata-only 加 --office-receipt 可对照清稿属性、实际修改时间差和私有审改稿增删记录。时间差不代表编辑时长。
   feishu local-check --manifest 快照目录/manifest.json [--max-input-bytes 15000000]
   feishu local-sync --manifest 清单.json [--manifest-sha256 已确认的V2摘要] [--input-zip] --out 新回执.json --base-token BASE --table TABLE
   豆包法律普通及返修项目同步时自动将公开输入封为一个标准 ZIP；无项目上下文的 local-sync 用 --input-zip。
@@ -153,8 +159,8 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','render-answers','public-only','input-zip','drop-english-paragraphs','strip-all-fences'].includes(key)) flags.set(key,true);
-    else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
+    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','render-answers','use-bound-author','public-only','expert-sheet','input-zip','drop-english-paragraphs','strip-all-fences'].includes(key)) flags.set(key,true);
+    else if (key==='doubao'||(key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--')))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
       flags.set(key,next);
@@ -261,7 +267,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'library prepare start':['revision','redaction','extraction-job','request-key','project','agent-model','reasoning-effort','api-provider','api-model','api-base-url','api-thinking','api-settings-file','execution-timeout','no-timeout','force','web','web-thinking','web-model-label'],'library prepare resume':['job','request-key','execution-timeout','no-timeout'],'library prepare diagnose':['job'],'library prepare list':['package','revision','redaction','project','page','page-size','summary-only'],'library prepare show':['preparation','content'],
       'library template list':[],'library template show':['template'],
       'library redaction revalidate':['redaction'],
-      'library purify':['in','redaction','project','out','out-dir','limit','drop-english-paragraphs','strip-all-fences'],
+      'library purify':['in','redaction','package','project','all','source-batch','q','out','out-dir','limit','drop-english-paragraphs','strip-all-fences'],
       'library name-revision source':['redaction','project'],'library name-revision review':['file'],'library name-revision preview':['redaction','project','review-call-id'],'library name-revision apply':['redaction','file'],
       'library documents show':['revision','extraction-job','file'],'library documents export':['plan','out'],'library documents import':['plan','request-key'],'library redaction show':['redaction','file','metadata-only'],
       'library file download':['file','out'],
@@ -299,11 +305,11 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
-      'feishu author-set':['office-dir','workflow','author','account','reviewer','qid','ids','ledger','file'],
-      'feishu author-show':['office-dir','workflow','ids','qid'],
+      'feishu author-set':['office-dir','doubao','workflow','author','account','reviewer','qid','ids','ledger','file'],
+      'feishu author-show':['office-dir','doubao','workflow','ids','qid'],
       'feishu office-process':['office-dir','workflow','input-dir','answer-dir','out-dir','office-plan','file'],
-      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','render-answers','public-only','max-input-bytes','out-dir','review-dir','office-dir','office-plan'],
-      'feishu local-review':['manifest','review-dir'],
+      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','render-answers','use-bound-author','public-only','max-input-bytes','out-dir','review-dir','office-dir','office-plan'],
+      'feishu local-review':['manifest','review-dir','expert-sheet','review-file','metadata-only','office-receipt'],
       'feishu local-check':['manifest','max-input-bytes'],
       'feishu local-sync':['manifest','manifest-sha256','input-zip','out','base-token','table'],
       'feishu table create':['project','name','base-token'],'feishu sync':['workflow','base-token','table','attachment-format','combined-material'],
@@ -377,7 +383,8 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
     if(command==='feishu author-set'||command==='feishu author-show'){
       const action=command==='feishu author-set'?'set':'show';
       if(action==='show'&&flags.has('qid')&&(flags.has('workflow')||flags.has('ids')))throw new CliError('查询只允许一种题目标识');
-      const store=required('office-dir');
+      if(flags.has('doubao')&&(flags.has('office-dir')||flags.get('doubao')!==true))throw new CliError('--doubao 不接受参数且与 --office-dir 互斥');
+      const store=flags.has('doubao')?doubaoOfficeDir:required('office-dir');
       const fields=['author','reviewer','account','qid'].filter(k=>flags.has(k));
       if(flags.has('qid')&&!flags.has('workflow')&&!flags.has('ids')&&!flags.has('file')&&!flags.has('ledger')){
         const row=Object.fromEntries(fields.map(k=>[k,required(k)]));
@@ -436,8 +443,21 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       const review=async(manifest:string,excluded:string[],digest?:string)=>{
         const root=required('review-dir');
         const snapshot=await loadLocalQuestion(manifest,digest);
+        const expert=flags.has('expert-sheet')||flags.has('review-file');
+        if(expert&&flags.has('metadata-only'))throw new CliError('元数据快验与专家审阅互斥');
+        if(flags.has('office-receipt')&&!flags.has('metadata-only'))throw new CliError('--office-receipt 仅用于 --metadata-only');
+        if(flags.has('expert-sheet')&&flags.has('review-file'))throw new CliError('生成审阅单与回收审阅单互斥');
+        if(expert&&snapshot.answer_mode==='public_only')throw new CliError('专家审阅需要含标答的完整快照');
         const {reviewAttachments}=await import('../server/document-generation/attachment-review');
         return reviewAttachments({
+          metadata:flags.has('metadata-only')?{
+            attempt:snapshot.attempt_id,
+            receipt:flags.has('office-receipt')?await readRegular(required('office-receipt'),16*1024*1024):undefined,
+          }:undefined,
+          expert:expert?{
+            attempt:snapshot.attempt_id,question:snapshot.question,proofs:snapshot.proofs,
+            returned:flags.has('review-file')?await readRegular(required('review-file'),15_000_000):undefined,
+          }:undefined,
           root,workflow:snapshot.workflow_id,version:snapshot.summary.manifest_sha256,
           inputs:snapshot.inputs,answers:snapshot.answers,excludeDirs:[dirname(resolve(manifest)),...excluded],
         });
@@ -454,6 +474,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         answerDir:flags.has('answer-dir')?required('answer-dir'):undefined,
         proofDir:flags.has('proof-dir')?required('proof-dir'):undefined,
         renderAnswers:flags.has('render-answers'),
+        useBoundAuthor:flags.has('use-bound-author'),
         plainTextAnswer:flags.get('plain-text-answer')===true,
         publicOnly:flags.get('public-only')===true,
         maxInputBytes,
@@ -474,7 +495,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       return await syncLocalFeishu(required('manifest'),required('out'),target,signal,flags.has('manifest-sha256')?required('manifest-sha256'):undefined,flags.has('input-zip'));
     }
     if(command==='library purify'&&flags.has('in')){
-      if(flags.has('redaction')||flags.has('project'))throw new CliError('必须且只能指定 --in、--redaction 或 --project 之一');
+      if(flags.has('redaction')||flags.has('package')||flags.has('project')||flags.has('all')||flags.has('source-batch')||flags.has('q'))throw new CliError('必须且只能指定 --in、--redaction、--package、--project 或 --all/--source-batch 之一');
       const report=await runLibraryPurify({
         signal,
         inputPath:required('in'),
@@ -670,7 +691,7 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
       case 'workflow material-pdf generate': {
         const wf=uuid('workflow');
-        const mode=flags.get('mode')??'image';
+        const mode=flags.get('mode')??'hybrid';
         if(mode!=='image'&&mode!=='hybrid')throw new CliError('--mode 须为 image 或 hybrid');
         const body={...(flags.has('mode')?{mode}:{}),...(flags.has('combined')?{combined:true}:{})};
         const generated=await api.json(`/api/workflows/${wf}/material-pdf`,'POST',Object.keys(body).length?body:{},signal,{},600000);
@@ -1232,7 +1253,11 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
           api,
           signal,
           redactionId:flags.has('redaction')?uuid('redaction'):undefined,
+          packageId:flags.has('package')?uuid('package'):undefined,
           projectId:flags.has('project')?uuid('project'):undefined,
+          all:flags.has('all'),
+          sourceBatch:flags.has('source-batch')?required('source-batch'):undefined,
+          query:flags.has('q')?required('q'):undefined,
           outPath:flags.has('out')?required('out'):undefined,
           outDir:flags.has('out-dir')?required('out-dir'):undefined,
           limit:flags.has('limit')?positiveInteger(required('limit'),'数量上限'):undefined,

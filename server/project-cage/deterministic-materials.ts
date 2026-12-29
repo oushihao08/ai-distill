@@ -20,6 +20,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 const execFileAsync = promisify(execFile);
 const HYBRID_PDF_SCRIPT = fileURLToPath(new URL('../../scripts/runtime/build-hybrid-pdf-volumes.py', import.meta.url));
 const PYENV_PY312 = '/Users/jack/.pyenv/versions/3.12.1/bin/python3';
+import { materialDeliveryStems } from '../../shared/material-filenames';
 import { buildDocx, preparedTextDocument, type RedactedDocumentStructure } from '../document-generation/docx';
 import { COMBINED_MATERIAL_PDF_STEM, renderMaterialImagePdfAttachments } from '../materials/material-pdf-render';
 import { storageDirectory } from '../paths';
@@ -280,7 +281,8 @@ export async function buildDeterministicMaterialDocx(
   if (!markdownText) {
     throw new Error(emptyErrorLabel);
   }
-  const rawDocx = await buildDocx(markdownText, { pagination: 'flow', materialMath: true });
+  const filteredMarkdown = (filterMaterialDocxSource(markdownText) as string).trim() || markdownText;
+  const rawDocx = await buildDocx(filteredMarkdown, { pagination: 'flow', materialMath: true });
   return normalizeDocxZipDeterministic(rawDocx);
 }
 
@@ -488,6 +490,8 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
     cacheDir?: string;
     selectionVersion?: HybridScanSelectionVersion;
     includeSectionHeadings?: boolean;
+    /** 固定输出单文件不分册 `案卷材料.pdf`（交付导出默认开启；项目笼历史冻结卷宗保持 `false` 以兼容既有 SHA-256）。 */
+    singleVolume?: boolean;
   },
 ): Promise<PreparedHybridPdfVolumeItem[]> {
   const errLabel = options?.emptyErrorLabel ?? '构建合册混合 PDF 失败：文书正文为空';
@@ -534,7 +538,7 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
     })),
     options?.selectionVersion ?? 'v2',
   );
-  const volCount = chooseHybridVolumeCount(preparedDocs.length);
+  const volCount = options?.singleVolume ? 1 : chooseHybridVolumeCount(preparedDocs.length);
   const totalN = preparedDocs.length;
 
   const workDir = await mkdtemp(join(tmpdir(), 'caged-hybrid-pdf-'));
@@ -644,6 +648,7 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
       JSON.stringify({
         cache_dir: cacheDir,
         output_dir: outDir,
+        ...(options?.singleVolume ? { single_volume: true } : {}),
         volumes: volumeManifestSpecs,
       }),
       { mode: 0o600 },
@@ -686,6 +691,122 @@ export async function buildDeterministicPreparedHybridPdfVolumes(
       const actualSha = sha256HexBytes(bytes);
       if (actualSha !== vol.sha256) {
         throw new Error(`合册混合 PDF SHA-256 校验不一致: ${vol.name}`);
+      }
+      results.push({
+        volume_index: vol.volume_index,
+        name: vol.name,
+        bytes,
+        sha256: actualSha,
+        page_count: vol.page_count,
+        doc_count: vol.doc_count,
+        scan_pages: Array.isArray(vol.scan_pages) ? vol.scan_pages : [],
+      });
+    }
+    return results;
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * 按脱敏/整理分类文书逐份编译为无大片留白、嵌入中文字体的独立 `<文书名>.pdf`（同名自动消歧为 `（2）`、`（3）`，无 `001-` 前缀、无 15MB 分册），内容寻址缓存于 `segments-v2`。
+ */
+export async function buildDeterministicPreparedDocumentPdfs(
+  attachments: ReadonlyArray<{
+    id?: string;
+    prepared_documents?: ReadonlyArray<CagedMaterialSourceDoc>;
+  }>,
+  options?: {
+    emptyErrorLabel?: string;
+    cacheDir?: string;
+  },
+): Promise<PreparedHybridPdfVolumeItem[]> {
+  const errLabel = options?.emptyErrorLabel ?? '构建分类文书 PDF 失败：文书正文为空';
+  const preparedDocs = await buildDeterministicPreparedDocxFiles(attachments, errLabel);
+  if (!preparedDocs.length) return [];
+
+  const stems = materialDeliveryStems(preparedDocs.map((d) => ({ name: d.title })));
+  const cacheDir = resolve(options?.cacheDir ?? defaultDeterministicPdfCacheDir());
+  await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+
+  const workDir = await mkdtemp(join(tmpdir(), 'caged-doc-pdfs-'));
+  try {
+    const docxDir = join(workDir, 'docx');
+    const outDir = join(workDir, 'out');
+    await mkdir(docxDir, { recursive: true, mode: 0o700 });
+    await mkdir(outDir, { recursive: true, mode: 0o700 });
+
+    const docSpecs: Array<{
+      index: number;
+      name: string;
+      mode: 'vector';
+      sha256: string;
+      docx_path: string;
+    }> = [];
+
+    for (let i = 0; i < preparedDocs.length; i++) {
+      const doc = preparedDocs[i]!;
+      const name = `${stems[i]!}.pdf`;
+      const docxPath = join(docxDir, `doc_${String(i + 1).padStart(4, '0')}.docx`);
+      await writeFile(docxPath, doc.bytes, { mode: 0o600 });
+      docSpecs.push({
+        index: doc.index,
+        name,
+        mode: 'vector',
+        sha256: doc.sha256,
+        docx_path: docxPath,
+      });
+    }
+
+    const manifestPath = join(workDir, 'manifest.json');
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        cache_dir: cacheDir,
+        output_dir: outDir,
+        per_document: true,
+        documents: docSpecs,
+      }),
+      { mode: 0o600 },
+    );
+
+    const resultPath = join(workDir, 'result.json');
+    const pyBin =
+      process.env.PYTHON3_PATH?.trim() || (existsSync(PYENV_PY312) ? PYENV_PY312 : 'python3');
+    const { stdout } = await execFileAsync(
+      pyBin,
+      [HYBRID_PDF_SCRIPT, '--manifest', manifestPath, '--result-file', resultPath],
+      {
+        timeout: 600_000,
+        maxBuffer: 16 * 1024 * 1024,
+        env: {
+          ...process.env,
+          PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`,
+        },
+      },
+    );
+    const rawResultText = existsSync(resultPath) ? await readFile(resultPath, 'utf8') : stdout;
+    const parsed = JSON.parse(rawResultText) as {
+      volumes?: Array<{
+        volume_index: number;
+        name: string;
+        sha256: string;
+        bytes: number;
+        page_count: number;
+        doc_count: number;
+        scan_pages: number[];
+      }>;
+    };
+    if (!Array.isArray(parsed?.volumes) || parsed.volumes.length !== docSpecs.length) {
+      throw new Error('构建分类文书 PDF 失败：输出数量与输入不一致');
+    }
+
+    const results: PreparedHybridPdfVolumeItem[] = [];
+    for (const vol of parsed.volumes) {
+      const bytes = new Uint8Array(await readFile(join(outDir, vol.name)));
+      const actualSha = sha256HexBytes(bytes);
+      if (actualSha !== vol.sha256) {
+        throw new Error(`分类文书 PDF SHA-256 校验不一致: ${vol.name}`);
       }
       results.push({
         volume_index: vol.volume_index,

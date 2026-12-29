@@ -32,7 +32,7 @@ function uniqueSheetNames(sheets:WorkbookSheet[]){
  });
 }
 // A classic Excel note uses a comment part for text and a VML shape for its hidden popup.
-function noteParts(sheet:WorkbookSheet,number:number){
+function noteParts(sheet:WorkbookSheet,number:number,author?:string){
  const comments:string[]=[],shapes:string[]=[];
  const used=new Set<string>();
  for(const {row,column,text} of sheet.notes??[]){
@@ -49,14 +49,14 @@ function noteParts(sheet:WorkbookSheet,number:number){
     <x:Row>${row-1}</x:Row><x:Column>${column-1}</x:Column></x:ClientData></v:shape>`);
  }
  return [
-  {name:`xl/comments${number}.xml`,data:`<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>${officeReviewAuthor}</author></authors><commentList>${comments.join('')}</commentList></comments>`},
+  {name:`xl/comments${number}.xml`,data:`<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>${xml(author?.trim()||officeReviewAuthor)}</author></authors><commentList>${comments.join('')}</commentList></comments>`},
   {name:`xl/drawings/vmlDrawing${number}.vml`,data:`<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
     <v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>
     ${shapes.join('')}</xml>`},
  ];
 }
 
-function sheetXml(sheet:WorkbookSheet,number:number){
+function sheetXml(sheet:WorkbookSheet,number:number,author?:string){
  if(!Array.isArray(sheet.columns)||new Set(sheet.columns).size!==sheet.columns.length||sheet.columns.some(c=>typeof c!=='string'||!c.trim())||!Array.isArray(sheet.rows))throw new Error('Excel列或行数据无效');
  const partCount=new Map<string,number>();
  for(const column of sheet.columns){let count=1;for(const row of sheet.rows){const value=row[column];if(typeof value==='string')count=Math.max(count,Math.ceil(value.length/MAX_CELL));}partCount.set(column,count);}
@@ -99,7 +99,7 @@ function sheetXml(sheet:WorkbookSheet,number:number){
  const pageSetup=sheet.fitOnePageWide?'<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>':'';
  const ns='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
  const rels=links.map(link=>`<Relationship Id="${link.id}" Type="${ns}/hyperlink" Target="${xml(link.target)}" TargetMode="External"/>`);
- const notes=sheet.notes?.length?noteParts(sheet,number):[];
+ const notes=sheet.notes?.length?noteParts(sheet,number,author):[];
  if(notes.length){
   rels.push(`<Relationship Id="notes" Type="${ns}/comments" Target="../comments${number}.xml"/>`,
    `<Relationship Id="vml" Type="${ns}/vmlDrawing" Target="../drawings/vmlDrawing${number}.vml"/>`);
@@ -158,7 +158,7 @@ export function buildXlsx(sheets:WorkbookSheet[],attachment?:AttachmentInfo):Uin
  return buildZip([{name:'[Content_Types].xml',data:contentTypes},{name:'_rels/.rels',data:`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>${links}</Relationships>`},
   ...(properties?.parts.map(({path,data})=>({name:path,data}))??[]),
   {name:'xl/workbook.xml',data:workbook},{name:'xl/_rels/workbook.xml.rels',data:relationships},{name:'xl/styles.xml',data:styles},...sheets.flatMap((sheet,i)=>{
-   const rendered=sheetXml(sheet,i+1);
+   const rendered=sheetXml(sheet,i+1,attachment?.author);
    return [{name:`xl/worksheets/sheet${i+1}.xml`,data:rendered.xml},...rendered.notes,
     ...(rendered.relationships?[{name:`xl/worksheets/_rels/sheet${i+1}.xml.rels`,data:rendered.relationships}]:[])];
   })],properties?.generatedAt);

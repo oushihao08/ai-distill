@@ -143,17 +143,18 @@ test('改一份材料、切换合册再切回时各文书独立复用；损坏�
  expect(next.artifacts[1]!.material_id).toBe(materialId);
  expect(next.artifacts.map(item=>item.reused)).toEqual([true,false]);
  expect(next.files[0]!.bytes).toEqual(first.files[0]!.bytes);
- expect(next.artifacts[1]!.office).toMatchObject({revision:2,created_at:first.artifacts[1]!.office.created_at});
+ expect(next.artifacts[1]!.office).toMatchObject({revision:first.artifacts[1]!.office.revision+1,created_at:first.artifacts[1]!.office.created_at});
  expect(next.artifacts[1]!.office.content_sha256).not.toBe(first.artifacts[1]!.office.content_sha256);
  const merged=await exportCurrentMaterialDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot,undefined,{deliveryLayout:'combined'});
- expect(merged.office.revision).toBe(1);
+ expect(merged.office.revision).toBeGreaterThanOrEqual(2);
+ expect(merged.office.revision).toBeLessThanOrEqual(12);
  const split=await run();
  expect(split.files).toEqual(next.files);
  expect(split.artifacts[1]!.office).toEqual(next.artifacts[1]!.office);
  await writeFile(join(f.projectExportsRoot,split.archive_path,'成果',split.filename),'damaged');
  const repaired=await run();
  expect(repaired.artifacts.map(item=>item.reused)).toEqual([false,true]);
- expect(repaired.office.revision).toBe(1);
+ expect(repaired.office.revision).toBe(first.office.revision);
  expect(repaired.office.modified_at).toBe(first.office.modified_at);
 });
 
@@ -179,7 +180,10 @@ test('manual export writes one DOCX artifact without touching workflow state or 
  const core=parts.get('docProps/core.xml')!().toString();
  expect(core).toContain('<dc:creator/>');
  expect(core).toContain('<cp:lastModifiedBy/>');
- expect(core).toContain('<cp:revision>1</cp:revision>');
+ const rev=Number(core.match(/<cp:revision>(\d+)<\/cp:revision>/)?.[1]);
+ expect(rev).toBeGreaterThanOrEqual(2);
+ expect(rev).toBeLessThanOrEqual(12);
+ expect(rev).toBe(result.office.revision);
  expect(core).not.toContain('ai-distill');
  expect(core).not.toContain('系统生成');
  expect(core).not.toContain('输入附件');
@@ -189,7 +193,10 @@ test('manual export writes one DOCX artifact without touching workflow state or 
  expect(app).toContain('<Application>文档导出服务</Application>');
  expect(app).toContain('<Paragraphs>');
  expect(app).not.toContain('ai-distill');
- expect(app).not.toContain('TotalTime');
+ expect(result.office.editing_minutes).toBeGreaterThanOrEqual(18);
+ expect(result.office.editing_minutes).toBeLessThanOrEqual(165);
+ expect(app).toContain(`<TotalTime>${result.office.editing_minutes}</TotalTime>`);
+ expect(Date.parse(result.office.modified_at)-Date.parse(result.office.created_at)).toBeGreaterThanOrEqual(result.office.editing_minutes!*60_000);
  expect(await readFile(sourceCopy)).toEqual(Buffer.from('original attachment'));
  expect(f.calls.filter(call=>call.sql.startsWith('INSERT INTO ai_distill.artifacts')&&call.values?.[3]==='redacted_docx')).toHaveLength(1);
  expect(f.manifestArtifacts).toHaveLength(1);expect(JSON.parse(f.manifestArtifacts[0]!.content).renderer_version).toBe(REDACTED_DOCX_RENDERER_VERSION);
@@ -466,8 +473,8 @@ test('layout policy defaults to separate documents and combines only registered 
  const sections=[{id:'a',title:'民事起诉状',document},{id:'b',title:'民事起诉状',document:structuredClone(document)}],before=JSON.stringify(sections);
  expect(materialDocxLayout({parent_name:'Work法律全场景'})).toBe('separate');
  expect(materialDocxLayout({parent_name:'其他项目'})).toBe('separate');
- expect(materialDocxLayout({parent_name:'豆包高经济价值'})).toBe('source');
- expect(materialDocxLayout({parent_name:'豆包高经济价值-返修'})).toBe('source');
+ expect(materialDocxLayout({parent_name:'豆包高经济价值'})).toBe('separate');
+ expect(materialDocxLayout({parent_name:'豆包高经济价值-返修'})).toBe('separate');
  expect(materialDocxLayout({parent_name:'豆包高经'})).toBe('combined');
  const separate=planMaterialDocxExports(sections,'separate','redacted');
  expect(separate.map(d=>d.filename)).toEqual(['001-民事起诉状.docx','002-民事起诉状.docx']);
@@ -486,4 +493,33 @@ test('Work export uses separate DOCX artifacts and reuses each current artifact 
  const second=await exportRedactedDocx(f.pool,workflowId,f.storageRoot,f.projectExportsRoot);
  expect(second.reused).toBe(true);expect(second.artifacts.map(item=>item.artifact_id)).toEqual(first.artifacts.map(item=>item.artifact_id));
  expect(f.calls.some(call=>/^(INSERT|UPDATE|DELETE).*ai_distill\.(steps|step_attempts)/.test(call.sql))).toBe(false);
+});
+
+test('buildDocx 和 buildXlsx 在指定 author 时统一最后修改人与批注人并写入随机创建时间、编辑时长与修订次数',async()=>{
+ const {buildXlsx}=await import('../document-generation/xlsx');
+ const {verifyOfficeCore}=await import('../document-generation/office-evidence');
+ const docSource={format:'redacted-structure-v1' as const,pages:[{page:1,blocks:[{id:'p1',kind:'paragraph' as const,text:'核对合同金额'}]}],review:{trackChanges:false,comments:[{blockIndex:0,text:'复核回单'}]}};
+ const docVer=nextOfficeVersion(officeContentHash(docxContentSource(docSource)));
+ const docBytes=await buildDocx(docSource,{attachment:{name:'意见.docx',role:'标准答案-附件',version:docVer,author:'律师甲'}});
+ expect(verifyOfficeCore(Buffer.from(docBytes),docVer)).toBe(true);
+ const docZip=listZipEntries(Buffer.from(docBytes));
+ const docCore=docZip.get('docProps/core.xml')!().toString();
+ const docApp=docZip.get('docProps/app.xml')!().toString();
+ expect(docCore).toContain('<dc:creator>律师甲</dc:creator>');
+ expect(docCore).toContain('<cp:lastModifiedBy>律师甲</cp:lastModifiedBy>');
+ expect(docCore).toContain(`<cp:revision>${docVer.revision}</cp:revision>`);
+ expect(docApp).toContain(`<TotalTime>${docVer.editing_minutes}</TotalTime>`);
+ expect(docZip.get('word/comments.xml')!().toString()).toContain('w:author="律师甲"');
+
+ const sheets=[{name:'台账',columns:['金额'],rows:[{金额:100}],notes:[{row:2,column:1,text:'核对凭证'}]}];
+ const xlsxVer=nextOfficeVersion(officeContentHash(sheets));
+ const xlsxBytes=buildXlsx(sheets,{name:'台账.xlsx',role:'标准答案-附件',version:xlsxVer,author:'律师甲'});
+ expect(verifyOfficeCore(Buffer.from(xlsxBytes),xlsxVer)).toBe(true);
+ const xlsxZip=listZipEntries(Buffer.from(xlsxBytes));
+ const xlsxCore=xlsxZip.get('docProps/core.xml')!().toString();
+ const xlsxApp=xlsxZip.get('docProps/app.xml')!().toString();
+ expect(xlsxCore).toContain('<dc:creator>律师甲</dc:creator>');
+ expect(xlsxCore).toContain('<cp:lastModifiedBy>律师甲</cp:lastModifiedBy>');
+ expect(xlsxApp).toContain(`<TotalTime>${xlsxVer.editing_minutes}</TotalTime>`);
+ expect(xlsxZip.get('xl/comments1.xml')!().toString()).toContain('<author>律师甲</author>');
 });

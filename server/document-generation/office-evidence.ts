@@ -36,6 +36,21 @@ export function sourceOfficeTimes(bytes:Buffer) {
   }
 }
 
+/** 读取办公软件实际保存的版本，源文件时间查询不受此处修订号要求影响。 */
+export function savedOfficeVersion(bytes:Buffer) {
+  const xml=readCore(bytes);
+  if(!xml)return;
+  const revision=Number(xml.match(/<cp:revision>(\d+)<\/cp:revision>/)?.[1]);
+  const {created_at,modified_at}=coreTimes(xml);
+  if(created_at && modified_at && modified_at>=created_at && Number.isSafeInteger(revision) && revision>0){
+    const app=listZipEntries(bytes,256*1024).get('docProps/app.xml')?.().toString('utf8');
+    const totalMatch=app && !app.includes('<!') ? app.match(/<TotalTime>(\d+)<\/TotalTime>/) : null;
+    const editingMinutes=totalMatch ? Number(totalMatch[1]) : undefined;
+    const hasEditingMinutes=editingMinutes!==undefined && Number.isSafeInteger(editingMinutes) && editingMinutes>=0;
+    return {created_at,modified_at,revision,...(hasEditingMinutes?{editing_minutes:editingMinutes}:{})};
+  }
+}
+
 /** 核对归档字节内 core.xml 的修订号与创建/修改时间同清单回执一致。 */
 export function verifyOfficeCore(bytes:Buffer, expected:OfficeVersion, propertiesVersion=OFFICE_PROPERTIES_VERSION):boolean {
   const xml=readCore(bytes);
@@ -43,6 +58,10 @@ export function verifyOfficeCore(bytes:Buffer, expected:OfficeVersion, propertie
   const revision=Number(xml.match(/<cp:revision>(\d+)<\/cp:revision>/)?.[1]);
   const {created_at,modified_at}=coreTimes(xml);
   if (created_at!==expected.created_at || modified_at!==expected.modified_at || revision!==expected.revision) return false;
+  if (expected.editing_minutes!==undefined) {
+    const app=listZipEntries(bytes,256*1024).get('docProps/app.xml')?.().toString('utf8');
+    if (!app || app.includes('<!') || !app.includes(`<TotalTime>${expected.editing_minutes}</TotalTime>`)) return false;
+  }
   // 历史回执中的来源时间须与旧版文件吻合。v3 起仅在私有回执保存。
   if (propertiesVersion<3 && expected.source_finished_at!==undefined) {
     const custom=listZipEntries(bytes,256*1024).get('docProps/custom.xml')?.().toString('utf8');

@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os';
 import { packLocalQuestion } from '../../../../cli/feishu-local-pack';
 import { sha256Hex } from '../../../../cli/shared';
 import { buildDocx as renderDocx } from '../../../../server/document-generation/docx';
+import { boundDelivery,officeDelivery } from '../../../../server/document-generation/office-delivery';
+import { listZipEntries } from '../../../../server/materials/raw-package-inspector';
 import {
   buildInputDelivery,
   exportReferences,
@@ -86,8 +88,8 @@ test('返修只采用能对上成功出题记录的时间，历史重选和缺�
   expect(referenceSourceTime({finished_at:'2025-01-10T00:00:00.000Z'},[success])).toBeUndefined();
   expect(referenceSourceTime({},[])).toBeUndefined();
 });
-test('传统台账 PDF 默认按项目分件，显式合册才选混合卷',()=>{
-  expect(materialPdfArgs(WF_ID,'out',false).slice(7)).toEqual(['--mode','image','--out-dir','out','--json']);
+test('传统台账 PDF 默认按脱敏分类逐份输出（无分册），显式 --combined 输出单文件混合卷',()=>{
+  expect(materialPdfArgs(WF_ID,'out',false).slice(7)).toEqual(['--mode','hybrid','--out-dir','out','--json']);
   expect(materialPdfArgs(WF_ID,'out',true).slice(7)).toEqual(['--mode','hybrid','--combined','--out-dir','out','--json']);
 });
 test('分件收件按导出回执顺序，拒绝缺件、额外件和重名', async () => {
@@ -107,6 +109,45 @@ test('分件收件按导出回执顺序，拒绝缺件、额外件和重名', as
     await rm(dir,{recursive:true,force:true});
   }
 });
+test('已绑定旧题的标答和完整文本补件均署名，换作者后拒绝原缓存',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'bound-export-'));
+  const store=join(root,'private');
+  const workflow='926a10a6-1147-47e3-9e0e-86c083039206';
+  const bind=(author:string)=>officeDelivery(store,{action:'set',bindings:[{workflow,author}]});
+  try{
+    expect(await boundDelivery(workflow,store)).toBeUndefined();
+    await bind('样例甲');
+    const binding=await boundDelivery(workflow,store);
+    expect(binding).toBeDefined();
+    const specs=[{name:'意见.docx',paragraphs:[1],pdf:false}];
+    const render=()=>exportReferences(root,'v1','核对意见',specs,true,'2024-01-01T00:00:00.000Z',binding);
+    const files=await render();
+    expect(files).toHaveLength(2);
+    for(const file of files){
+      const parts=listZipEntries(await readFile(file.path));
+      const core=parts.get('docProps/core.xml')!().toString();
+      expect(core).toContain('<dc:creator>样例甲</dc:creator>');
+      expect(core).toContain('<cp:lastModifiedBy>样例甲</cp:lastModifiedBy>');
+      expect(core).not.toContain('ai-distill 文档处理程序');
+      const rev=Number(core.match(/<cp:revision>(\d+)<\/cp:revision>/)?.[1]);
+      expect(rev).toBeGreaterThanOrEqual(2);
+      expect(rev).toBeLessThanOrEqual(12);
+      const created=Date.parse(core.match(/<dcterms:created[^>]*>([^<]+)<\/dcterms:created>/)?.[1]??'');
+      const modified=Date.parse(core.match(/<dcterms:modified[^>]*>([^<]+)<\/dcterms:modified>/)?.[1]??'');
+      expect(Number.isFinite(created)&&Number.isFinite(modified)&&created<modified).toBe(true);
+      const app=parts.get('docProps/app.xml')!().toString();
+      const totalTime=Number(app.match(/<TotalTime>(\d+)<\/TotalTime>/)?.[1]);
+      expect(totalTime).toBeGreaterThanOrEqual(18);
+      expect(totalTime).toBeLessThanOrEqual(165);
+      expect(modified-created).toBeGreaterThanOrEqual(totalTime*60*1000);
+    }
+    expect(await render()).toEqual(files);
+    await bind('样例乙');
+    await expect(render()).rejects.toThrow('绑定已变化');
+  }finally{
+    await rm(root,{recursive:true,force:true});
+  }
+},60000);
 test('标答私有回执绑定每份 Office 与补件，重复导出复用，拒绝错版属性和派生关系',async()=>{
   const dir = await mkdtemp(join(tmpdir(), 'reference-receipt-'));
   try {
@@ -119,15 +160,21 @@ test('标答私有回执绑定每份 Office 与补件，重复导出复用，拒
     const receipt = join(dir,'.reference-files.json');
     const saved = JSON.parse(await readFile(receipt,'utf8'));
     for (const file of saved.files) {
-      expect(file.office).toMatchObject({source_finished_at:source,revision:1});
+      expect(file.office).toMatchObject({source_finished_at:source});
+      expect(file.office.revision).toBeGreaterThanOrEqual(2);
+      expect(file.office.revision).toBeLessThanOrEqual(12);
+      expect(file.office.editing_minutes).toBeGreaterThanOrEqual(18);
+      expect(file.office.editing_minutes).toBeLessThanOrEqual(165);
+      expect(Date.parse(file.office.created_at)).toBeLessThan(Date.parse(file.office.modified_at));
       expect(file.office.content_sha256).toHaveLength(64);
     }
     expect(await render()).toEqual(files);
     expect(() => resumeReferences(dir,'v1',files.map(f=>f.name),'2024-02-01T00:00:00.000Z')).toThrow('来源版本');
-    saved.files[0].office.revision = 2;
+    const origRev = saved.files[0].office.revision;
+    saved.files[0].office.revision = origRev + 1;
     await writeFile(receipt,JSON.stringify(saved));
     await expect(render()).rejects.toThrow('属性与回执');
-    saved.files[0].office.revision = 1;
+    saved.files[0].office.revision = origRev;
     const pdf = Buffer.from('%PDF-1.7');
     await writeFile(join(dir,'ref','意见.pdf'),pdf);
     saved.files[1] = {name:'意见.pdf',sha256:sha256Hex(pdf),derived_from:{name:'意见.docx',sha256:'invalid'}};

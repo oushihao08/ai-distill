@@ -5,7 +5,13 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 
 # ai-distill 工作流操作规则
 
-交付时需要独立登记真实人员或无界面处理副本，见[作者与交付副本](../cli/README.md#作者与交付副本)。仅在本地交付按需启用，人员分工不代表已审核。`retained` 只表示保留原文件字节。按件完善标答属性时，由交付 Agent 阅读审定题目和对应附件拟定标题、主题和用途，按[操作规则](../toolSkills/feishu-operations/SKILL.md)写入计划并核验。
+豆包普通与返修的[附件署名与修订流程](../projects/豆包高经济价值/附件署名与修订流程.md)支持独立调用。已有文件走 `feishu office-process`，结构化题包走 `feishu local-pack`。按回执 `processing_session` 核对实际处理记录与修订，保留原件和私有审改稿。
+
+需要查看标答正文实际修订时，从 `office-process` 或 `local-pack --office-dir` 回执的 `documents[].tracked_copy` 取私有全文。只改属性或批注时此项为空，禁止为凑修订改变正文。
+
+只查交付附件属性时用 `feishu local-review --metadata-only`，需要关联私有处理记录时追加 `--office-receipt`。本人复核用 `--expert-sheet`，另存填写版后用 `--review-file`。保留实际来源，旧审阅结论不得跨版本沿用。见[附件复核](../cli/README.md#附件复核)。
+
+豆包法律结构化分件在定稿时保存可公开标题、主题和用途。交付时核对工作流及署名授权，缺失的业务字段和须确认的身份一次汇总。已获准署名时按[操作规则](../toolSkills/feishu-operations/SKILL.md)执行 `--render-answers --use-bound-author`。真实人员登记见[作者与交付副本](../cli/README.md#作者与交付副本)，人员分工不代表已审核。`retained` 只表示保留原文件字节。
 
 豆包本地快照需要附件复核时用 [feishu local-review](../cli/README.md#附件复核)。按件区分 Office 声明属性、文件内修订和系统对照稿。复核库含历史敏感内容，须隔离保存，禁止作为提交件、专家签审凭据或送测输入。
 
@@ -85,18 +91,27 @@ ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/RE
 
 - **通道隔离**：`agent`（`redact`/`prepare`/步骤4/`queued_subruns`）；`api`（提取、显式 `api_settings` 脱敏/整理，槽不互转）；`web`（6槽 `--web`）；`offline`（CLI zip 作业台）；`remote`（旧工作流材料处理）。
 - **双源建题与多垂类 Skill**：`DOC/WPS/OFD` 或超限 PDF 先跑 `library files prepare`，再走 `library import`。查期次处理模式（`aliases`/`original`）：① 数据库单包/组合包用 `project materials onboard`、`library bundle create` + `load-bundle` + `bundle-question` 或 `dispatch pipeline --packages|--count|--bundles`（**Work 固定一包一题**）；② 原件免 OCR 直通用 `project materials direct-question --source-dir` 或 `dispatch pipeline --source-dirs`；③ 多垂类显式传 `--skill-path <legal|life_science|manufacturing>`（`projects/阿里ALE/skill/` 为冻结 v1 兼容目录，Order v2 必传垂类短名）。
-- **核对单件版本**：材料生成结果读 `artifacts[].office`，豆包归档回执读 `metadata.office_versions`。同批同秒可正常发生，核对版本时分别看内容摘要与实物 SHA-256。 查看题版、分件来源与实际封包时间时，分别读 `metadata.authoring_finished_at`、`metadata.office_versions[].office.source_finished_at` 和 `metadata.packaged_at`。 标答回执 `metadata.office_properties_version` 为 3 时，来源完成时间仅在私有回执，自动生成件的作者与最后修改者留空。
-- **交付前与交付期通用零空白材料导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可随时导出紧凑无大片留白的文书分件/合册 DOCX 或 PDF（`image` 图像 PDF / `hybrid` 流式矢量+裁剪扫描页混合卷）：
+- **核对单件版本**：材料生成结果读 `artifacts[].office`，豆包归档回执读 `metadata.office_versions`。同批同秒可正常发生，核对版本时分别看内容摘要与实物 SHA-256。查看题版、分件来源与实际封包时间时，分别读 `metadata.authoring_finished_at`、`metadata.office_versions[].office.source_finished_at` 和 `metadata.packaged_at`。标答回执 `metadata.office_properties_version` 为 3 时，来源完成时间仅在私有回执；未绑定作者的自动生成件留空作者与最后修改者，绑定作者的豆包步骤 8（`renderBoundReferences`）与 `office-process`/`local-pack` 统一将 `creator`、`lastModifiedBy` 及 DOCX/XLSX 批注人设为绑定作者，并在导出前同步写入随机 `created < modified`、`TotalTime`（`18–165`）与 `revision`（`2–12`），与材料纯净化（`v17`）在交付链路一并生效。
+- **交付前与交付期通用零空白材料导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可随时导出紧凑无大片留白的文书分件/合册 DOCX 或按脱敏分类逐份 `<文书名>.pdf`（无分册；显式 `--combined` 合并为单文件 `案卷材料.pdf`；`--mode image` 分册已废弃，仅保留显式参数兼容）：
   ```sh
   bun run ai-distill workflow material-docx generate --workflow <UUID> [--combined] [--out-dir <新目录>] --json
-  bun run ai-distill workflow material-pdf generate --workflow <UUID> [--mode image|hybrid] [--combined] [--out-dir <新目录>] --json
+  bun run ai-distill workflow material-pdf generate --workflow <UUID> [--mode hybrid|image] [--combined] [--out-dir <新目录>] --json
   ```
-- **统一材料纯净化（自动生效 + 主动调用）**：
+- **统一材料纯净化（自动生效 + 零重启独立 CLI 调用）**：
   - **自动走**：① **提取完**（`storeExtractedDocument`，含普通提取 / MinerU / GLM-OCR）自动清理确定性 OCR 噪声并留原始副本与坐标审计；② **脱敏完**（`compileAgentTextMaterialPlan`，含 Agent / API / 离线三通道）自动对脱敏后字段与整页做确定性纯净化加固；③ 步骤 4 非 `db_text` 锁定文本挂载与材料 DOCX/PDF 导出自动兜底净化。
-  - **主动用**（排查存量历史包、本地目录或导出前独立核查，不改原件与冻结快照）：
+  - **主动用（无需重启 API/Worker，不改原件或数据库）**：默认干跑仅输出审计 JSON 报告；显式传 `--out <新文件>` 或 `--out-dir <新目录>` 才独占新建写出（`0600`/`0700`，防覆盖，`--out-dir` 附 `purify-report.json`）。支持 `--drop-english-paragraphs`（去整段英文）、`--strip-all-fences`（一次性剥离全部围栏行；合法 `<=65536` 字符且 `<=200` 行的 JSON 对象/数组剥围栏后仍受保护幂等，勿对已剥围栏非 JSON 代码重复执行）、`--json`（`stdout` 为纯净 JSON）：
     ```sh
+    # 1. 本地文件或目录
     bun run ai-distill library purify --in <文件或目录> [--out <新文件> | --out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
-    bun run ai-distill library purify (--redaction <UUID> | --project <UUID>) [--limit N] [--out-dir <新目录>] --json
+    # 2. 单材料包（自动定位最新可用脱敏版本）
+    bun run ai-distill library purify --package <包UUID> [--out <新文件> | --out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
+    # 3. 单脱敏版本
+    bun run ai-distill library purify --redaction <脱敏UUID> [--out <新文件> | --out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
+    # 4. 按入库批次或全库批量（支持 --q 关键词与 --limit N；仅可用 --out-dir）
+    bun run ai-distill library purify --source-batch <批次名> [--q <关键词>] [--limit N] [--out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
+    bun run ai-distill library purify --all [--source-batch <批次名>] [--q <关键词>] [--limit N] [--out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
+    # 5. 按期次已加载材料批量（仅处理有 selected_redaction_id 的脱敏版本）
+    bun run ai-distill library purify --project <期次UUID> [--limit N] [--out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
     ```
 - **轻量分页（严禁拉全表）**：`workflow ids --project <UUID>`（`/workflow-ids?kind=question&page=1&page_size=500`）、`question list --limit 200`、`/workflows/:id?view=status`、`workflow status`（<=100/批）、`dispatch show --summary`、`attempt wait`（默认 `view=status`）、`library prepare list --summary-only`、`library redaction show --metadata-only`。
 

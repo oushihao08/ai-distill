@@ -13,8 +13,10 @@ test('document summary omits body; single-file preview verifies structure and te
  expect(queries.at(-1)?.values).toEqual(['revision','job','file']);
 });
 test('redaction preview rejects changed content and hides storage identity',async()=>{
- let content='合成正文';const pool={query:async()=>({rows:[{id:'r',text_content:content,sha256:hash('合成正文')}]})} as any;
- expect(await readLibraryRedactionPreview(pool,'r')).toEqual({id:'r',markdown:'合成正文'});
+ let content='合成正文';const queries:string[]=[];
+ const pool={query:async(sql:string)=>{queries.push(sql);return{rows:[{id:'r',package_name:'测试材料包',text_content:content,sha256:hash('合成正文')}]};}} as any;
+ expect(await readLibraryRedactionPreview(pool,'r')).toEqual({id:'r',package_name:'测试材料包',markdown:'合成正文'});
+ expect(queries[0]).toContain('p.name AS package_name');
  content='改变后的正文';await expect(readLibraryRedactionPreview(pool,'r')).rejects.toThrow('摘要校验失败');
 });
 test('single-file redaction preview skips whole-package markdown blob while verifying index digest',async()=>{

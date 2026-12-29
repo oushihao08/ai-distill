@@ -193,3 +193,26 @@ test('Siriser确认包ZIP显式标记UTF-8中文路径',async()=>{
   expect(names).toContain(relativeName);
  }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('Work确认稿与五件套 input_files DOCX 在渲染前自动清除 OCR 噪声并保留正文金额',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'siriser-purify-'));
+ try{
+  const noisy='本案应付本金 50000 元\n[Code Image]\n(No text to output)\nThe image contains a barcode. Therefore, the correct OCR output is an empty string.';
+  const instruction={background:'甲委托律师核对附件材料。',requests:['给出审查意见'],baseline_date:'2021-03-16',hard_constraints:['仅基于在卷材料']};
+  const deliverables=[{id:'D1',path:'意见.docx',format:'docx',description:'审查意见',required:true}];
+  const input:any={
+   title:'纯净化测试',workflow_id:'wf-purify',source_digest:'c'.repeat(64),delivery_digest:'d'.repeat(64),question_version:'q1',rubric_version:'r1',
+   question:{content_contract:'work_legal_v1',task_name:'纯净化审查',task_type:'F2 审查审核',question:renderWorkInstruction(instruction,deliverables),task_metadata:{instruction,scenario:'LS02 证据审查',target_level:'L2',capabilities:['证据评估'],professional_knowledge:['证据规则'],vl_dependency:false,source_note:'合成来源',generation_note:'记录',tools:[],level_basis:{documents:[{id:'d1',attachment_id:'a',locator:'第1页',description:'证据'}],necessary_steps:['审查'],estimated_hours:1,explanation:'测试'}},content_status:{status:'complete',issues:[]},deliverables,reference_outputs:[{deliverable_id:'D1',content:'意见正文',sheets:[]}],input_files:[{attachment_id:'a',name:'附件1',description:'材料'}],research_records:[{id:'s1',query:'规则',source_url:null,source_title:'未取得',version:'待核',findings:'未采用',verification_status:'unverified',supports:[]}],rubric:Array.from({length:30},(_,i)=>({id:`R2-P${i+1}`,metadata:{statement:'条件',score:3,dimension:'2-交付物内容质量/Q1事实与证据梳理准确性',evaluated_files:['意见.docx'],trigger_count:null}}))},
+   attachments:[{name:'附件1',text:noisy,material_mode:'redacted'}],
+  };
+  const res=await generator.generateSiriserConfirmation(root,input,{expertName:'测试',date:'20261229'});
+  const files=await readdir(join(res.directory,'input_files'));
+  const proc=Bun.spawn(['unzip','-p',join(res.directory,'input_files',files[0]!), 'word/document.xml'],{stdout:'pipe',stderr:'pipe'});
+  const xml=await new Response(proc.stdout).text();
+  expect(await proc.exited).toBe(0);
+  expect(xml).toContain('50000');
+  expect(xml).not.toContain('Code Image');
+  expect(xml).not.toContain('No text to output');
+  expect(xml).not.toContain('correct OCR output');
+ }finally{await rm(root,{recursive:true,force:true});}
+});

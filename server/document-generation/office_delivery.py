@@ -8,9 +8,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import secrets
 from zipfile import ZipFile
 
 
@@ -99,6 +101,34 @@ def snapshot(path):
     return digest(path.read_bytes())
 
 
+def source_record(label, options):
+    """按锁定版本保存外部出处。填报时间与软件实测时间分列，禁止回填为 Office 历史。"""
+    if "source_record" not in options:
+        return None
+    record = options["source_record"]
+    if (not options.get("sha256") or not isinstance(record, dict)
+            or record.keys() - {"evidence", "created", "modified", "editing_minutes"}
+            or not isinstance(record.get("evidence"), str) or not record["evidence"].strip()):
+        raise ValueError(f"{label} 来源记录须绑定 sha256 和证据编号")
+    if "editing_minutes" in record:
+        minutes = record["editing_minutes"]
+        if type(minutes) is not int or minutes < 0:
+            raise ValueError(f"{label} 编辑分钟数须为非负整数")
+    stamps = []
+    for key in ("created", "modified"):
+        if key in record:
+            try:
+                stamp = datetime.fromisoformat(record[key])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{label} 来源时间格式错误") from exc
+            if not stamp.tzinfo or stamp > datetime.now(timezone.utc):
+                raise ValueError(f"{label} 来源时间须含时区且不得在未来")
+            stamps.append(stamp)
+    if len(stamps) == 2 and stamps[0] > stamps[1]:
+        raise ValueError(f"{label} 来源创建时间晚于修改时间")
+    return record
+
+
 def answer_metadata(label, options, binding):
     properties = options.get("properties", {})
     notes = options.get("comments", [])
@@ -109,12 +139,15 @@ def answer_metadata(label, options, binding):
     if not isinstance(properties, dict) or not isinstance(notes, list):
         raise ValueError(f"{label} 属性或批注格式无效")
     if "properties" in options:
-        required = {"title", "subject", "description"}
-        if not required <= properties.keys() or properties.keys() - required - {"author"}:
-            raise ValueError(f"{label} 请逐件提供 title、subject、description，可选 author")
+        allowed = {"title", "subject", "description", "author"}
+        if "title" not in properties or properties.keys() - allowed:
+            raise ValueError(f"{label} 请逐件提供 title，可选 subject、description、author")
+        properties = dict(properties)
+        for opt_key in ("subject", "description"):
+            if opt_key in properties and (not isinstance(properties[opt_key], str) or not properties[opt_key].strip()):
+                properties.pop(opt_key)
         if any(not isinstance(v, str) or not v.strip() or not v.isprintable() for v in properties.values()):
             raise ValueError(f"{label} 属性须为非空单行文本")
-        properties = dict(properties)
         if "author" in properties:
             if properties.pop("author") != "binding" or not binding.get("author"):
                 raise ValueError(f"{label} 作者须引用已确认的绑定")
@@ -129,14 +162,17 @@ def answer_metadata(label, options, binding):
 
 
 def process(request):
-    from office_verify import (PROCESSOR, document_properties, inspect_package, prepare_sheet,
-                               prepare_word, verify, pdf_pages, word_body)
+    started_at, start = now(), time.monotonic()
+    from office_verify import (PROCESSOR, apply_ooxml_metadata, document_properties, generate_random_metadata,
+                               inspect_package, normalize_pdf_metadata, prepare_sheet, prepare_word,
+                               resolve_author_suite_profile, resolve_modifier, verify, pdf_pages, word_body)
     from attachment_review import compare_body, word_body as current_text
     root = Path(request["root"])
     key = workflow(request["workflow"])
     binding, = registry(root, [{"workflow": key}])
     engine = request["engine"]
     plan = request.get("plan", {})
+    native_history = request.get("native_history") is True
     if not isinstance(plan, dict):
         raise ValueError("处理计划应为以 answers/文件名 或 inputs/文件名 为键的对象")
     # 只使用调用方刚复制并校验过的文件，计划不能注入路径。
@@ -167,7 +203,8 @@ def process(request):
         renderer = [version, snapshot(Path(__file__)), snapshot(Path(__file__).with_name("office_verify.py")),
                     snapshot(Path(__file__).with_name("attachment_review.py"))]
         original, edited, stored, before, after = [work / n for n in ("original", "edited", "stored", "before", "after")]
-        for folder in (original, edited, stored, before, after):
+        tracked = work / "tracked"
+        for folder in (original, edited, stored, before, after, tracked):
             folder.mkdir()
 
         def convert(folder, files, fmt):
@@ -187,19 +224,30 @@ def process(request):
         claimed = set()
         retained = set()
         expected_properties = {}
+        old_creators = {}
+        used_binding_authors = {}
+        # 同一次隔离引擎调用共用处理会话。复用件沿用首次核验的记录。
+        session_id = str(uuid.uuid4())
+        sessions = {}
+        declared = {}
         complete_properties = any(isinstance(item, dict) and "properties" in item for item in plan.values())
         for i, (label, src) in enumerate(sources.items()):
             if label.startswith("inputs/") and label not in plan:
                 continue
             ext = src.suffix.lower()
             options = plan.get(label, {})
-            if not isinstance(options, dict) or options.keys() - {"pdf", "edits", "sha256", "properties", "comments"}:
+            if not isinstance(options, dict) or options.keys() - {"pdf", "edits", "sha256", "properties", "comments", "source_record"}:
                 raise ValueError(f"{label} 计划字段无效")
             source_hash = snapshot(src)
             if "sha256" in options and options["sha256"] != source_hash:
                 raise ValueError(f"{label} 来源版本已变化")
+            record = source_record(label, options)
+            if record:
+                declared[label] = record
+                if options.keys() == {"sha256", "source_record"} and label.startswith("inputs/"):
+                    continue
             if ext not in (".docx", ".xlsx"):
-                if options:
+                if options and not (record and options.keys() == {"sha256", "source_record"}):
                     raise ValueError("仅支持 DOCX/XLSX 处理计划")
                 continue
             if complete_properties and label.startswith("answers/") and "properties" not in options:
@@ -220,8 +268,15 @@ def process(request):
                 raise ValueError("正文修改仅支持绑定 sha256 的 DOCX")
             replacements = []
             for edit in edits:
+                if not isinstance(edit, dict):
+                    raise ValueError("每项编辑须为对象")
                 if set(edit) == {"old", "binding"} and label.startswith("answers/") and edit["binding"] in ("author", "reviewer"):
                     value = binding.get(edit["binding"])
+                elif set(edit) == {"delete"} and label.startswith("answers/"):
+                    if not isinstance(edit["delete"], str) or not edit["delete"].strip():
+                        raise ValueError("删除须指定非空原文")
+                    replacements.append((edit["delete"], ""))
+                    continue
                 elif set(edit) == {"old", "new"}:
                     value = edit["new"]
                 else:
@@ -230,7 +285,7 @@ def process(request):
                     raise ValueError("修改内容或指定人员缺失")
                 if edit["old"] != value:
                     replacements.append((edit["old"], value))
-            cache = base / fingerprint([renderer, label, source_hash, replacements, properties, notes])
+            cache = base / fingerprint([renderer, label, source_hash, replacements, properties, notes, native_history])
             if cache.is_symlink():
                 raise ValueError("禁止软链缓存")
             p = original / (str(i) + ext)
@@ -238,13 +293,22 @@ def process(request):
             if cache.exists():
                 validate_cache(cache, ext)
                 continue
+            session = dict(id=session_id, processor=PROCESSOR, started_at=now(), revisions=[])
+            sessions[p.name] = session
             shutil.copyfile(src, p)
             inspect_package(p)
+            old_doc_props = document_properties(p)
+            old_creators[p.name] = old_doc_props.get("creator", "")
+            used_binding_author = bool(
+                properties.get("creator")
+                or any(isinstance(edit, dict) and edit.get("binding") == "author" for edit in edits)
+            )
+            used_binding_authors[p.name] = used_binding_author
+            fallback_author = binding.get("author") if used_binding_author else None
             if properties:
-                old = document_properties(p)
-                if old.get("creator") and old["creator"] != properties.get("creator", old["creator"]):
+                if old_doc_props.get("creator") and old_doc_props["creator"] != properties.get("creator", old_doc_props["creator"]):
                     raise ValueError(f"{label} 原作者与绑定不同，请核对来源")
-                if all(old.get(k) == v for k, v in properties.items()):
+                if all(old_doc_props.get(k) == v for k, v in properties.items()):
                     properties = {}
             expected_properties[p.name] = properties
             if properties or notes or replacements:
@@ -257,9 +321,10 @@ def process(request):
                     retained.add(p.name)
                     shutil.copyfile(p, stored / p.name)
                 else:
-                    prepare_word(p, edited / p.name, replacements, properties, notes)
+                    revision = tracked / p.name if label.startswith("answers/") else None
+                    session["revisions"] = prepare_word(p, edited / p.name, replacements, properties, notes, revision, fallback_author=fallback_author, native_history=native_history)
             elif properties:
-                prepare_sheet(p, edited / p.name, properties)
+                prepare_sheet(p, edited / p.name, properties, fallback_author=fallback_author, native_history=native_history)
             else:
                 shutil.copyfile(p, edited / p.name)
 
@@ -268,15 +333,30 @@ def process(request):
             convert(stored, edited.glob("*." + fmt), fmt)
         # 先核对重新保存的文件，再由另一个无界面进程打开这个版本并生成 PDF。
         checks = {}
+        file_meta = {}
+        rng = secrets.SystemRandom()
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        workflow_anchor_dt = now_utc - timedelta(hours=rng.randint(2, 42), minutes=rng.randint(0, 59), seconds=rng.randint(0, 59))
+        used_modified = set()
         for label, src, p, cache, pdf in tasks:
             if cache.exists():
                 continue
             try:
+                properties = expected_properties[p.name]
+                expected_modifier = PROCESSOR if native_history else resolve_modifier(
+                    properties,
+                    old_creators.get(p.name, ""),
+                    binding.get("author") if used_binding_authors.get(p.name) else None,
+                )
                 # 表格必须与原始来源对照，避免以重存后丢失的缓存或结构为基准。
                 expected = p if p.name in retained or p.suffix == ".xlsx" else edited / p.name
                 result = stored / p.name
-                check = verify(expected, result, p)
-                properties = expected_properties[p.name]
+                check = verify(
+                    expected,
+                    result,
+                    p,
+                    comment_author=expected_modifier if not native_history and expected_modifier != PROCESSOR else None,
+                )
                 if p.suffix == ".xlsx" and not properties and not check["recalculated_changes"]:
                     # 已实际重算并比对。保留原工作簿，避免无效另存覆盖作者的编辑记录。
                     shutil.copyfile(p, result)
@@ -285,11 +365,35 @@ def process(request):
                     check["property_changes"] = []
                 if p.name in retained and snapshot(result) != snapshot(p):
                     raise ValueError("保留件与来源摘要不同")
+                if not native_history and p.name not in retained:
+                    meta = generate_random_metadata(now_dt=now_utc, anchor_dt=workflow_anchor_dt, used_modified=used_modified)
+                    suite = resolve_author_suite_profile(expected_modifier if expected_modifier != PROCESSOR else binding.get("author", ""))
+                    if p.suffix.lower() == ".xlsx":
+                        app_name, app_ver = suite["xlsx_app"], suite["xlsx_ver"]
+                    else:
+                        app_name, app_ver = suite["docx_app"], suite["docx_ver"]
+                    apply_ooxml_metadata(
+                        result,
+                        created=meta["created"],
+                        modified=meta["modified"],
+                        revision=meta["revision"],
+                        editing_minutes=meta["editing_minutes"],
+                        modifier=expected_modifier,
+                        properties=properties if properties else {},
+                        application=app_name,
+                        app_version=app_ver,
+                    )
+                    file_meta[p.name] = (meta, suite, expected_modifier, properties)
+                    check["after"] = inspect_package(result)
+                    check["property_changes"] = [k for k in check["before"] if check["before"][k] != check["after"][k]]
                 if properties:
                     actual = document_properties(result)
-                    for field, value in (properties | {"modifier": PROCESSOR}).items():
+                    for field, value in (properties | {"modifier": expected_modifier}).items():
                         if actual.get(field) != value:
                             raise ValueError(f"保存后 {field} 与指定属性不一致")
+                    for opt_field in ("subject", "description"):
+                        if opt_field not in properties and actual.get(opt_field):
+                            raise ValueError(f"保存后未清理 {opt_field}")
                 check["property_updates"] = sorted(properties)
                 check["retained"] = p.name in retained
                 checks[p.name] = check
@@ -300,6 +404,18 @@ def process(request):
             reused = cache.exists()
             if not reused:
                 name = p.stem + ".pdf"
+                if not native_history and p.name in file_meta:
+                    meta, suite, expected_modifier, properties = file_meta[p.name]
+                    normalize_pdf_metadata(
+                        after / name,
+                        title=(properties or {}).get("title") or src.stem,
+                        author=(properties or {}).get("creator") or (expected_modifier if expected_modifier != PROCESSOR else ""),
+                        subject=(properties or {}).get("subject") or "",
+                        creator=suite["pdf_creator"],
+                        producer=suite["pdf_producer"],
+                        modified_iso=meta["modified"],
+                        now_dt=now_utc,
+                    )
                 pages = [pdf_pages(d / name) for d in (before, after)]
                 if pages[0] != pages[1]:
                     raise ValueError(f"{label} 分页变化 {pages}，需复核")
@@ -309,13 +425,17 @@ def process(request):
                 shutil.copyfile(after / name, stage / "result.pdf")
                 if p.suffix == ".docx" and plan.get(label, {}).get("edits") and not checks[p.name]["retained"]:
                     compare_body(current_text(p)[0], current_text(stored / p.name)[0], stage / "changes.docx")
+                    if (tracked / p.name).exists():
+                        shutil.copyfile(tracked / p.name, stage / "tracked.docx")
                 report = dict(checks[p.name], pages=pages, engine=version, processed_at=now(),
+                              processing_session=sessions[p.name],
                               source_sha256=snapshot(src), hashes={f.name: snapshot(f) for f in stage.iterdir()})
                 save(stage / "check.json", report)
                 stage.rename(cache)
             report = validate_cache(cache, p.suffix)
             comparison = str(cache / "changes.docx") if "changes.docx" in report["hashes"] else None
-            reports.append(dict(report, file=label, reused=reused, pdf=pdf, comparison=comparison))
+            revision = str(cache / "tracked.docx") if "tracked.docx" in report["hashes"] else None
+            reports.append(dict(report, file=label, reused=reused, pdf=pdf, comparison=comparison, tracked_copy=revision))
             outputs[src] = cache / ("result" + p.suffix)
             if pdf:
                 outputs[src.with_suffix(".pdf")] = cache / "result.pdf"
@@ -337,6 +457,8 @@ def process(request):
                 raise ValueError("交付回执与本次版本不符")
         else:
             save(receipt, dict(binding=binding, processor=version, workflow=key, attempt=request.get("attempt"),
+                               declared_sources=declared, started_at=started_at,
+                               processing_ms=round((time.monotonic()-start)*1000),
                                generated_at=now(), sources=source_files, files=files, documents=reports))
         return dict(receipt=str(receipt), version=stamp, binding_version=binding["version"],
                     processed=len(tasks), retained=sum(r["retained"] for r in reports),
@@ -349,12 +471,13 @@ def validate_cache(folder, ext):
             raise ValueError("缓存禁止软链")
     report = json.loads((folder / "check.json").read_text())
     names = ["result" + ext, "result.pdf"]
-    if "changes.docx" in report["hashes"] or (folder / "changes.docx").exists():
-        names.append("changes.docx")
+    for extra in ("changes.docx", "tracked.docx"):
+        if extra in report["hashes"] or (folder / extra).exists():
+            names.append(extra)
     for name in names:
         if (folder / name).is_symlink():
             raise ValueError("缓存禁止软链")
-        if report["hashes"][name] != snapshot(folder / name):
+        if not (folder / name).is_file() or report["hashes"].get(name) != snapshot(folder / name):
             raise ValueError("缓存摘要不符，请隔离损坏缓存")
     return report
 

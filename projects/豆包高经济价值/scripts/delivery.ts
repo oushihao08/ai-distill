@@ -1,7 +1,7 @@
 /**
  * 职责：豆包高经济价值各期共用的归档入口。
  * 关键入口：`deliver()` 在“归档达标题目”时由服务端独立进程调用。
- * 副作用：按声明生成私有 ZIP 和标准下载回执，未声明时只记录附件状况。只写本题成果目录。
+ * 副作用：按声明生成私有 ZIP 和下载回执，已绑定题另记私有 Office 处理回执。
  */
 import {createHash,randomUUID} from 'node:crypto';
 import {link,lstat,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises';
@@ -9,6 +9,7 @@ import {isAbsolute,join} from 'node:path';
 import {canonicalJson} from '../../../shared/workflow-config';
 import {buildZip} from '../../../server/document-generation/xlsx';
 import type {PreviousReference} from '../../../server/document-generation/reference-files';
+import {boundDelivery,renderBoundReferences} from '../../../server/document-generation/office-delivery';
 import {OFFICE_PROPERTIES_VERSION,type OfficeVersion} from '../../../server/document-generation/office-properties';
 import {listZipEntries} from '../../../server/materials/raw-package-inspector';
 import {DELIVERY_PACKAGE_MANIFEST_FILENAME,type StandardDeliveryPackageManifest} from '../../../server/project-cage/contract';
@@ -72,6 +73,7 @@ async function writeReferencePackage(parent:string,input:DeliveryInput){
   throw new Error('标答归档缺少版本绑定或标答文本');
  }
  const binding={workflow_id,source_digest,question_version,rubric_version};
+ const author=await boundDelivery(workflow_id);
  const input_sha256=digest(canonicalJson({reference_answer,reference_files}));
  const target=join(parent,DELIVERY_PACKAGE_MANIFEST_FILENAME);
  const previous=await readExisting(target);
@@ -87,16 +89,19 @@ async function writeReferencePackage(parent:string,input:DeliveryInput){
   if(bytes){
    if(bytes.length!==record.size_bytes||digest(bytes)!==record.sha256)throw new Error('已有标答 ZIP 校验失败');
    if(record.source_digest===source_digest && record.metadata?.delivery_digest===delivery_digest &&
-      record.metadata.office_properties_version===OFFICE_PROPERTIES_VERSION)return;
+      record.metadata.office_properties_version===OFFICE_PROPERTIES_VERSION &&
+      record.metadata.author_binding===author?.fingerprint)return;
   }
-  prior=previousReference(record,bytes,delivery_digest);
+  if(!record.metadata?.author_binding && !author)prior=previousReference(record,bytes,delivery_digest);
  }
 
  const [{renderReferenceFiles},{writeStandardDeliveryManifest}]=await Promise.all([
   import('../../../server/document-generation/reference-files'),
   import('../../../server/project-cage/delivery-receipt'),
  ]);
- const files=await renderReferenceFiles(reference_answer,reference_files,prior,input.authoring_finished_at);
+ const files=author
+  ?await renderBoundReferences(author,reference_answer,reference_files,input.authoring_finished_at)
+  :await renderReferenceFiles(reference_answer,reference_files,prior,input.authoring_finished_at);
  if(!files.length)throw new Error('标答文件为空');
  // renderReferenceFiles 校验声明与派生文件名，buildZip 校验容器内条目。
  if(files.some(file=>!file.bytes.length))throw new Error('标答附件缺少文件内容');
@@ -110,6 +115,7 @@ async function writeReferencePackage(parent:string,input:DeliveryInput){
    ...binding,artifact_relative_path,filename:`标准答案附件-${source_digest.slice(0,12)}.zip`,
    download_label:'下载标准答案附件 ZIP',
    metadata:{kind:packageKind,project_id,delivery_digest,input_sha256,office_properties_version:OFFICE_PROPERTIES_VERSION,
+    ...(author?{author_binding:author.fingerprint}:{}),
     authoring_finished_at:input.authoring_finished_at??null, packaged_at:new Date().toISOString(),
     office_versions:files.flatMap(file=>file.office?[{name:file.name,office:file.office}]:[]),
     files:files.map(({name,bytes})=>({name,sha256:digest(bytes),size_bytes:bytes.length}))},

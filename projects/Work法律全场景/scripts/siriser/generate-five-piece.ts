@@ -9,8 +9,14 @@ import {basename,dirname,join} from 'node:path';
 import {buildDocx,preparedTextDocument,REDACTED_DOCX_RENDERER_VERSION,type RedactedDocumentStructure} from '../../../../server/document-generation/docx';
 import {buildXlsx,type WorkbookSheet} from '../../../../server/document-generation/xlsx';
 import {documentBlocksToText} from '../../../../server/materials/pdf';
+import {filterMaterialDocxSource} from '../../../../server/materials/redacted-docx-export';
 import {assertWorkBusinessRequirements,assertWorkSubmissionReady,workLevelWarnings,type WorkContent} from '../../../../server/authoring/work-contract';
 import {inspectPdfScan} from './scan-metadata';
+
+async function buildPurifiedMaterialDocx(doc:string|RedactedDocumentStructure){
+ const filtered=filterMaterialDocxSource(doc,true);
+ try{return await buildDocx(filtered);}catch{return buildDocx(doc);}
+}
 
 /** 根据作者声明的格式写完整成果；五件套不依赖先创建Harbor目录。 */
 export async function deliverableBytes(file:Simulation['harbor_files'][number]){
@@ -202,7 +208,7 @@ export async function generateSiriserFivePiece(parent:string,input:PackageInput,
   await writeFile(join(temp,'评分要点.xlsx'),buildXlsx([rubricWorkbook(input.question.rubric)]),{mode:0o600});
   for(const attachment of input.attachments){
    const index=String(input.attachments.indexOf(attachment)+1).padStart(3,'0');
-  await writeFile(join(temp,'input_files',`材料-${index}-${attachment.material_mode==='original'?'原文':'脱敏'}.docx`),await buildDocx(confirmationDocument(attachment.text,[{start:0,end:attachment.text.length}],attachment.documents)),{mode:0o600});
+  await writeFile(join(temp,'input_files',`材料-${index}-${attachment.material_mode==='original'?'原文':'脱敏'}.docx`),await buildPurifiedMaterialDocx(confirmationDocument(attachment.text,[{start:0,end:attachment.text.length}],attachment.documents)),{mode:0o600});
   }
   await writeFile(join(temp,'golden_output','主成果.docx'),await buildDocx(input.simulation.deliverable_markdown,{style:'legal'}),{mode:0o600});
   const goldenRoot=harborGoldenDirectory?await realpath(harborGoldenDirectory):undefined;
@@ -386,7 +392,7 @@ export async function generateSiriserConfirmation(parent:string,input:PackageInp
    }
    for(const file of files){
    if(!file.text.trim())throw new Error('确认稿缺少冻结材料正文');
-   await writeFile(join(folder,'input_files',file.name),await buildDocx(file.document??confirmationDocument(attachment.text,file.ranges,attachment.documents)),{mode:0o600,flag:'wx'});
+   await writeFile(join(folder,'input_files',file.name),await buildPurifiedMaterialDocx(file.document??confirmationDocument(attachment.text,file.ranges,attachment.documents)),{mode:0o600,flag:'wx'});
    }
   }
   const paths=new Set<string>();

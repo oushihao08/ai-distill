@@ -1,6 +1,14 @@
 <!-- 文件职责：说明“豆包高经济价值”主项目共享资料、skill 与各期目录边界。 -->
 # 豆包高经济价值
 
+[附件署名与修订流程](附件署名与修订流程.md)适用于普通与返修。已有附件可直接调用 `feishu office-process`，结构化题包走 `feishu local-pack`。通过回执查看实际处理会话及私有增删记录。
+
+普通和返修题在标答定稿时逐件写入标题、事项与收件人用途。步骤 8 随文件生成这些属性，与材料纯净化（渲染器 `v17`）同步生效。需要实名交付时，先按工作流核实作者并写入私有作者库（`feishu author-set --doubao` 或 `--office-dir`），步骤 8 `renderBoundReferences` 与 `local-pack --render-answers --use-bound-author` 均统一将 `creator`、`lastModifiedBy` 及 DOCX/XLSX 批注作者设为绑定作者，并写入逻辑自洽的随机创建时间（`created < modified`）、编辑时长（`TotalTime` `18–165` 分钟）与修订次数（`2–12`），再生成派生 PDF；旧题可在本地题包副本补齐业务属性。输入材料保持原件署名。
+
+普通与返修的标答 DOCX 按[交付计划](../../cli/README.md#作者与交付副本)实际改稿后，内部可取 `tracked_copy` 查看改动前后全文。含已删内容的版本只供内部审改。
+
+普通和返修题在最终本地封包前可由经办人整理逐件 `--office-plan`。只使用有凭据的来源时间和已确认的标答作者。按[附件复核](../../cli/README.md#附件复核)快速读属性或另发审阅单，改件请重新封包和复核。私有台账和审阅单不进提交包。
+
 普通与返修项目共用[独立作者库与无界面交付](../../cli/README.md#作者与交付副本)。按 workflow UUID 对账，台账题号作为关联键。仅在最终本地封包启用，重新封包产生新清单，需按新件核准。返修实件通过 submission-kit 的 `--approved-manifests` 复用核准快照，禁止把私有库放进附件目录。`retained` 件保留交付来源的原字节与已有编辑记录。材料图像 PDF 由 qpdf 校验结构，OCR 仍需对照原件。最终本地交付可用 `--office-plan` 逐件指定标答属性和明确授权的署名；自动处理身份与实际作者分开。
 
 普通与返修项目共用[可选附件复核](../../cli/README.md#附件复核)。本地封包或返修预导出显式指定 `--review-dir`，归档后的飞书同步由服务端 `AI_DISTILL_ATTACHMENT_REVIEW=1` 开启。报告中的 Office 声明属性、历史文档和差异摘录仅供内部核查，专家审核另行记录。
@@ -11,7 +19,11 @@
 
 **交付前单独核准来源。** 九期原文禁止 AI 出题和 AI 脱敏，模型实验和正式候选分开。普通与返修项目飞书同步将同题核准公开材料封为单个标准 ZIP，标答和证明各归其列。来源改动应另建核准版本，历史记录保留。见[质检规范](质检与评分规范/完备性与AI率检查规范.md)与[147 题来源复核及验收](质检与评分规范/20261228_输入ZIP交付与AI来源复核.md)。
 
-## 当前出题版本 [2026.12.27.55.14](skill/SKILL.md)
+## 当前出题版本 [2026.12.29.55.18](skill/SKILL.md)
+
+相对 .55.17，在标答定稿和分件模板中补充可公开属性的填写及交接边界。署名与修订在交付副本办理。
+
+## 历史版本 2026.12.27.55.14
 
 交付层更新适用于普通与返修项目。新生成的材料 DOCX（渲染器 v16）和标答 Office 附件保留生成工具、正文段落数或工作表目录，作者及最后修改者留空，题版来源时间仅记入私有回执。核准原件保留原字节，历史归档需重新导出才会更新。[版本核对](../../server/document-generation/README.md#逐件版本)
 
@@ -26,7 +38,7 @@
 1. **真律师主备办案树 + `2A → 2B → 2C` 单向因果生成**：Stage 1 收束为 **100% 源自原卷既有线索或法定程序备选的「主方案 + 条件触发备选/回退方案 + 收件人分支」办案树**（零虚构卷外和解报价，互斥外发件分清主提交定稿与带显式触发前提的备选待签稿）；Stage 2 统一为 **`2A`（委托人有限知情视角拟 `question` 入 `brief`）→ `2B`（调 `solution_anchors.py brief` 遮蔽私记盲做 `cards` 与全套零省略 `reference_answer`/`reference_files`，双向校准无缺授权无剧透后 `freeze`）→ `2C`（对已冻结题面×实件只读萃取 `rubric` 与 `links`，严禁新增未交办义务，厚度不足或发现错数时 `revise` 回补修正并重冻三方）**。
 2. **Stage 3 反方假设盘问与硬反证重构 + Stage 2C 配额松绑 + 全套去流水账**：清理全套 Skill 与 `GOAL.md` 中的过程流水账、倒置旧层号（统一为 `Stage 1/2/3`）及过期外部首答段；Stage 3 重构为**「回读 Stage 1 `notes` 提出反方假设驱动的本轮专属设计盘问 → 五问六动作硬反证（留四元证据并做回复自洽检验） → 三层确定性核验 → 五路按证据分流直改与原反例复验」**；Stage 2C 硬保留 `sum==100`、9 类易得分禁立中高权、`C≤5`（优先 0 条）与高权压实，松绑机械点数与固定条件个数凑数，消除过度捆绑。
 3. **文本与电子表格分件 + 真实文种分流与工作簿说明尾节隔离**：一切电子表格、多列台账、流水/查控/计息明细与矩阵一律单独出 `.xlsx` 附件写入 `reference_files.sheets`，**严禁在 `reference_answer` 中排布 `\t` 制表符表格、竖线表或转储单元格**；正式诉状/申请恢复真实司法文书礼仪（`此致`、具状人及法定未决权利保留，不写反向辩白未主张事项段落）、商事协议恢复交易文本闭环、内部主意见直亮主备决断、质证与审改用分项论述段；凡配 `.xlsx` 附件，在 `reference_answer` 最末尾单起一节自然书面《配套工作簿使用与核算核对说明》（严禁选入任何 `.docx` 的 `paragraphs`，含多件/审改/尾节时禁传 `paragraphs: []`），明确展示日期公式须用 `IF` 判空配 `TEXT(...,"yyyy-mm-dd")` 防 `45866` 序列裸数，禁“其余从略”，同步 `server/lifecycle/projects/doubao-projection.ts`。
-4. **OOXML 容器脱除内部管线自证标签（零伪造人工元数据）**：`server/document-generation/office-properties.ts`、`office-evidence.ts`、`reference-files.ts`、`docx.ts`（`v14`）、`xlsx.ts` 与 `server/materials/redacted-docx-export.ts` 移除 `docProps/core.xml` 与 `app.xml` 中的 `ai-distill`、`系统生成，内容版本 SHA-256`、`输入附件`/`标准答案-附件` 及 `<dc:title>` 内的 `001-`/`脱敏材料` 内部标签（保留业务文书标题、空 `creator`/`lastModifiedBy`、修订号与创建/修改时间，内部审改批注采用中性 `审校`，绝不伪造人名或 `Microsoft Office Word`），由外部清单 `office_versions` + `verifyOfficeCore()` 保持跨版单件复用与防篡改校验。
+4. **OOXML 容器属性与作者统一**：`server/document-generation/office-properties.ts`、`office-evidence.ts`、`office_verify.py`、`office_delivery.py`、`docx.ts`、`xlsx.ts` 脱除 `ai-distill`、`系统生成，内容版本 SHA-256`、`输入附件`/`标准答案-附件` 及 `<dc:title>` 内部标签；有作者/绑定时**最后修改人（`lastModifiedBy`）与批注人统一使用作者**，首次生成写入逻辑自洽的随机创建时间（`created < modified`）、随机编辑时长（`TotalTime`，`18–165` 分钟）与随机修订次数（`2–12`，后续内容改版递增），由外部清单 `office_versions` + `verifyOfficeCore()` 保持跨版单件复用与防篡改校验。
    普通及返修标答 DOCX、XLSX 从有效出题尝试取“来源版本完成时间”，与 Office 文件创建、修改及归档封包时间分别记录。复用文件保留原来源，历史缺失不推断。见[交付说明](scripts/README.md#步骤-8-标准答案附件)。
 
 ## 历史版本 [2026.12.27.55.12](skill/SKILL.md)

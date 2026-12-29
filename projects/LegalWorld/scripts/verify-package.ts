@@ -12,6 +12,7 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { buildDocx, preparedTextDocument } from '../../../server/document-generation/docx';
 import { renderReferenceFiles } from '../../../server/document-generation/reference-files';
 import { buildXlsx } from '../../../server/document-generation/xlsx';
+import { purifyMaterialText } from '../../../shared/scan-noise';
 import {
   LEGALWORLD_WORKSPACE_CATEGORIES,
   assertSafeRelativePath,
@@ -271,10 +272,14 @@ export async function materializeAndVerifyLegalWorldPackage(
         })),
       );
     } else if (ext === '.docx' || wf.format === 'docx') {
-      const bodyText = resolveWorkspaceText(wf, frozenIndex);
+      const rawBodyText = resolveWorkspaceText(wf, frozenIndex);
+      const purifiedDocxText = purifyMaterialText(rawBodyText, { englishOnlyParagraphs: false, stripAllFenceLines: true });
+      const bodyText = purifiedDocxText.trim() ? purifiedDocxText : rawBodyText;
       bytes = await buildDocx(preparedTextDocument(bodyText.replaceAll('\r\n', '\n').trimEnd(), safeRel));
     } else {
-      const bodyText = resolveWorkspaceText(wf, frozenIndex);
+      const rawBodyText = resolveWorkspaceText(wf, frozenIndex);
+      const purifiedText = purifyMaterialText(rawBodyText, { englishOnlyParagraphs: false });
+      const bodyText = purifiedText.trim() ? purifiedText : rawBodyText;
       bytes = Buffer.from(`${bodyText.replaceAll('\r\n', '\n').trimEnd()}\n`, 'utf8');
     }
 

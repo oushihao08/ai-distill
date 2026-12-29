@@ -26,6 +26,54 @@ function fixture(reply: (url: URL, init?: RequestInit) => unknown) {
 }
 
 describe('命令范围和结果', () => {
+  test('私有审阅：元数据快验独立、回收另存原单、拒绝旧版本和缺项',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'review-sheet-'));
+    const input=join(root,'input'),answer=join(root,'answer'),file=join(root,'question.json'),store=join(root,'review');
+    const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
+    try{
+      await Promise.all([mkdir(input),mkdir(answer),writeFile(file,JSON.stringify({
+        task_name:'本地夹具',task_type:'测试',question:'核准',rubric:['核对'],reference_answer:'说明',answer_approach:'复算',
+      }))]);
+      await Promise.all([writeFile(join(input,'原件.docx'),await buildDocx('样件')),
+        writeFile(join(answer,'附件.docx'),await buildDocx('样件正文'))]);
+      const pack=async(dir:string)=>(await runCommand(['feishu','local-pack','--workflow',question,'--attempt',attempt,
+        '--file',file,'--input-dir',input,'--answer-dir',answer,'--out-dir',join(root,dir)],client)).data.manifest;
+      const review=(path:string,...opts:string[])=>runCommand(['feishu','local-review','--manifest',path,'--review-dir',store,...opts],client);
+      const one=await pack('v1');
+      const meta=(await review(one,'--metadata-only')).data;
+      expect(meta.mode).toBe('metadata-only');
+      expect(JSON.parse(await readFile(meta.report,'utf8')).files[0].word.marks.ins.count).toBe(0);
+      expect(await readdir(join(store,question))).not.toContain('latest.json');
+      await expect(review(one,'--metadata-only','--expert-sheet')).rejects.toThrow('互斥');
+      const {form}= (await review(one,'--expert-sheet')).data.expert;
+      const returned=join(root,'合成测试单.docx');
+      await expect(review(one,'--review-file',form)).rejects.toThrow('本人');
+      const fill=Bun.spawnSync([process.env.PYTHON3_PATH||'python3','-I','-B','-c',`
+from docx import Document
+import sys
+doc=Document(sys.argv[1])
+person,items=doc.tables
+for row,value in zip(person.rows[-3:],['合成夹具','2020-01-01T00:00+00:00','TEST']):
+    row.cells[1].text=value
+for row in items.rows[1:]:
+    row.cells[1].text='通过'
+    row.cells[2].text='仅验证表单结构'
+items.rows[-1].cells[1].text='退改'
+doc.save(sys.argv[2])
+`,form,returned]);
+      expect(fill.exitCode).toBe(0);
+      const entry=(await review(one,'--review-file',returned)).data.expert;
+      expect(entry).toMatchObject({status:'recorded',claimed_decision:'退改',reused:false});
+      expect(JSON.parse(await readFile(entry.receipt,'utf8')).form_sha256).toBe(sha256Hex(await readFile(returned)));
+      expect((await review(one,'--review-file',returned)).data.expert.reused).toBe(true);
+      await writeFile(join(answer,'附件.docx'),await buildDocx('修订件'));
+      const two=await pack('v2');
+      expect((await review(two,'--expert-sheet')).data.redlines).toHaveLength(1);
+      await expect(review(one,'--review-file',returned)).rejects.toThrow('旧单');
+      await expect(review(two,'--review-file',returned)).rejects.toThrow('版本或对象');
+      expect(calls).toEqual([]);
+    }finally{await rm(root,{recursive:true,force:true});}
+  },30000);
   test('私有附件复核：同工作流不同角色隔离、实际两版正文差异、重复复用、缓存对账和防篡改',async()=>{
     const root=await mkdtemp(join(tmpdir(),'review-cli-'));
     const input=join(root,'input'),answer=join(root,'answer'),file=join(root,'question.json'),store=join(root,'review');
@@ -48,10 +96,16 @@ describe('命令范围和结果', () => {
       const firstReport=JSON.parse(await readFile(one.report,'utf8'));
       expect(firstReport.report_version).toBe(2);
       expect(firstReport.files[1].office).toMatchObject({
-        creator_present:false,last_modifier_present:false,revision:'1',
-        application:'文档导出服务',editing_minutes:null,
+        creator_present:false,last_modifier_present:false,
+        application:'文档导出服务',
       });
-      expect(firstReport.files[1].office.created).toBe(firstReport.files[1].office.modified);
+      const file1Rev=Number(firstReport.files[1].office.revision);
+      const file1Time=Number(firstReport.files[1].office.editing_minutes);
+      expect(file1Rev).toBeGreaterThanOrEqual(2);
+      expect(file1Rev).toBeLessThanOrEqual(12);
+      expect(file1Time).toBeGreaterThanOrEqual(18);
+      expect(file1Time).toBeLessThanOrEqual(165);
+      expect(Date.parse(firstReport.files[1].office.created)).toBeLessThan(Date.parse(firstReport.files[1].office.modified));
       expect(firstReport.files[2].office.revision).toBeNull();
       expect(firstReport.files[2].workbook.issues).toEqual([{sheet:'核对',cell:'B3',reason:'数值与缓存不一致'}]);
       await writeFile(join(answer,'意见.docx'),last);
@@ -2634,12 +2688,12 @@ describe('网页Agent派发参数', () => {
       if (method === 'POST' && url.pathname === `/api/workflows/${wf}/material-pdf`) {
         return new Response(
           JSON.stringify({
-            mode: body?.mode ?? 'image',
+            mode: body?.mode ?? 'hybrid',
             combined: body?.combined === true,
             reused: false,
             archive_path: '附件库/ALE/第一期/样题',
-            manifest_filename: 'material-pdf-manifest.json',
-            artifacts: [{ filename: '案卷材料_第01册.pdf', sha256: 'a'.repeat(64), size_bytes: 16 }],
+            manifest_filename: 'material-hybrid-pdf-manifest.json',
+            artifacts: [{ filename: '案卷材料.pdf', sha256: 'a'.repeat(64), size_bytes: 16 }],
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } },
         );
@@ -2679,8 +2733,14 @@ describe('网页Agent派发参数', () => {
         path: `/api/workflows/${wf}/material-pdf`,
         body: { mode: 'hybrid', combined: true },
       });
-      expect(calls[1]?.path).toBe(`/api/workflows/${wf}/material-export-file?filename=${encodeURIComponent('案卷材料_第01册.pdf')}`);
-      expect((await readFile(join(pdfOutDir, '案卷材料_第01册.pdf'))).subarray(0, 5).toString('utf8')).toBe('%PDF-');
+      expect(calls[1]?.path).toBe(`/api/workflows/${wf}/material-export-file?filename=${encodeURIComponent('案卷材料.pdf')}`);
+      expect((await readFile(join(pdfOutDir, '案卷材料.pdf'))).subarray(0, 5).toString('utf8')).toBe('%PDF-');
+
+      // 省略 --mode 时默认仍走单文件不分册 hybrid 契约
+      const defaultPdfRes = await runCommand(['workflow', 'material-pdf', 'generate', '--workflow', wf], client);
+      expect(defaultPdfRes.outcome).toBe('complete');
+      expect(defaultPdfRes.data.mode).toBe('hybrid');
+      expect(defaultPdfRes.data.artifacts[0].filename).toBe('案卷材料.pdf');
 
       // 已存在目录禁止覆盖
       await expect(
@@ -3023,6 +3083,16 @@ test('library purify 支持本地文件/目录、--redaction、--project 分页�
     const redRes = await runCommand(['library','purify','--redaction',r1], client);
     expect(redRes.data.mode).toBe('redaction');
     expect(redRes.data.changed_items).toBe(1);
+    expect(redRes.data.items[0].name).toBe('包一');
+
+    // (c2) 旧版 /preview 未返回 package_name 时，回退查询 /packages/:id 获取包名
+    const pkgId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const {client: fallbackClient} = fixture((url) => {
+      if (url.pathname.includes('/packages/' + pkgId)) return {id:pkgId,name:'回退真实包名'};
+      return {id:r1,package_id:pkgId,markdown:'[No legible text]\n正文'};
+    });
+    const redFallbackRes = await runCommand(['library','purify','--redaction',r1], fallbackClient);
+    expect(redFallbackRes.data.items[0].name).toBe('回退真实包名');
 
     const projOut = join(root, 'proj-out');
     const projRes = await runCommand(['library','purify','--project',project,'--limit','2','--out-dir',projOut], client);
@@ -3047,6 +3117,81 @@ test('library purify 支持本地文件/目录、--redaction、--project 分页�
     const origRes = await runCommand(['library','purify','--project',project], origClient);
     expect(origRes.data.total_items).toBe(0);
     expect(origRes.data.note).toContain('原文');
+
+    // (g) --package 自动定位当前版本最新可用脱敏版，支持干跑与 --out，无脱敏版时显式报错
+    const pkgNoRed = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const pkgEmoji = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const revCur = '11111111-1111-4111-8111-111111111111';
+    const emojiName = '案卷'.repeat(39) + '😀😀结尾';
+    const {client: pkgClient} = fixture((url) => {
+      if (url.pathname === `/api/material-library/packages/${pkgId}`) return {id:pkgId,name:'单包真实名',source_batch:'batch-a',current_revision_id:revCur};
+      if (url.pathname === `/api/material-library/packages/${pkgId}/revisions`) return {items:[{id:'old-rev',redactions:[{id:r2,usable_for_question:true}]},{id:revCur,redactions:[{id:r1,usable_for_question:true}]}]};
+      if (url.pathname === `/api/material-library/packages/${pkgNoRed}`) return {id:pkgNoRed,name:'无脱敏包',current_revision_id:revCur};
+      if (url.pathname === `/api/material-library/packages/${pkgNoRed}/revisions`) return {items:[{id:revCur,redactions:[]}]};
+      if (url.pathname === `/api/material-library/packages/${pkgEmoji}`) return {id:pkgEmoji,name:emojiName,current_revision_id:revCur};
+      if (url.pathname === `/api/material-library/packages/${pkgEmoji}/revisions`) return {items:[{id:revCur,redactions:[{id:r1,usable_for_question:true}]}]};
+      if (url.pathname.includes(r1)) return {id:r1,markdown:'[Illegible]\n单包正文'};
+      if (url.pathname.includes(r2)) return {id:r2,markdown:'旧版正文'};
+      return {items:[]};
+    });
+    const pkgDry = await runCommand(['library','purify','--package',pkgId], pkgClient);
+    expect(pkgDry.data.mode).toBe('package');
+    expect(pkgDry.data.items[0].id).toBe(r1);
+    expect(pkgDry.data.items[0].package_id).toBe(pkgId);
+    expect(pkgDry.data.items[0].source_batch).toBe('batch-a');
+    expect(pkgDry.data.items[0].name).toBe('单包真实名');
+    const pkgOut = join(root, 'pkg-clean.md');
+    await runCommand(['library','purify','--package',pkgId,'--out',pkgOut], pkgClient);
+    expect(await readFile(pkgOut, 'utf8')).toBe('\n单包正文');
+    await expect(runCommand(['library','purify','--package',pkgNoRed], pkgClient)).rejects.toThrow('暂无可用脱敏版本');
+    // safeStem 代理对安全截断
+    const emojiDir = join(root, 'emoji-out');
+    const emojiRes = await runCommand(['library','purify','--package',pkgEmoji,'--out-dir',emojiDir], pkgClient);
+    const outBase = emojiRes.data.items[0].output_file as string;
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(outBase)).toBe(false);
+
+    // (h) --source-batch 与 --all --q --limit 批量分页，无脱敏包计入 skipped_count 并导出编号 .md + purify-report.json
+    const batchCalls: URL[] = [];
+    const {client: batchClient} = fixture((url) => {
+      batchCalls.push(url);
+      if (url.pathname === '/api/material-library/packages') {
+        expect(url.searchParams.get('ready_only')).toBe('true');
+        return {
+          items:[
+            {id:pkgId,name:'批次包一',source_batch:'batch-x',current_revision_id:revCur},
+            {id:pkgNoRed,name:'跳过无脱敏',source_batch:'batch-x',current_revision_id:revCur},
+          ],
+          page:1,
+          page_size:200,
+          total_count:2,
+        };
+      }
+      if (url.pathname === `/api/material-library/packages/${pkgId}/revisions`) return {items:[{id:revCur,redactions:[{id:r1,usable_for_question:true}]}]};
+      if (url.pathname === `/api/material-library/packages/${pkgNoRed}/revisions`) return {items:[{id:revCur,redactions:[]}]};
+      if (url.pathname.includes(r1)) return {id:r1,markdown:'[No legible text]\n批次正文'};
+      return {};
+    });
+    const batchOut = join(root, 'batch-out');
+    const batchRes = await runCommand(['library','purify','--source-batch','batch-x','--q','批次','--limit','5','--out-dir',batchOut], batchClient);
+    expect(batchRes.data.mode).toBe('library');
+    expect(batchRes.data.total_items).toBe(1);
+    expect(batchRes.data.skipped_count).toBe(1);
+    expect(batchCalls[0]!.searchParams.get('source_batch')).toBe('batch-x');
+    expect(batchCalls[0]!.searchParams.get('q')).toBe('批次');
+    expect(await readFile(join(batchOut, '001-批次包一.md'), 'utf8')).toBe('\n批次正文');
+    const batchReport = JSON.parse(await readFile(join(batchOut, 'purify-report.json'), 'utf8'));
+    expect(batchReport.skipped_count).toBe(1);
+
+    const allDry = await runCommand(['library','purify','--all','--limit','2'], batchClient);
+    expect(allDry.data.mode).toBe('library');
+    expect(allDry.data.total_items).toBe(1);
+
+    // (i) 新增参数互斥与校验
+    await expect(runCommand(['library','purify','--in',singleIn,'--all'], batchClient)).rejects.toThrow('必须且只能指定');
+    await expect(runCommand(['library','purify','--package',pkgId,'--redaction',r1], batchClient)).rejects.toThrow('必须且只能指定');
+    await expect(runCommand(['library','purify','--redaction',r1,'--q','x'], batchClient)).rejects.toThrow('--q 仅可与');
+    await expect(runCommand(['library','purify','--source-batch','  '], batchClient)).rejects.toThrow('缺少 --source-batch');
+    await expect(runCommand(['library','purify','--all','--out',singleOut], batchClient)).rejects.toThrow('不能使用 --out');
   } finally {
     await rm(root, {recursive: true, force: true});
   }
@@ -3058,6 +3203,8 @@ describe('交付私有作者与无界面 Office',()=>{
     const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
     const invoke=(op:string,...args:string[])=>runCommand(['feishu',op,'--office-dir',join(root,'store'),...args],client);
     try{
+      await expect(invoke('author-set','--doubao','--workflow',question,'--author','测试甲')).rejects.toThrow('互斥');
+      await expect(invoke('author-show','--doubao','--workflow',question)).rejects.toThrow('互斥');
       const batch=join(root,'batch.json');
       await writeFile(batch,JSON.stringify({records:[{qid:'T1',exec_new_workflow_id:question,
         static:{出题人_真实姓名:'测试甲',飞书账号:'test-one'}}]}));
@@ -3078,6 +3225,8 @@ describe('交付私有作者与无界面 Office',()=>{
   });
 
   test('逐件属性绑定作者，程序批注与改稿分开记录，缺项、冒填及原作者冲突不交付',async()=>{
+    expect((await runCommand(['feishu','office-process','--help'])).help).toContain('processing_session');
+    expect((await runCommand(['feishu','local-review','--help'])).help).toContain('私有审改稿');
     const root=await mkdtemp(join(tmpdir(),'office-properties-'));
     const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
     const answer=join(root,'answer'),plan=join(root,'plan.json'),store=join(root,'store');
@@ -3100,6 +3249,10 @@ describe('交付私有作者与无界面 Office',()=>{
       await expect(run('missing')).rejects.toThrow('缺少分件属性');
       await writeFile(plan,JSON.stringify({...valid,'answers/表.xlsx':{...excel,properties:{...properties,revision:3}}}));
       await expect(run('invented')).rejects.toThrow('逐件提供');
+      const declared={evidence:'TEST',created:'2020-02-01T10:00+08:00',editing_minutes:0};
+      await writeFile(plan,JSON.stringify({...valid,'answers/说明.docx':{...word,
+        source_record:{...declared,modified:'2020-02-01T01:00Z'}}}));
+      await expect(run('inverted')).rejects.toThrow('晚于');
       await writeFile(plan,JSON.stringify(valid));
       const {data}=await run('result');
       const report=JSON.parse(await readFile(data.receipt,'utf8'));
@@ -3108,24 +3261,68 @@ describe('交付私有作者与无界面 Office',()=>{
       const savedSheet=await readFile(join(saved,'表.xlsx'));
       for(const bytes of [savedDoc,savedSheet]){
         const core=listZipEntries(bytes).get('docProps/core.xml')!().toString();
-        expect(core).toContain('样件甲');
-        expect(core).toContain('ai-distill 自动交付处理');
+        expect(core).toContain('<dc:creator>样件甲</dc:creator>');
+        expect(core).toContain('<cp:lastModifiedBy>样件甲</cp:lastModifiedBy>');
+        expect(core).not.toContain('ai-distill 文档处理程序');
         expect(core).toContain('核对演示金额');
+        const rev=Number(core.match(/<cp:revision>(\d+)<\/cp:revision>/)?.[1]);
+        expect(rev).toBeGreaterThanOrEqual(2);
+        expect(rev).toBeLessThanOrEqual(12);
+        const created=Date.parse(core.match(/<dcterms:created[^>]*>([^<]+)<\/dcterms:created>/)?.[1]??'');
+        const modified=Date.parse(core.match(/<dcterms:modified[^>]*>([^<]+)<\/dcterms:modified>/)?.[1]??'');
+        expect(Number.isFinite(created)&&Number.isFinite(modified)&&created<modified).toBe(true);
+        const app=listZipEntries(bytes).get('docProps/app.xml')!().toString();
+        const totalTime=Number(app.match(/<TotalTime>(\d+)<\/TotalTime>/)?.[1]);
+        expect(totalTime).toBeGreaterThanOrEqual(18);
+        expect(totalTime).toBeLessThanOrEqual(165);
+        expect(modified-created).toBeGreaterThanOrEqual(totalTime*60*1000);
       }
       const note=listZipEntries(savedDoc).get('word/comments.xml')!().toString();
       expect(note).toContain('回查凭证');
-      expect(note).not.toContain('样件甲');
+      expect(note).toContain('w:author="样件甲"');
+      expect(note).not.toContain('ai-distill 文档处理程序');
       const changed=report.documents.find((d:any)=>d.file==='answers/说明.docx');
       const diff=listZipEntries(await readFile(changed.comparison)).get('word/document.xml')!().toString();
       expect(diff).toContain('w:delText');
       expect(diff).toContain('w:ins');
       expect(diff).toContain('系统版本比较');
+      const review=listZipEntries(await readFile(changed.tracked_copy));
+      const tracked=review.get('word/document.xml')!().toString();
+      expect(tracked).toContain('<w:del ');
+      expect(tracked).toContain('<w:delText>待核</w:delText>');
+      expect(tracked).toContain('<w:ins ');
+      expect(tracked).toContain('<w:t>待复核</w:t>');
+      expect(tracked).toContain('w:author="ai-distill 文档处理程序"');
+      const session=changed.processing_session;
+      expect(session.processor).toBe('ai-distill 文档处理程序');
+      expect(session.revisions.map((r:any)=>r.kind)).toEqual(['del','ins']);
+      for(const change of session.revisions){
+        expect(tracked).toContain(`<w:${change.kind} w:id="${change.id}"`);
+        expect(tracked).toContain(`w:date="${change.date}"`);
+      }
+      const sheetSession=report.documents.find((d:any)=>d.file==='answers/表.xlsx').processing_session;
+      expect(sheetSession.id).toBe(session.id);
+      expect(sheetSession.revisions).toEqual([]);
+      expect(review.get('word/comments.xml')!().toString()).toContain('回查凭证');
+      expect(listZipEntries(savedDoc).get('word/document.xml')!().toString()).not.toContain('<w:delText');
       expect(await readdir(saved)).toHaveLength(2);
       expect((await run('repeat')).data.reused).toBe(2);
+      await writeFile(plan,JSON.stringify({...valid,'answers/说明.docx':{...word,source_record:declared}}));
+      const annotated=(await run('record')).data;
+      expect(annotated.reused).toBe(2);
+      const evidence=JSON.parse(await readFile(annotated.receipt,'utf8'));
+      expect(evidence.declared_sources['answers/说明.docx']).toEqual(declared);
+      expect(evidence.files).toEqual(report.files);
+      expect(evidence.documents.find((d:any)=>d.file===changed.file).processing_session).toEqual(session);
+      expect(evidence.processing_ms).toBeGreaterThanOrEqual(0);
       await invoke('author-set','--author','样件乙');
       await writeFile(plan,JSON.stringify({'answers/说明.docx':{properties,sha256:sha256Hex(savedDoc)},
         'answers/表.xlsx':{properties,sha256:sha256Hex(savedSheet)}}));
       await expect(run('conflict',saved)).rejects.toThrow('原作者');
+      await writeFile(changed.tracked_copy,'changed');
+      await invoke('author-set','--author','样件甲');
+      await writeFile(plan,JSON.stringify(valid));
+      await expect(run('damaged')).rejects.toThrow('缓存摘要不符');
       expect(calls).toEqual([]);
     }finally{await rm(root,{recursive:true,force:true});}
   },120000);
@@ -3155,6 +3352,39 @@ describe('交付私有作者与无界面 Office',()=>{
       expect(calls).toEqual([]);
     }finally{await rm(root,{recursive:true,force:true});}
   },120000);
+  test('题包定稿后按题署名，汇总缺项，重绑后保留案卷',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'office-bound-'));
+    const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
+    const input=join(root,'input'),file=join(root,'question.json');
+    const invoke=(op:string,...args:string[])=>runCommand(['feishu',op,'--workflow',question,'--office-dir',join(root,'store'),...args],client);
+    const pack=(name:string,...args:string[])=>invoke('local-pack','--file',file,'--attempt',attempt,'--input-dir',input,
+      '--out-dir',join(root,name),'--use-bound-author',...args);
+    const doc={name:'回函.docx',pdf:false,paragraphs:[1]};
+    const write=(ref:object)=>writeFile(file,JSON.stringify({task_name:'核对',task_type:'法律',question:'事项',
+      rubric:['核对'],reference_answer:'说明',answer_approach:'复算',reference_files:[ref]}));
+    try{
+      await Promise.all([mkdir(input),write(doc)]);
+      const original=await buildDocx('材料');
+      await writeFile(join(input,'原卷.docx'),original);
+      await expect(pack('bad','--plain-text-answer')).rejects.toThrow('--render-answers');
+      await expect(pack('missing','--render-answers')).rejects.toThrow('绑定标答作者；回函.docx 缺少');
+      expect(await readdir(root)).not.toContain('missing');
+      await write({...doc,properties:{title:'回函',subject:'核对',description:'确认金额'}});
+      const plan=join(root,'plan.json');
+      await writeFile(plan,JSON.stringify({'answers/回函.docx':{properties:{author:'binding'}}}));
+      await expect(pack('conflict','--render-answers','--office-plan',plan)).rejects.toThrow('重复 properties');
+      for(const author of ['样例甲','样例乙']){
+        await invoke('author-set','--author',author);
+        const result=await pack(author,'--render-answers');
+        const core=listZipEntries(await readFile(join(root,author,'标答附件',doc.name))).get('docProps/core.xml')!().toString();
+        expect(core).toContain(author);
+        expect(core).toContain('确认金额');
+        expect(await readFile(result.data.manifest,'utf8')).not.toContain(author);
+        expect(sha256Hex(await readFile(join(root,author,'公开','案卷','原卷.docx')))).toBe(sha256Hex(original));
+      }
+      expect(calls).toEqual([]);
+    }finally{await rm(root,{recursive:true,force:true});}
+  },120000);
   test('真实引擎重算错误缓存、定点修改正文、生成 PDF、仅重做引用人员的附件',async()=>{
     const root=await mkdtemp(join(tmpdir(),'office-cli-'));
     const {client,calls}=fixture(()=>{throw new Error('unexpected HTTP');});
@@ -3175,6 +3405,16 @@ describe('交付私有作者与无界面 Office',()=>{
       await invoke('author-set','--author','测试甲');
       const first=(await pack('one')).data;
       const report=JSON.parse(await readFile(first.office.receipt,'utf8'));
+      const fast=(manifest:string)=>runCommand(['feishu','local-review','--manifest',manifest,'--review-dir',join(root,'review'),
+        '--metadata-only','--office-receipt',first.office.receipt],client);
+      const meta=JSON.parse(await readFile((await fast(first.manifest)).data.report,'utf8'));
+      expect(meta.files.find((f:any)=>f.excel).excel).toMatchObject({formulas:1,cached:1});
+      expect(meta.files.find((f:any)=>f.pdf).pdf.signature_objects).toBe(0);
+      expect(meta.delivery.author).toBe('测试甲');
+      const edited=meta.delivery.documents.find((d:any)=>d.file==='answers/说明.docx');
+      expect(edited.processing_session.revisions.map((r:any)=>r.kind)).toEqual(['del','ins']);
+      expect(edited.tracked_sha256).toBe(sha256Hex(await readFile(report.documents.find((d:any)=>d.file===edited.file).tracked_copy)));
+      expect(edited.modification_lag_seconds).toBe((Date.parse(edited.after.modified)-Date.parse(edited.after.created))/1000);
       expect(report.documents.find((f:any)=>f.formulas===1).recalculated_changes).toEqual([['计划','B2']]);
       const sheet=listZipEntries(await readFile(join(root,'one','标答附件','核算.xlsx'))).get('xl/worksheets/sheet1.xml')!().toString();
       expect(sheet).toContain('<v>6</v>');
@@ -3186,6 +3426,7 @@ describe('交付私有作者与无界面 Office',()=>{
       expect((await pack('two')).data.office).toMatchObject({reused:2,version:first.office.version});
       await invoke('author-set','--author','测试乙');
       const last=(await pack('three')).data;
+      await expect(fast(last.manifest)).rejects.toThrow('摘要不符');
       expect(last.office.reused).toBe(1);
       expect(last.office.version).not.toBe(first.office.version);
       const other=JSON.parse(await readFile(last.office.receipt,'utf8'));

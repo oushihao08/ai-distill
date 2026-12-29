@@ -15,7 +15,10 @@ import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { STEP_REGISTRY } from '@shared/step-registry';
 import { canonicalJson } from '@shared/workflow-config';
-import { buildDeterministicPreparedHybridPdfVolumes } from '../project-cage/deterministic-materials';
+import {
+  buildDeterministicPreparedDocumentPdfs,
+  buildDeterministicPreparedHybridPdfVolumes,
+} from '../project-cage/deterministic-materials';
 import { exportCurrentMaterialDocx, readCurrentRedactionForDocx } from './redacted-docx-export';
 import {
   exportCurrentMaterialPdf,
@@ -283,9 +286,10 @@ describe('U1: 交付前/交付期通用零空白材料 PDF 渲染与导出服务
       return extracted.stdout;
     });
     expect(paragraphs).toEqual(expected.map(doc => doc.text));
-    const visibleOnly = await buildDeterministicPreparedHybridPdfVolumes(
+    const visibleOnly = await buildDeterministicPreparedDocumentPdfs(
       [{id: workflowId, prepared_documents: expected}], {cacheDir: f.hybridCacheDir},
     );
+    expect(hybrid.files.map(file => file.filename)).toEqual(['凭证1.pdf', '凭证2.pdf']);
     expect(hybrid.files.map(file => sha256Hex(file.bytes))).toEqual(visibleOnly.map(file => file.sha256));
     manifest.member_markdowns[0]!.material_scope.result.documents[0]!.visibility = 'hidden';
     await Promise.all([
@@ -357,25 +361,37 @@ describe('U1: 交付前/交付期通用零空白材料 PDF 渲染与导出服务
   });
 
   test(
-    '交付前合册混合 PDF（mode=hybrid）端到端调用真实 LibreOffice + pypdfium2 生成无大片留白卷宗并命中二次缓存',
+    '交付前默认按脱敏分类逐份导出 <文书名>.pdf（无分册），显式 combined=true 合并为单文件 案卷材料.pdf，并命中二次缓存',
     async () => {
       const f = await createPreDeliveryWorkflowFixture();
-      const hybridFirst = await exportCurrentMaterialPdf(f.pool, workflowId, f.storageRoot, f.projectExportsRoot, {
-        mode: 'hybrid',
+      const docFirst = await exportCurrentMaterialPdf(f.pool, workflowId, f.storageRoot, f.projectExportsRoot, {
         hybridCacheDir: f.hybridCacheDir,
       });
-      expect(hybridFirst.mode).toBe('hybrid');
-      expect(hybridFirst.reused).toBe(false);
-      expect(hybridFirst.artifacts.length).toBeGreaterThanOrEqual(1);
-      expect(hybridFirst.artifacts[0]!.filename).toMatch(/^案卷材料_第\d+册\.pdf$/);
-      expect(hybridFirst.files[0]!.bytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+      expect(docFirst.mode).toBe('hybrid');
+      expect(docFirst.combined).toBe(false);
+      expect(docFirst.reused).toBe(false);
+      expect(docFirst.artifacts).toHaveLength(1);
+      // legacy fixture 无 prepared_documents，回退导出单个 案卷材料.pdf
+      expect(docFirst.artifacts[0]!.filename).toBe('案卷材料.pdf');
+      expect(docFirst.files[0]!.bytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
 
-      const hybridSecond = await exportCurrentMaterialPdf(f.pool, workflowId, f.storageRoot, f.projectExportsRoot, {
+      const docSecond = await exportCurrentMaterialPdf(f.pool, workflowId, f.storageRoot, f.projectExportsRoot, {
         mode: 'hybrid',
         hybridCacheDir: f.hybridCacheDir,
       });
-      expect(hybridSecond.reused).toBe(true);
-      expect(hybridSecond.artifacts.map((a) => a.sha256)).toEqual(hybridFirst.artifacts.map((a) => a.sha256));
+      expect(docSecond.reused).toBe(true);
+      expect(docSecond.artifacts.map((a) => a.sha256)).toEqual(docFirst.artifacts.map((a) => a.sha256));
+
+      const combinedFirst = await exportCurrentMaterialPdf(f.pool, workflowId, f.storageRoot, f.projectExportsRoot, {
+        mode: 'hybrid',
+        combined: true,
+        hybridCacheDir: f.hybridCacheDir,
+      });
+      expect(combinedFirst.mode).toBe('hybrid');
+      expect(combinedFirst.combined).toBe(true);
+      expect(combinedFirst.artifacts).toHaveLength(1);
+      expect(combinedFirst.artifacts[0]!.filename).toBe('案卷材料.pdf');
+      expect(combinedFirst.files[0]!.bytes.subarray(0, 5).toString('utf8')).toBe('%PDF-');
     },
     30_000,
   );

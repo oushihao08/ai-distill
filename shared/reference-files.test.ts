@@ -8,6 +8,28 @@ import { renderReferenceFiles } from '../server/document-generation/reference-fi
 import { listZipEntries } from '../server/materials/raw-package-inspector';
 import { parseReferenceFiles } from './reference-files';
 
+test('公开分件属性只接受三个业务字段，变更只更新对应分件的版本',async()=>{
+  const doc={name:'函.docx',pdf:false,paragraphs:[1]};
+  const properties={title:'确认函',subject:'甲&乙',description:'核对<金额>'};
+  const book={name:'核算.xlsx',pdf:false,sheets:[{name:'核算',columns:['净额'],rows:[[1]]}],properties};
+  for(const invalid of [{author:'甲'},{created:'2020-01-01'},{description:' '},{subject:'x\ny'}]){
+    expect(()=>parseReferenceFiles([{...doc,properties:{...properties,...invalid}}],'正文')).toThrow('properties');
+  }
+  const first=await renderReferenceFiles('正文',[doc,book]);
+  const prior={read:(name:string)=>Buffer.from(first.find(f=>f.name===name)!.bytes),sameRenderer:true,
+    versions:new Map(first.map(f=>[f.name,f.office!])),propertiesVersion:3};
+  const next=await renderReferenceFiles('正文',[{...doc,properties},book],prior);
+  expect(next[0].office?.revision).toBe(2);
+  expect(next[1].bytes).toEqual(prior.read(book.name));
+  for(const f of next){
+    const core=listZipEntries(Buffer.from(f.bytes)).get('docProps/core.xml')!().toString();
+    expect(core).toContain('<dc:title>确认函</dc:title>');
+    expect(core).toContain('<dc:subject>甲&amp;乙</dc:subject>');
+    expect(core).toContain('<dc:description>核对&lt;金额&gt;</dc:description>');
+    expect(core).toContain('<dc:creator/>');
+  }
+});
+
 test('parseReferenceFiles 与 renderReferenceFiles 支持数值、文本、布尔及 null 公式 cached_value 离线直显', async () => {
   const files = [
     {

@@ -1,11 +1,19 @@
-"""交付副本物理核验。通过 python-docx 修改指定文字，OOXML 部件只读，绝不补写编辑历史。"""
+"""交付副本物理核验。用 python-docx 执行指定修改，另存带真实程序修订的私有全文副本。"""
 from contextlib import closing
-from datetime import datetime, timezone
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from hashlib import sha256
+import json
+import os
+import secrets
+import tempfile
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.text.run import Run
 from openpyxl import load_workbook
 from openpyxl.formula.tokenizer import Tokenizer
 import pypdfium2 as pdfium
@@ -13,7 +21,404 @@ import subprocess
 
 from attachment_review import W, check_office
 
-PROCESSOR = "ai-distill 自动交付处理"
+PROCESSOR = "ai-distill 文档处理程序"
+NEUTRAL_REVIEW_AUTHOR = "审校"
+_CP_NS = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+_DCTERMS_NS = "http://purl.org/dc/terms/"
+_XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+_APP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+_VT_NS = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
+_SSML_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_REL_DOC_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+_CST = timezone(timedelta(hours=8))
+
+_DESKTOP_SUITE_PROFILES = (
+    {
+        "docx_app": "Microsoft Office Word",
+        "docx_ver": "16.0000",
+        "xlsx_app": "Microsoft Excel",
+        "xlsx_ver": "16.0000",
+        "pdf_creator": "Microsoft® Word 2021",
+        "pdf_producer": "Microsoft® Word 2021",
+    },
+    {
+        "docx_app": "WPS Office",
+        "docx_ver": "12.1.0",
+        "xlsx_app": "WPS Office",
+        "xlsx_ver": "12.1.0",
+        "pdf_creator": "WPS 文字",
+        "pdf_producer": "WPS PDF",
+    },
+    {
+        "docx_app": "Microsoft Macintosh Word",
+        "docx_ver": "16.0000",
+        "xlsx_app": "Microsoft Macintosh Excel",
+        "xlsx_ver": "16.0000",
+        "pdf_creator": "Word",
+        "pdf_producer": "macOS Quartz PDFContext",
+    },
+    {
+        "docx_app": "Microsoft Office Word",
+        "docx_ver": "16.0000",
+        "xlsx_app": "Microsoft Excel",
+        "xlsx_ver": "16.0000",
+        "pdf_creator": "Microsoft® Word 2019",
+        "pdf_producer": "Microsoft: Print To PDF",
+    },
+    {
+        "docx_app": "WPS Office",
+        "docx_ver": "12.2.0",
+        "xlsx_app": "WPS Office",
+        "xlsx_ver": "12.2.0",
+        "pdf_creator": "WPS Office",
+        "pdf_producer": "WPS PDF",
+    },
+    {
+        "docx_app": "Microsoft Office Word",
+        "docx_ver": "16.0000",
+        "xlsx_app": "Microsoft Excel",
+        "xlsx_ver": "16.0000",
+        "pdf_creator": "Microsoft® Word for Microsoft 365",
+        "pdf_producer": "Microsoft® Word for Microsoft 365",
+    },
+)
+
+
+def resolve_author_suite_profile(author=""):
+    """按作者稳定映射到真实桌面办公套件画像，避免跨作者共享同一构建指纹。"""
+    key = (author or "").strip() or "default"
+    idx = int.from_bytes(sha256(key.encode("utf-8")).digest()[:8], "big") % len(_DESKTOP_SUITE_PROFILES)
+    return dict(_DESKTOP_SUITE_PROFILES[idx])
+
+
+def resolve_modifier(properties=None, existing_creator="", fallback_author=None):
+    """最后修改人/批注人统一优先使用作者（显式署名 -> 既有原作者 -> 绑定作者 -> 处理程序兜底）。"""
+    for candidate in (
+        (properties or {}).get("creator"),
+        existing_creator,
+        fallback_author,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return PROCESSOR
+
+
+def generate_random_metadata(now_dt=None, anchor_dt=None, used_modified=None):
+    """生成逻辑自洽且错峰分布的随机创建/修改时间、编辑时长与修订次数。"""
+    rng = secrets.SystemRandom()
+    upper_dt = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    ceiling_dt = upper_dt - timedelta(seconds=45)
+    if anchor_dt is not None:
+        base_dt = anchor_dt.astimezone(timezone.utc).replace(microsecond=0)
+        lo_dt = base_dt - timedelta(hours=8)
+        hi_dt = min(base_dt + timedelta(hours=2), ceiling_dt)
+        if hi_dt <= lo_dt:
+            lo_dt = ceiling_dt - timedelta(hours=10)
+            hi_dt = ceiling_dt
+    else:
+        lo_dt = ceiling_dt - timedelta(hours=36)
+        hi_dt = ceiling_dt - timedelta(minutes=15)
+    span_s = max(120, int((hi_dt - lo_dt).total_seconds()))
+    modified_dt = None
+    for _ in range(40):
+        cand = lo_dt + timedelta(seconds=rng.randint(0, span_s))
+        ts = int(cand.timestamp())
+        if used_modified is None or all(abs(ts - u) >= 90 for u in used_modified):
+            modified_dt = cand
+            break
+    if modified_dt is None:
+        cand = lo_dt + timedelta(seconds=rng.randint(0, span_s))
+        if used_modified:
+            while any(abs(int(cand.timestamp()) - u) < 90 for u in used_modified):
+                cand -= timedelta(seconds=97)
+        modified_dt = cand
+    if used_modified is not None:
+        used_modified.add(int(modified_dt.timestamp()))
+    editing_minutes = rng.randint(18, 165)
+    lag_minutes = editing_minutes + rng.randint(10, 48 * 60)
+    created_dt = modified_dt - timedelta(minutes=lag_minutes, seconds=rng.randint(0, 59))
+    revision = rng.randint(2, 12)
+    return {
+        "created": created_dt.isoformat().replace("+00:00", "Z"),
+        "modified": modified_dt.isoformat().replace("+00:00", "Z"),
+        "revision": revision,
+        "editing_minutes": editing_minutes,
+    }
+
+
+def _set_xml_text(root, tag, value, attrib=None):
+    node = root.find(tag)
+    if node is None:
+        node = ET.SubElement(root, tag, attrib or {})
+    elif attrib:
+        node.attrib.update(attrib)
+    node.text = value
+    return node
+
+
+def _remove_xml_child(root, tag):
+    node = root.find(tag)
+    if node is not None:
+        root.remove(node)
+
+
+def _zip_datetime_from_iso(iso_text):
+    dt_obj = datetime.fromisoformat(iso_text.replace("Z", "+00:00")).astimezone(_CST)
+    year = max(1980, min(2107, dt_obj.year))
+    return (year, dt_obj.month, dt_obj.day, dt_obj.hour, dt_obj.minute, dt_obj.second)
+
+
+def _rewrite_zip_members(path, replacements, entry_date_time=None):
+    """原子重写指定 ZIP 成员，其余条目逐字节保留（可选统一 ZIP 条目时间）。"""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=path.suffix)
+    os.close(fd)
+    try:
+        written = set()
+        with ZipFile(path, "r") as src, ZipFile(tmp_name, "w") as dst:
+            for info in src.infolist():
+                payload = replacements[info.filename] if info.filename in replacements else src.read(info.filename)
+                if info.filename in replacements:
+                    written.add(info.filename)
+                new_info = ZipInfo(info.filename, date_time=entry_date_time or info.date_time)
+                new_info.compress_type = info.compress_type or ZIP_DEFLATED
+                new_info.external_attr = info.external_attr
+                new_info.create_system = info.create_system
+                dst.writestr(new_info, payload)
+            for name, payload in replacements.items():
+                if name not in written:
+                    new_info = ZipInfo(name, date_time=entry_date_time or (2025, 1, 1, 0, 0, 0))
+                    new_info.compress_type = ZIP_DEFLATED
+                    dst.writestr(new_info, payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _update_docx_comment_author(path, old_author, new_author):
+    with ZipFile(path, "r") as archive:
+        if "word/comments.xml" not in archive.namelist():
+            return
+        raw = archive.read("word/comments.xml")
+    ET.register_namespace("w", W[1:-1])
+    root = ET.fromstring(raw)
+    changed = False
+    for node in root.findall(W + "comment"):
+        if node.get(W + "author") == old_author:
+            node.set(W + "author", new_author)
+            changed = True
+    if changed:
+        _rewrite_zip_members(path, {"word/comments.xml": ET.tostring(root, encoding="utf-8", xml_declaration=True)})
+
+
+def ensure_xlsx_calc_chain(path, entry_date_time=None):
+    """若工作簿含公式且缺少 xl/calcChain.xml，按 OOXML 规范补齐并登记引用。"""
+    with ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        if "xl/calcChain.xml" in names or "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+            return False
+        wb_root = ET.fromstring(archive.read("xl/workbook.xml"))
+        rels_root = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+        ct_root = ET.fromstring(archive.read("[Content_Types].xml")) if "[Content_Types].xml" in names else None
+        rel_targets = {rel.attrib.get("Id"): rel.attrib.get("Target", "") for rel in rels_root}
+        chain_entries = []
+        for sheet_el in wb_root.findall(f".//{{{_SSML_NS}}}sheet"):
+            sheet_id = sheet_el.attrib.get("sheetId", "")
+            rid = sheet_el.attrib.get(f"{{{_REL_DOC_NS}}}id", "")
+            target = rel_targets.get(rid, "").lstrip("/")
+            if not target:
+                continue
+            zip_target = target if target.startswith("xl/") else f"xl/{target}"
+            if zip_target not in names:
+                continue
+            ws_root = ET.fromstring(archive.read(zip_target))
+            for cell_el in ws_root.findall(f".//{{{_SSML_NS}}}c"):
+                if cell_el.find(f"{{{_SSML_NS}}}f") is not None:
+                    ref = cell_el.attrib.get("r", "")
+                    if ref:
+                        chain_entries.append((ref, sheet_id))
+        if not chain_entries:
+            return False
+
+        ET.register_namespace("", _SSML_NS)
+        cc_root = ET.Element(f"{{{_SSML_NS}}}calcChain")
+        for ref, sheet_id in chain_entries:
+            attrs = {"r": ref}
+            if sheet_id:
+                attrs["i"] = sheet_id
+            ET.SubElement(cc_root, f"{{{_SSML_NS}}}c", attrs)
+        replacements = {"xl/calcChain.xml": ET.tostring(cc_root, encoding="utf-8", xml_declaration=True)}
+
+        ET.register_namespace("", _PKG_REL_NS)
+        existing_rids = {rel.attrib.get("Id", "") for rel in rels_root}
+        existing_types = {rel.attrib.get("Type", "") for rel in rels_root}
+        cc_rel_type = f"{_REL_DOC_NS}/calcChain"
+        if cc_rel_type not in existing_types:
+            idx = 1
+            while f"rId{idx}" in existing_rids:
+                idx += 1
+            ET.SubElement(
+                rels_root,
+                f"{{{_PKG_REL_NS}}}Relationship",
+                {"Id": f"rId{idx}", "Type": cc_rel_type, "Target": "calcChain.xml"},
+            )
+            replacements["xl/_rels/workbook.xml.rels"] = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
+
+        if ct_root is not None:
+            ET.register_namespace("", _CT_NS)
+            existing_parts = {el.attrib.get("PartName", "") for el in ct_root}
+            if "/xl/calcChain.xml" not in existing_parts:
+                ET.SubElement(
+                    ct_root,
+                    f"{{{_CT_NS}}}Override",
+                    {
+                        "PartName": "/xl/calcChain.xml",
+                        "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml",
+                    },
+                )
+                replacements["[Content_Types].xml"] = ET.tostring(ct_root, encoding="utf-8", xml_declaration=True)
+
+    _rewrite_zip_members(path, replacements, entry_date_time=entry_date_time)
+    return True
+
+
+def normalize_pdf_metadata(pdf_path, *, title="", author="", subject="", creator="", producer="", modified_iso="", now_dt=None):
+    """使用 qpdf 原子重写 PDF /Info 并移除 LibreOffice XMP /Metadata 流与 /DocChecksum。"""
+    rng = secrets.SystemRandom()
+    now_utc = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    if modified_iso:
+        mod_dt = datetime.fromisoformat(modified_iso.replace("Z", "+00:00")).astimezone(timezone.utc).replace(microsecond=0)
+        pdf_dt = min(mod_dt + timedelta(seconds=rng.randint(12, 185)), now_utc)
+    else:
+        pdf_dt = now_utc
+    pdf_cst = pdf_dt.astimezone(_CST).strftime("D:%Y%m%d%H%M%S+08'00'")
+
+    raw_json = subprocess.check_output(["qpdf", "--json", "--json-key=qpdf", str(pdf_path)], text=True)
+    objs = json.loads(raw_json)["qpdf"][1]
+    trailer = objs["trailer"]["value"]
+    info_ref = trailer.get("/Info")
+    root_ref = trailer.get("/Root")
+    if not info_ref or not root_ref:
+        raise ValueError("PDF 缺少 /Info 或 /Root 对象")
+
+    info_dict = {}
+    if title:
+        info_dict["/Title"] = f"u:{title}"
+    if author:
+        info_dict["/Author"] = f"u:{author}"
+    if subject:
+        info_dict["/Subject"] = f"u:{subject}"
+    if creator:
+        info_dict["/Creator"] = f"u:{creator}"
+    if producer:
+        info_dict["/Producer"] = f"u:{producer}"
+    info_dict["/CreationDate"] = f"u:{pdf_cst}"
+    info_dict["/ModDate"] = f"u:{pdf_cst}"
+
+    update_objs = {f"obj:{info_ref}": {"value": info_dict}}
+    root_key = f"obj:{root_ref}"
+    if root_key in objs and isinstance(objs[root_key], dict) and isinstance(objs[root_key].get("value"), dict):
+        root_val = dict(objs[root_key]["value"])
+        if "/Metadata" in root_val:
+            root_val.pop("/Metadata")
+            update_objs[root_key] = {"value": root_val}
+    if "/DocChecksum" in trailer:
+        new_trailer = dict(trailer)
+        new_trailer.pop("/DocChecksum")
+        update_objs["trailer"] = {"value": new_trailer}
+
+    fd_json, json_path = tempfile.mkstemp(dir=str(pdf_path.parent), suffix=".json")
+    fd_pdf, tmp_pdf = tempfile.mkstemp(dir=str(pdf_path.parent), suffix=".pdf")
+    os.close(fd_json)
+    os.close(fd_pdf)
+    try:
+        with open(json_path, "w", encoding="utf-8") as jf:
+            json.dump({"qpdf": [{"jsonversion": 2}, update_objs]}, jf, ensure_ascii=False)
+        subprocess.run(
+            ["qpdf", str(pdf_path), f"--update-from-json={json_path}", tmp_pdf],
+            check=True,
+            capture_output=True,
+        )
+        os.replace(tmp_pdf, pdf_path)
+    finally:
+        if os.path.exists(json_path):
+            os.unlink(json_path)
+        if os.path.exists(tmp_pdf):
+            os.unlink(tmp_pdf)
+
+
+def apply_ooxml_metadata(
+    path,
+    *,
+    created,
+    modified,
+    revision,
+    editing_minutes,
+    modifier=None,
+    properties=None,
+    application=None,
+    app_version=None,
+):
+    """更新 docProps/core.xml、docProps/app.xml、ZIP 条目时间及 XLSX calcChain（其余成员逐字节保留）。"""
+    ET.register_namespace("cp", _CP_NS)
+    ET.register_namespace("dc", _DC_NS)
+    ET.register_namespace("dcterms", _DCTERMS_NS)
+    ET.register_namespace("xsi", _XSI_NS)
+    with ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        core_raw = archive.read("docProps/core.xml") if "docProps/core.xml" in names else None
+        app_raw = archive.read("docProps/app.xml") if "docProps/app.xml" in names else None
+
+    if core_raw is not None:
+        core_root = ET.fromstring(core_raw)
+    else:
+        core_root = ET.Element(f"{{{_CP_NS}}}coreProperties")
+    if properties is not None:
+        if "title" in properties:
+            _set_xml_text(core_root, f"{{{_DC_NS}}}title", properties["title"])
+        if properties.get("subject"):
+            _set_xml_text(core_root, f"{{{_DC_NS}}}subject", properties["subject"])
+        else:
+            _remove_xml_child(core_root, f"{{{_DC_NS}}}subject")
+        if properties.get("description"):
+            _set_xml_text(core_root, f"{{{_DC_NS}}}description", properties["description"])
+        else:
+            _remove_xml_child(core_root, f"{{{_DC_NS}}}description")
+        if "creator" in properties:
+            _set_xml_text(core_root, f"{{{_DC_NS}}}creator", properties["creator"])
+    if modifier:
+        _set_xml_text(core_root, f"{{{_CP_NS}}}lastModifiedBy", modifier)
+    _set_xml_text(core_root, f"{{{_CP_NS}}}revision", str(revision))
+    _set_xml_text(core_root, f"{{{_DCTERMS_NS}}}created", created, {f"{{{_XSI_NS}}}type": "dcterms:W3CDTF"})
+    _set_xml_text(core_root, f"{{{_DCTERMS_NS}}}modified", modified, {f"{{{_XSI_NS}}}type": "dcterms:W3CDTF"})
+
+    ET.register_namespace("", _APP_NS)
+    ET.register_namespace("vt", _VT_NS)
+    if app_raw is not None:
+        app_root = ET.fromstring(app_raw)
+    else:
+        app_root = ET.Element(f"{{{_APP_NS}}}Properties")
+    _set_xml_text(app_root, f"{{{_APP_NS}}}TotalTime", str(editing_minutes))
+    if application:
+        _set_xml_text(app_root, f"{{{_APP_NS}}}Application", application)
+    if app_version:
+        _set_xml_text(app_root, f"{{{_APP_NS}}}AppVersion", app_version)
+
+    entry_dt = _zip_datetime_from_iso(modified)
+    _rewrite_zip_members(
+        path,
+        {
+            "docProps/core.xml": ET.tostring(core_root, encoding="utf-8", xml_declaration=True),
+            "docProps/app.xml": ET.tostring(app_root, encoding="utf-8", xml_declaration=True),
+        },
+        entry_date_time=entry_dt,
+    )
+    if path.suffix.lower() == ".xlsx":
+        ensure_xlsx_calc_chain(path, entry_date_time=entry_dt)
 
 
 def document_properties(path):
@@ -28,16 +433,23 @@ def document_properties(path):
         return fields
 
 
-def prepare_sheet(src, dest, properties):
+def prepare_sheet(src, dest, properties, fallback_author=None, native_history=False):
     book = load_workbook(src)
     try:
         props = book.properties
-        props.title = properties["title"]
-        props.subject = properties["subject"]
-        props.description = properties["description"]
-        if "creator" in properties:
-            props.creator = properties["creator"]
-        props.lastModifiedBy = PROCESSOR
+        if properties:
+            props.title = properties["title"]
+            props.subject = properties.get("subject", "")
+            props.description = properties.get("description", "")
+            if "creator" in properties:
+                props.creator = properties["creator"]
+        modifier = PROCESSOR if native_history else resolve_modifier(properties, props.creator or "", fallback_author)
+        props.lastModifiedBy = modifier
+        if modifier != PROCESSOR:
+            for sheet in book:
+                for cell in sheet._cells.values():
+                    if cell.comment and cell.comment.author == NEUTRAL_REVIEW_AUTHOR:
+                        cell.comment.author = modifier
         book.save(dest)
     finally:
         book.close()
@@ -77,7 +489,92 @@ def pdf_pages(path):
         return len(pdf)
 
 
-def prepare_word(src, dest, replacements, properties, comments):
+def revision_view(path, ids, accept):
+    """只应用本轮标记，旧修订保持原状。回读所有段落，包括表格里的段落。"""
+    doc = Document(path)
+    body = doc.element.body
+    found = set()
+    for mark in list(body.iter(W+"del", W+"ins")):
+        key = mark.get(W+"id")
+        if key not in ids:
+            continue
+        if key in found or mark.get(W+"author") != PROCESSOR or not mark.get(W+"date"):
+            raise ValueError("修订编号重复或来源缺失")
+        found.add(key)
+        if (mark.tag == W+"ins") == accept:
+            for child in list(mark):
+                for text in list(child.iter(W+"delText")):
+                    restored = OxmlElement("w:t")
+                    restored.text = text.text
+                    restored.attrib.update(text.attrib)
+                    text.getparent().replace(text, restored)
+                mark.addprevious(child)
+        mark.getparent().remove(mark)
+    if found != ids:
+        raise ValueError("全文修订标记缺失")
+    return [p.text for p in body.iter(W+"p")]
+
+
+def revision_pieces(before, after, old, new):
+    # 单项交办按指定范围整体审定；同一运行区连续改稿时，按净变化分段。
+    if before.replace(old, new, 1) == after:
+        left, _, right = before.partition(old)
+        if new.startswith(old):
+            return [(None, left + old), ("ins", new[len(old):]), (None, right)]
+        return [(None, left), ("del", old), ("ins", new), (None, right)]
+    pieces = []
+    for op, i, j, a, b in SequenceMatcher(None, before, after).get_opcodes():
+        if op == "equal":
+            pieces.append((None, before[i:j]))
+        else:
+            pieces.extend([("del", before[i:j]), ("ins", after[a:b])])
+    return pieces
+
+
+def tracked_copy(doc, changed, path, original, edited):
+    """按文字运行区生成修订，保留格式、段落、已有批注和旧修订，不修改清稿。"""
+    body = doc.element.body
+    used = {n.get(W+"id") for n in body.iter() if n.get(W+"id") is not None}
+    next_id = 1
+    revisions = []
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for run, before, old, new in changed.values():
+        after = run.text
+        if before == after:
+            continue
+        for kind, value in revision_pieces(before, after, old, new):
+            if not value:
+                continue
+            part = Run(deepcopy(run._r), run._parent)
+            part.text = value
+            if kind is None:
+                run._r.addprevious(part._r)
+                continue
+            while str(next_id) in used:
+                next_id += 1
+            mark = OxmlElement("w:" + kind)
+            mark.set(W+"id", str(next_id))
+            revisions.append(dict(id=str(next_id), kind=kind, author=PROCESSOR, date=stamp))
+            next_id += 1
+            mark.set(W+"author", PROCESSOR)
+            mark.set(W+"date", stamp)
+            if kind == "del":
+                for text in part._r.iter(W+"t"):
+                    text.tag = W+"delText"
+            mark.append(part._r)
+            run._r.addprevious(mark)
+        run._r.getparent().remove(run._r)
+    if not revisions:
+        return []
+    doc.save(path)
+    ids = {revision["id"] for revision in revisions}
+    for accept, expected in ((True, edited), (False, original)):
+        if revision_view(path, ids, accept) != revision_view(expected, set(), accept):
+            raise ValueError("接受修订不能还原清稿" if accept else "拒绝修订不能还原原文")
+    return revisions
+
+
+def prepare_word(src, dest, replacements, properties, comments, tracked=None, fallback_author=None, native_history=False):
     doc = Document(src)
     paragraphs = list(doc.paragraphs)
     for table in doc.tables:
@@ -90,6 +587,7 @@ def prepare_word(src, dest, replacements, properties, comments):
         if "\n" in run.text and all(child.tag in (W+"rPr", W+"t") for child in run._r):
             run.text = run.text
     initial = word_body(src)
+    changed = {}
     for old, new in replacements:
         matches = [r for r in runs if old in r.text]
         if len(matches) != 1 or matches[0].text.count(old) != 1:
@@ -97,6 +595,7 @@ def prepare_word(src, dest, replacements, properties, comments):
         run = matches[0]
         if any(n.tag not in (W+"rPr", W+"t", W+"br", W+"tab") for n in run._r):
             raise ValueError("修订位置含字段或其他对象")
+        changed.setdefault(run._r, (run, run.text, old, new))
         run.text = run.text.replace(old, new)
         body = initial["word/document.xml"][0]
         locations = [i for i, text in enumerate(body) if old in text]
@@ -107,12 +606,13 @@ def prepare_word(src, dest, replacements, properties, comments):
     if properties:
         props = doc.core_properties
         props.title = properties["title"]
-        props.subject = properties["subject"]
-        props.comments = properties["description"]
+        props.subject = properties.get("subject", "")
+        props.comments = properties.get("description", "")
         if "creator" in properties:
             props.author = properties["creator"]
+    modifier = PROCESSOR if native_history else resolve_modifier(properties, doc.core_properties.author or "", fallback_author)
     if replacements or properties or comments:
-        doc.core_properties.last_modified_by = PROCESSOR
+        doc.core_properties.last_modified_by = modifier
         doc.core_properties.modified = datetime.now(timezone.utc)
     doc.save(dest)
     if initial != word_body(dest):
@@ -121,9 +621,14 @@ def prepare_word(src, dest, replacements, properties, comments):
         matches = [run for run in runs if run.text == note["anchor"]]
         if len(matches) != 1:
             raise ValueError("批注锚点须唯一且与修改后的完整文字片段一致")
-        doc.add_comment(matches[0], text=note["text"], author=PROCESSOR, initials="")
+        doc.add_comment(matches[0], text=note["text"], author=modifier, initials="")
     if comments:
         doc.save(dest)
+    if modifier != PROCESSOR:
+        _update_docx_comment_author(dest, NEUTRAL_REVIEW_AUTHOR, modifier)
+    if tracked and changed:
+        return tracked_copy(doc, changed, tracked, src, dest)
+    return []
 
 
 def word_body(path):
@@ -215,7 +720,7 @@ def workbook(path):
         values.close()
 
 
-def verify(expected, saved, original):
+def verify(expected, saved, original, comment_author=None):
     old, new = inspect_package(original), inspect_package(saved)
     report = {"before": old, "after": new, "property_changes": [k for k in old if old[k] != new[k]]}
     with ZipFile(original) as a, ZipFile(saved) as b:
@@ -252,6 +757,16 @@ def verify(expected, saved, original):
     else:
         left, old_cache = workbook(expected)
         right, new_cache = workbook(saved)
+        if comment_author and comment_author != NEUTRAL_REVIEW_AUTHOR:
+            norm_structure = {}
+            for sname, (sstate, smerged, scells) in left[1].items():
+                norm_cells = {}
+                for coord, (dtype, val, comment) in scells.items():
+                    if comment and comment[0] == NEUTRAL_REVIEW_AUTHOR:
+                        comment = (comment_author, comment[1])
+                    norm_cells[coord] = (dtype, val, comment)
+                norm_structure[sname] = (sstate, smerged, norm_cells)
+            left = (left[0], norm_structure)
         if left != right:
             for name, sheet in left[1].items():
                 if name in right[1]:

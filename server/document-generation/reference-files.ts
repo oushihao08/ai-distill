@@ -17,7 +17,7 @@ import { buildXlsx, type WorkbookSheet } from './xlsx';
 import {nextOfficeVersion,officeContentHash,type OfficeVersion} from './office-properties';
 import {priorSystemVersion,verifyOfficeCore} from './office-evidence';
 
-type RenderedFile = { name: string; bytes: Uint8Array; office?:OfficeVersion };
+export type RenderedFile = { name: string; bytes: Uint8Array; office?:OfficeVersion };
 export type PreviousReference = {
   read:(name:string)=>Buffer|undefined;
   sameRenderer:boolean;
@@ -121,7 +121,7 @@ function referenceSource(file:ReferenceFile, paragraphs:string[]):DocumentStruct
   });
 }
 
-export async function renderReferenceFiles(referenceAnswer: string, raw: unknown, previous?:PreviousReference, sourceFinishedAt?:string): Promise<RenderedFile[]> {
+export async function renderReferenceFiles(referenceAnswer: string, raw: unknown, previous?:PreviousReference, sourceFinishedAt?:string, nativeMaster=false): Promise<RenderedFile[]> {
   const files = parseReferenceFiles(raw, referenceAnswer);
   if (!files.length) return [];
   const paragraphs = referenceParagraphs(referenceAnswer);
@@ -129,7 +129,7 @@ export async function renderReferenceFiles(referenceAnswer: string, raw: unknown
   const office = await Promise.all(files.map(async file => {
     const name=file.name;
     const source=referenceSource(file,paragraphs);
-    const hash=officeContentHash(source);
+    const hash=officeContentHash(source,undefined,file.properties);
     const priorBytes=previous?.read(name);
     const prior=priorBytes && priorSystemVersion(priorBytes);
     const saved=previous?.versions.get(name);
@@ -149,8 +149,11 @@ export async function renderReferenceFiles(referenceAnswer: string, raw: unknown
       }
       return {name,bytes:priorBytes,office:baseline};
     }
-    const version=nextOfficeVersion(hash,baseline,sourceFinishedAt);
-    const attachment={name,role:'标准答案-附件',version} as const;
+    const now=new Date().toISOString();
+    const version=nativeMaster
+      ? {content_sha256:hash,created_at:now,modified_at:now,packaged_at:now,revision:1}
+      : nextOfficeVersion(hash,baseline,sourceFinishedAt);
+    const attachment={name,role:'标准答案-附件',version,properties:file.properties} as const;
     const bytes=Array.isArray(source)?buildXlsx(source,attachment):await buildDocx(source,{attachment});
     return {name,bytes,office:version};
   }));

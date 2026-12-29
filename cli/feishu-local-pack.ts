@@ -55,6 +55,7 @@ export type BundleOptions={
  officeDir?:string;
  officePlan?:Record<string,unknown>;
  renderAnswers?:boolean;
+ useBoundAuthor?:boolean;
 };
 export type LoadLocalOptions={maxInputBytes?:number};
 
@@ -86,7 +87,7 @@ function questionFields(raw:unknown,publicOnly=false){
  return {...core,rubric:q.rubric,question_version:sha256Hex(canonicalJson(core)),rubric_version:sha256Hex(canonicalJson(q.rubric))};
 }
 
-async function readRegular(path:string,maxBytes?:number){
+export async function readRegular(path:string,maxBytes?:number){
  const info=await lstat(path);
  if(!info.isFile()||info.nlink!==1||!info.size)throw new CliError('只允许非空普通文件且不能含链接：'+basename(path));
  if(maxBytes!==undefined&&info.size>maxBytes){
@@ -345,6 +346,7 @@ export async function packLocalQuestion(opts:BundleOptions){
  const workflow_id=assertUuid(opts.workflow,'workflow').toLowerCase();
  const attempt_id=assertUuid(opts.attempt,'attempt').toLowerCase();
  if(opts.plainTextAnswer&&opts.publicOnly)throw new CliError('--plain-text-answer 与 --public-only 不能同时指定');
+ if(opts.useBoundAuthor&&!opts.renderAnswers)throw new CliError('--use-bound-author 仅用于 --render-answers');
  if(opts.renderAnswers&&(opts.answerDir||!opts.officeDir))throw new CliError('--render-answers 需指定 --office-dir 且不能同时传 --answer-dir');
  const hasAnswers=!!opts.answerDir||opts.renderAnswers;
  if(hasAnswers&&(opts.plainTextAnswer||opts.publicOnly)){
@@ -390,7 +392,7 @@ export async function packLocalQuestion(opts:BundleOptions){
   const excluded=[out,input,...(answers?[answers]:[]),...(proofs?[proofs]:[])];
   const raw=ensurePlainObject(parsed,'题包');
   const plan=opts.renderAnswers?await stageReferenceAnswers(opts.officeDir!,workflow_id,excluded,
-    dirs.answers!,raw.reference_answer,raw.reference_files,opts.officePlan):opts.officePlan;
+    dirs.answers!,raw.reference_answer,raw.reference_files,opts.officePlan,opts.useBoundAuthor):opts.officePlan;
   const office=opts.officeDir?await officeDelivery(opts.officeDir,{
    action:'process',workflow:workflow_id,attempt:attempt_id,dirs,plan,
   },excluded):undefined;

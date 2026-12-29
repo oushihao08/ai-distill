@@ -1,6 +1,12 @@
 # 服务端与 worker
 
-[无界面 Office 交付模块](document-generation/README.md#交付副本)供本地 CLI 按需调用。常驻 Worker、出题和归档不会自动处理私有作者库。分件属性与批注复用本地交付计划，见[作者与交付副本](../cli/README.md#作者与交付副本)。
+本地标答处理的会话记录随原始分件回执保留，缓存命中沿用原会话。独立处理和封包均见[交付副本](document-generation/README.md#交付副本)。
+
+本地 Office 交付的 `documents[].tracked_copy` 指向标答 DOCX 私有全文修订稿，见[生成器](document-generation/README.md#交付副本)。不经发布接口外发。
+
+交付副本支持带出处的来源记录。元数据快验和审阅回收为[离线 CLI](../cli/README.md#附件复核)能力，不新增服务路由、数据库字段或 Worker 步骤。
+
+[无界面 Office 交付模块](document-generation/README.md#交付副本)供本地 CLI 按需调用。豆包法律出题保存标答业务属性，归档渲染时应用。私有作者库只由本地 CLI 显式使用，见[作者与交付副本](../cli/README.md#作者与交付副本)。
 
 豆包普通与返修项目的归档后飞书同步可用 `AI_DISTILL_ATTACHMENT_REVIEW=1` 开启[本地附件复核](publishing/README.md)，默认关闭。
 

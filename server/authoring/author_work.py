@@ -1250,6 +1250,12 @@ def check_result(result_path: Path | None = None, payload: dict[str, Any] | None
                 expected_keys = {"name", "pdf"} | ({"internal_review"} if has_review else set()) | (
                     {"paragraphs"} if is_doc else ({"sheets"} if is_book else set())
                 )
+                if "properties" in rf:
+                    expected_keys.add("properties")
+                    props = rf["properties"]
+                    if (not isinstance(props, dict) or set(props) != {"title", "subject", "description"}
+                            or not all(_is_nonempty_str(v) and v.isprintable() for v in props.values())):
+                        errors.append(f"reference_files[{fidx}].properties 仅接受 title、subject、description 非空单行文本")
                 if is_doc == is_book or set(rf.keys()) != expected_keys:
                     errors.append(f"reference_files[{fidx}] 字段组合无效: {sorted(rf.keys())}")
                     continue

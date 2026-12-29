@@ -7,7 +7,7 @@
 `preflight_export.ts` 的核准清单和传统台账导出均可选 `--review-dir 私有复核库`。实际导出时复核输入分件和标答附件，跳过证明件。与 `--skip-pdf` 互斥，`--dry-run` 不写复核库。复核失败按导出错误处理，修复后换新导出目录，沿用原私有库。目录与依赖见 [CLI](../../../../cli/README.md#附件复核)。
 
 - [九期规则](../../README.md)禁止 AI 出题和 AI 脱敏。正式写入或续传前，按同一题版和实交附件核实专家原创、材料授权与脱敏方式。证明策略 `skip` 会保留远端旧证明，须核对旧件是否仍与本版对应。发现不对应时，按项目方补正指示处置。
-- 两条导出路径都用**新输出目录**。传统台账按 CLI 回执顺序保留 15,000,000 字节上限的 PDF 分册，核准模式按原清单保留原生输入。每题 `input/` 继续保存分件，只有 `upload/输入附件-<ZIP SHA-256 前 16 位>.zip` 进入飞书输入列。ZIP 根目录平铺原文件，`ref/` 标答和 `proof/` 证明分别交到对应列。三列本次发送的附件合计按 2,000,000,000 字节封顶。单件 15 MB 约束仅用于分册或核准输入默认值。
+- 两条导出路径都用**新输出目录**。传统台账默认按脱敏分类逐份输出 `<文书名>.pdf`（无 15MB 分册、无 `001-` 前缀），显式 `--combined` 合并为单文件 `案卷材料.pdf`（`image` 分册流程已废弃），核准模式按原清单保留原生输入。每题 `input/` 继续保存分件，只有 `upload/输入附件-<ZIP SHA-256 前 16 位>.zip` 进入飞书输入列。ZIP 根目录平铺原文件，`ref/` 标答和 `proof/` 证明分别交到对应列。三列本次发送的附件合计按 2,000,000,000 字节封顶。单件 15 MB 约束仅用于核准输入默认值。
 - 私有账号清单的 `source_manifest_sha256` 是核准快照原摘要，传统路径取本次导出源配置摘要并保留工作流返回的 `question_material_origin`（缺失时为空）。`input_archive` 记录来源类型、按序成员及 ZIP 的名、字节数、SHA-256。`workflow_pdf` 可能是重排导出件，`approved_inputs` 表示核准快照提供的输入。来源类型和核准索引的 `source_type` 均不能单独证明原创或人工脱敏。
 - 逐题 `manifest_sha256` 绑定来源、ZIP 及标答和证明文件摘要，供提交、盲审、回账一致使用。旧账号清单仍按原分件与旧键续跑，不自动补传或覆盖已完成行。ZIP 上传等待最多约 10 分钟，超时后按原记录核对。网页核验范围仍限附件名。
 - 提交与回账各自重算 ZIP 交付摘要并核本地附件。ZIP 回账一律提供非空对象 `--receipt`，包括六七期旧台账。逐题 `marked_done` 要匹配表、题号、交付摘要及目标状态，整表 `verified_accounts` 要匹配账号、表、账号清单文件 SHA-256 和目标状态。仅有改状态记录或跳过部分行时，须先完成同版整表刷新核验再回账。
@@ -47,7 +47,7 @@
 | 文件 | 职责 | 副作用边界 |
 | --- | --- | --- |
 | [feishu_roster_scan.mjs](feishu_roster_scan.mjs) | 严格只读全员在线状态摸底（`drawer_scan` / `search_jump`），增量落盘支持续扫 | 零写入飞书；仅写 `cfg.outPath`；`finally` 必关自身空间 |
-| [preflight_export.ts](preflight_export.ts) | 全量预检 + `--live-roster` 实扫联动 + 有界并发导出项目布局 `image` PDF (`--concurrency`) + `reference_files` 渲染 + 超长文本无损导出 `完整标准答案文本.docx` + 生成单账号中性 manifest (`account_<slug>.json`) | 只写 `--out-dir`；绝不改 PG/SQLite/原件 |
+| [preflight_export.ts](preflight_export.ts) | 全量预检 + `--live-roster` 实扫联动 + 有界并发按脱敏分类逐份导出 `<文书名>.pdf`（无分册；`--combined` 单文件 `案卷材料.pdf`；`image` 分册已废弃）+ `reference_files` 渲染 + 超长文本无损导出 `完整标准答案文本.docx` + 生成单账号中性 manifest (`account_<slug>.json`) | 只写 `--out-dir`；绝不改 PG/SQLite/原件 |
 | [feishu_submit.mjs](feishu_submit.mjs) | 单账号多表统一执行器（`fill_and_selfcheck` / `mark_done` / `fill_and_mark`），写前校验保护列与附件防覆盖、删前留存首次远端附件名、先核后标、`manifest_sha256`+`target_status` 续跑键 | 仅改 9 白名单字段（6 文本 + 输入/标答/AI证明材料）+ 批准后的 `题目是否完成` |
 | [feishu_blind_audit.mjs](feishu_blind_audit.mjs) | 严格只读盲审引擎（供零心智 `feishu-blind-auditor` 审阅直跑），同步内置相邻行快通道与 `cfg.expectedCompletion` 校验 | 零写入；`finally` 必关自身 TaskSpace |
 | [feishu_fast_verify.mjs](feishu_fast_verify.mjs) | 跨期通用只读「3 字段」极速终验引擎：配置驱动，统一支持混表免切号连扫（`shared_tables`）与隔离表按人「切一次扫多表」（`isolated_accounts`），仅抓 `{ qid, feishuAcct, title, done }` | 零写入；仅写 `cfg.outPath`；`finally` 必关自身空间 |
@@ -93,7 +93,7 @@ bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.
 bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
   --track B --approved-manifests <核准索引.json> --out-dir <新导出目录>
 
-# 传统台账默认按项目布局分件，按 CLI 回执顺序入包。显式 --combined 使用 hybrid 合册，不能与 --skip-pdf 或 --approved-manifests 同用。
+# 传统台账默认按脱敏分类逐份输出 <文书名>.pdf（无分册、无 001- 前缀）。显式 --combined 合并为单文件 案卷材料.pdf，不能与 --skip-pdf 或 --approved-manifests 同用。
 # 正式导出单账号中性 manifest 与附件（--concurrency 默认 4 并发导出输入 PDF）
 bun projects/豆包高经济价值/返修数据/submission-kit/preflight_export.ts \
   --track B --live-roster <roster_b7.json>[,<roster_b6.json>] \

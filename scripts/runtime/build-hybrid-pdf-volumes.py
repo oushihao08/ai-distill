@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-职责：将确定性脱敏分册/连续流式分段 DOCX 批量编译为无单文件标题剧透、无大片空白的“合册混合 PDF 卷宗”（案卷材料_第01册.pdf..第NN册.pdf）。
+职责：将确定性脱敏分册/连续流式分段 DOCX 批量编译为 PDF：`per_document: true` 逐份输出 `<文书名>.pdf`（无分册、无 `001-` 前缀）；`single_volume: true` 固定输出单文件不分册 `案卷材料.pdf`；历史分卷模式保留 `案卷材料_第01册.pdf..第NN册.pdf` 兼容。
 机制：
   1. 同一卷册内的连续常规文书由上游合并为连续流式排版 DOCX（`pagination: 'flow'`），渲染为保留中文字体层的矢量排版 PDF，并经公共 `pdf_whitespace_trim.trim_vector_pdf_file` 剔除空白页与收紧段末大片留白；
   2. 按确定性法务/财务凭证规则挑选最多 4 份短页核心金额/结算/授权凭证栅格化为 200 DPI 无文本层扫描页，经公共 `pdf_whitespace_trim.trim_pil_pages` 裁剪大片底部留白后原位嵌入合册；
@@ -297,7 +297,7 @@ def _normalize_volume_specs(spec: dict) -> list[dict]:
         raise RuntimeError("No volumes or documents provided to build-hybrid-pdf-volumes.py")
     selection_version = str(spec.get("selection_version") or "v2")
     scan_indices = select_scan_doc_indices(docs, selection_version=selection_version)
-    vol_count = choose_volume_count(len(docs))
+    vol_count = 1 if bool(spec.get("single_volume")) else choose_volume_count(len(docs))
     n = len(docs)
     norm_vols = []
     for v_pos in range(vol_count):
@@ -336,29 +336,111 @@ def main() -> None:
     out_dir = Path(spec["output_dir"]).resolve()
     soffice_arg = spec.get("soffice")
 
+    if bool(spec.get("per_document")):
+        docs = spec.get("documents") or []
+        if not docs:
+            raise RuntimeError("No documents provided for per_document mode")
+        page_cache_dir = cache_root / "segments-v2"
+        page_cache_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        norm_docs: list[dict] = []
+        uncached_by_key: dict[str, dict] = {}
+        for d in docs:
+            name = str(d.get("name") or "")
+            if not name or "/" in name or "\\" in name or name in (".", "..") or not name.lower().endswith(".pdf"):
+                raise RuntimeError(f"Invalid per_document PDF name: {name!r}")
+            mode = str(d.get("mode") or "vector")
+            if mode not in ("vector", "scan"):
+                raise RuntimeError(f"Invalid per_document mode: {mode!r}")
+            sha = str(d["sha256"])
+            cp = page_cache_dir / f"{sha}_{mode}_v2.pdf"
+            item = {
+                "id": f"doc_{int(d['index']):04d}",
+                "index": int(d["index"]),
+                "name": name,
+                "mode": mode,
+                "docx_sha256": sha,
+                "docx_path": str(d["docx_path"]),
+                "cache_pdf_path": str(cp),
+            }
+            norm_docs.append(item)
+            cache_k = f"{sha}_{mode}"
+            if not (cp.is_file() and cp.stat().st_size > 10 and cp.read_bytes()[:5] == b"%PDF-"):
+                uncached_by_key[cache_k] = item
+
+        uncached = list(uncached_by_key.values())
+        if uncached:
+            soffice = resolve_soffice(soffice_arg)
+            workers = min(os.cpu_count() or 4, 6, max(1, (len(uncached) + 7) // 8))
+            chunks: list[list[dict]] = [[] for _ in range(workers)]
+            for i, item in enumerate(uncached):
+                chunks[i % workers].append(item)
+            tasks = [(soffice, ch, str(page_cache_dir)) for ch in chunks if ch]
+            if len(tasks) == 1:
+                _convert_batch_worker(tasks[0])
+            else:
+                with ProcessPoolExecutor(max_workers=len(tasks)) as pool:
+                    list(pool.map(_convert_batch_worker, tasks))
+
+        volumes_out: list[dict] = []
+        for item in norm_docs:
+            cp = Path(item["cache_pdf_path"])
+            src_pdf = pdfium.PdfDocument(str(cp))
+            try:
+                p_len = len(src_pdf)
+            finally:
+                src_pdf.close()
+            digest = sha256_file(cp)
+            size_b = cp.stat().st_size
+            shutil.copyfile(cp, out_dir / item["name"])
+            volumes_out.append(
+                {
+                    "volume_index": item["index"],
+                    "name": item["name"],
+                    "sha256": digest,
+                    "bytes": size_b,
+                    "page_count": p_len,
+                    "doc_count": 1,
+                    "scan_pages": [],
+                }
+            )
+        res = {
+            "cache": "hit" if not uncached else "miss",
+            "mode": "per_document",
+            "volume_count": len(volumes_out),
+            "volumes": volumes_out,
+        }
+        if args.result_file:
+            Path(args.result_file).write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(res, ensure_ascii=False))
+        return
+
+    single_volume = bool(spec.get("single_volume"))
     volume_specs = _normalize_volume_specs(spec)
     vol_count = len(volume_specs)
 
-    manifest_key = hashlib.sha256(
-        json.dumps(
+    manifest_key_payload: dict = {
+        "schema": CACHE_SCHEMA_VERSION,
+        "scan_dpi": SCAN_DPI,
+        "scan_quality": SCAN_JPEG_QUALITY,
+        "volumes": [
             {
-                "schema": CACHE_SCHEMA_VERSION,
-                "scan_dpi": SCAN_DPI,
-                "scan_quality": SCAN_JPEG_QUALITY,
-                "volumes": [
-                    {
-                        "volume_index": v["volume_index"],
-                        "doc_count": v["doc_count"],
-                        "segments": [
-                            {"segment_index": s["segment_index"], "docx_sha256": s["docx_sha256"], "mode": s["mode"]}
-                            for s in v["segments"]
-                        ],
-                    }
-                    for v in volume_specs
+                "volume_index": v["volume_index"],
+                "doc_count": v["doc_count"],
+                "segments": [
+                    {"segment_index": s["segment_index"], "docx_sha256": s["docx_sha256"], "mode": s["mode"]}
+                    for s in v["segments"]
                 ],
-            },
-            sort_keys=True,
-        ).encode("utf-8")
+            }
+            for v in volume_specs
+        ],
+    }
+    if single_volume:
+        manifest_key_payload["single_volume"] = True
+
+    manifest_key = hashlib.sha256(
+        json.dumps(manifest_key_payload, sort_keys=True).encode("utf-8")
     ).hexdigest()[:32]
 
     vol_cache_dir = cache_root / "volumes" / manifest_key
@@ -420,7 +502,7 @@ def main() -> None:
     volumes_out: list[dict] = []
     for v in volume_specs:
         v_idx = v["volume_index"]
-        vol_name = f"案卷材料_第{v_idx:02d}册.pdf"
+        vol_name = "案卷材料.pdf" if (single_volume and vol_count == 1) else f"案卷材料_第{v_idx:02d}册.pdf"
         merged = pdfium.PdfDocument.new()
         cur_page = 1
         page_spans: list[dict] = []

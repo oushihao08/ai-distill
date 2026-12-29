@@ -2,6 +2,10 @@
 
 ## 作者与交付副本
 
+按[附件署名与修订流程](../projects/豆包高经济价值/附件署名与修订流程.md)选择 `office-process` 独立处理或 `local-pack` 封包。私有回执的 `documents[].processing_session` 给出实际处理会话、程序、分件开始时间及新增修订。使用 `local-review --metadata-only --office-receipt` 可并列核对清稿与修订稿摘要，`modification_lag_seconds` 为修改与创建时间差。
+
+标答 DOCX 在 `--office-plan` 的 `edits` 有实际正文变化时自动另存私有全文修订稿。替换用 `{"old":"原句","new":"审定新句"}`，追加用 `{"old":"唯一锚点","new":"唯一锚点追加内容"}`，纯删除用 `{"delete":"待删原文"}`。定位限唯一的同一文字运行区，使用源件 SHA-256。回执 `documents[].tracked_copy` 指向带原生插入和删除修订的全文，`comparison` 仍为摘要。仅改属性、批注、无净改动时不生成新修订。修订稿包含已删原文，保留在私有库，交付目录只放清稿。
+
 普通及返修题均以系统题目 UUID（workflow）定位。选定同一个本地 `--office-dir`，父目录须存在，私有库权限 0700，放在所有源件、输出与上传目录之外。命令不访问业务库、模型或飞书。先核实人员归属，出题前后均可绑定。
 
 ```sh
@@ -19,7 +23,9 @@ bun run ai-distill feishu local-check --manifest ./snapshot/manifest.json
 - `processed` 为经核验的 Office 件数。`retained` 表示无编辑且无字段的 DOCX 和无属性变动、重算缓存未变的 XLSX 按原字节保留。`reused` 表示复用已验证的处理结果，两项可重叠。派生 PDF 从最终选定的版本生成。
 - `local-pack` 使用现有 `--answer-dir` 或指定 `--render-answers` 从审定 JSON 的 reference_answer 与 reference_files 现场生成母版，PDF 取自复核后的文件。未加 `--office-dir` 时走原封包流程。独立调用产出 inputs/answers，封包产出原快照结构。可叠加 `--review-dir` 对实物另做版本复核。
 - 默认保留输入原件，标答 DOCX/XLSX 走真实引擎。已有同名 PDF 需明确联动。示例计划 `{"answers/意见.docx":{"pdf":true,"sha256":"原件完整摘要","edits":[{"old":"【撰稿人】","binding":"author"}]},"inputs/授权书.docx":{"pdf":true}}`。标答正文可显式引用 author 或 reviewer，普通修改用 `{"old":"原文","new":"审定新文"}`。文字必须在一个文本运行区内唯一匹配。编辑现有件须绑定源件 SHA-256，现场生成件自动绑定，PDF 开关服从分件声明。
-- 最终交付时可由当前 Agent 对照题目和标答逐件拟定属性。只要任一件启用 `properties`，须覆盖全部标答 DOCX/XLSX，逐件写清标题、主题与用途。指定 `author:"binding"` 即确认当前作者可在该件公开署名，须先在同一私有库登记。不会从审核人、案内落款或账号推断作者。若原作已有不同作者，须先核对来源，禁止覆盖。原始输入不接受标答属性和内部批注。派生 PDF 继承引擎支持的字段。
+- 豆包法律普通和返修题在出题定稿时给各 `reference_files[]` 添加 `"properties":{"title":"确认函","subject":"付款核对","description":"双方核对已付金额"}`，仅填写该件可公开信息。旧题可补在交付副本，省略时仍支持原导出路径。
+- 若已确认本题全部标答附件都可署名，按工作流执行 `author-set`，在上方 `local-pack --render-answers` 示例追加 `--use-bound-author`。生成前汇总缺少绑定、缺少分件属性和计划冲突，修正后重试。独立的 `--office-plan` 可继续提供内部批注或真实编辑指令，不能在该模式重复给出属性。只需更新署名时改私有绑定，换新快照目录再封包。
+- 已有文件或逐件不同授权仍用 `--office-plan` 指定全套属性，仅获准件加 `author:"binding"`。已有不同作者需核对来源。原始输入不接受标答属性和内部批注。派生 PDF 继承引擎支持的字段。
 - 仅内部 Word 稿按需加 `comments`，锚点必须完整匹配改后唯一文字片段。批注署名为自动交付程序。实际改文的私有差异稿路径见回执 `documents[].comparison`，勿随交付上传。现有件示例：
 
 ```json
@@ -40,6 +46,18 @@ bun run ai-distill feishu local-check --manifest ./snapshot/manifest.json
 - 换作者后重新封包到新目录。私有回执区分作者、审核人、处理引擎及分件前后属性，旧清单保持原版本。分件内容有变按项目规则重新核验下游。仅打包不会修改题目或发布。详见[引擎与核查边界](../server/document-generation/README.md#交付副本)。
 
 ## 附件复核
+
+最终封包前，`--office-plan` 中的单件计划除业务字段外，可带 `"source_record":{"evidence":"来源凭据编号"}`，须同时绑定源文件 `sha256`。确有记录时才附 `created`、`modified`（含时区的 ISO 时间）及非负整数 `editing_minutes`。系统检查时间顺序与未来时间，按填报原值存入私有回执，不把间隔推算成工时。标答作者仍走 `properties.author="binding"`。处理时长 `processing_ms` 指生成该回执时的整批程序耗时。仅改来源记录复用分件缓存。
+
+```sh
+bun run ai-distill feishu local-review --manifest "$snapshot/manifest.json" --review-dir "$review" --metadata-only --office-receipt "$receipt" --json
+bun run ai-distill feishu local-review --manifest "$snapshot/manifest.json" --review-dir "$review" --expert-sheet --json
+bun run ai-distill feishu local-review --manifest "$snapshot/manifest.json" --review-dir "$review" --review-file "$returned" --json
+```
+
+三种模式互斥。快验可省略 Office 回执，提供时须与工作流、已知题版及全套输入和标答文件摘要一致。读取属性、修订结构和公式缓存存在情况，不取正文作内容评判，不重算、不渲染、不切换复核版本。报告含个人信息，仅供内部核对。空字符串公式缓存单列，未提供属性与零值分开。
+
+审阅单要求完整快照。保留原单，专家另存填写版 DOCX（不超过 15 MB），填写实际姓名、带时区时间、凭据及逐项结论和意见。回收只接受同一私有库的当前复核批号，状态 recorded 表示保存了填报原件，身份和意见真实性仍由经办人核实。修改后用 `local-pack --answer-dir` 打新快照，在同一复核库重新出单。记录及对照稿仅供内部使用。
 
 已有 `feishu local-pack` 快照可离线执行 `bun run ai-distill feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库 --json`。新建快照时也可以直接给 `feishu local-pack` 增加 `--review-dir`。父目录需已存在，复核库存放在材料、标答、证明、快照和上传目录之外，权限 0700。复核失败时保留已成功封装的快照，排除原因后对该快照单独执行 `local-review`。
 
@@ -277,7 +295,7 @@ bun run ai-distill library files prepare --manifest /绝对路径/原件清单.j
 - **查询与诊断**：`library prepare list --package UUID [--revision UUID] [--redaction UUID] [--project UUID] [--page N --page-size N] [--summary-only]`；`library prepare show --preparation UUID [--content]`；`library prepare diagnose --job UUID`（仅返回阶段、停止原因与安全计数，不含正文）。
 - **建题绑定与同步**：`project materials question` 由服务端按包、版本、来源摘要与项目自动匹配冻结最近成功整理结果（对出题及材料 DOCX 排除 `hidden` 文书）；未归档且无活动任务的既有题目重跑整理后可用 `workflow material-scope sync --workflow UUID` 同步最新整理范围。
 - **Office 版本查询**：`workflow material-docx generate --workflow UUID --json` 查看 `data.artifacts[].office`（此入口会生成或复用材料）；豆包标答归档后 `workflow delivery-package meta --workflow UUID --json` 查看 `data.metadata.office_versions`。`revision`、`created_at`、`modified_at`、`packaged_at` 和 `content_sha256` 随件返回。历史回执可缺省。 当前题版完成、ZIP 封包与各分件来源完成时间分别见 `metadata.authoring_finished_at`、`metadata.packaged_at`、`metadata.office_versions[].office.source_finished_at`，历史缺失视为未知。 `metadata.office_properties_version` 为标答附件属性格式版本，历史可能缺省。版本 3 起通过分件回执查询来源完成时间，Office 文件仅记录自身时间。
-- **交付前与交付期通用零空白材料 DOCX / PDF 导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可通过 `workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录]` 或 `workflow material-pdf generate --workflow UUID [--mode image|hybrid] [--combined] [--out-dir 新目录]` 生成无大片留白的文书分件/合册 DOCX、去留白图像 PDF 或合册混合 PDF 至 `附件库/.../成果/`，并可选同步导出至全新本地目录。
+- **交付前与交付期通用零空白材料 DOCX / PDF 导出**：题目只要具备可用材料（无需等待出题或第 8 步归档），即可通过 `workflow material-docx generate --workflow UUID [--combined] [--out-dir 新目录]` 或 `workflow material-pdf generate --workflow UUID [--mode hybrid|image] [--combined] [--out-dir 新目录]` 导出至 `附件库/.../成果/` 并可选直出至全新本地目录。PDF 默认按脱敏分类逐份导出 `<文书名>.pdf`（无 15MB 分册、无 `001-` 前缀）；显式 `--combined` 合并为单文件 `案卷材料.pdf`；`--mode image` 分册已废弃，仅保留显式参数兼容（HTTP 服务须重启加载新代码后默认生效，CLI/源码改动即时生效）。
 
 ## 4. 零记忆 `<30s` 批次流水线（推荐首选）、单步派发、定制步骤与离线/远程通道
 
@@ -331,11 +349,21 @@ bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-i
 - **出题检查点恢复 / 历史尝试切换 / 显式题包恢复**：`workflow authoring restore --workflow UUID --attempt UUID`；`workflow authoring select --workflow UUID --attempt UUID --expected-latest-attempt UUID`；`workflow authoring recover-draft --workflow UUID --attempt UUID (--inspect | --file JSON)`
 - **题目设计/开头修订/撤回归档/软删对账与恢复**：`workflow design update`、`workflow opening revise --workflow UUID --file JSON`、`workflow archive withdraw --workflow UUID`、`workflow deleted-sources --project UUID --ids UUID,...`、`workflow restore-deleted --project UUID --deleted-after ISO --expected-count N`
 - **脱敏复核与坐标级主体名称修订**：`library redaction revalidate --redaction UUID`（`valid` 与 `usable_for_question` 同为 `true` 才返回 `complete`）；`library name-revision source --redaction UUID --project UUID` → `library name-revision review --file JSON` → `library name-revision preview --redaction UUID --project UUID --review-call-id ID` → `library name-revision apply --redaction UUID --file JSON`
-- **独立材料纯净化（提取完/脱敏完自动走 + 随时主动调用）**：`library purify (--in 文件或目录 | --redaction UUID | --project UUID) [--out 新文件 | --out-dir 新目录] [--limit N] [--drop-english-paragraphs] [--strip-all-fences]`。统一复用唯一事实源 `shared/scan-noise.ts`：日常流水线在**提取完**（`storeExtractedDocument`，普通/MinerU/GLM-OCR）、**脱敏完**（`compileAgentTextMaterialPlan`，Agent/API/离线三通道）自动执行，并在步骤 4 非 `db_text` 锁定文本挂载与材料 DOCX/PDF 导出时兜底净化；也可随时通过本命令主动排查/净化本地文件或存量材料库包（不含数据库直连或模型调用，不改原件或冻结快照；`--project` 仅处理存在 `selected_redaction_id` 的已加载脱敏版本，原文期次返回 `total_items: 0` 并附 `note` 提示；输出一律 `0600`/`0700` 独占新建（`--out-dir` 模式同时附 `purify-report.json`，单文件 `--out` 仅写净化后文件），目录干跑自动跳过 `.json` 报告；脚本回显含 `$ bun ...` 首行时解析 JSON 请取首个 `{` 起）：
+- **独立材料纯净化（提取完/脱敏完自动走 + 零重启主动调用）**：`library purify (--in 文件或目录 | --redaction UUID | --package UUID | --project UUID | --all | --source-batch 批次) [--q 关键词] [--limit N] [--out 新文件 | --out-dir 新目录] [--drop-english-paragraphs] [--strip-all-fences]`。统一复用唯一事实源 `shared/scan-noise.ts`：日常流水线在**提取完**（`storeExtractedDocument`，普通/MinerU/GLM-OCR）、**脱敏完**（`compileAgentTextMaterialPlan`，Agent/API/离线三通道）自动执行，并在步骤 4 非 `db_text` 锁定文本挂载与材料 DOCX/PDF 导出时兜底净化；也可**不重启 API/Worker** 随时通过本命令主动排查/净化本地文件、单包/单脱敏版、指定入库批次、全库或期次材料（不直连数据库、不调模型、不改原件或冻结快照；默认干跑只输出报告，传 `--out`/`--out-dir` 才写入）：
+  - **五种互斥入口**：
+    - `--in <文件或目录>`：本地文本文件（`.md`/`.txt`/`.markdown`）或目录递归处理（跳过符号链接与 `.json` 报告）。
+    - `--package <UUID>`：自动通过 `/packages/:id/revisions` 定位当前版本优先的最新可用脱敏版本，支持 `--out` 或 `--out-dir`。
+    - `--redaction <UUID>`：指定脱敏版本；优先取预览 `package_name` 并兼容回退查询 `/packages/:id`（适配未重启的旧版服务）。
+    - `--source-batch <批次名>` / `--all`：按 `ready_only=true` 分页批量扫描指定入库批次或全库已具备可用脱敏版本的包（未脱敏包由服务端直接过滤不出现；可配合 `--q <关键词>`、`--limit N` 截断；仅允许 `--out-dir`；若 `ready_only=true` 返回的包在 `/revisions` 中仍无可用脱敏版则计入 `skipped_count` 而不中断）。
+    - `--project <UUID>`：仅处理期次已加载材料中存在 `selected_redaction_id` 的脱敏版本（原文期次返回 `total_items: 0` 并附 `note` 提示；仅允许 `--out-dir`）。
+  - **选项与输出边界**：`--drop-english-paragraphs` 启用整段英文清理；`--strip-all-fences` 为一次性展示剥围栏选项（合法 `<=65536` 字符且 `<=200` 行的单/多行 JSON 对象或数组在剥围栏后仍受保护幂等，但勿对已剥围栏的非 JSON 代码块重复运行）；输出一律 `0600`/`0700` 独占新建（`--out-dir` 同时写 `purify-report.json`，单文件 `--out` 仅写净化后文件）；`--json` 模式的 `stdout` 为纯净 JSON，`$ bun ...` 位于 `stderr`。
   ```sh
   bun run ai-distill library purify --in ./materials --out-dir ./purified --strip-all-fences --json
-  bun run ai-distill library purify --redaction <UUID> --out ./clean.md --json
-  bun run ai-distill library purify --project <UUID> --limit 20 --out-dir ./batch-clean --json
+  bun run ai-distill library purify --package <包UUID> --out ./pkg-clean.md --json
+  bun run ai-distill library purify --redaction <脱敏UUID> --out ./clean.md --json
+  bun run ai-distill library purify --source-batch "wx-20261222-b1" --limit 20 --out-dir ./batch-clean --json
+  bun run ai-distill library purify --all --q "某案" --limit 50 --out-dir ./lib-clean --json
+  bun run ai-distill library purify --project <期次UUID> --limit 20 --out-dir ./proj-clean --json
   ```
 - **钩子恢复**：新后置增强用 `hook retry --hook UUID [--acknowledge-side-effects]`；旧主尝试钩子失败用 `attempt resume-hooks --attempt UUID [--acknowledge-side-effects]`
 - **本机队列对账与任务取消**：`queue cancel --job UUID`、`queue adopt --file JSON`、`queue abandon-job --job UUID --acknowledge-unknown-result`（原子入库专用兼容 `queue abandon-import`）、`queue reconcile-failed --job UUID --event UUID --instance UUID`

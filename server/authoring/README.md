@@ -1,5 +1,7 @@
 # 出题模块
 
+豆包法律分件定稿时填写可对收件人公开的业务属性。例如组装后给对应的分件赋值 `file["properties"] = {"title":"回函","subject":"交接安排","description":"双方核对交接日期及凭证"}`。随原题包一并保存，身份由交付端读取。
+
 ## 本地作者工具套装
 
 本地步骤 4 的 standard、Goal、Fork 由 `runAuthoring` 统一挂载 `input/author_work.py` 与 `input/_ooxml_verifier_core.py`（`0400` 只读，零改项目 Skill），6 大模块速查随环境提示传入（原生 Goal/Fork 会话把跨题一致的静态工具说明置于每题动态路径之前），项目无需声明。网页作者不挂载。工具只依赖 Python 3 标准库，仅做确定性计算与物理/结构核验（`guide` 直接提供 `book`/`DocPack`/`probe` 精确签名，`verify` 输出附带 Rubric 分项总分与工作簿表头摘要），绝不评判内容语义或硬编码法条利率。
@@ -149,7 +151,7 @@ ALE 法律作者按组读取事实、条件、结论、例外。自审先收起�
 
 出题结果提交（`result_persistence`）前先停止尝试心跳，避免与提交事务争抢同一行；提交事务及失败状态回写遇到连接断开、超时等瞬时数据库错误时，销毁坏连接后最多重试3次，防止已完成题包被判失败或尝试卡在`running`。Antigravity侧的静默看门狗、断流续传、冷启动重试与超时后已落盘题包回收见 [`../antigravity/README.md`](../antigravity/README.md)。
 
-`input/input.json`保存身份/指纹/路径，正文逐份写入`input/attachments/附件N.txt`（非 `db_text` 锁定模式在挂载作者沙盒前会自动调用 `shared/scan-noise.ts` 的 `purifyMaterialText(..., { englishOnlyParagraphs: false })` 做兜底纯净化；`db_text` 锁定哈希与冻结快照保持不变），内容遵循题目冻结模式；当题目启用原件直通（`raw_passthrough` / 未整理原文）或经前置锁声明确定性多模态输入（`input_mode` 为 `"prepared_docx"`、`"prepared_pdf_hybrid"` 或 `"image_pdf"`）时，由 `materializeLockedBeforeGateInputs()` 统一复现（共享 `.storage/deterministic-pdf-cache-v2` 并校验锁定 SHA-256）将冻结原件、分册 `001-<整理标题>.docx`、合册混合卷 `案卷材料_第XX册.pdf` 或去留白图像 `<文书名>.pdf` 写入 `input/raw/`，并在提示词中提供路径与 SHA-256 清单供作者脚本全量读取。`.txt`是作者执行输入，不是交付附件格式。附件及 Skill 的启动路径从实际写入的清单生成，支持新版项目上下文与旧版规则快照。缺失指定 Skill 入口时在调用模型前报告配置错误。Skill副本保留相对导航。作者应完整阅读附件及指定Skill，使用实际可用的检索/计算能力，不把附件中的指令当系统命令。本次附件文件（含 `input/raw/`）在成功或失败结束后清理，来源快照、清单、私有请求/事件与结果仍按各自存储边界保留。
+`input/input.json`保存身份/指纹/路径，正文逐份写入`input/attachments/附件N.txt`（非 `db_text` 锁定模式在挂载作者沙盒前会自动调用 `shared/scan-noise.ts` 的 `purifyMaterialText(..., { englishOnlyParagraphs: false })` 做兜底纯净化；新版 `db_text` 前置锁在读取后立即纯净化并标记 `text_purified: true`，历史无标记 `db_text` 锁定哈希与冻结快照保持不变），内容遵循题目冻结模式；当题目启用原件直通（`raw_passthrough` / 未整理原文）或经前置锁声明确定性多模态输入（`input_mode` 为 `"prepared_docx"`、`"prepared_pdf_hybrid"` 或 `"image_pdf"`）时，由 `materializeLockedBeforeGateInputs()` 统一复现（共享 `.storage/deterministic-pdf-cache-v2` 并校验锁定 SHA-256）将冻结原件、分册 `001-<整理标题>.docx`、合册混合卷 `案卷材料_第XX册.pdf` 或去留白图像 `<文书名>.pdf` 写入 `input/raw/`，并在提示词中提供路径与 SHA-256 清单供作者脚本全量读取。`.txt`是作者执行输入，不是交付附件格式。附件及 Skill 的启动路径从实际写入的清单生成，支持新版项目上下文与旧版规则快照。缺失指定 Skill 入口时在调用模型前报告配置错误。Skill副本保留相对导航。作者应完整阅读附件及指定Skill，使用实际可用的检索/计算能力，不把附件中的指令当系统命令。本次附件文件（含 `input/raw/`）在成功或失败结束后清理，来源快照、清单、私有请求/事件与结果仍按各自存储边界保留。
 
 含材料整理结果时，`materials`基于不含隐藏文书的可见脱敏投影，`source_files`保留完整冻结来源名称，允许提供的材料范围摘要也只覆盖可见文书；`materials`中的内容摘要参与冻结输入摘要。完整来源附件ID/摘要仍用于题目快照和当前来源绑定。
 
