@@ -18,7 +18,25 @@ bun run ai-distill feishu local-check --manifest ./snapshot/manifest.json
 - `office-process` 独立模式至少提供一类附件目录。批量使用 `--office-dir 私有库 --file batch.json`，格式为 `{"jobs":[{"workflow":"UUID","input_dir":"./inputs","answer_dir":"./answers","out_dir":"./new","plan":{}}]}`。每题独占新目录，部分失败返回 2，查看每题结果，仅对失败题重试。
 - `processed` 为经核验的 Office 件数。`retained` 表示无编辑且无字段的 DOCX 和无属性变动、重算缓存未变的 XLSX 按原字节保留。`reused` 表示复用已验证的处理结果，两项可重叠。派生 PDF 从最终选定的版本生成。
 - `local-pack` 使用现有 `--answer-dir` 或指定 `--render-answers` 从审定 JSON 的 reference_answer 与 reference_files 现场生成母版，PDF 取自复核后的文件。未加 `--office-dir` 时走原封包流程。独立调用产出 inputs/answers，封包产出原快照结构。可叠加 `--review-dir` 对实物另做版本复核。
-- 默认保留输入原件，标答 DOCX/XLSX 走真实引擎。已有同名 PDF 需明确联动。示例计划 `{"answers/意见.docx":{"pdf":true,"sha256":"原件完整摘要","edits":[{"old":"【撰稿人】","binding":"author"}]},"inputs/授权书.docx":{"pdf":true}}`。仅标答可显式引用 author 或 reviewer，姓名只在授权占位处显示，未指定则仅留私有归属。普通修改用 `{"old":"原文","new":"审定新文"}`。文字必须在一个文本运行区内唯一匹配。编辑现有件须绑定源件 SHA-256，现场生成件自动绑定，PDF 开关服从分件声明。
+- 默认保留输入原件，标答 DOCX/XLSX 走真实引擎。已有同名 PDF 需明确联动。示例计划 `{"answers/意见.docx":{"pdf":true,"sha256":"原件完整摘要","edits":[{"old":"【撰稿人】","binding":"author"}]},"inputs/授权书.docx":{"pdf":true}}`。标答正文可显式引用 author 或 reviewer，普通修改用 `{"old":"原文","new":"审定新文"}`。文字必须在一个文本运行区内唯一匹配。编辑现有件须绑定源件 SHA-256，现场生成件自动绑定，PDF 开关服从分件声明。
+- 最终交付时可由当前 Agent 对照题目和标答逐件拟定属性。只要任一件启用 `properties`，须覆盖全部标答 DOCX/XLSX，逐件写清标题、主题与用途。指定 `author:"binding"` 即确认当前作者可在该件公开署名，须先在同一私有库登记。不会从审核人、案内落款或账号推断作者。若原作已有不同作者，须先核对来源，禁止覆盖。原始输入不接受标答属性和内部批注。派生 PDF 继承引擎支持的字段。
+- 仅内部 Word 稿按需加 `comments`，锚点必须完整匹配改后唯一文字片段。批注署名为自动交付程序。实际改文的私有差异稿路径见回执 `documents[].comparison`，勿随交付上传。现有件示例：
+
+```json
+{
+  "answers/内部核对意见.docx": {
+    "sha256": "替换为源件完整摘要",
+    "properties": {
+      "title": "内部核对意见",
+      "subject": "履行凭证复核",
+      "description": "供承办人员核对转账归属及未清款项。",
+      "author": "binding"
+    },
+    "comments": [{"anchor": "凭证核对", "text": "交付核对：请复核收款凭证的金额。"}]
+  }
+}
+```
+
 - 换作者后重新封包到新目录。私有回执区分作者、审核人、处理引擎及分件前后属性，旧清单保持原版本。分件内容有变按项目规则重新核验下游。仅打包不会修改题目或发布。详见[引擎与核查边界](../server/document-generation/README.md#交付副本)。
 
 ## 附件复核

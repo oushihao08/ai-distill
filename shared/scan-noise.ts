@@ -59,7 +59,7 @@ function isPromptContinuationBlock(text:string):boolean{
  const latin=(trimmed.match(/[A-Za-z]/g)??[]).length;
  if(latin===0)return false;
  // 仅续接具备明确 Markdown 提示词格式（加粗 **、反引号、OCR 提示词分节 # 标题）或 OCR/排版指令专有词的行，避免误吞后续真实英文标题或合同条款。
- const isPromptHeading=/^#{1,6}\s/.test(trimmed)&&/\b(?:General\s+Text|Math\s+Processing|Punctuation|Character\s+Precision|Special\s+Formatting|Formatting\s+Rules|Output|OCR|Instruction|Rule|Guidelines|Processing)\b/i.test(trimmed);
+ const isPromptHeading=/^#{1,6}\s/.test(trimmed)&&/\b(?:General\s+(?:Text|Rules?)|Math\s+Processing|Punctuation|Character\s+Precision|Special\s+Formatting|Formatting\s+Rules?|Output|OCR|Instructions?|Rules?|Guidelines?|Processing)\b/i.test(trimmed);
  const hasPromptMarker=isPromptHeading||/\*\*|`|\b(?:OCR|Rule\s+\d+|Source\s+Image|image\s+shows|line\s+break|cut\s+off|merge\s+it|extsuperscript|LaTeX|Unicode|Markdown|hyphen|punctuation|full-width|half-width|fill-in-the-blank|background\s+ruled|non-text\s+figures)\b/i.test(trimmed);
  if(!hasPromptMarker)return false;
  if(cjk===0)return true;
@@ -350,15 +350,23 @@ function purifyMaterialTextOnce(text:string,options:ScanNoiseOptions={}):PurifyM
  }
  return {text:out,changed:out!==text,edit_count:result.edits.length,edits:result.edits};
 }
-/** 统一纯文本纯净化审计入口：内部最多执行 3 轮不动点收敛，保证转义/实体解包后无残余二次编辑（严格幂等）。 */
+/** 统一纯文本纯净化审计入口：先在保留代码围栏边界下最多执行 3 轮不动点收敛，若启用 stripAllFenceLines 再于末轮剥离围栏并继续保护其内部代码/JSON。 */
 export function purifyMaterialTextWithReport(text:string,options:ScanNoiseOptions={}):PurifyMaterialTextReport{
  let current=text;
  const allEdits:ScanNoiseEdit[]=[];
+ const convergeOptions=options.stripAllFenceLines?{...options,stripAllFenceLines:false}:options;
  for(let pass=0;pass<3;pass++){
-  const res=purifyMaterialTextOnce(current,options);
+  const res=purifyMaterialTextOnce(current,convergeOptions);
   if(!res.changed||res.edit_count===0)break;
   allEdits.push(...res.edits);
   current=res.text;
+ }
+ if(options.stripAllFenceLines){
+  const finalRes=purifyMaterialTextOnce(current,options);
+  if(finalRes.changed&&finalRes.edit_count>0){
+   allEdits.push(...finalRes.edits);
+   current=finalRes.text;
+  }
  }
  return {text:current,changed:current!==text,edit_count:allEdits.length,edits:allEdits};
 }

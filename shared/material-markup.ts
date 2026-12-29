@@ -82,7 +82,9 @@ export function materialMarkupEdits(source:string,options:{preserveEscapes?:bool
   const mathSpans:{start:number;end:number}[]=[];
   for(const match of text.matchAll(/\$\$[\s\S]*?\$\$/g))mathSpans.push({start:match.index!,end:match.index!+match[0].length});
   for(const match of text.matchAll(/(?<!\$)\$(?!\$)([^$\r\n]+?)(?<!\$)\$(?!\$)/g)){
-   if(isSimplePercentOrAngleMath(match[1]!))continue;
+   const inner=match[1]!;
+   const hasOtherLatexCmd=/\\(?!angle(?![a-z])|%)[A-Za-z]+/.test(inner);
+   if(isSimplePercentOrAngleMath(inner)||(!hasOtherLatexCmd&&(/[\u4e00-\u9fff]/.test(inner)||/[A-Za-z]{2,}/.test(inner.replace(/\\angle(?![a-z])/gi,'')))))continue;
    if(mathSpans.some(span=>match.index!>=span.start&&match.index!<span.end))continue;
    mathSpans.push({start:match.index!,end:match.index!+match[0].length});
   }

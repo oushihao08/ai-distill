@@ -369,8 +369,8 @@ test('QA R1 regressions: preserves court preservation dates, table amounts, lega
  expect(pyStrip.text).toBe('\nprint("keep")\n');
 
  // stripAllFenceLines 剥离围栏但仍须保护代码块内 JSON 转义、尖括号与占位符
- const jsonFence='```json\n{"msg":"hello\\nworld","quote":"he said \\"hi\\"","tag":"<T>","path":"C:\\\\temp\\\\new.txt"}\n```';
- expect(purifyMaterialTextWithReport(jsonFence,{stripAllFenceLines:true}).text).toBe('\n{"msg":"hello\\nworld","quote":"he said \\"hi\\"","tag":"<T>","path":"C:\\\\temp\\\\new.txt"}\n');
+ const jsonFence='```json\n{"msg":"hello\\nworld","quote":"he said \\"hi\\"","tag":"<T>","path":"C:\\\\temp\\\\new.txt","qr":"[QR Code]"}\n```';
+ expect(purifyMaterialTextWithReport(jsonFence,{stripAllFenceLines:true}).text).toBe('\n{"msg":"hello\\nworld","quote":"he said \\"hi\\"","tag":"<T>","path":"C:\\\\temp\\\\new.txt","qr":"[QR Code]"}\n');
 
  // OCR 提示词泄漏遇空行后的真实英文合同标题须立即终止清理，不得误吞
  const afterPrompt='You are an AI assistant specialized in OCR.\n# 1. General Rules\nDo not output non-text figures/diagrams.\n\n# 2. Share Purchase Agreement\nParty A agrees to transfer 100% shares to Party B.';

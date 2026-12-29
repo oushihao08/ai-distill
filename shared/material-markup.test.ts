@@ -41,5 +41,5 @@ test.each([
  ['https://api.example.com/cb?a=1&lt=2&gt=3&amp=4&foo=bar','https://api.example.com/cb?a=1&lt=2&gt=3&amp=4&foo=bar'],
  ['公司名称：Tom&Jerry; 部门：A&company; 缩写：R&D;','公司名称：Tom&Jerry; 部门：A&company; 缩写：R&D;'],
  [String.raw`Fee is $100 (at 5\%) and cap is $200.`,String.raw`Fee is $100 (at 5%) and cap is $200.`],
- [String.raw`合同约定首期付款$1000（占比5\%），尾款$2000。`,String.raw`合同约定首期付款$1000（占比5%），尾款$2000。`],
+ ['合同约定首期付款$1000（占比5\\%），尾款$2000。','合同约定首期付款$1000（占比5%），尾款$2000。'],
 ])('technical text residue %s becomes readable text', (input,expected)=>{expect(clean(input)).toBe(expected);expect(clean(expected)).toBe(expected);});
