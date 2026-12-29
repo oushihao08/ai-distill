@@ -16,6 +16,7 @@ import { sha256Hex } from '../../../../cli/shared';
 import { buildDocx as renderDocx } from '../../../../server/document-generation/docx';
 import {
   buildInputDelivery,
+  exportReferences,
   materialPdfArgs,
   orderedPdfs,
   resumeReferences,
@@ -106,6 +107,37 @@ test('分件收件按导出回执顺序，拒绝缺件、额外件和重名', as
     await rm(dir,{recursive:true,force:true});
   }
 });
+test('标答私有回执绑定每份 Office 与补件，重复导出复用，拒绝错版属性和派生关系',async()=>{
+  const dir = await mkdtemp(join(tmpdir(), 'reference-receipt-'));
+  try {
+    const source = '2024-01-01T00:00:00.000Z';
+    const specs = [{name:'意见.docx', paragraphs:[1], pdf:false}];
+    const render = () => exportReferences(dir,'v1','核对意见',specs,true,source);
+    const files = await render();
+    expect(files.map(f => f.name)).toEqual(['意见.docx','完整标准答案文本.docx']);
+    expect(files[0]).not.toHaveProperty('office');
+    const receipt = join(dir,'.reference-files.json');
+    const saved = JSON.parse(await readFile(receipt,'utf8'));
+    for (const file of saved.files) {
+      expect(file.office).toMatchObject({source_finished_at:source,revision:1});
+      expect(file.office.content_sha256).toHaveLength(64);
+    }
+    expect(await render()).toEqual(files);
+    expect(() => resumeReferences(dir,'v1',files.map(f=>f.name),'2024-02-01T00:00:00.000Z')).toThrow('来源版本');
+    saved.files[0].office.revision = 2;
+    await writeFile(receipt,JSON.stringify(saved));
+    await expect(render()).rejects.toThrow('属性与回执');
+    saved.files[0].office.revision = 1;
+    const pdf = Buffer.from('%PDF-1.7');
+    await writeFile(join(dir,'ref','意见.pdf'),pdf);
+    saved.files[1] = {name:'意见.pdf',sha256:sha256Hex(pdf),derived_from:{name:'意见.docx',sha256:'invalid'}};
+    await writeFile(receipt,JSON.stringify(saved));
+    expect(()=>resumeReferences(dir,'v1',['意见.docx','意见.pdf'],source)).toThrow('来源文件不一致');
+  } finally {
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
 test('返修只复用同版同序且实际字节匹配的标答，不覆盖损坏文件',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'resume-references-'));
   try {

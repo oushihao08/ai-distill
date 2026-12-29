@@ -27,17 +27,17 @@ async function created(project:Project){
  try{await router.push(`/project-groups/${project.project_group_id}`);}catch(cause){error.value=cause instanceof Error?cause.message:'无法打开主项目';}
 }
 </script>
-<template><Column :gap="20">
- <Row x="between" wrap :gap="12"><Column :gap="6"><h1 class="text-2xl font-bold text-ink-heading">主项目</h1><p class="text-sm text-muted">主项目用于跨期归属与材料防重；题目、模型设置和评测结果按期次隔离。</p></Column><Row wrap :gap="8"><SystemStepPromptSettings/><v-btn color="primary" @click="createOpen=true">新建主项目与第一期</v-btn></Row></Row>
- <v-alert v-if="error" type="error">{{ error }}</v-alert>
- <section class="surface-card p-16"><Column :gap="12">
-  <Row wrap x="between" :gap="12"><v-text-field v-model="search" label="搜索主项目" clearable hide-details/><v-btn :loading="loading" :disabled="loading" @click="refresh">刷新</v-btn></Row>
-  <p v-if="loading&&!data" class="text-sm text-muted" role="status">正在读取主项目…</p><v-empty-state v-else-if="!visible.length" :title="search?'没有找到主项目':'还没有主项目'" :text="search?'试试其他名称。':'创建主项目时会一并建立第一期。'" />
-  <Row v-for="group in visible" :key="group.id" x="between" wrap y="center" :gap="12" class="p-16 border-b border-line-subtle last:border-b-0">
-   <RouterLink :to="`/project-groups/${group.id}`" class="flex-1 min-w-0 link-text"><Row x="between" wrap :gap="12"><strong>{{ group.name }}</strong><span class="text-sm text-muted">{{ group.phase_count }} 个期次 · 最高登记第 {{ group.latest_phase_no }} 期 →</span></Row></RouterLink>
-   <v-btn size="small" variant="outlined" @click="editGroup(group)">编辑主项目</v-btn>
+<template><Column :gap="16">
+ <Row x="between" wrap y="center" :gap="12"><h1 class="page-title">主项目</h1><Row wrap :gap="8"><SystemStepPromptSettings/><v-btn color="primary" variant="flat" @click="createOpen=true">新建主项目</v-btn></Row></Row>
+ <v-alert v-if="error" type="error" density="compact">{{ error }}</v-alert>
+ <section class="surface-card"><Column :gap="0">
+  <Row wrap x="between" y="center" :gap="8" class="p-12 border-b border-line"><v-text-field v-model="search" placeholder="搜索主项目" aria-label="搜索主项目" clearable hide-details class="filter-field-compact max-w-320"/><v-btn :loading="loading" :disabled="loading" @click="refresh">刷新</v-btn></Row>
+  <p v-if="loading&&!data" class="p-16 text-sm text-muted" role="status">读取中…</p><v-empty-state v-else-if="!visible.length" :title="search?'无匹配主项目':'暂无主项目'" />
+  <Row v-for="group in visible" :key="group.id" x="between" wrap y="center" :gap="12" class="px-16 py-12 border-b border-line-subtle last:border-b-0">
+   <RouterLink :to="`/project-groups/${group.id}`" class="flex-1 min-w-0 link-text"><Row x="between" wrap y="center" :gap="12"><strong>{{ group.name }}</strong><span class="text-xs text-muted tabular-nums">{{ group.phase_count }} 期 · 最新第 {{ group.latest_phase_no }} 期</span></Row></RouterLink>
+   <v-btn variant="text" @click="editGroup(group)">改名</v-btn>
   </Row>
  </Column></section>
  <v-dialog v-model="createOpen" max-width="640"><ProjectForm v-if="createOpen" :next-phase-no="1" @created="created" @close="createOpen=false"/></v-dialog>
- <v-dialog :model-value="editingGroup!==null" max-width="520" @update:model-value="value=>{if(!value&&!savingGroup)editingGroup=null}"><v-card><v-card-title>编辑主项目</v-card-title><v-card-text><v-alert type="info" density="compact" class="mb-12">只更新主项目显示名称；期次题目、工作流、模型设置和材料使用记录保留原状。</v-alert><v-text-field v-model="groupName" label="主项目名称" maxlength="120" :disabled="savingGroup" autofocus @keydown.enter.prevent="saveGroupName"/><v-alert v-if="error" type="error">{{ error }}</v-alert></v-card-text><v-card-actions><v-spacer/><v-btn :disabled="savingGroup" @click="editingGroup=null">取消</v-btn><v-btn color="primary" :loading="savingGroup" :disabled="!groupName.trim()" @click="saveGroupName">保存名称</v-btn></v-card-actions></v-card></v-dialog>
+ <v-dialog :model-value="editingGroup!==null" max-width="480" @update:model-value="value=>{if(!value&&!savingGroup)editingGroup=null}"><v-card><v-card-title>主项目改名</v-card-title><v-card-text><v-text-field v-model="groupName" label="名称" maxlength="120" :disabled="savingGroup" autofocus @keydown.enter.prevent="saveGroupName"/><v-alert v-if="error" type="error" density="compact" class="mt-12">{{ error }}</v-alert></v-card-text><v-card-actions><v-spacer/><v-btn :disabled="savingGroup" @click="editingGroup=null">取消</v-btn><v-btn color="primary" variant="flat" :loading="savingGroup" :disabled="!groupName.trim()" @click="saveGroupName">保存</v-btn></v-card-actions></v-card></v-dialog>
 </Column></template>

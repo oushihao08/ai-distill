@@ -66,27 +66,25 @@ onMounted(refresh);
 onUnmounted(() => { controller?.abort(); });
 </script>
 <template>
- <Column class="surface-card p-20 min-w-0" :gap="16">
-  <Row x="between" wrap :gap="12"><Column :gap="4"><h2 class="section-title">{{ step.position }} · {{ step.name }} · {{ recordNoun }}记录</h2><span class="text-xs text-muted">全部 {{ workflows.length }} 个{{ recordNoun }} · 当前步骤状态与结果</span></Column><Row :gap="8"><v-btn :loading="loading" @click="refresh">刷新</v-btn><v-btn @click="emit('close')">关闭</v-btn></Row></Row>
-  <Row wrap :gap="12"><v-text-field v-model="search" :label="`搜索${recordNoun}`" clearable hide-details class="filter-field" /><v-select v-model="filter" :items="filters" label="处理状态" hide-details class="filter-field-compact" /></Row>
-  <p v-if="loading" class="text-xs text-muted" role="status">正在读取{{ recordNoun }}状态…</p>
+ <Column class="surface-card p-16 min-w-0" :gap="12">
+  <Row x="between" wrap y="center" :gap="12"><Column :gap="2"><h2 class="section-title">{{ step.position }} · {{ step.name }}</h2><span class="text-xs text-muted tabular-nums">{{ workflows.length }} 个{{ recordNoun }}</span></Column><Row :gap="8"><v-btn :loading="loading" @click="refresh">刷新</v-btn><v-btn @click="emit('close')">关闭</v-btn></Row></Row>
+  <Row wrap :gap="8"><v-text-field v-model="search" :placeholder="`搜索${recordNoun}`" :aria-label="`搜索${recordNoun}`" clearable hide-details class="filter-field" /><v-select v-model="filter" :items="filters" label="状态" hide-details class="filter-field-compact" /></Row>
+  <p v-if="loading" class="text-xs text-muted" role="status">读取中…</p>
   <Column class="w-full overflow-x-auto max-h-640px overflow-y-auto">
-   <v-table density="comfortable" class="min-w-900px w-full">
-    <thead><tr><th scope="col">{{ recordNoun }}</th><th scope="col">本步状态</th><th scope="col">处理结果</th><th scope="col">问题 / 未进入原因</th><th scope="col">完成时间</th><th scope="col">操作</th></tr></thead>
+   <v-table density="compact" class="project-records-table min-w-900px w-full">
+    <thead><tr><th scope="col">{{ recordNoun }}</th><th scope="col">状态</th><th scope="col">结果</th><th scope="col">问题 / 原因</th><th scope="col">完成时间</th><th scope="col">操作</th></tr></thead>
     <tbody>
      <template v-for="row in visibleRows" :key="row.flow.id">
       <tr>
-       <td class="min-w-180px"><Column :gap="4"><button v-if="recordNoun==='题目'" type="button" class="link-text cursor-pointer border-none bg-transparent p-0 text-left font-medium" :title="`查看题目详情：${row.flow.title}`" @click="selectedQuestion=row.flow">{{ row.flow.title }}</button><RouterLink v-else :to="`/workflows/${row.flow.id}`" class="link-text font-medium">{{ row.flow.title }}</RouterLink></Column></td>
-       <td class="whitespace-nowrap"><Column :gap="4"><v-chip :color="color(row.state)">{{ row.state }}</v-chip><span v-if="row.state==='失败' && row.ready" class="text-xs text-muted">可重试</span></Column></td>
-       <td class="min-w-180px text-sm break-words">
-        <span>{{ row.summary }}</span>
-       </td>
-       <td class="min-w-220px max-w-320px text-sm break-words" :class="row.state==='失败'?'text-danger':'text-muted'">{{ row.issue }}</td>
-       <td class="whitespace-nowrap text-xs">{{ row.step?.finished_at ? dateLabel(row.step.finished_at) : '—' }}</td>
-       <td><v-btn v-if="recordNoun==='题目'" variant="text" color="primary" @click="selectedQuestion=row.flow">查看题目详情</v-btn><v-btn v-else variant="text" color="primary" :to="`/workflows/${row.flow.id}`">查看材料包详情</v-btn></td>
+       <td class="min-w-180px"><Column :gap="2"><button v-if="recordNoun==='题目'" type="button" class="link-text cursor-pointer border-none bg-transparent p-0 text-left font-medium" :title="row.flow.title" @click="selectedQuestion=row.flow">{{ row.flow.title }}</button><RouterLink v-else :to="`/workflows/${row.flow.id}`" class="link-text font-medium">{{ row.flow.title }}</RouterLink></Column></td>
+       <td class="whitespace-nowrap"><Column :gap="2"><v-chip :color="color(row.state)">{{ row.state }}</v-chip><span v-if="row.state==='失败' && row.ready" class="text-xs text-muted">可重试</span></Column></td>
+       <td class="min-w-160px text-xs break-words">{{ row.summary }}</td>
+       <td class="min-w-220px max-w-320px text-xs break-words" :class="row.state==='失败'?'text-danger':'text-muted'">{{ row.issue }}</td>
+       <td class="whitespace-nowrap text-xs text-muted">{{ row.step?.finished_at ? dateLabel(row.step.finished_at) : '—' }}</td>
+       <td><v-btn v-if="recordNoun==='题目'" variant="text" color="primary" @click="selectedQuestion=row.flow">详情</v-btn><v-btn v-else variant="text" color="primary" :to="`/workflows/${row.flow.id}`">详情</v-btn></td>
       </tr>
      </template>
-     <tr v-if="!visibleRows.length"><td :colspan="6" class="text-muted py-16">{{ loading?'正在读取…':`没有符合条件的${recordNoun}` }}</td></tr>
+     <tr v-if="!visibleRows.length"><td :colspan="6" class="text-muted py-12">{{ loading?'读取中…':`无匹配${recordNoun}` }}</td></tr>
     </tbody>
    </v-table>
   </Column>

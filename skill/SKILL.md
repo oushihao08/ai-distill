@@ -5,7 +5,9 @@ description: Use when inspecting, executing, or scaling ai-distill workflows, ze
 
 # ai-distill 工作流操作规则
 
-豆包本地快照需要附件复核时用 [feishu local-review](../cli/README.md#附件复核)。复核库含历史敏感内容，须隔离保存，禁止作为提交件、专家签审凭据或送测输入。
+交付时需要独立登记真实人员或无界面处理副本，见[作者与交付副本](../cli/README.md#作者与交付副本)。仅在本地交付按需启用，人员分工不代表已审核。`retained` 只表示保留原文件字节。按件完善标答属性时，由交付 Agent 阅读审定题目和对应附件拟定标题、主题和用途，按[操作规则](../toolSkills/feishu-operations/SKILL.md)写入计划并核验。
+
+豆包本地快照需要附件复核时用 [feishu local-review](../cli/README.md#附件复核)。按件区分 Office 声明属性、文件内修订和系统对照稿。复核库含历史敏感内容，须隔离保存，禁止作为提交件、专家签审凭据或送测输入。
 
 本地步骤 4 默认 `standard`。明确指定原生目标或分支时，使用 `step dispatch author_question --authoring-mode goal|fork`。Goal 先核对主项目根的 `GOAL.md`，缺省使用所选 Skill 入口。见[适用范围与长度](../server/authoring/README.md#原生作者会话)。
 
@@ -89,6 +91,13 @@ ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/RE
   bun run ai-distill workflow material-docx generate --workflow <UUID> [--combined] [--out-dir <新目录>] --json
   bun run ai-distill workflow material-pdf generate --workflow <UUID> [--mode image|hybrid] [--combined] [--out-dir <新目录>] --json
   ```
+- **统一材料纯净化（自动生效 + 主动调用）**：
+  - **自动走**：① **提取完**（`storeExtractedDocument`，含普通提取 / MinerU / GLM-OCR）自动清理确定性 OCR 噪声并留原始副本与坐标审计；② **脱敏完**（`compileAgentTextMaterialPlan`，含 Agent / API / 离线三通道）自动对脱敏后字段与整页做确定性纯净化加固；③ 步骤 4 非 `db_text` 锁定文本挂载与材料 DOCX/PDF 导出自动兜底净化。
+  - **主动用**（排查存量历史包、本地目录或导出前独立核查，不改原件与冻结快照）：
+    ```sh
+    bun run ai-distill library purify --in <文件或目录> [--out <新文件> | --out-dir <新目录>] [--drop-english-paragraphs] [--strip-all-fences] --json
+    bun run ai-distill library purify (--redaction <UUID> | --project <UUID>) [--limit N] [--out-dir <新目录>] --json
+    ```
 - **轻量分页（严禁拉全表）**：`workflow ids --project <UUID>`（`/workflow-ids?kind=question&page=1&page_size=500`）、`question list --limit 200`、`/workflows/:id?view=status`、`workflow status`（<=100/批）、`dispatch show --summary`、`attempt wait`（默认 `view=status`）、`library prepare list --summary-only`、`library redaction show --metadata-only`。
 
 ## 4. 主项目交付矩阵与显式恢复
@@ -101,7 +110,7 @@ ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/RE
 | ALE专家出题 | `ale_expert_pre_authoring_lock`（默认 `db_text` 直读数据库材料包与豆包一致，原件 `raw_passthrough`，支持 `[input_mode=db_text\|combined_docx\|prepared_docx\|prepared_pdf_hybrid\|image_pdf]` 按题切换）+ `--skill-path legal\|life_science\|life_health\|manufacturing`（分行业 `skills/*` + Step 4 单次第 1 级特权成稿）+ 一包一题 → `ale_expert_package_gate`(0槽：13字段/`>=20`二元100分/`office_lint.py`；唯一阻断归档门禁)；`dispatch pipeline` 默认直达第 8 步，传 `--preset` 时可选跑 `ale_expert_platform_eval`(日常 `pilot_platform_2slots`，正式双模显式 `formal_platform_3slots`，双模不拒收死线 `x<80, Δ<=45`) | 第8步生成 `<task_id>/` + `<task_id>_网页直交包.zip`；整批（`<=5`题）`bun projects/ALE专家出题/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR>` |
 | 初牛 | `chuniu_pre_authoring_lock`（默认 `prepared_docx`，支持 `[input_mode=db_text\|combined_docx\|prepared_pdf_hybrid\|image_pdf]` 与原件直通） → `chuniu_harbor_verify_gate`(0槽) → `chuniu_l4_rollout_3models`(`formal_3models`=3槽，>60分早停) | 第8步生成 `delivery_<id>.zip`；整批 `bun projects/初牛/scripts/batch-package.ts --project <UUID> --batch-id <ID> --out <DIR> --require-l4-runs` |
 
-- **显式恢复**（[详情](../cli/README.md#显式恢复与交付确认)）：`workflow authoring restore|select|recover-draft`、`library redaction revalidate`、`library name-revision source|review|preview|apply`、`hook retry`、`attempt resume-hooks`、`workflow archive withdraw`、`workflow deleted-sources|restore-deleted`、`queue adopt|abandon-job|abandon-import|reconcile-failed`。
+- **显式恢复**（[详情](../cli/README.md#显式恢复与交付确认)）：`workflow authoring restore|select|recover-draft`、`library redaction revalidate`、`library purify`、`library name-revision source|review|preview|apply`、`hook retry`、`attempt resume-hooks`、`workflow archive withdraw`、`workflow deleted-sources|restore-deleted`、`queue adopt|abandon-job|abandon-import|reconcile-failed`。
 
 ### 工作台材料批次协同
 

@@ -7,7 +7,7 @@
 
 全局库新材料的原子入库、失败重传及可选脱敏与整理路径见[材料库处理顺序](../material-library/README.md#新材料处理顺序与可跳过步骤)；本目录只说明解析器与旧材料工作流的职责。
 
-材料英文整段过滤共用`shared/material-paragraph-filter.ts`：清理至少两个英文单词、以英文句末标点结束的纯英文说明段，也清理至少八词且含小写字母的纯英文OCR截断段；保留全大写标题、网址、邮箱、编号、单位及中英混排。材料DOCX另外复用独立数字行识别，只移除独立正文段落中的数字行，保留表格数字；独占一行的`[code]`、`[/code]`、`[json]`、`[xml]`及代码围栏仅在导出副本中清空，围栏内正文、行内标记与代码内容保留。材料DOCX渲染时由`document-generation/material-math-docx.ts`把`$ \textcircled{1} $`等确认的圈号转换为Unicode圈号，把支持的`\mathrm{}`、`\prime`、指数表达式转换为Word原生可编辑公式；无法可靠解析的公式保留原文供人工核对。旧提取在复识别/缓存读取后、产物写入前同时更新结构与文字投影；材料DOCX在来源核验后、渲染前过滤副本，新渲染版本使旧DOCX缓存不再直接复用。不修改上传原件或冻结材料，不自动重提取、不自动替换飞书附件。标准成果等非材料DOCX不应用此过滤。
+材料纯净化与导出过滤统一复用`shared/scan-noise.ts`（`cleanScanNoisePages()` / `purifyMaterialText()`）与`shared/material-paragraph-filter.ts`（原私有 `stripMaterialWrapperLines()` 已合并至 `shared/scan-noise.ts`）：`filterMaterialDocxSource()`在导出副本上无论是否`preservePageText`，均以 `stripAllFenceLines: true` 清除 `[code]`/`[json]`/`[xml]` 及独占代码围栏行、VLM OCR 系统提示词泄漏、OCR 英文独白、明确中英占位符（如 `[Code Image]`、`[Illegible Handwriting]`、`(No text to output)`）、扫描全能王水印及 OCR 畸变、`![]('img_url')` 占位图、非法 ASCII 控制字符与破损角标时间戳；仅在`preservePageText=false`时额外启用整段英文过滤与独立数字行清除（`preservePageText=true`保留独立金额与英文表格正文）。材料DOCX渲染时由`document-generation/material-math-docx.ts`把`$ \textcircled{1} $`等确认的圈号转换为Unicode圈号，把支持的`\mathrm{}`、`\prime`、指数表达式转换为Word原生可编辑公式；无法可靠解析的公式保留原文供人工核对。旧提取在复识别/缓存读取后、产物写入前同时更新结构与文字投影；材料DOCX在来源核验后、渲染前过滤副本，新渲染版本使旧DOCX缓存不再直接复用。不修改上传原件或冻结材料，不自动重提取、不自动替换飞书附件。标准成果等非材料DOCX不应用此过滤。
 
 ## 文件与入口
 
@@ -117,7 +117,7 @@ PNG/JPG/JPEG提取只使用MinerU API原图直传，不转PDF，不调用或回�
 
 新生成的文字及图文材料 DOCX 使用[系统生成属性](../document-generation/README.md)，记录输入附件角色与本次数据版本。`material-docx generate` 逐件返回 `artifacts[].office`。普通材料 DOCX 在工作流锁内按题、材料模式、布局和文书 ID 追踪；跨批次沿用须核对本件内容、文件名、渲染器及实物摘要，仍按本次冻结信息写绑定。另一种布局仅保留最近版本索引。私有清单 `source_times` 为可读原件的 OOXML 声明时间，`snapshot_at` 或 `redaction_at` 分别来自冻结记录或脱敏任务。图文预览按请求生成，无持久版本链。
 
-材料DOCX布局由 `../lifecycle/material-docx.ts` 按主项目选择。默认 `separate` 逐文书导出，旧名豆包高经保留 `combined`。豆包高经济价值和返修使用 `source`，按快照文件顺序（旧流程按脱敏输入顺序）逐 ID 取已核验正文。内部整理片段不决定分卷，文件名用“案卷材料-卷01”等中性卷号，合册也不添加归纳标题或重复件标记。图像 PDF 单卷超过 15 MB 时在该卷内分册。新布局与历史缓存隔离。选用或整理限域时仅合并可见正文，组合限域按成员分卷。其他项目选用材料默认逐文书导出。
+材料DOCX布局由 `../lifecycle/material-docx.ts` 按主项目选择。默认 `separate` 逐文书导出，旧名豆包高经保留 `combined`。豆包高经济价值和返修使用 `source`，按快照文件顺序（旧流程按脱敏输入顺序）逐 ID 取已核验正文。内部整理片段不决定分卷，文件名用“案卷材料-卷01”等中性卷号，合册也不添加归纳标题或重复件标记。图像 PDF 单卷超过 15 MB 时在该卷内分册。完整结构化脱敏卷使用 source-v2 缓存，按冻结来源卷页定位后分页。保留独立数字、外文段落和表格单元格，仍清理独占行的包装标记。来源页标参与逐件内容版本，显式合册沿用原卷页号，空页不补造内容。原文模式与无结构旧卷不生成来源页标。选用或整理限域时仅合并可见正文，组合限域按成员分卷。其他项目选用材料默认逐文书导出。
 
 组合快照按卷投影可见文书，DOCX 与混合 PDF 使用同一可见范围，整卷隐藏时报错。题目冻结快照含材料整理结果时，按其中可见文书的顺序和边界导出；没有整理结果时，按该题原件顺序使用冻结正文/结构。整理结果存在但没有可见文书时明确拒绝，不回退整包正文。非 `source` 布局合并时复用与分册名相同的首标题，缺少时补文书边界标题；同名分册标“第N份”，`duplicate_of`关联标“重复件”，不因此删除正文或扫描件。合册只组合显示副本，不修改脱敏结果或冻结快照，也不重新OCR。`planMaterialDocxExports()`是实际导出与本地验收共用的纯计划入口；飞书上传与题目ID绑定见[交付流程](../publishing/README.md#材料附件生成上传与题目绑定)。
 
@@ -125,5 +125,5 @@ PNG/JPG/JPEG提取只使用MinerU API原图直传，不转PDF，不调用或回�
 
 ### 交付前与交付期共用的零空白材料 PDF 渲染与导出
 
-- [`material-pdf-render.ts`](material-pdf-render.ts)：与飞书错误类型解耦的通用材料 DOCX → 去留白图像 PDF 转换（调用 `scripts/runtime/docx-to-image-pdf.py --result-file` 裁除空白页与大片留白）、15MB 均衡分册切分与中文册序命名（`renderMaterialImagePdfAttachments()`、`peekCachedMaterialImagePdfNames()`）；[`../publishing/material-pdf.ts`](../publishing/material-pdf.ts) 作为薄适配层复用本模块并映射飞书同步错误码。
+- [`material-pdf-render.ts`](material-pdf-render.ts)：与飞书错误类型解耦的通用材料 DOCX → 去留白图像 PDF 转换（调用 `scripts/runtime/docx-to-image-pdf.py --result-file` 裁除空白页与大片留白，用 qpdf 合并图像分段并校验对象索引，切换缓存版本避开旧产物）、15MB 均衡分册切分与中文册序命名（`renderMaterialImagePdfAttachments()`、`peekCachedMaterialImagePdfNames()`）；[`../publishing/material-pdf.ts`](../publishing/material-pdf.ts) 作为薄适配层复用本模块并映射飞书同步错误码。
 - [`material-export-service.ts`](material-export-service.ts)：提供 `exportCurrentMaterialPdf()`（对应 `POST /api/workflows/:id/material-pdf`）与安全单文件读取 `readWorkflowExportedMaterialFile()`（对应 `GET /api/workflows/:id/material-export-file`）。工作流只要具备可用冻结材料，无需等待出题、评分、达标或第 8 步归档，即可在交付前导出 `image`（分件或 `combined: true` 合册图像 PDF）或 `hybrid`（同册连续矢量流式段 + 裁剪留白扫描凭证页合册混合 PDF）至 `assets/out/附件库/<主项目>/<期次>/<题目>/成果/` 并生成校验清单，供人工审阅、容器/数据室前置核验与 CLI `--out-dir` 本地导出共用。

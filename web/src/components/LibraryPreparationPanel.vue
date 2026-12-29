@@ -53,16 +53,15 @@ watch(()=>[props.packageId,props.revisionId,props.redactionId,props.projectId],(
 watch(selectedId,()=>{content.value=[];});
 onBeforeUnmount(()=>{generation++;});
 </script>
-<template><Column :gap="20">
- <v-alert type="warning" variant="tonal">材料整理功能当前已暂时废弃（所有环境默认关闭），完成脱敏后即可直接加载建题与导出 DOCX/PDF，本面板仅保留历史整理记录查看。</v-alert>
- <Row wrap x="between" y="center" :gap="12"><p class="text-sm text-muted flex-1 min-w-0">【暂时废弃】历史材料整理摘要、文书清单与任务范围仅作只读查阅。</p><Row :gap="8"><v-btn variant="text" :loading="busy" :disabled="busy" @click="load">刷新</v-btn><v-btn color="primary" :disabled="busy||!available" @click="start">{{ selected?'重新整理':'Agent整理' }}</v-btn></Row></Row>
- <v-alert v-if="!available" type="info" variant="tonal">当前服务尚未启用材料整理，可继续创建题目。</v-alert>
- <v-alert v-if="notice" type="info" variant="tonal" role="status">{{ notice }}</v-alert>
- <v-alert v-if="error" type="warning" variant="tonal" role="alert">{{ error }}。可继续使用完整材料。</v-alert>
+<template><Column :gap="14">
+ <v-alert type="warning" density="compact" variant="tonal">材料整理已停用，脱敏后可直接建题，仅保留历史查阅。</v-alert>
+ <Row wrap x="between" y="center" :gap="8"><span class="text-xs text-muted">历史整理记录（只读）</span><Row :gap="8"><v-btn variant="text" :loading="busy" :disabled="busy" @click="load">刷新</v-btn><v-btn color="primary" :disabled="busy||!available" @click="start">{{ selected?'重新整理':'Agent整理' }}</v-btn></Row></Row>
+ <v-alert v-if="!available" type="info" density="compact" variant="tonal">服务未启用材料整理。</v-alert>
+ <v-alert v-if="notice" type="info" density="compact" variant="tonal" role="status">{{ notice }}</v-alert>
+ <v-alert v-if="error" type="warning" density="compact" variant="tonal" role="alert">{{ error }}</v-alert>
  <v-select v-if="items.length>1" v-model="selectedId" label="整理记录" :items="items.map((i,n)=>({title:`整理 ${items.length-n} · ${i.id.slice(0,8)}`,value:i.id}))" hide-details/>
- <p class="text-xs text-muted">整理记录的选择仅用于浏览；建题自动采用匹配本期来源的当前引擎结果。</p>
- <p v-if="busy&&!selected" class="text-sm text-muted" role="status">正在读取整理结果…</p>
- <Column v-else-if="!selected&&available&&!error" x="center" :gap="8" class="p-24 bg-surface-soft rounded-md"><strong class="text-sm">尚无当前版本的整理结果</strong><p class="text-sm text-muted">点击“Agent整理”生成材料摘要和使用范围。</p></Column>
+ <p v-if="busy&&!selected" class="text-xs text-muted" role="status">读取中…</p>
+ <p v-else-if="!selected&&available&&!error" class="text-xs text-muted py-12">暂无历史整理记录。</p>
  <template v-if="selected">
   <section class="bg-surface-soft rounded-md p-16"><Column :gap="8"><h3 class="text-base font-semibold">材料包摘要</h3><p class="text-xs text-muted">{{ countLabel }}</p><p class="text-sm leading-relaxed whitespace-pre-wrap break-words">{{ selected.result.package_summary||'未提供材料包总摘要' }}</p></Column></section>
   <v-alert v-if="selected.result.warnings.length" type="warning" variant="tonal"><ul class="pl-16"><li v-for="(warning,i) in selected.result.warnings" :key="i" class="text-sm leading-relaxed">{{ warning }}</li></ul></v-alert>

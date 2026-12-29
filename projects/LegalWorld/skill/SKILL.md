@@ -2,7 +2,7 @@
 name: legalworld-litigation-task
 description: 基于真实中国法诉讼卷宗设计 LegalWorld - Litigation Bench（V1.0）多时点持续工作流评测任务包，产出工作台 result.json 与内嵌 LEGALWORLD_PACKAGE_JSON。
 metadata:
-  version: "2026.12.28.1.0"
+  version: "2026.12.29.1.0"
 ---
 
 # LegalWorld 诉讼长时点出题（三层正交架构）

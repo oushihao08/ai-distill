@@ -113,8 +113,8 @@ onBeforeUnmount(() => controller?.abort());
                 </Row>
               </Column>
             </details>
-            <p v-if="!bundle.source_revision_id" class="text-sm text-muted">历史组合仅保留成员引用。需要整包脱敏时，请从基础包原文重新组包。</p>
-            <p v-else-if="bundle.deleted_at" class="text-sm text-muted">组合已归档。</p>
+            <p v-if="!bundle.source_revision_id" class="text-xs text-muted">历史组合仅保留成员引用，整包脱敏需重新组包。</p>
+            <p v-else-if="bundle.deleted_at" class="text-xs text-muted">已归档</p>
             <template v-else-if="revision">
               <LibraryPackageWorkspace bundle :revisions="[revision]" :busy="submitting || loading"
                 :preparations="preparations" :preparation-status="preparationStatus" @run="redact" @refresh="refresh" />

@@ -13,7 +13,8 @@ import type {Pool} from 'pg';
 import {STEP_REGISTRY} from '@shared/step-registry';
 import {redactionInputDigest} from './redaction-jobs';
 import {sourceVolumeSections,planMaterialDocxExports,exportCurrentMaterialDocx,exportRedactedDocx,isLibraryDocxPath,projectPreparedDocuments,preparationDocxProjection,filterMaterialDocxSource} from './redacted-docx-export';
-import {preparedTextDocument,REDACTED_DOCX_RENDERER_VERSION} from '../document-generation/docx';
+import {buildDocx,docxContentSource,preparedTextDocument,REDACTED_DOCX_RENDERER_VERSION} from '../document-generation/docx';
+import {nextOfficeVersion,officeContentHash} from '../document-generation/office-properties';
 import {listZipEntries} from './raw-package-inspector';
 import {documentBlocksToText} from '../../shared/document-structure';
 import {buildZip} from '../document-generation/xlsx';
@@ -35,6 +36,55 @@ test('材料DOCX过滤整段英文且不修改冻结来源，中文、数字与�
  const out=spawnSync('python3',['-c',"import zipfile,io,sys; print(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read('word/document.xml').decode())"],{input:Buffer.from(bytes),encoding:'utf8'});
  expect(out.status).toBe(0);expect(out.stdout).not.toContain('The image provided');expect(out.stdout).toContain('ABC123');
  expect(out.stdout).not.toContain('987654321');expect(out.stdout).toContain('中文 English 保留');expect(out.stdout).toContain('10000');expect(out.stdout).toContain('w:tbl');expect(out.stdout).toContain('Heading1');expect(JSON.stringify(source)).toBe(before);
+});
+
+test('材料DOCX两种模式均清除八类真实OCR噪声，同时保留合法英文表格、金额及业务括号',async()=>{
+ const source:any={format:'redacted-structure-v1',pages:[{page:1,blocks:[
+  {id:'h',kind:'heading',level:1,text:'测试证据'},
+  {id:'p0',kind:'paragraph',text:'You are a AI assistant specialized in OCR. You are provided with the original document image. Please follow these instructions for the conversion:'},
+  {id:'p1',kind:'paragraph',text:'# 1. General Text & Math Processing'},
+  {id:'p2',kind:'paragraph',text:'The OCR result should be empty, as the image contains only a stylistic horizontal line which must be ignored according to Rule 2.'},
+  {id:'p3',kind:'paragraph',text:'[Illegible Handwriting] (No text to output)'},
+  {id:'p4',kind:'paragraph',text:'(以下内容为空白) 打印日期: 20210309 打印时间: 09:05:44'},
+  {id:'p5',kind:'paragraph',text:'扫描全能王3亿人都在用的日指Abp'},
+  {id:'p6',kind:'paragraph',text:"实收资本: ![]('img_url')确认"},
+  {id:'p7',kind:'paragraph',text:'2026-02 05 14-49 12'},
+  {id:'p8',kind:'paragraph',text:'编码\x15\x17保留'},
+  {id:'p8b',kind:'paragraph',text:'[code]\n[Code Image]\n```json\n{"amount":520}\n```\n[/code]'},
+  {id:'p9',kind:'paragraph',text:'400000'},
+  {id:'t',kind:'table',rows:[{cells:[{text:'Payment received.'},{text:'10000'}]}]},
+ ]}]};
+ for(const preserve of [false,true]){
+  const filtered=filterMaterialDocxSource(source,preserve);
+  const bytes=await buildDocx(filtered);
+  const xml=listZipEntries(Buffer.from(bytes)).get('word/document.xml')!().toString();
+  expect(xml).not.toContain('AI assistant specialized');
+  expect(xml).not.toContain('General Text &amp; Math');
+  expect(xml).not.toContain('Rule 2');
+  expect(xml).not.toContain('Illegible Handwriting');
+  expect(xml).not.toContain('No text to output');
+  expect(xml).not.toContain('日指Abp');
+  expect(xml).not.toContain('img_url');
+  expect(xml).not.toContain('2026-02 05 14-49 12');
+  expect(xml).not.toContain('\x15');
+  expect(xml).not.toContain('[code]');
+  expect(xml).not.toContain('[/code]');
+  expect(xml).not.toContain('Code Image');
+  expect(xml).not.toContain('```json');
+  expect(xml).toContain('{&quot;amount&quot;:520}');
+  expect(xml).toContain('(以下内容为空白)');
+  expect(xml).toContain('打印日期: 20210309 打印时间: 09:05:44');
+  expect(xml).toContain('编码保留');
+  if(preserve){
+   expect(xml).toContain('400000');
+   expect(xml).toContain('Payment received.');
+  }else{
+   expect(xml).not.toContain('Payment received.');
+  }
+ }
+ // 字符串分支 preservePageText=true 时亦须保留独立数字行与英文正文
+ expect(filterMaterialDocxSource('正文\n10000\nPayment is due upon receipt.',true)).toBe('正文\n10000\nPayment is due upon receipt.');
+ expect(filterMaterialDocxSource('正文\n10000\nPayment is due upon receipt.',false)).toBe('正文\n\n');
 });
 const roots:string[]=[];
 afterEach(async()=>{for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
@@ -360,11 +410,41 @@ test('原卷以冻结 ID 排序，分卷及显式合册都不插入整理标题�
  expect(()=>sourceVolumeSections({...input,sourceOrder:['a','c']})).toThrow('缺少对应正文');
 });
 
+test('豆包结构化卷保留来源页界、空页跳号、独立数字与英文表格，合册不重编来源页码',async()=>{
+ const first=preparedTextDocument('金额\n400000','a');
+ first.pages.push({page:2,blocks:[]},{page:3,blocks:[{id:'tbl',kind:'table',rows:[{cells:[{text:'Payment received.'}]}]}]});
+ const second=preparedTextDocument('收条','b');
+ const input={sourceOrder:['a','b'],materialMarkdown:new Map([['a',''],['b','']]),
+  materialDocuments:new Map([['a',{document:first,structure_sha256:''}],['b',{document:second,structure_sha256:''}]])};
+ const before=JSON.stringify([first,second]);
+ const volumes=sourceVolumeSections(input);
+ const merged=planMaterialDocxExports(volumes,'combined','redacted',false)[0]!;
+ const labels=merged.sourcePageLabels!;
+ expect(labels).toEqual(['来源卷01 · 第1页','来源卷01 · 第2页','来源卷01 · 第3页','来源卷02 · 第1页']);
+ const source=filterMaterialDocxSource(merged.document,true);
+ const version=nextOfficeVersion(officeContentHash(docxContentSource(source,labels)));
+ const bytes=await buildDocx(source,{sourcePageLabels:labels,attachment:{name:merged.filename,role:'输入附件',version}});
+ const xml=listZipEntries(Buffer.from(bytes)).get('word/document.xml')!().toString();
+ expect(xml).toContain(labels[0]!);
+ expect(xml).not.toContain(labels[1]!);
+ expect(xml).toContain(labels[2]!);
+ expect(xml).toContain(labels[3]!);
+ expect(xml).toContain('400000');
+ expect(xml).toContain('Payment received.');
+ expect(xml.split('<w:pageBreakBefore').length-1).toBe(2);
+ expect(JSON.stringify([first,second])).toBe(before);
+ await expect(buildDocx(source,{sourcePageLabels:labels.slice(1)})).rejects.toThrow('来源页标');
+ for(const sections of [sourceVolumeSections(input,'original'),sourceVolumeSections({...input,materialDocuments:new Map()})]){
+  expect(planMaterialDocxExports(sections,'source','redacted')[0]!.sourcePageLabels).toBeUndefined();
+ }
+});
+
 test('受限旧卷只输出可见正文，隐藏全部时拒绝回退完整来源',()=>{
  const prepared_documents=[{id:'visible',title:'归纳标题',text:'可见正文'}];
  const input={materialDocuments:new Map(),materialMarkdown:new Map([['original','隐藏正文']]),sourceOrder:['original'],prepared_documents};
  for(const scope of [{selected_materials:true},{preparation_applied:true}]){
   const sections=sourceVolumeSections({...input,...scope});
+  expect(planMaterialDocxExports(sections,'source','redacted')[0]!.sourcePageLabels).toBeUndefined();
   expect(sections.map(s=>s.document)).toEqual([preparedTextDocument('可见正文','visible')]);
   expect(()=>sourceVolumeSections({...input,...scope,prepared_documents:[]})).toThrow('没有可见文书');
  }

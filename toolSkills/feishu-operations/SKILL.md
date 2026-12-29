@@ -5,6 +5,10 @@ description: 创建和管理飞书多维表格、字段、记录和附件；执�
 
 # 飞书操作
 
+本地封包可选[私有作者登记与无界面 Office](../../cli/README.md#作者与交付副本)。换件后以新清单核验，私有回执不随附件上传。`retained` 反映源件保留情况，审核以真实记录为准。
+
+用户要求补齐标答属性时，在最终封包前由当前交付 Agent 读取已审题干、标答和各文件，按真实用途逐件填写 `--office-plan` 的 `properties`，覆盖所有标答 DOCX、XLSX。核对工作流及作者登记，只有用户明确确认该标答署名时才设置 `author:"binding"`。不从案内人员、上传账号或审阅分工推断作者。内部文稿有具体核对事项才用 `comments`，对外函件、诉状和原始输入不加内部提示。原稿修改依据明确时才用 `edits`，检查新文件和回执，差异对照稿留在私有库。此步骤不派发新模型。
+
 独立复核本地核准快照见 [CLI 附件复核](../../cli/README.md#附件复核)。只上传原核准清单内文件，私有复核库及对照稿留在本地。
 
 入口（仓库根目录）：`bun toolSkills/feishu-operations/scripts/cli.ts --help`。参数、JSON正文与恢复见[命令说明](references/commands.md)。
@@ -54,7 +58,7 @@ description: 创建和管理飞书多维表格、字段、记录和附件；执�
 
 ### 项目交付入口与模式
 
-豆包法律与返修按冻结原附件分卷，限域仅交付可见正文；送测用了 `--combined` 时，同步需指定同一 `--attachment-format` 和 `--combined-material`。历史清单按原布局回读。返修核准前按本件文件摘要和对应回执复核，内部 `.reference-files.json` 不上传。
+豆包法律与返修按冻结原附件分卷，限域仅交付可见正文；送测用了 `--combined` 时，同步需指定同一 `--attachment-format` 和 `--combined-material`。历史清单按原布局回读。返修核准前核对逐件摘要，自动导出 v2 回执还要核对 Office 属性及 PDF 对应源件。内部 `.reference-files.json` 不上传。
 
 用户要求将业务题目交付到飞书（含拼接材料PDF/DOCX＋填写出题信息）时，统一复用公共交付实现 `server/publishing/feishu-delivery.ts`（`deliverQuestionToFeishu` / `createFeishuDeliverySession`，由服务端草稿/归档HTTP同步、`batch-dispatch` 与 `feishu local-sync` 共用，支持任意配置了目标或显式传入 `--base-token --table` 的项目），不要自己手拼字段与逐份串行上传：豆包法律普通与返修按冻结原件分卷，项目同步自动按题封一个输入 ZIP，标答独立。只有明确需要合册才指定 `--attachment-format pdf --combined-material`。遇旧件按[发布模块](../../server/publishing/README.md#豆包飞书交付)核验版本，禁止凭同名换件。HTTP/Worker 须加载新代码。
 

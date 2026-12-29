@@ -197,18 +197,17 @@ onUnmounted(() => { generation++; clearTimer(); });
             </Row>
             <p v-if="projectId" class="text-sm">操作期次 {{ projectName || projectId }} · {{ contextLoading ? '正在读取来源设置…' : processingMode === 'original' ? '使用原文' : processingMode ? '使用脱敏材料' : '来源设置未加载' }}</p>
             <v-select v-else-if="stage === 'prepare'" v-model="source" label="整理使用的来源" :items="[{ title: '可用脱敏版本', value: 'redacted' }, { title: '提取原文', value: 'original' }]" :disabled="locked" hide-details />
-            <p v-if="!projectId" class="text-xs text-muted">当前为全局材料操作。列表的“使用项目”仅限定搜索范围。</p>
-            <v-alert v-if="stage === 'redact' && projectId && processingMode === 'original'" type="info">本期采用原文，无需脱敏。可选择文本提取或材料整理。</v-alert>
-            <p class="text-sm text-muted">预览会固定材料版本并列出跳过原因。确认后由后台按可用容量推进，关闭页面仍会继续。</p>
+            <p v-if="!projectId" class="text-xs text-muted">全局操作（“使用项目”仅作搜索范围）。</p>
+            <v-alert v-if="stage === 'redact' && projectId && processingMode === 'original'" type="info" density="compact">本期采用原文，无需脱敏。</v-alert>
           </template>
           <template v-if="detail || submissionUnknown">
-            <Row wrap x="between" y="center" :gap="8"><strong>{{ detail ? batchLabel(detail.state) : '提交结果待核对' }}</strong><v-btn variant="outlined" :loading="busy" :disabled="busy" @click="refresh">核对最新状态</v-btn></Row>
+            <Row wrap x="between" y="center" :gap="8"><strong>{{ detail ? batchLabel(detail.state) : '提交结果待核对' }}</strong><v-btn variant="outlined" :loading="busy" :disabled="busy" @click="refresh">刷新状态</v-btn></Row>
             <Row v-if="counts.length" wrap :gap="8"><v-chip v-for="[state, count] in counts" :key="state" size="small" variant="tonal" :color="statusColor(state)">{{ batchLabel(state) }} {{ count }}</v-chip></Row>
-            <p class="text-xs text-muted break-all">批次 {{ detail?.id || batchId || preview?.id }} · <router-link :to="{ path: '/monitor', query: { batch: detail?.id || batchId || preview?.id } }">在任务监控查看</router-link></p>
+            <p class="text-xs text-muted break-all">批次 {{ detail?.id || batchId || preview?.id }} · <router-link :to="{ path: '/monitor', query: { batch: detail?.id || batchId || preview?.id } }" class="link-text">任务监控</router-link></p>
           </template>
-          <Row v-else-if="preview" wrap :gap="12" y="center"><strong>已核对 {{ preview.items.length }} 个包</strong><span>可执行 {{ preview.counts.ready }} 个</span><span class="text-muted">跳过 {{ preview.counts.skipped }} 个</span></Row>
+          <Row v-else-if="preview" wrap :gap="12" y="center" class="text-sm tabular-nums"><strong>共 {{ preview.items.length }}</strong><span>可执行 {{ preview.counts.ready }}</span><span class="text-muted">跳过 {{ preview.counts.skipped }}</span></Row>
           <div v-if="rows.length" class="max-h-400 overflow-auto border border-line rounded-lg">
-            <v-table class="min-w-640px" aria-label="材料批处理预览与进度">
+            <v-table density="compact" class="project-records-table min-w-640px" aria-label="材料批处理预览与进度">
               <thead><tr><th scope="col">材料包</th><th scope="col">状态</th><th scope="col">原因 / 任务编号</th></tr></thead>
               <tbody><tr v-for="row in rows" :key="row.id"><td class="max-w-320 break-words">{{ row.name }}</td><td class="whitespace-nowrap"><v-chip size="small" variant="tonal" :color="statusColor(row.state)">{{ row.state === 'ready' && !detail ? '可执行' : batchLabel(row.state) }}</v-chip></td><td class="text-xs text-muted break-all max-w-400">{{ row.reason || row.jobId || '—' }}</td></tr></tbody>
             </v-table>

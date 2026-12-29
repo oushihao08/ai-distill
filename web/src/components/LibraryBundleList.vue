@@ -117,13 +117,13 @@ function status(item: MaterialBundleSummary) {
   <v-alert v-if="items.some(item => item.source_revision_id === undefined)" type="info" density="compact">当前服务仅支持查看历史组合，更新服务后可整包脱敏和永久删除。</v-alert>
   <v-alert v-if="pending.length" type="warning" role="alert" class="break-all">组合及其脱敏结果已删除，请在待清理任务所属执行端重试清理。命令及任务 ID：{{ pending.join('、') }}</v-alert>
   <Column :gap="0" class="surface-card min-h-0 overflow-hidden">
-    <Row wrap x="between" :gap="8" class="p-12 border-b border-line">
-      <span class="text-sm">共 {{ total }} 个组合材料包</span>
-      <span class="text-sm text-muted">使用 material-bundle-composer Skill 和 CLI 从基础包原文组包。</span>
+    <Row wrap x="between" :gap="8" class="px-12 py-8 border-b border-line">
+      <span class="text-xs text-muted tabular-nums">共 {{ total }} 个组合</span>
+      <span class="text-xs text-muted">经 CLI <code>library bundle create</code> 创建</span>
     </Row>
     <v-progress-linear v-if="loading" indeterminate color="primary" />
     <div class="overflow-auto">
-      <v-table class="min-w-900px" aria-label="组合材料包列表">
+      <v-table density="compact" class="project-records-table min-w-900px" aria-label="组合材料包列表">
         <thead><tr>
           <th scope="col">组合材料包</th><th scope="col">目标等级</th><th scope="col">基础材料包</th>
           <th scope="col">整包脱敏</th><th scope="col">创建时间</th><th scope="col">操作</th>

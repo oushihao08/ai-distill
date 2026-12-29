@@ -149,10 +149,7 @@ async function author(){
 }
 const publishDisabled=computed(()=>archived.value || submitting.value || activeTask.value || stepStatus(4)!=='succeeded');
 function goToDelivery(){document.getElementById('workflow-step-8')?.scrollIntoView({behavior:'smooth',block:'center'});}
-const deliveryPrerequisiteMessage=computed(()=>{
- if(stepStatus(4)!=='succeeded')return '交付前尚未完成：出题。';
- return '出题已完成，请核对项目要求的校验与标定结果后归档。';
-});
+const deliveryPrerequisiteMessage=computed(()=>stepStatus(4)!=='succeeded'?'需先完成出题。':'');
 const isWorkProject=computed(()=>data.value?.project.parent_name==='Work法律全场景');
 const isChuniuProject=computed(()=>data.value?.project.parent_name==='初牛');
 const isDoubaoProject=computed(()=>['豆包高经济价值','豆包高经济价值-医疗','豆包高经济价值-返修'].includes(data.value?.project.parent_name??''));
@@ -192,113 +189,111 @@ async function withdrawArchive(){try{submitting.value=true;error.value='';await 
 watch(()=>route.params.id,()=>{docxArchivePath.value='';directionOpen.value=false;feishuDraftReceipt.value=undefined;});
 async function exportDocx(){try{exportingDocx.value=true;error.value='';docxArchivePath.value='';const endpoint=libraryQuestion.value?'material-docx':'redacted-docx';const result=await api<{archive_path:string}>(`/workflows/${route.params.id}/${endpoint}`,{method:'POST'});docxArchivePath.value=`assets/out/${result.archive_path}`;await refresh();}catch(cause){error.value=cause instanceof Error?cause.message:`生成${questionMaterialModeLabel.value} DOCX 失败`;}finally{exportingDocx.value=false;}}
 </script>
-<template><Column :gap="24">
- <RouterLink v-if="data" :to="`/projects/${data.project.id}`" class="link-text text-sm">← {{ data.project.name }}</RouterLink>
- <v-alert v-if="error" type="error" role="alert">{{ error }}</v-alert>
+<template><Column :gap="16">
+ <v-alert v-if="error" type="error" density="compact" role="alert">{{ error }}</v-alert>
  <v-btn v-if="error&&!data" color="primary" :loading="loading" :disabled="loading" @click="refresh">重新读取</v-btn>
- <p v-if="loading && !data" class="text-muted">正在读取工作流…</p>
+ <p v-if="loading && !data" class="text-sm text-muted">读取中…</p>
  <template v-if="data">
-  <Row x="between" wrap :gap="16"><Column :gap="8"><Row wrap :gap="8"><h1 class="text-3xl font-bold text-ink-heading break-words">{{ data.workflow.title }}</h1><v-chip color="secondary">{{ materialPackage?'材料包':derivedQuestion?'派生题目':'题目' }}</v-chip><v-chip color="secondary">{{ currentStep ? `${currentStep.name} · ${currentStepLabel}` : materialPackage?'材料已处理':'全部完成' }}</v-chip><v-chip v-if="data.question_material_origin?.kind==='library_v1'&&data.question_material_origin.load_eligible===false" color="warning" variant="tonal">材料 ≤10页（约 {{ data.question_material_origin.load_estimated_docx_pages }} 页）</v-chip></Row><p class="text-sm text-muted">创建于 {{ dateLabel(data.workflow.created_at) }} · {{ data.materials.length }} 份材料 · 状态以最近一次刷新为准</p></Column><Row wrap :gap="8"><v-btn v-if="!derivedQuestion" color="error" variant="text" :disabled="archived || submitting || activeTask" @click="clearOpen=true">重置整条工作流</v-btn><v-btn color="secondary" :loading="loading" :disabled="loading" @click="refresh"><template #prepend><UiIcon name="refresh" /></template>刷新状态</v-btn></Row></Row>
-  <v-alert v-if="feishuReceipt" :type="feishuReceipt.verification?.status==='passed'?'success':feishuReceipt.verification?.status==='failed'?'error':'warning'">
+  <Row x="between" wrap y="center" :gap="12"><Column :gap="4" class="min-w-0"><Row wrap y="center" :gap="8"><h1 class="page-title break-words">{{ data.workflow.title }}</h1><v-chip size="small" color="secondary">{{ materialPackage?'材料包':derivedQuestion?'派生题':'题目' }}</v-chip><v-chip size="small" color="secondary">{{ currentStep ? `${currentStep.name} · ${currentStepLabel}` : materialPackage?'已处理':'完成' }}</v-chip><v-chip v-if="data.question_material_origin?.kind==='library_v1'&&data.question_material_origin.load_eligible===false" size="small" color="warning" variant="tonal">≤10页（约 {{ data.question_material_origin.load_estimated_docx_pages }} 页）</v-chip></Row><p class="text-xs text-muted tabular-nums">{{ dateLabel(data.workflow.created_at) }} · {{ data.materials.length }} 份材料<template v-if="derivedQuestion"> · 来源：<RouterLink v-if="data.workflow.source_workflow_id" :to="`/workflows/${data.workflow.source_workflow_id}`" class="link-text">{{ data.source_material_package?.title??'材料包' }}</RouterLink><span v-else>{{ data.question_material_origin?.kind==='library_v1'&&data.question_material_origin.bundle_id?'材料包组合':'共享材料包' }}</span>（{{ questionMaterialModeLabel }}）</template></p></Column><Row wrap y="center" :gap="8"><v-btn v-if="canExportDocx" variant="outlined" :loading="exportingDocx" :disabled="exportingDocx||!canExportDocx" @click="exportDocx">生成{{ questionMaterialModeLabel }} DOCX</v-btn><v-btn v-if="!derivedQuestion" color="error" variant="text" :disabled="archived || submitting || activeTask" @click="clearOpen=true">重置</v-btn><v-btn :loading="loading" :disabled="loading" @click="refresh"><template #prepend><UiIcon name="refresh" /></template>刷新</v-btn></Row></Row>
+  <Row v-if="canExportDocx&&(currentDocxArtifacts.length||docxArchivePath||(libraryQuestion&&questionMaterialMode==='original'))" wrap y="center" :gap="8" class="text-xs">
+   <v-btn v-if="libraryQuestion&&questionMaterialMode==='original'" :href="`/api/workflows/${data.workflow.id}/material-image-docx`" variant="text">下载图文版</v-btn>
+   <v-btn v-for="artifact in currentDocxArtifacts" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" variant="text">{{ artifact.filename ?? `${questionMaterialModeLabel}材料.docx` }}</v-btn>
+   <span v-if="docxArchivePath" class="text-muted break-all">{{ docxArchivePath }}</span>
+  </Row>
+  <v-alert v-if="feishuReceipt" density="compact" :type="feishuReceipt.verification?.status==='passed'?'success':feishuReceipt.verification?.status==='failed'?'error':'warning'">
    {{ feishuReceipt.stage==='draft'?'飞书草稿':'飞书交付' }} · {{ feishuReceipt.verification?.status==='passed'?'核对通过':feishuReceipt.verification?.status==='failed'?'核对失败':'核对未完成' }}
-   <span v-if="feishuReceipt.attachment_format"> · 附件：{{ feishuReceipt.attachment_format.toUpperCase() }}</span>
-   <span v-if="feishuIssues"> · 差异项：{{ feishuIssues }}</span>
-   <span v-if="feishuReceipt.reason_code"> · 原因：{{ feishuReceipt.reason_code }}</span>
+   <span v-if="feishuReceipt.attachment_format"> · {{ feishuReceipt.attachment_format.toUpperCase() }}</span>
+   <span v-if="feishuIssues"> · 差异：{{ feishuIssues }}</span>
+   <span v-if="feishuReceipt.reason_code"> · {{ feishuReceipt.reason_code }}</span>
    <span v-if="feishuReceipt.verification?.checked_at"> · {{ dateLabel(feishuReceipt.verification.checked_at) }}</span>
-   <a v-if="feishuReceipt.url" :href="feishuReceipt.url" target="_blank" rel="noopener noreferrer">查看飞书记录</a>
+   <a v-if="feishuReceipt.url" :href="feishuReceipt.url" target="_blank" rel="noopener noreferrer" class="link-text ml-6">查看记录</a>
   </v-alert>
-  <v-alert type="info">{{ materialPackage?'本材料包只执行入库、结构化提取和可选脱敏；成功后可按期次设置选择原文或脱敏版本创建题目。已创建题目的快照不随材料包变化。':derivedQuestion?`本题使用创建时冻结的材料包${questionMaterialModeLabel}快照。出题与交付均按此来源模式读取；更新材料请返回材料包后新建题目。`:'原件保留在本机。PDF/DOCX入库时结构化提取，TXT/MD本地解析；然后按附件脱敏方式处理。请核对提取与脱敏产物。' }}</v-alert>
-  <p v-if="derivedQuestion" class="text-sm text-muted">来源材料包：<RouterLink v-if="data.workflow.source_workflow_id" :to="`/workflows/${data.workflow.source_workflow_id}`" class="link-text">{{ data.source_material_package?.title??'查看材料包' }}</RouterLink><span v-else>{{ data.question_material_origin?.kind==='library_v1'&&data.question_material_origin.bundle_id?'材料包组合':'共享材料包' }}</span> · 冻结来源：{{ questionMaterialModeLabel }}材料{{ data.question_material_origin?.kind==='library_v1'?(data.question_material_origin.bundle_id?` · 组合 ${data.question_material_origin.bundle_id.slice(0,8)} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`:` · 版本 ${data.question_material_origin.revision_id} · 摘要 ${data.question_material_origin.snapshot_digest.slice(0,16)}`):` · 脱敏尝试 ${data.workflow.source_redaction_attempt_id??'无'}` }} · 下方附件为本题冻结快照</p>
   <LegacyMaterialOrigin :key="data.workflow.id" :workflow-id="data.workflow.id" />
-  <details v-if="data.publication_history?.length" class="surface-card p-16"><summary class="section-title cursor-pointer">归档记录与材料来源 · {{ data.publication_history.length }} 条</summary><Column :gap="12" class="mt-12"><div v-for="event in data.publication_history" :key="event.id" class="border border-surface-border rounded-md p-12"><p class="font-semibold">{{ event.event_type==='archived'?'已归档':'已撤回' }} · {{ event.provenance.project_name??event.project_name }} · {{ event.provenance.workflow_title??event.workflow_title }} · {{ dateLabel(event.created_at) }}</p><p v-if="event.provenance.material_origin.kind==='library_v1'" class="text-sm text-muted break-all">{{ event.provenance.material_origin.bundle_id?'材料包组合':'标准材料包' }} {{ event.provenance.standard_material_package_name??event.provenance.material_origin.bundle_id??event.provenance.material_origin.package_id }} · {{ event.provenance.material_origin.bundle_id?`组合 ID ${event.provenance.material_origin.bundle_id}`:`包 ID ${event.provenance.material_origin.package_id} · 版本 ${event.provenance.material_origin.revision_id}` }} · {{ event.provenance.material_origin.material_mode==='original'?'原文提取':'脱敏' }} · 冻结摘要 {{ event.provenance.material_origin.snapshot_digest }}</p><p v-else class="text-sm text-muted break-all">旧流程脱敏尝试 {{ event.provenance.material_origin.redaction_attempt_id }}</p><p v-for="file in event.provenance.source_files??[]" :key="file.file_id" class="text-xs text-muted break-all">标准材料：{{ file.original_name }} · 文件 {{ file.file_id }} · 原件摘要 {{ file.sha256 }}</p><p class="text-xs text-muted">题目附件摘要：{{ event.provenance.materials.map(item=>`${item.artifact_id}:${item.sha256}`).join('、')||'无' }}</p></div></Column></details>
-  <Row v-if="derivedQuestion&&(data.workflow.question_tags?.length||data.workflow.target_level)" wrap :gap="4"><span class="text-sm text-muted">出题标签：</span><v-chip v-for="tag in data.workflow.question_tags?.length?data.workflow.question_tags:[data.workflow.target_level!]" :key="tag" size="small">{{ tag }}</v-chip></Row>
+  <Row v-if="derivedQuestion&&(data.workflow.question_tags?.length||data.workflow.target_level)" wrap y="center" :gap="6"><span class="text-xs text-muted">标签</span><v-chip v-for="tag in data.workflow.question_tags?.length?data.workflow.question_tags:[data.workflow.target_level!]" :key="tag" size="small">{{ tag }}</v-chip></Row>
   <MaterialPackageQuestionForm v-if="materialPackage" :package-id="data.workflow.id" :project-tags="data.project.question_tags??[]" @created="router.push(`/workflows/${$event}`)" />
   <MaterialPackageQuestions v-if="materialPackage&&data.material_package_questions" :project-id="data.project.id" :questions="data.material_package_questions" @refresh="refresh" />
-  <p v-else-if="materialPackage" class="text-sm text-muted">题目列表暂不可用，请刷新工作流详情。</p>
-  <details v-if="!materialPackage" class="surface-card p-16"><summary class="section-title cursor-pointer">本题出题设置（选填）</summary><Column :gap="12" class="mt-12"><Row x="end" y="center"><v-btn v-if="!directionOpen" color="secondary" variant="text" :disabled="archived" @click="editDirection">修改</v-btn></Row>
-   <template v-if="directionOpen"><Row stack-on-mobile :gap="8"><v-text-field v-model="roleDraft" label="出题角色／视角" :maxlength="180" :disabled="directionSaving" /><v-text-field v-model="scenarioDraft" label="出题场景" :maxlength="180" :disabled="directionSaving" /></Row><v-textarea v-model="directionDraft" label="出题方向" variant="outlined" rows="3" auto-grow :maxlength="4000" counter="4000" :disabled="directionSaving" hint="三个字段均可留空；保存后的设置会用于下一次出题和重新出题。" persistent-hint /><p v-if="designChanged" class="text-sm text-muted">保存修改后，本题已有题目和归档结果将失效；入库和脱敏结果保留。</p><Row x="end" :gap="8"><v-btn :disabled="directionSaving" @click="directionOpen=false">取消</v-btn><v-btn color="primary" :loading="directionSaving" :disabled="directionSaving||!designChanged" @click="saveDirection">保存设置</v-btn></Row></template>
-   <template v-else><p class="text-sm whitespace-pre-wrap break-words">出题角色／视角：{{ data.workflow.role_perspective || '无' }}</p><p class="text-sm whitespace-pre-wrap break-words">出题场景：{{ data.workflow.scenario || '无' }}</p><p class="text-sm whitespace-pre-wrap break-words">出题方向：{{ data.workflow.authoring_direction || '无' }}</p></template>
-  </Column></details>
-  <section v-if="canExportDocx" class="surface-card p-16"><Column :gap="12"><h2 class="section-title">{{ questionMaterialModeLabel }}材料 DOCX</h2><p class="text-sm text-muted">有可用材料即可生成，无需等待出题或归档。按项目材料布局生成真实文书分件或合册 DOCX，保留文书顺序和表格，写入 <code>assets/out/附件库/</code>。已生成且校验有效的文件会直接复用。</p><p v-if="docxArchivePath" class="text-xs text-muted break-all">本题附件目录：{{ docxArchivePath }}</p><Row wrap :gap="8"><v-btn color="primary" variant="flat" :loading="exportingDocx" :disabled="exportingDocx||!canExportDocx" @click="exportDocx">重新生成{{ questionMaterialModeLabel }} DOCX</v-btn><v-btn v-if="libraryQuestion&&questionMaterialMode==='original'" :href="`/api/workflows/${data.workflow.id}/material-image-docx`" color="secondary" variant="outlined">下载图文材料（需已逐图整理）</v-btn><v-btn v-for="artifact in currentDocxArtifacts" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" color="secondary" variant="text">下载 {{ artifact.filename ?? `${questionMaterialModeLabel}材料.docx` }}</v-btn></Row></Column></section>
+  <p v-else-if="materialPackage" class="text-sm text-muted">题目列表暂不可用，请刷新。</p>
   <Row stack-on-mobile y="start" :gap="16">
-   <StepTimeline :steps="visibleSteps" class="w-full lg:w-650px lg:flex-none">
+   <StepTimeline :steps="visibleSteps" class="w-full lg:w-600px lg:flex-none">
     <template #actions="{step}">
      <v-btn v-if="step.ordinal===1 && stepStatus(1)!=='succeeded'" color="primary" variant="flat" :loading="submitting" :disabled="submitting || data?.attempts.some(a=>[1,2].includes(a.ordinal) && ['waiting','running'].includes(a.status))" @click="intake">入库</v-btn>
      <v-btn v-if="step.ordinal===9" color="primary" variant="flat" :loading="submitting" :disabled="submitting || stepStatus(1)!=='succeeded' || stepStatus(9)==='succeeded' || data?.attempts.some(a=>a.ordinal===9 && ['waiting','running'].includes(a.status))" @click="redact">脱敏</v-btn>
-        <Row v-if="step.ordinal===4 && step.status==='succeeded' && step.result" >
-      <v-btn color="secondary" variant="outlined" @click="questionView='full'">查看完整题目</v-btn>
-      <v-btn color="primary" variant="outlined" @click="goToDelivery">前往交付</v-btn>
+     <Row v-if="step.ordinal===4 && step.status==='succeeded' && step.result" :gap="8">
+      <v-btn variant="outlined" @click="questionView='full'">查看题目</v-btn>
+      <v-btn color="primary" variant="outlined" @click="goToDelivery">去交付</v-btn>
      </Row>
-  <v-btn v-if="step.ordinal===4 && isDoubaoLegal" color="secondary" variant="outlined" @click="questionView='references'">标准答案-附件</v-btn>
-  <v-select v-if="step.ordinal===4 && projectSkills.length>1" v-model="selectedSkillPath" :items="projectSkills" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择本次出题 Skill" hide-details :disabled="authorDisabled" class="min-w-220px max-w-320px" />
-  <v-btn v-if="step.ordinal===4" color="primary" variant="flat" :loading="submitting" :disabled="authorDisabled" @click="author">{{ hasSucceededAuthoring ? '重新生成题目' : '生成题目' }}</v-btn>
-   <Column v-if="step.ordinal===8" :gap="8" class="w-full"><Row v-if="isWorkProject" stack-on-mobile :gap="8"><v-text-field v-model="archiveTaskId" label="Harbor task_id（选填）" placeholder="LAW-001" hint="生成Siriser五件套无需填写；仅额外转换Harbor时使用。" persistent-hint :disabled="submitting" /><v-text-field v-model="archiveOrg" label="Harbor org（选填）" placeholder="小写字母或数字" hint="与task_id成对填写；无值时留空。" persistent-hint :disabled="submitting" /></Row><Row wrap y="center" :gap="8"><v-btn color="primary" variant="flat" :loading="submitting" :disabled="publishDisabled||(isWorkProject&&!archiveIdentityValid)" @click="publish(false)">{{ step.status==='succeeded' ? '已归档' : '归档题目并执行项目交付' }}</v-btn><v-btn v-if="(deliveryMeta?.allow_pilot_skip_publish || isChuniuProject) && step.status!=='succeeded'" color="secondary" variant="outlined" :loading="submitting" :disabled="publishDisabled" @click="publish(true)">{{ isChuniuProject ? '按 L3 豁免实跑归档' : '豁免实跑试归档' }}</v-btn><v-btn v-if="isDoubaoProject && stepStatus(4)==='succeeded' && !archived" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu||activeTask" @click="syncFeishu('draft')">同步飞书草稿</v-btn><v-btn v-if="isDoubaoProject && step.status==='succeeded'" color="secondary" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu" @click="syncFeishu('archived')">补传飞书</v-btn><v-btn v-if="step.status==='succeeded'" color="error" variant="outlined" :disabled="submitting" @click="withdrawArchiveOpen=true">撤回归档</v-btn><v-btn v-if="step.status==='succeeded' && deliveryMeta?.has_package" :href="`/api/workflows/${data.workflow.id}/delivery-package`" color="primary" variant="outlined">{{ deliveryMeta.download_label }}</v-btn><v-btn v-else-if="isWorkProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/siriser-zip`" color="primary" variant="outlined">下载五件套 ZIP</v-btn><v-btn v-else-if="isChuniuProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/chuniu-zip`" color="primary" variant="outlined">下载初牛交付包 ZIP</v-btn><v-btn v-if="step.status==='succeeded' && step.result?.archive_workbook" :href="`/api/workflows/${data.workflow.id}/archive-xlsx`" color="secondary" variant="outlined">下载本题归档 Excel</v-btn><span v-if="step.status==='succeeded' && step.result?.delivery" class="text-xs text-muted">{{ deliveryLabel(step) }}</span></Row></Column>
+     <v-btn v-if="step.ordinal===4 && isDoubaoLegal" variant="outlined" @click="questionView='references'">标答附件</v-btn>
+     <v-select v-if="step.ordinal===4 && projectSkills.length>1" v-model="selectedSkillPath" :items="projectSkills" item-title="label" item-value="relative_path" label="出题 Skill" aria-label="选择本次出题 Skill" hide-details :disabled="authorDisabled" class="min-w-200px max-w-300px" />
+     <v-btn v-if="step.ordinal===4" color="primary" variant="flat" :loading="submitting" :disabled="authorDisabled" @click="author">{{ hasSucceededAuthoring ? '重新生成' : '生成题目' }}</v-btn>
+     <Column v-if="step.ordinal===8" :gap="8" class="w-full"><Row v-if="isWorkProject" stack-on-mobile :gap="8"><v-text-field v-model="archiveTaskId" label="Harbor task_id（选填）" placeholder="LAW-001" :disabled="submitting" /><v-text-field v-model="archiveOrg" label="Harbor org（选填）" placeholder="小写字母/数字" :disabled="submitting" /></Row><Row wrap y="center" :gap="8"><v-btn color="primary" variant="flat" :loading="submitting" :disabled="publishDisabled||(isWorkProject&&!archiveIdentityValid)" @click="publish(false)">{{ step.status==='succeeded' ? '已归档' : '归档并交付' }}</v-btn><v-btn v-if="(deliveryMeta?.allow_pilot_skip_publish || isChuniuProject) && step.status!=='succeeded'" variant="outlined" :loading="submitting" :disabled="publishDisabled" @click="publish(true)">{{ isChuniuProject ? 'L3 豁免归档' : '试归档' }}</v-btn><v-btn v-if="isDoubaoProject && stepStatus(4)==='succeeded' && !archived" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu||activeTask" @click="syncFeishu('draft')">同步飞书草稿</v-btn><v-btn v-if="isDoubaoProject && step.status==='succeeded'" variant="outlined" :loading="syncingFeishu" :disabled="submitting||syncingFeishu" @click="syncFeishu('archived')">补传飞书</v-btn><v-btn v-if="step.status==='succeeded'" color="error" variant="outlined" :disabled="submitting" @click="withdrawArchiveOpen=true">撤回归档</v-btn><v-btn v-if="step.status==='succeeded' && deliveryMeta?.has_package" :href="`/api/workflows/${data.workflow.id}/delivery-package`" color="primary" variant="outlined">{{ deliveryMeta.download_label }}</v-btn><v-btn v-else-if="isWorkProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/siriser-zip`" color="primary" variant="outlined">下载五件套</v-btn><v-btn v-else-if="isChuniuProject && step.status==='succeeded'" :href="`/api/workflows/${data.workflow.id}/chuniu-zip`" color="primary" variant="outlined">下载初牛包</v-btn><v-btn v-if="step.status==='succeeded' && step.result?.archive_workbook" :href="`/api/workflows/${data.workflow.id}/archive-xlsx`" variant="outlined">下载 Excel</v-btn><span v-if="step.status==='succeeded' && step.result?.delivery" class="text-xs text-muted">{{ deliveryLabel(step) }}</span></Row></Column>
     </template>
     <template #artifacts="{step}">
-     <v-alert v-if="step.ordinal===8 && !archived" type="info" density="compact" class="mt-8">{{ deliveryPrerequisiteMessage }}</v-alert>
-     <p v-if="step.ordinal===9 && redactionProgressLabel(step)" class="text-xs text-muted break-all">{{ redactionProgressLabel(step) }}</p>
-     <p v-if="step.ordinal===4 && latestAuthoringSkillLabel" class="text-xs text-muted mt-8 break-all">最近出题 Skill：{{ latestAuthoringSkillLabel }}</p>
+     <p v-if="step.ordinal===8 && !archived && deliveryPrerequisiteMessage" class="text-xs text-muted mt-6">{{ deliveryPrerequisiteMessage }}</p>
+     <p v-if="step.ordinal===9 && redactionProgressLabel(step)" class="text-xs text-muted mt-6 break-all">{{ redactionProgressLabel(step) }}</p>
+     <p v-if="step.ordinal===4 && latestAuthoringSkillLabel" class="text-xs text-muted mt-6 break-all">Skill：{{ latestAuthoringSkillLabel }}</p>
      <Column v-if="step.ordinal===4 && materialScopeSelections(step).length" class="mt-8 rounded border border-line-subtle p-8" :gap="4">
-      <strong class="text-xs">本题实际采用的材料范围</strong>
-      <Column v-for="(selection,index) in materialScopeSelections(step)" :key="index" :gap="4">
-      <p class="text-xs">方向：{{ selection.direction||'未记录' }} · 主体/立场：{{ selection.party||'未记录' }}</p>
-      <p class="text-xs">场景：{{ selection.scenes.join('、')||'未记录' }}</p>
-      <p class="text-xs">交付成果：{{ selection.deliverables.join('、')||'未记录' }}</p>
+      <strong class="text-xs">实际材料范围</strong>
+      <Column v-for="(selection,index) in materialScopeSelections(step)" :key="index" :gap="2" class="text-xs text-muted">
+       <span>方向：{{ selection.direction||'—' }} · 主体：{{ selection.party||'—' }}</span>
+       <span>场景：{{ selection.scenes.join('、')||'—' }}</span>
+       <span>成果：{{ selection.deliverables.join('、')||'—' }}</span>
       </Column>
      </Column>
-
      <Row v-if="![4,9].includes(step.ordinal) && artifactsForStep(step).length" wrap :gap="8" class="mt-8">
-      <v-btn v-for="artifact in artifactsForStep(step)" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" color="secondary" variant="tonal">{{artifactLabel(artifact.kind)}} · {{dateLabel(artifact.created_at)}}{{artifact.question_version ? ` · 题目版本 ${artifact.question_version}` : ''}}</v-btn>
+      <v-btn v-for="artifact in artifactsForStep(step)" :key="artifact.id" :href="`/api/artifacts/${artifact.id}/download`" variant="tonal">{{artifactLabel(artifact.kind)}} · {{dateLabel(artifact.created_at)}}</v-btn>
      </Row>
     </template>
    </StepTimeline>
    <Column class="w-full lg:w-auto min-w-0 lg:flex-1" :gap="16">
-    <Column v-if="!data.materials.length && data.workflow.source_manifest?.length" class="surface-panel p-16" :gap="8"><p class="text-xs text-muted">待入库目录材料：</p><span v-for="source in data.workflow.source_manifest" :key="source.name" class="text-xs text-muted break-all">{{ source.name }} · {{ fileSize(source.size) }}</span></Column>
+    <Column v-if="!data.materials.length && data.workflow.source_manifest?.length" class="surface-panel p-12" :gap="6"><p class="text-xs text-muted">待入库目录材料：</p><span v-for="source in data.workflow.source_manifest" :key="source.name" class="text-xs text-muted break-all">{{ source.name }} · {{ fileSize(source.size) }}</span></Column>
     <MaterialRecordsTable :workflow-id="data.workflow.id" :materials="data.materials" :steps="data.steps" :redaction-status="data.steps.find(step=>step.ordinal===9)?.status" :redaction-queued="data.attempts.some(attempt=>attempt.ordinal===9 && attempt.status==='waiting')" :disabled="submitting||derivedQuestion" :prefer-redacted="questionMaterialMode==='redacted'" @add="addMaterial" @delete="deleting=$event" @updated="refresh" />
     <WorkflowCustomSteps v-if="!materialPackage" :key="`custom-${data.workflow.id}`" :workflow-id="data.workflow.id" :authoring-status="stepStatus(4)" @updated="refresh" />
-    <WorkflowHookRecords v-if="!materialPackage" :key="data.workflow.id" :workflow-id="data.workflow.id" @updated="refresh" />
-    <section class="surface-card  p-16 min-w-0"><Column :gap="12"><Row x="between"><h2 class="section-title">最近执行状态</h2><span class="text-sm text-muted">{{ visibleAttempts.length }} 次</span></Row>
-     <Column class="w-full overflow-x-auto">
-      <v-table density="compact" class="min-w-0 h-400">
-       <thead><tr><th scope="col">步骤</th><th scope="col">状态</th><th scope="col">执行时间</th><th scope="col">失败原因及诊断</th></tr></thead>
+    <details v-if="!materialPackage" class="surface-card px-16 py-10"><summary class="text-sm font-medium cursor-pointer">出题方向与角色（选填）</summary><Column :gap="10" class="mt-10"><Row x="end" y="center"><v-btn v-if="!directionOpen" variant="text" :disabled="archived" @click="editDirection">修改</v-btn></Row>
+     <template v-if="directionOpen"><Row stack-on-mobile :gap="8"><v-text-field v-model="roleDraft" label="角色／视角" :maxlength="180" :disabled="directionSaving" /><v-text-field v-model="scenarioDraft" label="场景" :maxlength="180" :disabled="directionSaving" /></Row><v-textarea v-model="directionDraft" label="出题方向" variant="outlined" rows="3" auto-grow :maxlength="4000" counter="4000" :disabled="directionSaving" /><p v-if="designChanged" class="text-xs text-warning">保存后当前出题及归档结果将失效。</p><Row x="end" :gap="8"><v-btn :disabled="directionSaving" @click="directionOpen=false">取消</v-btn><v-btn color="primary" variant="flat" :loading="directionSaving" :disabled="directionSaving||!designChanged" @click="saveDirection">保存</v-btn></Row></template>
+     <template v-else><Row wrap :gap="16" class="text-xs text-muted"><span>角色：{{ data.workflow.role_perspective || '—' }}</span><span>场景：{{ data.workflow.scenario || '—' }}</span></Row><p v-if="data.workflow.authoring_direction" class="text-sm whitespace-pre-wrap break-words">{{ data.workflow.authoring_direction }}</p></template>
+    </Column></details>
+    <details :open="visibleAttempts.some(attempt=>attempt.status==='failed')" class="surface-card px-16 py-10 min-w-0"><summary class="text-sm font-medium cursor-pointer">执行记录（{{ visibleAttempts.length }}）</summary>
+     <Column class="w-full overflow-x-auto max-h-400 overflow-y-auto mt-10">
+      <v-table density="compact" class="min-w-0">
+       <thead><tr><th scope="col">步骤</th><th scope="col">状态</th><th scope="col">时间</th><th scope="col">失败原因</th></tr></thead>
        <tbody>
-        <template v-for="attempt in sortedAttempts" :key="attempt.id">
-         <tr>
-          <td class="text-sm">{{ attemptNames[attempt.ordinal] ?? `步骤 ${attempt.ordinal}` }}</td>
-          <td class="whitespace-nowrap"><v-chip size="small" :color="attemptStatusColor(attempt)">{{ attemptStatusLabel(attempt) }}</v-chip></td>
-          <td class="whitespace-nowrap text-xs">{{ dateLabel(attempt.started_at) }}</td>
-          <td class="text-xs text-danger">{{ attempt.error || '—' }}</td>
-         </tr>
-        </template>
-        <tr v-if="!data.attempts.length"><td colspan="4" class="text-sm text-muted py-12">暂无执行记录</td></tr>
+        <tr v-for="attempt in sortedAttempts" :key="attempt.id">
+         <td class="text-sm whitespace-nowrap">{{ attemptNames[attempt.ordinal] ?? `步骤 ${attempt.ordinal}` }}</td>
+         <td class="whitespace-nowrap"><v-chip size="small" :color="attemptStatusColor(attempt)">{{ attemptStatusLabel(attempt) }}</v-chip></td>
+         <td class="whitespace-nowrap text-xs text-muted">{{ dateLabel(attempt.started_at) }}</td>
+         <td class="text-xs text-danger">{{ attempt.error || '—' }}</td>
+        </tr>
+        <tr v-if="!data.attempts.length"><td colspan="4" class="text-sm text-muted py-12">暂无记录</td></tr>
        </tbody>
       </v-table>
      </Column>
-    </Column></section>
+    </details>
+    <WorkflowHookRecords v-if="!materialPackage" :key="data.workflow.id" :workflow-id="data.workflow.id" @updated="refresh" />
+    <details v-if="data.publication_history?.length" class="surface-card px-16 py-10"><summary class="text-sm font-medium cursor-pointer">归档记录（{{ data.publication_history.length }}）</summary><Column :gap="8" class="mt-10"><div v-for="event in data.publication_history" :key="event.id" class="border-t border-line-subtle pt-8"><p class="text-sm font-medium">{{ event.event_type==='archived'?'已归档':'已撤回' }} · {{ event.provenance.project_name??event.project_name }} · {{ dateLabel(event.created_at) }}</p><p v-if="event.provenance.material_origin.kind==='library_v1'" class="text-xs text-muted break-all">{{ event.provenance.standard_material_package_name??event.provenance.material_origin.bundle_id??event.provenance.material_origin.package_id }} · {{ event.provenance.material_origin.material_mode==='original'?'原文':'脱敏' }} · {{ event.provenance.material_origin.snapshot_digest.slice(0,16) }}</p><p v-else class="text-xs text-muted break-all">脱敏尝试 {{ event.provenance.material_origin.redaction_attempt_id }}</p><p v-for="file in event.provenance.source_files??[]" :key="file.file_id" class="text-xs text-muted break-all">{{ file.original_name }} · {{ file.sha256.slice(0,12) }}</p></div></Column></details>
    </Column>
   </Row>
-  <v-dialog v-model="clearOpen" max-width="560"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">重置整条工作流</h2><p class="text-sm text-muted">删除本题从入库到发布的处理数据：材料记录、提取与脱敏文本、规则绑定、全部步骤结果和执行历史，以及本机管理目录中的附件副本、产物和提取缓存。只含本题的导出也会删除；包含其他题目的导出会标记为过期，以免影响其他题目。项目题目目录中的原始文件和本题来源清单会保留，可重新入库；单独上传的材料需重新上传。运行中的任务未结束时不能重置。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="clearOpen=false">取消</v-btn><v-btn color="error" :loading="submitting" @click="clearGenerated">确认重置</v-btn></Row></Column></v-dialog>
-  <v-dialog v-model="withdrawArchiveOpen" max-width="520"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">撤回当前归档</h2><p class="text-sm text-muted">撤回后本题不再显示为已归档，归档文件和归档历史会保留；需要时可以重新归档。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="withdrawArchiveOpen=false">取消</v-btn><v-btn color="error" :loading="submitting" @click="withdrawArchive">确认撤回</v-btn></Row></Column></v-dialog>
+  <v-dialog v-model="clearOpen" max-width="480"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">重置工作流</h2><p class="text-sm text-muted">删除本题材料记录、步骤结果、执行历史与管理副本（不可恢复）；项目源目录原件保留。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="clearOpen=false">取消</v-btn><v-btn color="error" variant="flat" :loading="submitting" @click="clearGenerated">重置</v-btn></Row></Column></v-dialog>
+  <v-dialog v-model="withdrawArchiveOpen" max-width="460"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">撤回归档</h2><p class="text-sm text-muted">取消已归档状态，保留历史文件，可重新归档。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="withdrawArchiveOpen=false">取消</v-btn><v-btn color="error" variant="flat" :loading="submitting" @click="withdrawArchive">撤回</v-btn></Row></Column></v-dialog>
   <v-dialog :model-value="questionView!==null" @update:model-value="questionView=null" max-width="1100" scrollable>
    <v-card v-if="authoredStep && questionView" class="surface-card">
     <v-card-title><Row x="between" y="center" :gap="12"><h2 class="section-title">{{ questionView==='references' ? '标准答案-附件' : '完整题目' }}</h2><v-btn icon="$close" aria-label="关闭" variant="text" @click="questionView=null" /></Row></v-card-title>
     <v-card-text>
-     <Column :gap="24">
+     <Column :gap="20">
       <section v-for="section in questionView==='full' ? questionSections(authoredStep) : []" :key="section.title">
-       <h3 class="text-base font-semibold text-ink-heading mb-8">{{ section.title }}</h3>
+       <h3 class="text-sm font-semibold text-ink-heading mb-6">{{ section.title }}</h3>
        <p class="text-sm whitespace-pre-wrap break-words">{{ section.content }}</p>
       </section>
       <section v-if="isDoubaoLegal">
-       <h3 v-if="questionView==='full'" class="text-base font-semibold text-ink-heading mb-8">标准答案-附件</h3>
+       <h3 v-if="questionView==='full'" class="text-sm font-semibold text-ink-heading mb-6">标准答案-附件</h3>
        <ReferenceFilesPreview :detail="data" />
        <v-btn v-if="stepStatus(8)==='succeeded' && deliveryMeta?.has_package" :href="`/api/workflows/${data.workflow.id}/delivery-package`" color="primary" variant="outlined" class="mt-12">{{ deliveryMeta.download_label }}</v-btn>
       </section>
      </Column>
     </v-card-text>
-    <v-card-actions><v-spacer /><v-btn color="secondary" @click="questionView=null">关闭</v-btn></v-card-actions>
+    <v-card-actions><v-spacer /><v-btn @click="questionView=null">关闭</v-btn></v-card-actions>
    </v-card>
   </v-dialog>
   <v-dialog v-model="materialOpen" max-width="520"><MaterialEditor v-if="materialOpen" :workflow-id="data.workflow.id" @saved="refresh" @close="materialOpen=false" /></v-dialog>
-  <v-dialog :model-value="deleting!==null" max-width="460" @update:model-value="deleting=null"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">移除附件</h2><p class="text-sm text-muted break-all">{{ deleting?.original_name }} 将从这道题移除，历史记录和本机原件保留。移除后第一步会回到“入库”待执行；点击“入库”会重新读取题目目录，DOCX 使用 MinerU 结构化提取，TXT/MD 本地解析，PDF 按原提取方式处理。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="deleting=null">取消</v-btn><v-btn color="error" :loading="submitting" @click="removeMaterial">确认移除</v-btn></Row></Column></v-dialog>
+  <v-dialog :model-value="deleting!==null" max-width="460" @update:model-value="deleting=null"><Column class="surface-card p-20" :gap="16"><h2 class="section-title">移除附件</h2><p class="text-sm text-muted break-all">移除「{{ deleting?.original_name }}」（保留历史与本地原件），入库步骤将回到待执行。</p><Row x="end" :gap="8"><v-btn :disabled="submitting" @click="deleting=null">取消</v-btn><v-btn color="error" variant="flat" :loading="submitting" @click="removeMaterial">移除</v-btn></Row></Column></v-dialog>
  </template>
 </Column></template>

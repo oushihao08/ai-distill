@@ -39,7 +39,7 @@ onMounted(load);
 <template><v-form class="surface-card p-20 max-h-[85vh] overflow-y-auto" @submit.prevent="save"><Column :gap="16">
  <Row x="between" y="center"><h2 class="section-title">共用处理设置</h2><v-btn :disabled="busy" @click="emit('close')">关闭</v-btn></Row>
  <v-alert v-if="error" type="error" role="alert">{{ error }}</v-alert><p v-if="loading" class="text-muted">正在读取设置…</p>
- <template v-if="draft"><p class="text-sm text-muted">所有材料包的新任务共用这份设置。已派发任务、历史结果和题目快照保留原配置。金额和日期保留。</p>
+ <template v-if="draft"><p class="text-xs text-muted">仅作用于新派发任务，金额与日期保留。</p>
  <Row :gap="8"><v-select :model-value="templateId" label="编辑脱敏模板" :items="templates.map(t=>({title:t.name,value:t.id}))" @update:model-value="selectTemplate"/><v-btn :disabled="busy" @click="addTemplate">新增模板</v-btn></Row>
  <v-text-field v-if="currentTemplate" v-model="currentTemplate.name" label="模板名称" :disabled="busy"/>
  <v-textarea v-model="prompt" label="脱敏提示词" rows="8" no-resize :disabled="busy"/>

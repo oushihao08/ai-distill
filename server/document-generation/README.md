@@ -1,15 +1,25 @@
 # 公共Office文件生成
 
+## 交付副本
+
+入口见[交付 CLI](../../cli/README.md#作者与交付副本)。`office-delivery.ts` 复用原生分件生成器，`office_delivery.py` 负责文件锁、作者绑定、隔离引擎和逐件缓存，`office_verify.py` 核对保存前后的文件。仅对本地已授权、可信附件使用。环境为 macOS/Linux、Python 3.11+（python-docx、openpyxl、pypdfium2）、pdffonts 和 LibreOffice。沿用 `PYTHON3_PATH` 与 `LIBREOFFICE_PATH`。
+
+每题单独的临时用户目录、字体环境和数字文件名。无正文、属性、批注变动且无字段指令的 DOCX 直接使用来源副本，保留原生编辑记录。其他 DOCX 经 python-docx 准备后由 Writer 更新保存。XLSX 始终通过 Calc 重算并核对，若缓存未变化则选用来源副本。`retained` 记录保留来源字节的文件。对照预期后重新打开生成 PDF，逐页试渲染并比对前后页数。按原生文件实际属性记录变更。核查正文、表格结构、批注和锚点、修订开关、嵌图、工作表顺序、合并区、常量、公式和错误缓存。允许等价的工作表引号、单地址同起止区域、空字符串空格位与空单元格表示以及页码字段刷新。批注时间按秒对比，前后原值保留在私有回执。复杂版式仍需目视复核。
+
+原件及先前快照只读。无法验证、页数改变或缓存损坏时拒绝本次输出，保留原版，核实后另选新目录重试。处理器缓存隔离到工作流，键含引擎版本、脚本、角色、文件名、源件 SHA-256 与实际替换值，命中时重验附件及派生 PDF 摘要。绑定版本与源、成品摘要进入交付版本。未使用人员字段的文件可复用。私有库存在敏感数据，应独立保管，不能上传或用作专家审核证明。
+
 [附件复核](../../cli/README.md#附件复核)由 `attachment-review.ts` 调用 `attachment_review.py`，需要支持目录锁的 macOS/Linux、Python 3.11+ 和读取 PDF 时的 pdfinfo。复核库按工作流加锁，通过 latest.json 原子指向本次 report.json。同一版本和相同有序文件摘要重复执行复用最新结果。仅留存 DOCX 副本、报告及系统生成的对照稿，按敏感材料保管。
 
 按角色和原文件名匹配上次快照。DOCX 对照稿只摘录主文档正文段落差异（含表格内段落），不比较页眉、图形、版式。XLSX 用已有 ExcelEvaluator 对支持的公式重算并核对缓存，异常在报告按单元格列出。PDF 取页数，图片仅记录摘要及大小。复核不代替目视校对或人工签审。
+
+`report_version: 2` 参与复用判断，首次升级重新读取文件，保留旧报告。DOCX/XLSX 的 `office` 字段读取标准路径下的 core.xml 和 app.xml。创建、修改、修订号、编辑分钟和应用保留声明文本，缺值为 null。作者和最后修改人仅记录是否填值。`word` 里的批注和增删标记取自文件，`redline` 为系统对两份快照生成的独立对照稿。
 
 供所有项目的材料导出、正式交付脚本和报表调用。只接收调用方已核验的数据并生成文件字节，不读取数据库、不调用模型、不判断达标或平台提交成功。
 
 | 文件 | 公开入口及职责 |
 | --- | --- |
 | `office-properties.ts` | 材料 DOCX、标答 DOCX/XLSX 指定 `attachment` 后写入安全标题、实际导出服务身份、修订号、时间及结构属性。内容版 SHA-256 保存在私有清单。 |
-| `docx.ts` | `buildDocx(textOrStructure, options)`生成DOCX；`preparedTextDocument()`将制表符文本转成结构。默认连续排版；`pagination: source`显式保留源页分页。渲染版本参与材料导出缓存；章节标题或版式改变时递增版本。 |
+| `docx.ts` | `buildDocx(textOrStructure, options)`生成DOCX；`preparedTextDocument()`将制表符文本转成结构。默认连续排版；`pagination: source`显式保留源页分页。结构化输入可传 `sourcePageLabels`，按结构页对应插入带分页的定位行，空页省略且不挪用其页标。调用方通过 `docxContentSource` 计算含页标的版本输入。渲染版本参与材料导出缓存；章节标题或版式改变时递增版本。 |
 | `material-math-docx.ts` | `materialMathRuns()`在材料DOCX显式启用`materialMath`时转换OCR圈号与可解析公式为Word原生内容；解析失败时将已知命令转成可读文本，无法判断的指数显示“指数待核对”，调用方仍须核对原件。 |
 | `table-layout.ts` | `planTableLayout()`设置确定列宽；异常超宽或越界OCR跨度按原行及单元格顺序保留非空文字，不猜测原表格几何，不改冻结数据。 |
 | `xlsx.ts` | `buildXlsx(sheets)`返回XLSX字节，`writeXlsx(path,sheets)`写文件；支持多表、列宽、换行、超长文字分列、数值/布尔、链接及显式 `{formula,cached_value}` 公式对象（`cached_value` 支持数值、文本 `t="str"`、布尔 `t="b"` 与 `null` 离线缓存直显）。普通字符串保留文本；公式工作簿禁止自动改表名或拆列，打开时要求重算，生成器本身不计算公式。`buildZip(files)` 将相对文件名和文本或字节打包为内存 ZIP32，供归档复用。 |

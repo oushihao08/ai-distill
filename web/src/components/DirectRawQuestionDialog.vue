@@ -164,11 +164,9 @@ watch(
     <v-form class="surface-card p-20 max-h-[88vh] overflow-y-auto" @submit.prevent="submit">
       <Column :gap="14">
         <Row x="between" y="center" :gap="8">
-          <Column :gap="4">
-            <h2 class="section-title">原件包直接建题出题（免提取 / 免脱敏）</h2>
-            <p class="text-xs text-muted">
-              适用于生信、数科、工程等无需脱敏的多文件数据包（支持 XLSX、CSV、TSV、PDF、DOCX、JSON、Parquet、FASTA、PDB、STEP 等）。系统本地秒级生成全包文件与表头导览，并将原生文件逐字节直通挂载给出题与标定沙盒。
-            </p>
+          <Column :gap="2">
+            <h2 class="section-title">原件包直出（免提取 / 免脱敏）</h2>
+            <p class="text-xs text-muted">原生多文件直通挂载给出题沙盒。</p>
           </Column>
           <v-btn icon="$close" variant="text" aria-label="关闭" :disabled="busy" @click="close" />
         </Row>
@@ -177,31 +175,31 @@ watch(
         <input ref="filesInput" type="file" multiple class="hidden" :disabled="busy" @change="onSelectFiles" />
 
         <Row wrap :gap="8" y="center">
-          <v-btn variant="outlined" color="primary" :disabled="busy" @click="folderInput?.click()">选择原件文件夹（如 input 目录）</v-btn>
-          <v-btn variant="text" :disabled="busy" @click="filesInput?.click()">或选择多份原件文件</v-btn>
-          <span v-if="files.length" class="text-xs text-muted">已选 {{ files.length }} 份原件 · 共 {{ totalSizeLabel }}</span>
+          <v-btn variant="outlined" color="primary" :disabled="busy" @click="folderInput?.click()">选择文件夹</v-btn>
+          <v-btn variant="text" :disabled="busy" @click="filesInput?.click()">选择多文件</v-btn>
+          <span v-if="files.length" class="text-xs text-muted tabular-nums">{{ files.length }} 份 · {{ totalSizeLabel }}</span>
         </Row>
 
-        <Column v-if="files.length" class="surface-panel p-12 max-h-180 overflow-y-auto" :gap="4">
+        <Column v-if="files.length" class="surface-panel p-10 max-h-180 overflow-y-auto" :gap="4">
           <Row v-for="file in files" :key="file.name" x="between" y="center" :gap="8">
-            <span class="text-sm break-all">{{ file.name }}</span>
-            <span class="text-xs text-muted whitespace-nowrap">{{ (file.size / 1024).toFixed(1) }} KB</span>
+            <span class="text-xs break-all">{{ file.name }}</span>
+            <span class="text-xs text-muted whitespace-nowrap tabular-nums">{{ (file.size / 1024).toFixed(1) }} KB</span>
           </Row>
         </Column>
-        <p v-if="ignoredCount" class="text-xs text-muted">已自动忽略 {{ ignoredCount }} 个隐藏或非支持格式文件。</p>
+        <p v-if="ignoredCount" class="text-xs text-muted">已忽略 {{ ignoredCount }} 个不支持文件。</p>
 
-        <v-text-field v-model="form.title" label="题目 / 材料包名称" placeholder="例如：B 细胞磷酸化流式标志物检出复核与面板补正" required maxlength="180" />
+        <v-text-field v-model="form.title" label="题目 / 材料包名称" required maxlength="180" />
         <Row stack-on-mobile :gap="12">
-          <v-text-field v-model="form.scenario" label="出题场景（选填）" placeholder="如 life_science / cytometry_immunophenotyping" />
-          <v-text-field v-model="form.role_perspective" label="角色 / 委托岗位（选填）" placeholder="如 转化医学部生物信息分析岗" />
+          <v-text-field v-model="form.scenario" label="场景（选填）" />
+          <v-text-field v-model="form.role_perspective" label="角色 / 岗位（选填）" />
         </Row>
-        <v-textarea v-model="form.authoring_direction" label="出题方向说明（选填）" placeholder="填写希望重点考察的业务链条或留空由 Skill 自主规划" rows="2" auto-grow />
+        <v-textarea v-model="form.authoring_direction" label="出题方向（选填）" rows="2" auto-grow />
         <Row stack-on-mobile :gap="12">
-          <v-select v-model="form.target_level" :items="['L2', 'L3', 'L4', 'L5']" label="难度等级（选填）" clearable :disabled="Boolean(lockedLevel)" />
-          <v-select v-model="form.question_tags" :items="questionTags" label="题目标签" multiple chips clearable />
+          <v-select v-model="form.target_level" :items="['L2', 'L3', 'L4', 'L5']" label="难度（选填）" clearable :disabled="Boolean(lockedLevel)" />
+          <v-select v-model="form.question_tags" :items="questionTags" label="标签" multiple chips clearable />
         </Row>
 
-        <v-switch v-model="autoAuthor" label="建题完成后立即加入出题队列" color="primary" :disabled="busy" hide-details />
+        <v-switch v-model="autoAuthor" label="建题后立即加入出题队列" color="primary" :disabled="busy" hide-details />
         <v-select
           v-if="autoAuthor && projectSkills.length > 1"
           v-model="selectedSkillPath"

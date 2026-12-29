@@ -41,11 +41,11 @@ onMounted(load);
 </script>
 
 <template><section class="surface-card p-16"><Column :gap="12">
- <Column :gap="4"><h2 class="section-title">Agent / API 并发</h2><p class="text-xs text-muted">设置所有项目共享的同时执行上限。每个 Agent 子任务固定占 1 个槽位（如 5+1 标定占 6 槽，3+1 占 4 槽）；覆盖出题、项目定制步骤（多路标定/模型面板）及 Agent 脱敏。API 覆盖材料 API 脱敏与整理。</p></Column>
- <Row wrap :gap="12"><v-select v-model="settings.agent" label="Agent 同时执行数" :items="agentOptions" hide-details :disabled="loading||saving" @update:model-value="saved=false" /><v-select v-model="settings.llmApi" label="API 同时执行数" :items="apiOptions" hide-details :disabled="loading||saving" @update:model-value="saved=false" /></Row>
- <p class="text-xs text-muted">可设置范围：Agent 1–{{ limits.agent }}，API 1–{{ limits.llmApi }}。请结合机器资源设置；降低设置不会中断正在运行的任务。</p>
- <v-alert v-if="changed" type="warning" density="compact">当前生效：Agent {{ active.agent }}、API {{ active.llmApi }}。保存后需重启 API 和 worker，之后的新任务才会使用新上限。</v-alert>
- <v-alert v-if="saved" type="success" density="compact">并发设置已保存。按提示重启 API 和 worker 后生效。</v-alert>
+ <h2 class="section-title">Agent / API 并发</h2>
+ <Row wrap :gap="12"><v-select v-model="settings.agent" label="Agent 并发" :items="agentOptions" hide-details :disabled="loading||saving" @update:model-value="saved=false" /><v-select v-model="settings.llmApi" label="API 并发" :items="apiOptions" hide-details :disabled="loading||saving" @update:model-value="saved=false" /></Row>
+ <p class="text-xs text-muted tabular-nums">范围：Agent 1–{{ limits.agent }}（1 子任务 = 1 槽），API 1–{{ limits.llmApi }}；保存后重启生效。</p>
+ <v-alert v-if="changed" type="warning" density="compact">当前生效 Agent {{ active.agent }} / API {{ active.llmApi }}；保存并重启 API 与 worker 后生效。</v-alert>
+ <v-alert v-if="saved" type="success" density="compact">已保存，重启 API 和 worker 后生效。</v-alert>
  <v-alert v-if="error" type="error" density="compact">{{ error }}</v-alert>
- <Row x="between" wrap :gap="8"><span class="text-xs text-muted">较低可用内存时，worker 会暂停领取新任务</span><v-btn size="small" color="primary" variant="flat" :loading="saving" :disabled="loading||saving||!changed" @click="save">保存并发设置</v-btn></Row>
+ <Row x="end"><v-btn color="primary" variant="flat" :loading="saving" :disabled="loading||saving||!changed" @click="save">保存</v-btn></Row>
 </Column></section></template>

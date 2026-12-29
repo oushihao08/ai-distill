@@ -89,52 +89,49 @@ const recoveryItems=computed(()=>{
 const recoveryLabel:Record<string,string>={pending_registration:'等待确认入队',result_pending_commit:'等待结果同步',needs_review:'等待核实'};
 </script>
 <template><Column class="surface-card p-16" :gap="12">
- <Row x="between" wrap :gap="8"><h2 class="section-title">执行器监控 · {{ props.label }}</h2><span class="text-sm text-muted">{{ data ? labels[data.status] : '正在读取…' }}</span></Row>
+ <Row x="between" wrap y="center" :gap="8"><h2 class="section-title">执行器 · {{ props.label }}</h2><span class="text-xs text-muted">{{ data ? labels[data.status] : '读取中…' }}<template v-if="data?.heartbeat_at"> · {{ dateLabel(data.heartbeat_at) }}</template></span></Row>
  <p v-if="error" class="text-sm text-error">{{ error }}</p>
- <p v-if="data?.status==='paused'" class="text-sm text-muted">可用内存低于 {{ data.dispatch?.min_available_percent }}%，暂停领取新任务；运行中的任务继续，内存恢复后自动派发。</p>
- <Row v-if="current" wrap :gap="16" class="text-sm text-muted">
-  <span>可用内存：{{ current.system.status==='known' ? `${current.system.value.available_percent}%（估算）` : '未知，沿用派发策略' }}</span>
-  <span>Worker 内存：{{ rss?.status==='known' ? fileSize(rss.value) : '未知' }}</span>
-  <span v-if="!localQueue">任务：{{ current.tasks.status==='known' ? `${current.tasks.value.states.waiting} 等待 / ${current.tasks.value.running} 运行` : '未知' }}</span>
+ <p v-if="data?.status==='paused'" class="text-xs text-warning">可用内存低于 {{ data.dispatch?.min_available_percent }}%，暂缓领取新任务。</p>
+ <Row v-if="current" wrap :gap="16" class="text-xs text-muted tabular-nums">
+  <span>可用内存 {{ current.system.status==='known' ? `${current.system.value.available_percent}%` : '未知' }}</span>
+  <span>Worker 内存 {{ rss?.status==='known' ? fileSize(rss.value) : '未知' }}</span>
+  <span v-if="!localQueue">任务 {{ current.tasks.status==='known' ? `${current.tasks.value.states.waiting} 等待 / ${current.tasks.value.running} 运行` : '未知' }}</span>
+  <span v-if="localQueue">执行器 {{ localQueue.executor_id.slice(0,8) }} · 待同步 {{ queueCounts.pending }} · 待核实 {{ queueCounts.review }}</span>
  </Row>
- <p v-if="props.source === 'local' && capacityError" class="text-sm text-error">队列容量读取失败 {{ capacityError }}</p>
- <v-table v-if="capacityRows.length">
-  <thead><tr><th>执行通道</th><th>运行 / 上限</th><th>空闲运行槽</th><th>排队</th><th>预留</th><th>可继续入队</th></tr></thead>
+ <p v-if="props.source === 'local' && capacityError" class="text-xs text-error">容量读取失败：{{ capacityError }}</p>
+ <v-table v-if="capacityRows.length" density="compact" class="border border-line-subtle rounded-lg">
+  <thead><tr><th>通道</th><th>运行 / 上限</th><th>空运行槽</th><th>排队</th><th>预留</th><th>可入队</th></tr></thead>
   <tbody><tr v-for="capacity in capacityRows" :key="capacity.lane">
    <td>{{ channelLabels[capacity.lane] }}</td><td>{{ capacity.running }} / {{ capacity.limit }}</td>
    <td>{{ Math.max(0, capacity.limit - capacity.running) }}</td><td>{{ capacity.queued }}</td><td>{{ capacity.reserved }}</td><td>{{ capacity.available }}</td>
   </tr></tbody>
  </v-table>
- <Row v-if="localQueue" wrap :gap="12" class="text-sm text-muted">
-  <span>本机执行器：{{ localQueue.executor_id.slice(0,8) }}</span>
-  <span v-if="!capacityRows.length">Agent：{{ queueCounts.agentQueued }} 排队 / {{ queueCounts.agentRunning }} 运行</span>
-  <span v-if="!capacityRows.length">API：{{ queueCounts.apiQueued }} 排队 / {{ queueCounts.apiRunning }} 运行</span>
-  <span>待同步 {{ queueCounts.pending }} · 待核实 {{ queueCounts.review }}</span>
+ <Row v-if="localQueue&&!capacityRows.length" wrap :gap="12" class="text-xs text-muted tabular-nums">
+  <span>Agent {{ queueCounts.agentQueued }} 排队 / {{ queueCounts.agentRunning }} 运行</span>
+  <span>API {{ queueCounts.apiQueued }} 排队 / {{ queueCounts.apiRunning }} 运行</span>
  </Row>
- <details v-if="recoveryItems.length" class="border border-subtle rounded-md p-12">
-  <summary class="text-sm cursor-pointer">待核实与待同步任务（{{ recoveryItems.length }}）</summary>
-  <p class="text-xs text-muted mt-8">待同步会按原任务恢复；待核实不会自动重放外部调用。以下任务不计入正在执行数量。</p>
-  <Column :gap="8" class="mt-8 max-h-64 overflow-y-auto">
+ <details v-if="recoveryItems.length" class="border border-line-subtle rounded-lg p-10">
+  <summary class="text-xs cursor-pointer">待核实与待同步（{{ recoveryItems.length }}）</summary>
+  <Column :gap="6" class="mt-8 max-h-64 overflow-y-auto">
    <Row v-for="item in recoveryItems" :key="item.id" wrap :gap="8" class="text-xs">
     <span>{{ recoveryLabel[item.state] }}</span>
     <template v-if="item.task">
      <span>{{ item.task.project_name }}</span>
      <RouterLink :to="`/workflows/${item.task.workflow_id}`" class="link-text">{{ item.task.question_title }}</RouterLink>
-     <span>{{ item.task.step_name }} · {{ item.task.requested_model ?? '模型未记录' }}</span>
+     <span>{{ item.task.step_name }} · {{ item.task.requested_model ?? '未记录' }}</span>
     </template>
     <code>{{ item.id }}</code>
-    <span class="text-muted">{{ item.lane }} · 更新于 {{ item.updated_at ? dateLabel(new Date(item.updated_at).toISOString()) : '未知' }}</span>
-    <details v-if="item.kind==='step'"><summary class="cursor-pointer">日志查询命令</summary><code class="select-all break-all">bun scripts/diagnostics/read-logs.ts --attempt-id {{ item.id }}</code></details>
+    <span class="text-muted">{{ item.lane }} · {{ item.updated_at ? dateLabel(new Date(item.updated_at).toISOString()) : '未知' }}</span>
+    <details v-if="item.kind==='step'"><summary class="cursor-pointer">日志命令</summary><code class="select-all break-all">bun scripts/diagnostics/read-logs.ts --attempt-id {{ item.id }}</code></details>
    </Row>
   </Column>
  </details>
  <MonitorTaskTable title="项目任务" :status="activeTasksStatus" :rows="projectRows">
-  <template v-if="activeTasksStatus === 'known'" #summary>{{ projectRows.length }} 项 · 每 10 秒刷新</template>
+  <template v-if="activeTasksStatus === 'known'" #summary>{{ projectRows.length }} 项</template>
  </MonitorTaskTable>
  <MonitorTaskTable title="材料库任务" :status="libraryStatus" :rows="libraryRows">
   <template v-if="libraryTotals" #summary>
-   排队 {{ libraryTotals.queued }} · 运行 {{ libraryTotals.running }} · 历史成功 {{ libraryTotals.succeeded }} · 历史失败 {{ libraryTotals.failed }}
+   排队 {{ libraryTotals.queued }} · 运行 {{ libraryTotals.running }} · 成功 {{ libraryTotals.succeeded }} · 失败 {{ libraryTotals.failed }}
   </template>
  </MonitorTaskTable>
- <p class="text-xs text-muted">{{ data?.heartbeat_at ? `最后采样 ${dateLabel(data.heartbeat_at)}` : '等待 worker 上报' }}。后端与模型取自任务冻结请求，不表示供应商已返回实际模型。任务ID、执行器和代次用于多终端对账；未知任务不要重新领取。认证与额度状态尚未采集。</p>
 </Column></template>

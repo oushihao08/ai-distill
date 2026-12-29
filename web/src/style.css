@@ -2,8 +2,9 @@
 :root { font-family: var(--theme-font-family); color: var(--app-ink); background: var(--app-background); line-height: var(--theme-line-height-normal); }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: var(--theme-min-viewport); }
-a { color: inherit; text-decoration: none; }
-input, textarea { font: inherit; }
+a { color: inherit; text-decoration: none; text-underline-offset: 3px; }
+input, textarea { font: inherit; caret-color: var(--app-primary); }
+::selection { background: var(--app-primary-soft); color: var(--app-ink); }
 h1, h2, h3, p { margin: 0; }
 a:focus-visible, summary:focus-visible { outline: 2px solid var(--app-primary); outline-offset: 3px; }
 

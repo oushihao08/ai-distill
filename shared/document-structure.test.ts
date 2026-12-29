@@ -4,8 +4,20 @@ import {documentBlocksToText,documentPagesToModelText,type DocumentBlock} from '
 import {isEnglishOnlyParagraph,filterEnglishOnlyBlocks,filterEnglishOnlyText} from './material-paragraph-filter';
 
 test('材料英文段落过滤保留中文混排、纯数字及表格形状，不修改来源',()=>{
- for(const text of ['The image provided is a QR code.','English\nparagraph.','This is an English explanation.'])expect(isEnglishOnlyParagraph(text)).toBe(true);
- for(const text of ['英文 English','𠀀 English','12345','---',' \n ','https://example.com','ABC123','English。','NATIONAL ENTERPRISE CREDIT INFORMATION PUBLICITY SYSTEM','example@test.com','25m2'])expect(isEnglishOnlyParagraph(text)).toBe(false);
+ for(const text of ['The image provided is a QR code.','English\nparagraph.','This is an English explanation.','The image contains a barcode of the data, which is a standard graphic design and not textual content. According to the instructions, non-text figures/diagrams are to be ignored. Therefore, the correct OCR output is an empty string.'])expect(isEnglishOnlyParagraph(text)).toBe(true);
+ for(const text of [
+  '英文 English','𠀀 English','12345','---',' \n ','https://example.com','http://www.cqfygzfw.com/wsjf','A/B','/usr/local/bin','2024/05/28','ABC123','English。','NATIONAL ENTERPRISE CREDIT INFORMATION PUBLICITY SYSTEM','example@test.com','25m2',
+  'Wuhan Baiyu Housing Rental Co., Ltd.',
+  'CHONGQING XINYANG CHUNSE CO. LTD.',
+  'Chongqing Height Land Real Estate Asset Appraisal Co.,LTD',
+  'Identity card No.',
+  'H.H.',
+  'Date\tCurrency\tTransaction Amount\tBalance\tTransaction Type\tCounter Party',
+  "Vehicle License of the People's Republic of China",
+  'Registration of a Change of Working Unit by a CPA',
+  "This certificate is uniformly printed and supervised by the Ministry of Housing and Urban-Rural Development of the People's Republic of China.",
+  'The bearer of this certificate is entitled to use the designation of Registered Real Estate Appraiser to proceed real estate appraisal practices and to sign on real estate appraisal reports on a nationwide scale.',
+ ])expect(isEnglishOnlyParagraph(text)).toBe(false);
  const blocks:DocumentBlock[]=[{id:'p',kind:'paragraph',text:'The image provided is a QR code.'},{id:'mixed',kind:'paragraph',text:'中文\nEnglish'},{id:'t',kind:'table',caption:'English caption.',rows:[{cells:[{text:'English description.',rowSpan:2},{text:'10000'}]},{cells:[{text:'中文 English',columnSpan:2}]}],footnotes:['English footnote.','中文备注']},{id:'l',kind:'list',items:['English item.','中文项']}];
  const before=JSON.stringify(blocks),clean=filterEnglishOnlyBlocks(blocks);
  expect(clean[0]).toMatchObject({id:'p',text:''});expect(clean[1]).toMatchObject({text:'中文\nEnglish'});

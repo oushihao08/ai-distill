@@ -20,18 +20,24 @@
   line-height: var(--theme-control-line-height);
 }
 
-/* 项目详情的三张记录表共用行密度和字号，长内容由详情与状态记录承载。 */
+/* 数据表统一采用等宽数字对齐，降低扫视噪音。 */
+.v-application .v-table td,
+.v-application .v-table th {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 项目详情的记录表共用行密度和字号，长内容由详情与状态记录承载。 */
 .project-records-table .v-table__wrapper > table > thead > tr > th {
-  height: 38px;
+  height: 36px;
   padding: 6px 10px;
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
 }
 .project-records-table .v-table__wrapper > table > tbody > tr > td {
-  height: 44px;
+  height: 40px;
   padding: 6px 10px;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 20px;
   vertical-align: middle;
 }

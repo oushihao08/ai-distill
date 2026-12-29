@@ -62,3 +62,53 @@ test('empty source fields stay empty and repeated file/page identities fail safe
  failure(()=>agentMaterialSource([input[0]!,input[0]!]),'agent_source_identity_invalid');
  failure(()=>agentMaterialSource([{...input[0]!,pages:[input[0]!.pages[0]!,input[0]!.pages[0]!]}]),'agent_source_identity_invalid');
 });
+
+test('post-redaction compilation automatically purifies noise adjacent to or introduced by redaction while preserving code blocks and segment alignment',()=>{
+ const input=files([
+  {id:'p1',kind:'paragraph',text:'张三 [Illegible] 李四'},
+  {id:'p2',kind:'paragraph',text:'保留正文金额 200 元'},
+  {id:'c1',kind:'code',text:'[code]\nconst x = 1;'},
+ ]);
+ const source=agentMaterialSource(input);
+ const plan:AgentTextMaterialPlan={
+  texts:[
+   {id:source.blocks[0]!.id+'#text',text:'张叁 [Illegible] 李肆'},
+   {id:source.blocks[1]!.id+'#text',text:'[code]\n[Code Image]\n(No text to output)\n保留正文金额 200 元'},
+   {id:source.blocks[2]!.id+'#text',text:'[code]\nconst x = 1;'},
+  ],
+  documents:[
+   {id:'d1',title:'卷一',ranges:[{first_block_id:source.blocks[0]!.id,last_block_id:source.blocks[0]!.id}],duplicate_of:null},
+   {id:'d2',title:'卷二',ranges:[{first_block_id:source.blocks[1]!.id,last_block_id:source.blocks[2]!.id}],duplicate_of:null},
+  ],
+  unresolved:[],
+ };
+ const out=compileAgentTextMaterialPlan(plan,input,identity);
+ const p0=out.prepared.pages[0]!.structure[0] as Extract<DocumentBlock,{kind:'paragraph'}>;
+ const p1=out.prepared.pages[0]!.structure[1] as Extract<DocumentBlock,{kind:'paragraph'}>;
+ const c1=out.prepared.pages[0]!.structure[2] as Extract<DocumentBlock,{kind:'code'}>;
+ expect(p0.text).toBe('张叁  李肆');
+ expect(p1.text).toBe('\n\n\n保留正文金额 200 元');
+ expect(c1.text).toBe('[code]\nconst x = 1;');
+ expect(out.plan.documents[0]!.segments[0]!.end).toBe(out.plan.documents[1]!.segments[0]!.start);
+});
+
+test('post-redaction compilation preserves table, list and followsTimeLabel guards identically to findScanNoiseEdits',()=>{
+ const input=files([
+  {id:'lbl',kind:'paragraph',text:'时间：'},
+  {id:'ts',kind:'paragraph',text:'2026-02-05 14-49-12'},
+  {id:'tbl',kind:'table',rows:[{cells:[{text:'扫描全能王'},{text:'2026-02-05 14-49-12'},{text:'10000 2024-05-01 09:30:00'}]}]},
+  {id:'lst',kind:'list',items:['扫描全能王','2026-02-05 14-49-12']},
+ ]);
+ const p=planFor(input);
+ const out=compileAgentTextMaterialPlan(p,input,identity);
+ expect((out.prepared.pages[0]!.structure[1] as any).text).toBe('2026-02-05 14-49-12');
+ expect((out.prepared.pages[0]!.structure[2] as any).rows[0].cells).toEqual([{text:'扫描全能王'},{text:'2026-02-05 14-49-12'},{text:'10000 2024-05-01 09:30:00'}]);
+ expect((out.prepared.pages[0]!.structure[3] as any).items).toEqual(['扫描全能王','2026-02-05 14-49-12']);
+
+ // 嵌套 HTML 实体占位符须在脱敏编译后不动点收敛清零
+ const nested=files([{id:'n1',kind:'paragraph',text:'原告张三借给被告李四100万元。'}]);
+ const np=planFor(nested);
+ np.texts[0]!.text='原告A借给被告B100万元。&#91;QR Code&#93;';
+ const nout=compileAgentTextMaterialPlan(np,nested,identity);
+ expect((nout.prepared.pages[0]!.structure[0] as any).text).toBe('原告A借给被告B100万元。');
+});

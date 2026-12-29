@@ -47,16 +47,15 @@ watch(()=>props.modelValue,open=>{
 </script>
 <template>
  <v-dialog :model-value="modelValue" :persistent="busy" max-width="600" @update:model-value="value=>{if(!value)close()}">
-  <Column class="surface-card p-20" :gap="16">
-   <h2 class="section-title">从材料文件夹建立材料包</h2>
-   <p class="text-sm text-muted">直接支持 PDF、DOCX、TXT、MD、PNG、JPG、JPEG；DOC、WPS、OFD 请先使用 <code>library files prepare</code> 预处理后导入。</p>
+  <Column class="surface-card p-20" :gap="12">
+   <h2 class="section-title">导入材料文件夹</h2>
+   <p class="text-xs text-muted">支持 PDF / DOCX / TXT / MD / PNG / JPG；DOC / WPS / OFD 须先经 <code>library files prepare</code> 转换。</p>
    <input ref="folderInput" type="file" webkitdirectory multiple class="hidden" :disabled="busy" @change="selectFolder"/>
-   <v-btn variant="outlined" :disabled="busy" @click="folderInput?.click()">选择材料文件夹</v-btn>
-   <template v-if="files.length"><strong>{{ folderName }} · {{ files.length }} 份材料</strong><v-switch :model-value="preserveImages" label="保留并判断核心图片" :disabled="busy" hide-details @update:model-value="setPreserveImages(Boolean($event))"/><p v-if="preserveImages" class="text-xs text-muted">勾选需要核心图片的文件；仅这些文件会提取图片并在材料整理时逐张判断。</p><Column class="max-h-240 overflow-y-auto" :gap="4"><Row v-for="(file,index) in files" :key="file.webkitRelativePath||file.name" x="between" y="center" :gap="8"><p class="text-sm break-all">{{ file.webkitRelativePath||file.name }}</p><v-checkbox v-if="preserveImages&&canReview(file)" :model-value="imageReviewFiles[index]" label="需要核心图片" :disabled="busy" hide-details @update:model-value="setImageReview(index,Boolean($event))"/></Row></Column></template>
-   <p v-if="ignoredCount" class="text-xs text-muted">已跳过 {{ ignoredCount }} 个不支持的文件。</p>
+   <v-btn variant="outlined" :disabled="busy" @click="folderInput?.click()">选择文件夹</v-btn>
+   <template v-if="files.length"><strong>{{ folderName }} · {{ files.length }} 份</strong><v-switch :model-value="preserveImages" label="保留并判断核心图片" :disabled="busy" hide-details @update:model-value="setPreserveImages(Boolean($event))"/><Column class="max-h-240 overflow-y-auto" :gap="4"><Row v-for="(file,index) in files" :key="file.webkitRelativePath||file.name" x="between" y="center" :gap="8"><p class="text-xs break-all">{{ file.webkitRelativePath||file.name }}</p><v-checkbox v-if="preserveImages&&canReview(file)" :model-value="imageReviewFiles[index]" label="核心图片" :disabled="busy" hide-details @update:model-value="setImageReview(index,Boolean($event))"/></Row></Column></template>
+   <p v-if="ignoredCount" class="text-xs text-muted">已跳过 {{ ignoredCount }} 个不支持文件。</p>
    <v-alert v-if="error" type="error" density="compact" role="alert">{{ error }}</v-alert>
-   <p class="text-xs text-muted">提交后自动排队提取；全部文件提取并入库成功后才生成材料记录。失败只保留任务与错误，不生成材料包或文件版本。</p>
-   <Row x="end" :gap="8"><v-btn :disabled="busy" @click="close">取消</v-btn><v-btn color="primary" :disabled="busy||!files.length||preserveImages&&!reviewCount" :loading="busy" @click="importFolder">提交提取入库</v-btn></Row>
+   <Row x="end" :gap="8"><v-btn :disabled="busy" @click="close">取消</v-btn><v-btn color="primary" variant="flat" :disabled="busy||!files.length||preserveImages&&!reviewCount" :loading="busy" @click="importFolder">提交入库</v-btn></Row>
   </Column>
  </v-dialog>
 </template>

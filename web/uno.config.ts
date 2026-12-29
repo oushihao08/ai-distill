@@ -88,7 +88,7 @@ export default defineConfig({
     'app-nav': 'w-full gap-4 overflow-x-auto lg:overflow-visible',
     'app-nav-link': 'block min-h-40 shrink-0 rounded-lg px-8 text-left text-sm font-medium text-muted no-underline transition-colors duration-fast hover:bg-primary-soft hover:text-primary lg:w-full',
     'app-nav-active': 'text-primary',
-    'surface-card': 'rounded-2xl border border-line bg-surface shadow-card transition-shadow duration-normal hover:shadow-card-hover',
+    'surface-card': 'rounded-xl border border-line bg-surface',
     'empty-state-symbol': 'bg-canvas-raised',
     'surface-panel': 'rounded-xl border border-line-subtle bg-surface-muted p-12',
     'surface-panel-subtle': 'rounded-xl border border-line-subtle bg-surface-subtle p-12',

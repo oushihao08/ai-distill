@@ -47,10 +47,10 @@ async function retry(){
   <h2 class="section-title">材料处理任务</h2>
   <p v-if="busy&&!job" class="text-sm text-muted">正在读取任务…</p>
   <template v-if="job"><strong>{{ names[job.kind] }} · {{ job.execution?.label??(job.cancel_requested_at&&job.status==='running'?'正在取消':statuses[job.status]??job.status) }}</strong><p class="text-xs text-muted break-all">任务 {{ job.id }}<template v-if="job.previous_job_id"> · 重试来源 {{ job.previous_job_id }}</template></p><p class="text-xs text-muted">创建 {{ dateLabel(job.created_at) }} · 开始 {{ job.started_at?dateLabel(job.started_at):'尚未开始' }} · 结束 {{ job.finished_at?dateLabel(job.finished_at):'尚未结束' }}</p>
-   <p v-if="job.origin==='legacy_import'" class="text-sm text-muted">来源为旧流程已完成结果的导入；此时间为导入时间，不代表本次重新执行了识别或模型。</p>
-   <p v-if="job.progress.completed_files!==undefined" class="text-sm">已处理 {{ job.progress.completed_files }} / {{ job.progress.total_files }} 份材料</p>
+   <p v-if="job.origin==='legacy_import'" class="text-xs text-muted">旧流程导入结果（时间为导入时间）。</p>
+   <p v-if="job.progress.completed_files!==undefined" class="text-xs tabular-nums">已处理 {{ job.progress.completed_files }} / {{ job.progress.total_files }} 份</p>
    <v-alert v-if="job.error_message||job.error_code" type="error" density="compact">{{ job.error_message }}<p v-if="job.error_code" class="text-xs">原因码：{{ job.error_code }}</p></v-alert>
-   <p v-if="job.cancel_requested_at&&job.status==='running'" class="text-sm text-muted">取消请求已记录，等待执行器结束；点击刷新查看最终状态。</p>
+   <p v-if="job.cancel_requested_at&&job.status==='running'" class="text-xs text-muted">已请求取消，等待执行器结束。</p>
   </template>
   <v-alert v-if="error" type="error" density="compact" role="alert">{{ error }}</v-alert>
   <Row x="end" wrap :gap="8"><v-btn :disabled="busy" @click="visible=false">关闭</v-btn><v-btn v-if="job" :disabled="busy" @click="refreshJob">刷新状态</v-btn><v-btn v-if="job&&['queued','running'].includes(job.status)" color="error" :disabled="busy||disabled||!!job.cancel_requested_at" @click="cancel">取消任务</v-btn><v-btn v-if="job&&job.kind!=='prepare'&&['failed','cancelled'].includes(job.status)" color="primary" :disabled="busy||disabled" @click="retry">重新执行</v-btn></Row>

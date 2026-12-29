@@ -38,7 +38,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.27.55.14",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.14，待重出评估)"
     },
     {
       "global_idx": 2,
@@ -75,7 +78,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.27.55.14",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.14，待重出评估)"
     },
     {
       "global_idx": 3,
@@ -112,7 +118,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.27.55.14",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.14，待重出评估)"
     },
     {
       "global_idx": 4,
@@ -149,7 +158,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.27.55.14",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.14，待重出评估)"
     },
     {
       "global_idx": 5,
@@ -186,7 +198,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.27.55.14",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.14，待重出评估)"
     },
     {
       "global_idx": 6,
@@ -223,7 +238,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.27.55.14",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.14，待重出评估)"
     },
     {
       "global_idx": 7,
@@ -260,7 +278,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 8,
@@ -297,7 +318,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 9,
@@ -334,7 +358,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 10,
@@ -371,7 +398,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 11,
@@ -408,7 +438,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 12,
@@ -445,7 +478,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 13,
@@ -482,7 +518,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 14,
@@ -519,7 +558,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 15,
@@ -556,7 +598,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 16,
@@ -593,7 +638,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 17,
@@ -630,7 +678,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 18,
@@ -667,7 +718,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 19,
@@ -696,7 +750,10 @@
         "L2职业": "律师",
         "飞书任务名称": "原执行到位记录的追偿采用审查",
         "1226题目状态": "AI率不通过"
-      }
+      },
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 20,
@@ -725,7 +782,10 @@
         "L2职业": "律师",
         "飞书任务名称": "两份生效证明并存时的借款判决执行请求审定",
         "1226题目状态": "AI率不通过"
-      }
+      },
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 21,
@@ -754,7 +814,10 @@
         "L2职业": "律师",
         "飞书任务名称": "查起福调解归档后的借款追偿办理",
         "1226题目状态": "AI率不通过"
-      }
+      },
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 22,
@@ -783,7 +846,10 @@
         "L2职业": "律师",
         "飞书任务名称": "陈桉桦担保线索的追偿审定",
         "1226题目状态": "AI率不通过"
-      }
+      },
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 23,
@@ -812,7 +878,10 @@
         "L2职业": "律师",
         "飞书任务名称": "保单待付款到期前的追索安排",
         "1226题目状态": "AI率不通过"
-      }
+      },
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 24,
@@ -841,7 +910,10 @@
         "L2职业": "律师",
         "飞书任务名称": "配偶账户权属异议部分被驳回后的救济准备",
         "1226题目状态": "AI率不通过"
-      }
+      },
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 25,
@@ -878,7 +950,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 26,
@@ -915,7 +990,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 27,
@@ -952,7 +1030,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 28,
@@ -989,7 +1070,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 29,
@@ -1026,7 +1110,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 30,
@@ -1063,7 +1150,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 31,
@@ -1100,7 +1190,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 32,
@@ -1137,7 +1230,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 33,
@@ -1174,7 +1270,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 34,
@@ -1211,7 +1310,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 35,
@@ -1248,7 +1350,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     },
     {
       "global_idx": 36,
@@ -1285,7 +1390,10 @@
       "reverted_to_pending_at": "2026-12-28T20:43:52.512497+08:00",
       "ai_rate_opt_flag": true,
       "ai_rate_opt_note": "内容与附件已上传飞书且盲审通过；因有新AI率优化方案且当前提交存在风险，已按指令将飞书状态从返修完成改回待返修，标注留待后续AI率优化后重提",
-      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json"
+      "revert_receipt": "assets/out/b9_submit_20261228/state_revert_b9_5accts.json",
+      "authored_skill_version": "2026.12.28.55.15",
+      "is_55_17": false,
+      "reauthor_55_17_mark": "否(旧版.55.15，待重出评估)"
     }
   ]
 }

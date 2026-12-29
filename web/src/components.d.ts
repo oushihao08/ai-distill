@@ -12,11 +12,9 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AcceptedQuestionDetail: typeof import('./components/AcceptedQuestionDetail.vue')['default']
-    AcceptedQuestionList: typeof import('./components/AcceptedQuestionList.vue')['default']
     AppShell: typeof import('./components/AppShell.vue')['default']
     CodexConfig: typeof import('./components/CodexConfig.vue')['default']
     Column: typeof import('./layout/Column.vue')['default']
-    DirectoryImportForm: typeof import('./components/DirectoryImportForm.vue')['default']
     DirectRawQuestionDialog: typeof import('./components/DirectRawQuestionDialog.vue')['default']
     DispatchBatches: typeof import('./components/DispatchBatches.vue')['default']
     LegacyMaterialOrigin: typeof import('./components/LegacyMaterialOrigin.vue')['default']
@@ -59,7 +57,6 @@ declare module 'vue' {
     StepTimeline: typeof import('./components/StepTimeline.vue')['default']
     SystemStepPromptSettings: typeof import('./components/SystemStepPromptSettings.vue')['default']
     UiIcon: typeof import('./components/UiIcon.vue')['default']
-    UploadForm: typeof import('./components/UploadForm.vue')['default']
     WorkerConcurrencyConfig: typeof import('./components/WorkerConcurrencyConfig.vue')['default']
     WorkerMonitor: typeof import('./components/WorkerMonitor.vue')['default']
     WorkflowAttemptHistory: typeof import('./components/WorkflowAttemptHistory.vue')['default']

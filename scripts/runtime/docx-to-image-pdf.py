@@ -143,7 +143,10 @@ def convert(source, destination, dpi, soffice):
                 elif len(written_chunks) == 1:
                     shutil.copyfile(written_chunks[0], temporary_output)
                 else:
-                    command("pdfunite", *(str(p) for p in written_chunks), str(temporary_output), timeout=1800)
+                    # Keep the raster streams intact and rebuild a coherent object index.
+                    command("qpdf", "--empty", "--pages", *(str(p) for p in written_chunks),
+                            "--", str(temporary_output), timeout=1800)
+            command("qpdf", "--check", str(temporary_output))
             result = pdfium.PdfDocument(str(temporary_output))
             count = len(result)
             result.close()
@@ -229,9 +232,14 @@ def main():
         with source.open("rb") as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b""):
                 content_hash.update(chunk)
-        identity = hashlib.sha256(b"cjk-font-guard-v3-trim\0" + str(source.resolve()).encode()).hexdigest()[:8] + content_hash.hexdigest()[:8]
+        identity = hashlib.sha256(f"image-v4-qpdf:{args.dpi}\0{source.resolve()}".encode()).hexdigest()[:8] + content_hash.hexdigest()[:8]
         target = args.output / (source.stem + "-" + identity + ".pdf")
         if target.exists():
+            try:
+                command("qpdf", "--check", str(target))
+            except (subprocess.SubprocessError, OSError) as exc:
+                results.append({"source": str(source.resolve()), "status": "failed", "error": f"Existing PDF failed qpdf check: {exc}"})
+                continue
             if command("pdftotext", str(target), "-").strip():
                 results.append({"source": str(source.resolve()), "status": "failed", "error": "Existing PDF contains text"})
             else:

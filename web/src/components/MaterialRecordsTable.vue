@@ -136,12 +136,10 @@ async function viewFullText(material: Material) {
  <section class="surface-card p-16 min-w-0">
   <Column :gap="16">
    <Row x="between" wrap :gap="8">
-    <h2 class="section-title">附件处理情况</h2>
-    <Row :gap="8"><v-chip color="secondary">{{ materials.length }} 份</v-chip><v-btn v-if="!readOnly" :disabled="disabled" @click="emit('add')">增加附件</v-btn></Row>
+    <h2 class="section-title">附件</h2>
+    <Row y="center" :gap="8"><span class="text-xs text-muted tabular-nums">{{ materials.length }} 份</span><v-btn v-if="!readOnly" :disabled="disabled" @click="emit('add')">增加附件</v-btn></Row>
    </Row>
-   <Column v-if="!materials.length" class="surface-panel p-16" :gap="8">
-    <span class="text-sm text-muted">这道题还没有入库附件。</span>
-   </Column>
+   <p v-if="!materials.length" class="text-xs text-muted">暂无入库附件。</p>
    <Column v-else class="w-full overflow-x-auto">
     <v-table density="compact" class="min-w-0">
      <thead>

@@ -4,7 +4,7 @@
  * 边界：Agent负责结合上下文的语义判断，本模块负责精确执行与机械校验；不运行模型、不访问存储。
  * 垃圾编辑是有意支持的能力，其职责与审查依据见AgentMaterialPlan.edits及编译分支；共用清理规则见scan-noise.ts。
  */
-import {findScanNoiseEdits} from './scan-noise';
+import {cleanScanNoisePages,findScanNoiseEdits,type ScanNoisePage} from './scan-noise';
 import {documentBlocksToText,type DocumentBlock} from './document-structure';
 import {documentBlockFields,prepareStructuredMaterialData} from './prepared-structure';
 
@@ -44,7 +44,7 @@ export function compileAgentTextMaterialPlan(input:unknown,files:PreparationFile
 }
 /** 新任务沿用原块ID并补文件/页作用域与字段路径；旧位置ID仅用于历史重验。映射直接由当前块字段建立。 */
 export function agentMaterialSource(files:PreparationFile[],legacyIds=false){
- const fields=new Map<string,{file_id:string;page:number;text:string;start:number;end:number}>();
+ const fields=new Map<string,{file_id:string;page:number;text:string;start:number;end:number;blockKind:DocumentBlock['kind']}>();
  const blocks:{id:string;file_id:string;page:number;start:number;end:number}[]=[],fileIds=new Set<string>();
  const source=files.map((file,fi)=>{
   if(fileIds.has(file.file_id))fail('agent_source_identity_invalid');fileIds.add(file.file_id);
@@ -66,7 +66,7 @@ export function agentMaterialSource(files:PreparationFile[],legacyIds=false){
     const values=documentBlockFields(block).map((field,fieldIndex)=>{
      const target_id=legacyIds?`${id}f${fieldIndex+1}`:`${id}#${field.path}`;
      if(fields.has(target_id))fail('agent_source_field_id_duplicate');
-     fields.set(target_id,{file_id:file.file_id,page:page.page,text:field.text,start:start+field.start,end:start+field.end});
+     fields.set(target_id,{file_id:file.file_id,page:page.page,text:field.text,start:start+field.start,end:start+field.end,blockKind:block.kind});
      return {target_id,text:field.text};
     });
     return {id,kind:block.kind,...(block.kind==='table'?{row_cell_counts:block.rows.map(row=>row.cells.length)}:{}),fields:values};
@@ -94,24 +94,64 @@ export function compileAgentMaterialPlan(input:AgentRedactionPlan,files:Preparat
  const {fields,blocks}=agentMaterialSource(files,legacyIds);
  const edits:any[]=[],entityIds=new Set<string>();
  if(textPlan){
-  const seen=new Set<string>();
+  const seen=new Set<string>(),submittedText=new Map<string,string>();
   for(const item of textPlan.texts){
    if(!item||typeof item.id!=='string'||typeof item.text!=='string'||Object.keys(item).some(key=>key!=='id'&&key!=='text'))fail('agent_text_shape_invalid');
    if(seen.has(item.id)||!fields.has(item.id))fail('agent_text_id_invalid',{target_id:item.id});
    seen.add(item.id);const field=fields.get(item.id)!;
    if(!field.text&&item.text)fail('agent_text_empty_source_changed',{target_id:item.id});
-   // 文本比较只判断是否有修改；定位键始终是item.id。
-   if(item.text!==field.text){
-    // 仅写回实际变更的连续区间，避免把同字段内未变化的格式/垃圾片段也标成重叠编辑。
-    let start=0,suffix=0;
-    while(start<field.text.length&&start<item.text.length&&field.text[start]===item.text[start])start++;
-    while(suffix<field.text.length-start&&suffix<item.text.length-start&&field.text[field.text.length-1-suffix]===item.text[item.text.length-1-suffix])suffix++;
-    // 现有精确编辑契约不接受零长插入；纯插入时保留整字段替换，仍按ID定位。
-    if(start===field.text.length-suffix){start=0;suffix=0;}
-    edits.push({file_id:field.file_id,page:field.page,start:field.start+start,end:field.end-suffix,source_text:field.text.slice(start,field.text.length-suffix),replacement_text:item.text.slice(start,item.text.length-suffix)});
-   }
+   submittedText.set(item.id,item.text);
   }
   if(seen.size!==fields.size)fail('agent_text_coverage_missing',{expected_count:fields.size,actual_count:seen.size,missing_ids:[...fields.keys()].filter(id=>!seen.has(id)).slice(0,20)});
+  // 脱敏完成后在完整结构副本（保留 table/list/code/formula 与前块 followsTimeLabel 语境）上执行统一纯净化加固。
+  const postPages:ScanNoisePage[]=[];
+  const fieldOrder:string[]=[];
+  for(let fi=0;fi<files.length;fi++){
+   const file=files[fi]!;
+   for(const page of file.pages){
+    const cloned=structuredClone(page.structure);
+    const idCounts=new Map<string,number>();
+    for(const block of page.structure)idCounts.set(block.id,(idCounts.get(block.id)??0)+1);
+    for(let bi=0;bi<cloned.length;bi++){
+     const origBlock=page.structure[bi]!,clonedBlock=cloned[bi]!;
+     const blockKey=typeof origBlock.id==='string'&&origBlock.id.length&&idCounts.get(origBlock.id)===1?encodeURIComponent(origBlock.id):`@${bi+1}`;
+     const blockId=legacyIds?`f${fi+1}p${page.page}b${bi+1}`:`f${fi+1}p${page.page}/${blockKey}`;
+     documentBlockFields(clonedBlock).forEach((f,fieldIndex)=>{
+      const target_id=legacyIds?`${blockId}f${fieldIndex+1}`:`${blockId}#${f.path}`;
+      f.set(submittedText.get(target_id)!);
+      fieldOrder.push(target_id);
+     });
+    }
+    postPages.push({file_id:file.file_id,page:page.page,blocks:cloned});
+   }
+  }
+  let curPages=postPages;
+  for(let pass=0;pass<3;pass++){
+   const cleanedPost=cleanScanNoisePages(curPages,{englishOnlyParagraphs:false});
+   curPages=cleanedPost.pages;
+   if(cleanedPost.edits.length===0)break;
+  }
+  const purifiedById=new Map<string,string>();
+  let cursor=0;
+  for(const page of curPages){
+   for(const block of page.blocks){
+    for(const f of documentBlockFields(block))purifiedById.set(fieldOrder[cursor++]!,f.text);
+   }
+  }
+  for(const item of textPlan.texts){
+   const field=fields.get(item.id)!;
+   const targetText=purifiedById.get(item.id)!;
+   // 文本比较只判断是否有修改；定位键始终是item.id。
+   if(targetText!==field.text){
+    // 仅写回实际变更的连续区间，避免把同字段内未变化的格式/垃圾片段也标成重叠编辑。
+    let start=0,suffix=0;
+    while(start<field.text.length&&start<targetText.length&&field.text[start]===targetText[start])start++;
+    while(suffix<field.text.length-start&&suffix<targetText.length-start&&field.text[field.text.length-1-suffix]===targetText[targetText.length-1-suffix])suffix++;
+    // 现有精确编辑契约不接受零长插入；纯插入时保留整字段替换，仍按ID定位。
+    if(start===field.text.length-suffix){start=0;suffix=0;}
+    edits.push({file_id:field.file_id,page:field.page,start:field.start+start,end:field.end-suffix,source_text:field.text.slice(start,field.text.length-suffix),replacement_text:targetText.slice(start,targetText.length-suffix)});
+   }
+  }
  }
 
  for(const entity of value.entities){

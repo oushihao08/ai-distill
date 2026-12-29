@@ -47,9 +47,9 @@ const stateColors: Record<string, string> = {
     <h3 class="text-sm font-semibold text-ink-heading">{{ title }}</h3>
     <span v-if="$slots.summary" class="text-xs text-muted tabular-nums"><slot name="summary" /></span>
    </Row>
-   <p v-if="status === 'loading'" class="text-sm text-muted py-12">正在读取任务…</p>
-   <p v-else-if="status === 'unavailable'" class="text-sm text-error py-12">暂时无法读取{{ title }}。</p>
-   <p v-else-if="!rows.length" class="bg-surface-muted rounded-lg px-12 py-16 text-sm text-muted">暂无活动{{ title }}</p>
+   <p v-if="status === 'loading'" class="text-xs text-muted py-8">读取中…</p>
+   <p v-else-if="status === 'unavailable'" class="text-xs text-error py-8">无法读取{{ title }}。</p>
+   <p v-else-if="!rows.length" class="text-xs text-muted py-6">暂无活动{{ title }}</p>
    <v-table v-else density="compact" class="monitor-task-table border border-line-subtle rounded-lg">
     <colgroup>
      <col class="w-30%">

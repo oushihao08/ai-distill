@@ -5,7 +5,7 @@
 -->
 <template>
  <Column :gap="16">
-  <Column :gap="6"><h1 class="text-2xl font-bold text-ink-heading">系统设置</h1><p class="text-sm text-muted">配置全局运行并发及本机 Codex 默认设置；项目和步骤设置优先级更高。</p></Column>
+  <h1 class="page-title">系统设置</h1>
   <WorkerConcurrencyConfig />
   <CodexConfig />
  </Column>

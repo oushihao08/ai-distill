@@ -20,10 +20,14 @@ async function refresh(){
 watch(()=>props.projectId,refresh,{immediate:true});
 onBeforeUnmount(()=>{generation++;});
 </script>
-<template><section class="surface-card p-16" aria-label="本期准备情况"><Column :gap="12">
- <Row x="between" y="center"><h2 class="section-title">本期准备情况</h2><v-btn size="small" :loading="loading" :disabled="loading" @click="refresh">核对配置</v-btn></Row>
- <Row x="between" wrap :gap="8"><span class="text-sm">规则与Skill：{{ skillStatus }}</span><v-btn size="small" @click="emit('rules')">补齐规则</v-btn></Row>
- <Row x="between" wrap :gap="8"><span class="text-sm">出题设置：{{ authoringStatus }}</span><v-btn size="small" @click="emit('authoring')">出题设置</v-btn></Row>
- <Row x="between" wrap :gap="8"><span class="text-sm">材料：{{ materialCount===null?'正在读取':`已加载 ${materialCount} 包` }}，{{ usableCount===null?'可用状态待核对':`匹配本期且可用 ${usableCount} 包` }}；{{ mode==='original'?'使用完整提取原文，无需脱敏':mode==='aliases'?'需要匹配的Agent化名版本':'旧遮挡模式已退役，请明确修改本期设置' }}</span><v-btn size="small" @click="emit('materials')">查看本期材料</v-btn></Row>
- <p class="text-xs text-muted">出题完成后按项目要求完成校验与标定，再进入交付归档；具体材料版本、可用状态和建题要求在上方本期材料中核对。</p>
-</Column></section></template>
+<template>
+ <Row x="between" wrap y="center" :gap="8" class="text-xs" aria-label="本期准备情况">
+  <Row wrap y="center" :gap="12" class="min-w-0">
+   <span class="text-muted">准备：</span>
+   <button type="button" class="link-text bg-transparent border-0 p-0 cursor-pointer text-xs" :title="skillStatus" @click="emit('rules')">规则/Skill {{ skillStatus.startsWith('已核对')?'就绪':skillStatus.startsWith('尚未')||loading?'待核对':'有提示' }}</button>
+   <button type="button" class="link-text bg-transparent border-0 p-0 cursor-pointer text-xs" @click="emit('authoring')">出题配置 {{ authoringStatus==='已配置'?'就绪':'待补齐' }}</button>
+   <button type="button" class="link-text bg-transparent border-0 p-0 cursor-pointer text-xs" @click="emit('materials')">{{ mode==='original'?'原文免脱敏':mode==='aliases'?'Agent 化名':'旧遮挡（需改）' }}</button>
+  </Row>
+  <v-btn variant="text" :loading="loading" :disabled="loading" @click="refresh">核对</v-btn>
+ </Row>
+</template>

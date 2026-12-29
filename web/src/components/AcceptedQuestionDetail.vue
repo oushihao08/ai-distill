@@ -72,39 +72,37 @@ watch(open,value=>{if(!value)emit('close');});
 <template>
  <v-dialog v-model="open" max-width="1440" width="94vw" scrollable>
   <v-card class="surface-card max-h-[90vh] overflow-hidden">
-   <v-card-title class="p-20 pb-8"><Row x="between" wrap y="center" :gap="12"><Column :gap="4" class="min-w-0"><h2 class="section-title">{{ title }}</h2><span class="text-xs text-muted">{{ detailLabel }} · 题面、考点、标答与附件为本题当前记录</span></Column><v-btn icon="$close" variant="text" aria-label="关闭题目详情" @click="open=false" /></Row></v-card-title>
-   <v-card-text class="min-h-0 overflow-y-auto p-20 pt-0">
+   <v-card-title class="p-16 pb-8"><Row x="between" wrap y="center" :gap="12"><h2 class="section-title min-w-0 truncate">{{ title }}</h2><v-btn icon="$close" variant="text" aria-label="关闭题目详情" @click="open=false" /></Row></v-card-title>
+   <v-card-text class="min-h-0 overflow-y-auto p-16 pt-0">
     <v-alert v-if="error" type="error" density="compact">{{ error }}</v-alert>
-    <p v-else-if="loading&&!detail" class="text-sm text-muted">正在读取题目内容…</p>
+    <p v-else-if="loading&&!detail" class="text-sm text-muted">读取中…</p>
     <template v-else-if="detail">
-     <v-tabs v-model="tab" color="primary" density="compact" class="mb-12"><v-tab value="basic">基础信息</v-tab><v-tab value="attachments">附件全文</v-tab><v-tab value="question">完整题目</v-tab><v-tab v-if="isDoubaoLegal" value="references">标准答案-附件</v-tab><v-tab value="other">其他信息</v-tab></v-tabs>
-     <Column v-if="tab==='basic'" class="max-h-[68vh] overflow-y-auto" :gap="16">
-      <section class="surface-panel p-16">
-       <h3 class="mb-12 text-sm font-semibold">当前记录</h3>
-       <v-table density="compact"><tbody><tr><th scope="row">工作流</th><td class="font-mono text-xs break-all">{{ detail.workflow.id }}</td></tr><tr><th scope="row">记录名称</th><td>{{ detail.workflow.title }}</td></tr><tr><th scope="row">任务名称</th><td>{{ question.task_name||'尚未保存' }}</td></tr><tr><th scope="row">题目版本</th><td class="font-mono text-xs break-all">{{ question.question_version||'尚未保存' }}</td></tr><tr><th scope="row">评分标准版本</th><td class="font-mono text-xs break-all">{{ question.rubric_version||'尚未保存' }}</td></tr></tbody></v-table>
+     <v-tabs v-model="tab" color="primary" density="compact" class="mb-12"><v-tab value="basic">基础信息</v-tab><v-tab value="attachments">附件全文</v-tab><v-tab value="question">完整题目</v-tab><v-tab v-if="isDoubaoLegal" value="references">标答附件</v-tab><v-tab value="other">其他信息</v-tab></v-tabs>
+     <Column v-if="tab==='basic'" :gap="16">
+      <section>
+       <h3 class="mb-8 text-sm font-semibold">当前记录</h3>
+       <v-table density="compact"><tbody><tr><th scope="row">工作流</th><td class="font-mono text-xs break-all">{{ detail.workflow.id }}</td></tr><tr><th scope="row">记录名称</th><td>{{ detail.workflow.title }}</td></tr><tr><th scope="row">任务名称</th><td>{{ question.task_name||'—' }}</td></tr><tr><th scope="row">题目版本</th><td class="font-mono text-xs break-all">{{ question.question_version||'—' }}</td></tr><tr><th scope="row">评分标准版本</th><td class="font-mono text-xs break-all">{{ question.rubric_version||'—' }}</td></tr></tbody></v-table>
       </section>
-      <section class="surface-panel p-16">
-       <h3 class="mb-4 text-sm font-semibold">出题与交付记录</h3>
-       <p class="mb-12 text-xs text-muted">按开始时间倒序展示出题与交付归档执行记录。</p>
-       <div class="overflow-x-auto"><v-table density="compact" class="min-w-920px"><thead><tr><th scope="col">阶段</th><th scope="col">任务 ID</th><th scope="col">状态</th><th scope="col">开始时间</th><th scope="col">结束时间</th><th scope="col">耗时</th><th scope="col">失败原因</th></tr></thead><tbody><tr v-for="attempt in executionHistory" :key="attempt.id"><td class="whitespace-nowrap">{{ stepNames[attempt.ordinal]??`步骤 ${attempt.ordinal}` }}</td><td class="max-w-220px break-all font-mono text-xs">{{ attempt.id }}</td><td class="whitespace-nowrap">{{ statusLabels[attempt.status] }}</td><td class="whitespace-nowrap text-xs">{{ dateLabel(attempt.started_at) }}</td><td class="whitespace-nowrap text-xs">{{ attempt.finished_at?dateLabel(attempt.finished_at):'尚未结束' }}</td><td class="whitespace-nowrap text-xs tabular-nums">{{ durationLabel(attempt.started_at,attempt.finished_at) }}</td><td class="max-w-280px break-words text-xs">{{ attempt.error||'—' }}</td></tr><tr v-if="!executionHistory.length"><td colspan="7" class="text-muted">暂无出题或交付执行记录。</td></tr></tbody></v-table></div>
+      <section class="border-t border-line-subtle pt-12">
+       <h3 class="mb-8 text-sm font-semibold">执行记录</h3>
+       <div class="overflow-x-auto"><v-table density="compact" class="min-w-860px"><thead><tr><th scope="col">阶段</th><th scope="col">任务 ID</th><th scope="col">状态</th><th scope="col">开始</th><th scope="col">结束</th><th scope="col">耗时</th><th scope="col">原因</th></tr></thead><tbody><tr v-for="attempt in executionHistory" :key="attempt.id"><td class="whitespace-nowrap">{{ stepNames[attempt.ordinal]??`步骤 ${attempt.ordinal}` }}</td><td class="max-w-220px break-all font-mono text-xs">{{ attempt.id }}</td><td class="whitespace-nowrap">{{ statusLabels[attempt.status] }}</td><td class="whitespace-nowrap text-xs">{{ dateLabel(attempt.started_at) }}</td><td class="whitespace-nowrap text-xs">{{ attempt.finished_at?dateLabel(attempt.finished_at):'—' }}</td><td class="whitespace-nowrap text-xs tabular-nums">{{ durationLabel(attempt.started_at,attempt.finished_at) }}</td><td class="max-w-280px break-words text-xs text-danger">{{ attempt.error||'—' }}</td></tr><tr v-if="!executionHistory.length"><td colspan="7" class="text-muted">暂无记录</td></tr></tbody></v-table></div>
       </section>
      </Column>
      <Column v-else-if="tab==='attachments'" class="min-w-0" :gap="12">
-      <v-alert type="info" density="compact">仅展示当前附件的脱敏全文；未完成脱敏或没有可用脱敏正文时不会回退显示原始提取文本。</v-alert>
-      <v-select v-model="selectedMaterialId" :items="materials" item-title="original_name" item-value="id" label="选择附件" hide-details />
+      <v-select v-model="selectedMaterialId" :items="materials" item-title="original_name" item-value="id" label="选择附件（仅脱敏全文）" hide-details />
       <v-alert v-if="attachmentError" type="error" density="compact">{{ attachmentError }}</v-alert>
-      <p v-else-if="attachmentBusy" class="text-sm text-muted">正在读取脱敏全文…</p>
-      <p v-else-if="!materials.length" class="text-sm text-muted">此题目没有当前附件。</p>
-      <Column v-else-if="attachment" class="surface-panel max-h-[62vh] overflow-y-auto p-16" :gap="12"><span class="text-xs text-muted">{{ attachment.material.original_name }} · 已脱敏</span><pre class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ attachment.redacted_text }}</pre></Column>
+      <p v-else-if="attachmentBusy" class="text-sm text-muted">读取中…</p>
+      <p v-else-if="!materials.length" class="text-sm text-muted">暂无附件</p>
+      <Column v-else-if="attachment" class="pt-4" :gap="8"><span class="text-xs text-muted">{{ attachment.material.original_name }} · 已脱敏</span><pre class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ attachment.redacted_text }}</pre></Column>
      </Column>
-     <Column v-else-if="tab==='question'||tab==='references'" class="surface-panel max-h-[68vh] overflow-y-auto p-16" :gap="16">
-      <Column v-for="section in tab==='question' ? questionSections : []" :key="section.label" :gap="8"><h3 class="text-sm font-semibold">{{ section.label }}</h3><pre v-if="typeof section.value==='string'" class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ section.value }}</pre><StepResultTable v-else-if="section.value" :value="section.value" /></Column>
+     <Column v-else-if="tab==='question'||tab==='references'" :gap="16">
+      <Column v-for="section in tab==='question' ? questionSections : []" :key="section.label" :gap="6"><h3 class="text-sm font-semibold">{{ section.label }}</h3><pre v-if="typeof section.value==='string'" class="whitespace-pre-wrap break-words font-sans text-sm leading-24">{{ section.value }}</pre><StepResultTable v-else-if="section.value" :value="section.value" /></Column>
       <h3 v-if="isDoubaoLegal && tab==='question'" class="text-sm font-semibold">标准答案-附件</h3>
       <ReferenceFilesPreview v-if="isDoubaoLegal" :detail="detail" />
      </Column>
-     <Column v-else-if="tab==='other'" class="surface-panel max-h-[68vh] overflow-y-auto p-16" :gap="12">
+     <Column v-else-if="tab==='other'" :gap="12">
       <StepResultTable v-if="Object.keys(otherQuestionInformation).length" :value="otherQuestionInformation" />
-      <p v-else class="text-sm text-muted">当前题目没有其他已保存信息。</p>
+      <p v-else class="text-sm text-muted">无其他信息</p>
      </Column>
     </template>
    </v-card-text>

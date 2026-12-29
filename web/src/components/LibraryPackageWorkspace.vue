@@ -67,10 +67,10 @@ const processingStatuses=computed(()=>[
    <v-select v-if="(fileMode==='redacted'||fileMode==='compare'||fileMode==='prepare')&&revision.redactions.length" v-model="redactionSelection" label="脱敏版本" :items="redactionItems" hide-details class="w-full sm:w-260px sm:flex-none"/>
   </template>
  </Row>
- <p v-if="props.processingMode" class="px-12 py-8 text-sm text-muted">本期设置：{{ props.processingMode==='original'?'不脱敏，后续使用提取原文':props.processingMode==='mask'?'历史遮挡模式已退役，请先修改本期设置':'Agent 主导化名脱敏' }}</p>
+ <p v-if="props.processingMode" class="px-12 py-6 text-xs text-muted">本期模式：{{ props.processingMode==='original'?'提取原文':props.processingMode==='mask'?'历史遮挡（需改）':'Agent 化名' }}</p>
  <v-alert v-if="templateError" type="error" density="compact">{{ templateError }}</v-alert>
 
  <Row v-if="active" x="between" wrap y="center" :gap="12" class="px-16 py-12 bg-primary-soft"><span class="text-sm">{{ names[active.kind] }}任务{{ active.status==='queued'?'排队中':'执行中' }}。</span><v-btn size="small" variant="text" @click="emit('refresh')">刷新状态</v-btn></Row>
- <LibraryFileReader v-if="file&&revision" :key="`${revision.id}-${file.id}`" v-model:mode="fileMode" :file="file" :revision="revision" :redaction-id="redactionSelection" :project-id="projectId" :processing-mode="processingMode" @refresh="emit('refresh')"/>
+ <LibraryFileReader v-if="file&&revision" :key="`${revision.id}-${file.id}`" v-model:mode="fileMode" :file="file" :revision="revision" :redaction-id="redactionSelection" :project-id="projectId" :processing-mode="processingMode" :show-prepare="Boolean(props.bundle)" @refresh="emit('refresh')"/>
  <Column v-else x="center" y="center" :gap="12" class="p-32 min-h-320"><UiIcon name="file" class="text-muted"/><p class="text-sm text-muted">这个材料包还没有文件，请选择材料文件夹导入。</p></Column>
 </Column></template>

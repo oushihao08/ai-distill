@@ -25,21 +25,21 @@ async function retry(){
  }catch(cause){error.value=cause instanceof Error?cause.message:'续跑提交失败';}finally{busy.value=false;}
 }
 </script>
-<template><section class="surface-card p-16"><Column :gap="12">
- <Row x="between" wrap :gap="8"><h2 class="section-title">项目钩子</h2><Row :gap="8"><v-btn variant="text" :disabled="busy" @click="open">{{ opened?'收起':'查看记录' }}</v-btn><v-btn v-if="opened" variant="outlined" :loading="busy" @click="load">刷新</v-btn></Row></Row>
- <v-alert v-if="error" type="error">{{ error }}</v-alert><v-alert v-if="notice" type="info">{{ notice }}</v-alert>
+<template><section class="surface-card px-16 py-8"><Column :gap="8">
+ <Row x="between" wrap y="center" :gap="8"><span class="text-sm font-medium">项目钩子</span><Row :gap="8"><v-btn variant="text" :disabled="busy" @click="open">{{ opened?'收起':'查看' }}</v-btn><v-btn v-if="opened" variant="outlined" :loading="busy" @click="load">刷新</v-btn></Row></Row>
+ <v-alert v-if="error" type="error" density="compact">{{ error }}</v-alert><v-alert v-if="notice" type="info" density="compact">{{ notice }}</v-alert>
  <template v-if="opened&&!error">
-  <p v-if="!available" class="text-sm text-muted">尚未应用钩子记录迁移；原流程可继续使用。</p>
-  <p v-else-if="!runs.length" class="text-sm text-muted">暂无钩子执行记录，未配置钩子的步骤按原流程执行。</p>
-  <Column v-for="run in runs" :key="run.id" :gap="8" class="border-t border-line-subtle pt-12">
-   <Row wrap x="between" :gap="8"><span class="text-sm">{{ stageNames[run.stage]??run.stage }} · {{ run.position==='before'?'执行前':'执行后' }} · {{ run.action_id }} · {{ run.mode==='async'?'旧异步记录（补执行同步等待）':'同步' }} · {{ statusNames[run.status]??run.status }}</span><v-btn v-if="(['failed','needs_review','cancelled'].includes(run.status)||run.status==='waiting'&&standalone(run))" size="small" :disabled="busy" @click="prepare(run)">{{ standalone(run)?'补执行增强':'续跑原尝试' }}</v-btn></Row>
+  <p v-if="!available" class="text-xs text-muted">未启用钩子迁移。</p>
+  <p v-else-if="!runs.length" class="text-xs text-muted">暂无记录</p>
+  <Column v-for="run in runs" :key="run.id" :gap="6" class="border-t border-line-subtle pt-10">
+   <Row wrap x="between" y="center" :gap="8"><span class="text-sm">{{ stageNames[run.stage]??run.stage }} · {{ run.position==='before'?'前':'后' }} · {{ run.action_id }} · {{ statusNames[run.status]??run.status }}</span><v-btn v-if="(['failed','needs_review','cancelled'].includes(run.status)||run.status==='waiting'&&standalone(run))" variant="outlined" :disabled="busy" @click="prepare(run)">{{ standalone(run)?'补执行':'续跑' }}</v-btn></Row>
    <p class="text-xs text-muted">{{ dateLabel(run.created_at) }} · {{ run.attempt_id }}</p>
-   <p v-if="run.error" class="text-sm">{{ run.error }}</p>
-   <details v-if="run.result||run.history?.length"><summary class="text-sm cursor-pointer">结果与历史</summary><pre class="text-xs whitespace-pre-wrap break-words">{{ JSON.stringify({result:run.result,history:run.history},null,2) }}</pre></details>
+   <p v-if="run.error" class="text-xs text-danger">{{ run.error }}</p>
+   <details v-if="run.result||run.history?.length"><summary class="text-xs cursor-pointer text-muted">结果与历史</summary><pre class="text-xs whitespace-pre-wrap break-words mt-6">{{ JSON.stringify({result:run.result,history:run.history},null,2) }}</pre></details>
   </Column>
  </template>
- <v-dialog :model-value="!!pending" max-width="650" @update:model-value="value=>{if(!value)pending=null;}"><v-card class="surface-card"><v-card-title>确认钩子续跑</v-card-title><v-card-text><Column :gap="12">
-  <p>主结果成功时只补执行增强，并等待返回，不重新出题、作答或评分。旧失败主尝试沿检查点续跑；输入失效或完成状态未知时会拒绝。</p>
-  <v-checkbox v-if="pending&&!pending.idempotent" v-model="ack" label="已核实上次副作用，允许再次执行此钩子" hide-details />
- </Column></v-card-text><v-card-actions><v-spacer /><v-btn :disabled="busy" @click="pending=null">取消</v-btn><v-btn color="primary" :loading="busy" :disabled="busy||!!pending&&!pending.idempotent&&!ack" @click="retry">提交续跑</v-btn></v-card-actions></v-card></v-dialog>
+ <v-dialog :model-value="!!pending" max-width="520" @update:model-value="value=>{if(!value)pending=null;}"><v-card class="surface-card"><v-card-title>确认续跑</v-card-title><v-card-text><Column :gap="10">
+  <p class="text-sm text-muted">仅补执行增强或沿检查点续跑原尝试，不重新出题/评分。</p>
+  <v-checkbox v-if="pending&&!pending.idempotent" v-model="ack" label="已核实副作用，允许重试" hide-details />
+ </Column></v-card-text><v-card-actions><v-spacer /><v-btn :disabled="busy" @click="pending=null">取消</v-btn><v-btn color="primary" variant="flat" :loading="busy" :disabled="busy||!!pending&&!pending.idempotent&&!ack" @click="retry">提交</v-btn></v-card-actions></v-card></v-dialog>
 </Column></section></template>

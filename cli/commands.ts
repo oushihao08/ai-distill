@@ -14,9 +14,11 @@ import {batchSize,batchView,createBatch,readBatch,skipBatch} from './batches';
 import {exportPreparedMaterials} from './material-export';
 import {feishuAttachmentFormat,feishuTarget,readFeishuConfig,syncFeishuBatch,FEISHU_CONFIG_TIMEOUT_MS,FEISHU_REQUEST_TIMEOUT_MS} from './feishu';
 import {syncLocalFeishu} from './feishu-local';
-import {checkLocalQuestion,loadLocalQuestion,packLocalQuestion} from './feishu-local-pack';
+import {checkLocalQuestion,loadLocalQuestion,packLocalQuestion,processOfficeCopies} from './feishu-local-pack';
+import {officeDelivery,OfficeDeliveryError} from '../server/document-generation/office-delivery';
 import {savePublicInput} from './public-input';
 import {loadPackageIntoProject,onboardProjectMaterials} from './project-onboard';
+import {runLibraryPurify} from './purify';
 import {runDispatchPipeline,waitDispatchBatch} from './dispatch-pipeline';
 import {
   UUID_PATTERN,
@@ -59,6 +61,7 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   library batch plan --kind intake|extract|redact|prepare[暂时废弃] (--project-query 简称 | --project UUID | --q 词) [--redaction-state ...] [--preparation-state ...] [--extraction-state ...] --out 新清单.json | library batch run --file 清单.json [--execution-timeout 30m|0 | --no-timeout]
   library documents show --revision UUID --extraction-job UUID [--file UUID] | library documents export --plan JSON --out 新目录 | library documents import --plan JSON --request-key UUID
   library redaction show --redaction UUID [--file UUID] [--metadata-only] | library redaction revalidate --redaction UUID | library file download --file UUID --out 新路径
+  library purify (--in 文件或目录 | --redaction UUID | --project UUID) [--out 新文件 | --out-dir 新目录] [--limit N] [--drop-english-paragraphs] [--strip-all-fences]  主动执行统一材料纯净化并输出审计报告（与提取完/脱敏完/导出自动清理共用同一规则）
   library name-revision source --redaction UUID --project UUID | library name-revision review --file JSON | library name-revision preview --redaction UUID --project UUID --review-call-id ID | library name-revision apply --redaction UUID --file JSON
   library bundle templates | library bundle inspect --packages UUID,... [--project UUID] [--source-mode original]
   library bundle compose --file 组包方案.json --out-dir 新目录 [--source-dir 本地原件根目录 | --project 期次UUID] [--source-mode original]  仅用未脱敏原文生成多档候选
@@ -131,8 +134,13 @@ export const HELP = `ai-distill（全部命令支持 --json；本机命令接受
   feishu draft-sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
   feishu sync --workflow UUID [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material]
   feishu sync-batch --project UUID --ids UUID,... --out 新文件.json [--base-token BASE --table TABLE] [--attachment-format docx|pdf] [--combined-material] [--concurrency N]
-  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开原生案卷目录 [--answer-dir 标答目录 | --plain-text-answer | --public-only] [--proof-dir 证明材料目录] [--max-input-bytes 15000000] --out-dir 新快照目录 [--review-dir 私有复核库]
-  feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库（按工作流对照上一份附件，不上传）
+  feishu author-set --office-dir 私有库 (--workflow UUID [--author 作者] [--account 账号] [--reviewer 审核人] [--qid 题号] | --ids UUID,... --author 作者 | --file 绑定表.json | --ledger 台账.json --ids 题号,...)
+  feishu author-show --office-dir 私有库 (--workflow UUID | --ids UUID,... | --qid 已登记题号)
+  feishu office-process --office-dir 私有库 (--workflow UUID [--input-dir 案卷目录] [--answer-dir 标答目录] [--office-plan 计划.json] --out-dir 新目录 | --file 批次.json)
+    retained 为原字节保留件数（无修改无字段的 DOCX、重算缓存未变的 XLSX），reused 为命中缓存的件数。
+    --office-plan 可给每份标答 Office 设置 properties（title、subject、description，可选 author:"binding"）、内部 DOCX 的 comments（anchor、text）。现有件须绑定 sha256。审批记录和原件作者独立。
+  feishu local-pack --workflow UUID --attempt UUID --file 审定题包.json --input-dir 公开原生案卷目录 [--answer-dir 标答目录 | --render-answers | --plain-text-answer | --public-only] [--proof-dir 证明材料目录] [--max-input-bytes 15000000] --out-dir 新快照目录 [--review-dir 私有复核库] [--office-dir 私有库 [--office-plan 计划.json]]
+  feishu local-review --manifest 快照目录/manifest.json --review-dir 私有复核库（核对 Office 声明属性与上版附件，报告仅本地保存）
   feishu local-check --manifest 快照目录/manifest.json [--max-input-bytes 15000000]
   feishu local-sync --manifest 清单.json [--manifest-sha256 已确认的V2摘要] [--input-zip] --out 新回执.json --base-token BASE --table TABLE
   豆包法律普通及返修项目同步时自动将公开输入封为一个标准 ZIP；无项目上下文的 local-sync 用 --input-zip。
@@ -145,7 +153,7 @@ function parse(args: string[]) {
     if (!value.startsWith('--')) { words.push(value); continue; }
     const key=value.slice(2);
     if (flags.has(key)) throw new CliError(`参数重复：--${key}`);
-    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','public-only','input-zip'].includes(key)) flags.set(key,true);
+    if (['replace','force','all','redacted-only','json','help','full','content','clear-existing','ready-only','archived-only','include-removed','apply','acknowledge-side-effects','preserve-images','combined-material','combined','inspect','summary-only','summary','history','metadata-only','acknowledge-unknown-result','require-prepared','load-only','allow-short','auto-author','pilot-skip-optional','wait','reset-failed','regrade-only','skip-repair-evaluation','no-deliver','dry-run','no-timeout','plain-text-answer','render-answers','public-only','input-zip','drop-english-paragraphs','strip-all-fences'].includes(key)) flags.set(key,true);
     else if (key==='status'&&(args[i+1]===undefined||args[i+1].startsWith('--'))) flags.set(key,true);
     else {
       const next=args[++i]; if(next===undefined||next.startsWith('--')) throw new CliError(`参数缺值：--${key}`);
@@ -253,6 +261,7 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'library prepare start':['revision','redaction','extraction-job','request-key','project','agent-model','reasoning-effort','api-provider','api-model','api-base-url','api-thinking','api-settings-file','execution-timeout','no-timeout','force','web','web-thinking','web-model-label'],'library prepare resume':['job','request-key','execution-timeout','no-timeout'],'library prepare diagnose':['job'],'library prepare list':['package','revision','redaction','project','page','page-size','summary-only'],'library prepare show':['preparation','content'],
       'library template list':[],'library template show':['template'],
       'library redaction revalidate':['redaction'],
+      'library purify':['in','redaction','project','out','out-dir','limit','drop-english-paragraphs','strip-all-fences'],
       'library name-revision source':['redaction','project'],'library name-revision review':['file'],'library name-revision preview':['redaction','project','review-call-id'],'library name-revision apply':['redaction','file'],
       'library documents show':['revision','extraction-job','file'],'library documents export':['plan','out'],'library documents import':['plan','request-key'],'library redaction show':['redaction','file','metadata-only'],
       'library file download':['file','out'],
@@ -290,7 +299,10 @@ const COMMAND_FLAGS: Readonly<Record<string,readonly string[]>> = {
       'export list':['project','page','page-size'],'export create':['project','batch'],'export download':['export','out'],
       'siriser download':['workflow','out'],'skill-dependency download':['workflow','out'],
       'feishu config show':['project'],'feishu config set':['project','base-token','table','attachment-format'],
-      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','public-only','max-input-bytes','out-dir','review-dir'],
+      'feishu author-set':['office-dir','workflow','author','account','reviewer','qid','ids','ledger','file'],
+      'feishu author-show':['office-dir','workflow','ids','qid'],
+      'feishu office-process':['office-dir','workflow','input-dir','answer-dir','out-dir','office-plan','file'],
+      'feishu local-pack':['workflow','attempt','file','input-dir','answer-dir','proof-dir','plain-text-answer','render-answers','public-only','max-input-bytes','out-dir','review-dir','office-dir','office-plan'],
       'feishu local-review':['manifest','review-dir'],
       'feishu local-check':['manifest','max-input-bytes'],
       'feishu local-sync':['manifest','manifest-sha256','input-zip','out','base-token','table'],
@@ -362,6 +374,64 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
         ...(thinking!==undefined?{enable_thinking:thinking==='on'}:{}),
       };
     };
+    if(command==='feishu author-set'||command==='feishu author-show'){
+      const action=command==='feishu author-set'?'set':'show';
+      if(action==='show'&&flags.has('qid')&&(flags.has('workflow')||flags.has('ids')))throw new CliError('查询只允许一种题目标识');
+      const store=required('office-dir');
+      const fields=['author','reviewer','account','qid'].filter(k=>flags.has(k));
+      if(flags.has('qid')&&!flags.has('workflow')&&!flags.has('ids')&&!flags.has('file')&&!flags.has('ledger')){
+        const row=Object.fromEntries(fields.map(k=>[k,required(k)]));
+        return {outcome:'complete',data:await officeDelivery(store,{action,bindings:[row]})};
+      }
+      if(['file','workflow','ids'].filter(k=>flags.has(k)).length!==1)throw new CliError('选择一种题目标识');
+      let bindings:unknown[];
+      if(flags.has('ledger')){
+        if(fields.length||!flags.has('ids'))throw new CliError('台账只能配合 --ids 题号列表使用');
+        const {records}=await readJsonObjectFile(required('ledger'),'台账');
+        if(!Array.isArray(records))throw new CliError('台账缺少 records');
+        bindings=required('ids').split(',').map(id=>{
+          const rows=records.filter(row=>row.qid===id.trim());
+          if(rows.length!==1)throw new CliError('台账题号缺失或重复：'+id);
+          const {qid,exec_new_workflow_id,static:expert}=rows[0];
+          if(!expert?.出题人_真实姓名)throw new CliError('台账无实际作者：'+id);
+          return {qid,workflow:exec_new_workflow_id,author:expert.出题人_真实姓名,account:expert.飞书账号||null};
+        });
+      }else if(flags.has('file')){
+        if(fields.length)throw new CliError('请在绑定表内填写人员信息');
+        bindings=(await readJsonObjectFile(required('file'),'绑定表')).bindings;
+        if(!Array.isArray(bindings))throw new CliError('绑定表缺少 bindings');
+      }else{
+        const ids=flags.has('ids')?required('ids').split(',').map(v=>id(v.trim(),'ids')):[uuid('workflow')];
+        if(ids.length>1&&flags.has('qid'))throw new CliError('批量不同题号请使用绑定表');
+        const values=Object.fromEntries(fields.map(k=>[k,required(k)]));
+        bindings=ids.map(workflow=>({workflow,...values}));
+      }
+      return {outcome:'complete',data:await officeDelivery(store,{action,bindings})};
+    }
+    const officePlan=()=>flags.has('office-plan')?readJsonObjectFile(required('office-plan'),'Office 处理计划'):undefined;
+    if(command==='feishu office-process'){
+      const officeDir=required('office-dir');
+      if(!flags.has('file')){
+        return {outcome:'complete',data:await processOfficeCopies({
+          officeDir,workflow:uuid('workflow'),outDir:required('out-dir'),officePlan:await officePlan(),
+          inputDir:flags.has('input-dir')?required('input-dir'):'',
+          answerDir:flags.has('answer-dir')?required('answer-dir'):undefined,
+        })};
+      }
+      if(['workflow','input-dir','answer-dir','out-dir','office-plan'].some(k=>flags.has(k)))throw new CliError('批次参数请写入 --file');
+      const {jobs}=await readJsonObjectFile(required('file'),'Office 批次');
+      if(!Array.isArray(jobs)||!jobs.length)throw new CliError('批次缺少 jobs');
+      const results=[];
+      for(const job of jobs){
+        try{
+          results.push(await processOfficeCopies({officeDir,workflow:job.workflow,outDir:job.out_dir,
+            inputDir:job.input_dir,answerDir:job.answer_dir,officePlan:job.plan}));
+        }catch(error){
+          results.push({workflow:job?.workflow,error:error instanceof Error?error.message:String(error)});
+        }
+      }
+      return {outcome:results.some(r=>'error' in r)?'partial':'complete',data:results};
+    }
     if(command==='feishu local-review'||command==='feishu local-pack'){
       const review=async(manifest:string,excluded:string[],digest?:string)=>{
         const root=required('review-dir');
@@ -378,9 +448,12 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       const maxInputBytes=flags.has('max-input-bytes')?Number(required('max-input-bytes')):undefined;
       const packed=await packLocalQuestion({
         workflow:uuid('workflow'),attempt:uuid('attempt'),file:required('file'),
+        officeDir:flags.has('office-dir')?required('office-dir'):undefined,
+        officePlan:await officePlan(),
         inputDir:required('input-dir'),
         answerDir:flags.has('answer-dir')?required('answer-dir'):undefined,
         proofDir:flags.has('proof-dir')?required('proof-dir'):undefined,
+        renderAnswers:flags.has('render-answers'),
         plainTextAnswer:flags.get('plain-text-answer')===true,
         publicOnly:flags.get('public-only')===true,
         maxInputBytes,
@@ -399,6 +472,19 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       const target=feishuTarget(flags.get('base-token'),flags.get('table'));
       if(!target)throw new CliError('本地交付须明确提供 --base-token 和 --table');
       return await syncLocalFeishu(required('manifest'),required('out'),target,signal,flags.has('manifest-sha256')?required('manifest-sha256'):undefined,flags.has('input-zip'));
+    }
+    if(command==='library purify'&&flags.has('in')){
+      if(flags.has('redaction')||flags.has('project'))throw new CliError('必须且只能指定 --in、--redaction 或 --project 之一');
+      const report=await runLibraryPurify({
+        signal,
+        inputPath:required('in'),
+        outPath:flags.has('out')?required('out'):undefined,
+        outDir:flags.has('out-dir')?required('out-dir'):undefined,
+        limit:flags.has('limit')?positiveInteger(required('limit'),'数量上限'):undefined,
+        dropEnglishParagraphs:flags.has('drop-english-paragraphs'),
+        stripAllFences:flags.has('strip-all-fences'),
+      });
+      return {outcome:'complete',data:report};
     }
     const api=client??new ApiClient(flags.has('api')?required('api'):process.env.AI_DISTILL_API_URL);
     const get=(path:string)=>api.json(path,'GET',undefined,signal);
@@ -613,7 +699,8 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
           ...(flags.has('task-id')?{delivery_identity:{task_id:required('task-id'),org:required('org')}}:{}),
           ...(flags.has('pilot-skip-optional')?{pilot_skip_optional:true}:{}),
         };
-        data=await post(`/api/workflows/${uuid('workflow')}/publish`,body);break;
+        const path=`/api/workflows/${uuid('workflow')}/publish`;
+        data=Object.keys(body).length?await post(path,body):await api.json(path,'POST',undefined,signal);break;
       }
       case 'workflow delivery-package meta': data=await get(`/api/workflows/${uuid('workflow')}/delivery-package/meta`);break;
       case 'workflow delivery-package download': {
@@ -1140,6 +1227,20 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
        data=await post(`/api/material-library/revisions/${plan.revision_id}/prepared-redactions`,{request_key:uuid('request-key'),plan});break;
       }
       case 'library redaction show': data=await get(`/api/material-library/redactions/${uuid('redaction')}/preview${queryString([['file_id',flags.has('file')?uuid('file'):undefined],['metadata_only',flags.has('metadata-only')?'true':undefined]])}`);break;
+      case 'library purify': {
+        data=await runLibraryPurify({
+          api,
+          signal,
+          redactionId:flags.has('redaction')?uuid('redaction'):undefined,
+          projectId:flags.has('project')?uuid('project'):undefined,
+          outPath:flags.has('out')?required('out'):undefined,
+          outDir:flags.has('out-dir')?required('out-dir'):undefined,
+          limit:flags.has('limit')?positiveInteger(required('limit'),'数量上限'):undefined,
+          dropEnglishParagraphs:flags.has('drop-english-paragraphs'),
+          stripAllFences:flags.has('strip-all-fences'),
+        });
+        break;
+      }
       case 'library file download': {
         const out=required('out');
         data={...await api.downloadTo(`/api/material-library/files/${uuid('file')}/content`,out,signal),source:'library_original'};break;
@@ -1477,7 +1578,10 @@ export async function runCommand(args: string[], client?: ApiClient, signal?: Ab
       }
     }
     return {outcome:'complete',data};
-  } catch(error) { throw error; }
+  } catch(error) {
+    if(error instanceof OfficeDeliveryError)throw new CliError(error.message,{kind:'office_delivery'});
+    throw error;
+  }
 }
 
 async function waitAttempts(api: ApiClient, ids: string[], timeout: number, signal?: AbortSignal, full=false) {

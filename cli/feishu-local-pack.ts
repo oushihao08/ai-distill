@@ -9,6 +9,7 @@ import {basename,dirname,extname,join,resolve} from 'node:path';
 import {inflateRawSync} from 'node:zlib';
 import {canonicalJson} from '../shared/workflow-config';
 import {CliError} from './client';
+import {officeDelivery,stageReferenceAnswers} from '../server/document-generation/office-delivery';
 import {assertUuid,ensurePlainObject,sha256Hex,writeExclusiveJson} from './shared';
 
 /** 对齐 server/materials/material-pdf-render.ts:69 的 MATERIAL_PDF_MAX_BYTES（原生路径不自动拆分，超限显式拦截）。 */
@@ -51,6 +52,9 @@ export type BundleOptions={
  publicOnly?:boolean;
  maxInputBytes?:number;
  outDir:string;
+ officeDir?:string;
+ officePlan?:Record<string,unknown>;
+ renderAnswers?:boolean;
 };
 export type LoadLocalOptions={maxInputBytes?:number};
 
@@ -302,17 +306,54 @@ function validateSheetList(raw:unknown,label:string){
  return raw as Sheet[];
 }
 
+/** 仅处理独占新建目录中的交付副本，出错整题回收，不改传入目录。 */
+export async function processOfficeCopies(opts:Pick<BundleOptions,'workflow'|'inputDir'|'answerDir'|'outDir'|'officePlan'|'maxInputBytes'>&{officeDir:string}){
+ const workflow=assertUuid(opts.workflow,'workflow');
+ const limit=resolveMaxInputBytes(opts.maxInputBytes);
+ const [input,answer,parent]=await Promise.all([
+  opts.inputDir?directory(opts.inputDir):undefined,opts.answerDir?directory(opts.answerDir):undefined,
+  realpath(dirname(resolve(opts.outDir))),
+ ]);
+ const out=join(parent,basename(resolve(opts.outDir)));
+ const sources=[input,answer].filter((p):p is string=>!!p);
+ if(!sources.length)throw new CliError('至少提供一个输入或标答目录');
+ assertDisjointDirs(sources.map(path=>({label:'附件',path})),out);
+ await mkdir(out,{mode:0o700});
+ try{
+  const dirs:{inputs?:string;answers?:string}={};
+  for(const role of ['inputs','answers'] as const){
+   const source=role==='inputs'?input:answer;
+   if(!source)continue;
+   const folder=join(out,role);
+   await mkdir(folder,{mode:0o700});
+   await collect(source,role,limit,folder);
+   dirs[role]=folder;
+  }
+  const receipt=await officeDelivery(opts.officeDir,{action:'process',workflow,dirs,plan:opts.officePlan},[out,...sources]);
+  for(const role of ['inputs','answers'] as const){
+   const folder=dirs[role];
+   if(folder)await collect(folder,role,limit);
+  }
+  return {workflow,out,...receipt};
+ }catch(error){
+  await rm(out,{recursive:true,force:true});
+  throw error;
+ }
+}
+
 export async function packLocalQuestion(opts:BundleOptions){
  const workflow_id=assertUuid(opts.workflow,'workflow').toLowerCase();
  const attempt_id=assertUuid(opts.attempt,'attempt').toLowerCase();
  if(opts.plainTextAnswer&&opts.publicOnly)throw new CliError('--plain-text-answer 与 --public-only 不能同时指定');
- if(opts.answerDir&&(opts.plainTextAnswer||opts.publicOnly)){
+ if(opts.renderAnswers&&(opts.answerDir||!opts.officeDir))throw new CliError('--render-answers 需指定 --office-dir 且不能同时传 --answer-dir');
+ const hasAnswers=!!opts.answerDir||opts.renderAnswers;
+ if(hasAnswers&&(opts.plainTextAnswer||opts.publicOnly)){
   throw new CliError('提供 --answer-dir 时不能同时声明 --plain-text-answer 或 --public-only');
  }
- if(!opts.answerDir&&!opts.plainTextAnswer&&!opts.publicOnly){
+ if(!hasAnswers&&!opts.plainTextAnswer&&!opts.publicOnly){
   throw new CliError('未提供 --answer-dir 时须显式声明 --plain-text-answer 或 --public-only');
  }
- const answerMode:AnswerMode|undefined=opts.answerDir?undefined:(opts.publicOnly?'public_only':'plain_text');
+ const answerMode:AnswerMode|undefined=hasAnswers?undefined:(opts.publicOnly?'public_only':'plain_text');
  const maxInputBytes=resolveMaxInputBytes(opts.maxInputBytes);
 
  const source=await readRegular(resolve(opts.file));
@@ -336,7 +377,7 @@ export async function packLocalQuestion(opts:BundleOptions){
  await mkdir(out,{mode:0o700});
  try{
   await mkdir(join(out,inputFolder),{recursive:true,mode:0o700});
-  if(answers)await mkdir(join(out,answerFolder),{mode:0o700});
+  if(hasAnswers)await mkdir(join(out,answerFolder),{mode:0o700});
   if(proofs)await mkdir(join(out,proofFolder),{mode:0o700});
   await writeFile(join(out,promptPath),question.question,{mode:0o600,flag:'wx'});
   const [materials,solutions,proofFiles]=await Promise.all([
@@ -344,7 +385,21 @@ export async function packLocalQuestion(opts:BundleOptions){
    answers?collect(answers,'answers',maxInputBytes,join(out,answerFolder)):Promise.resolve({files:[] as Sheet[],payloads:[]}),
    proofs?collect(proofs,'proofs',maxInputBytes,join(out,proofFolder)):Promise.resolve(undefined),
   ]);
+  if(opts.officePlan&&!opts.officeDir)throw new CliError('--office-plan 须与 --office-dir 同用');
+  const dirs={inputs:join(out,inputFolder),answers:hasAnswers?join(out,answerFolder):undefined};
+  const excluded=[out,input,...(answers?[answers]:[]),...(proofs?[proofs]:[])];
+  const raw=ensurePlainObject(parsed,'题包');
+  const plan=opts.renderAnswers?await stageReferenceAnswers(opts.officeDir!,workflow_id,excluded,
+    dirs.answers!,raw.reference_answer,raw.reference_files,opts.officePlan):opts.officePlan;
+  const office=opts.officeDir?await officeDelivery(opts.officeDir,{
+   action:'process',workflow:workflow_id,attempt:attempt_id,dirs,plan,
+  },excluded):undefined;
+  if(office){
+   materials.files=(await collect(dirs.inputs,'inputs',maxInputBytes)).files;
+   if(dirs.answers)solutions.files=(await collect(dirs.answers,'answers',maxInputBytes)).files;
+  }
   const item:Record<string,unknown>={
+   ...(office?{office_version:office.version}:{}),
    workflow_id,
    attempt_id,
    question,
@@ -356,7 +411,7 @@ export async function packLocalQuestion(opts:BundleOptions){
   };
   const path=join(out,manifestName);
   await writeExclusiveJson(path,{version:2,item,sha256:sha256Hex(canonicalJson(item))},'写入题包清单失败');
-  return describe(item as any,path,sha256Hex(await readRegular(path)));
+  return {...describe(item as any,path,sha256Hex(await readRegular(path))),...(office?{office}:{})};
  }catch(error){
   await rm(out,{recursive:true,force:true});
   throw error;

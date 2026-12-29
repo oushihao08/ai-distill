@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "project-cage" / "p
 from ooxml_verifier_core import ExcelEvaluator, is_excel_error
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+CP = "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}"
+APP = "{http://schemas.openxmlformats.org/officeDocument/2006/extended-properties}"
+TERMS = "{http://purl.org/dc/terms/}"
 ET.register_namespace("w", W[1:-1])
 
 
@@ -28,6 +31,32 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def office_properties(z):
+    """记录文件声明值。缺失与显式零分开；不复制作者姓名或推断审签。"""
+    def read_part(name):
+        if name not in z.namelist():
+            return ET.Element("missing")
+        raw = z.read(name)
+        if b"<!DOCTYPE" in raw:
+            raise ValueError("Office 属性含不支持的 DTD")
+        try:
+            return ET.fromstring(raw)
+        except ET.ParseError as exc:
+            raise ValueError("Office 属性 XML 损坏") from exc
+
+    core = read_part("docProps/core.xml")
+    app = read_part("docProps/app.xml")
+    return {
+        "creator_present": bool(core.findtext("{http://purl.org/dc/elements/1.1/}creator", "").strip()),
+        "last_modifier_present": bool(core.findtext(CP + "lastModifiedBy", "").strip()),
+        "created": core.findtext(TERMS + "created") or None,
+        "modified": core.findtext(TERMS + "modified") or None,
+        "revision": core.findtext(CP + "revision") or None,
+        "application": app.findtext(APP + "Application") or None,
+        "editing_minutes": app.findtext(APP + "TotalTime") or None,
+    }
+
+
 def check_office(path):
     with ZipFile(path) as z:
         entries = z.infolist()
@@ -36,6 +65,7 @@ def check_office(path):
                 or any(part.file_size > 64 * 1024 * 1024 for part in entries if part.filename.endswith(".xml"))
                 or z.testzip() is not None):
             raise ValueError("Office 包重复、损坏或解压超过复核上限")
+        return office_properties(z)
 
 
 def word_body(path):
@@ -151,7 +181,7 @@ def inspect(file, prior, previous):
         raise ValueError("分件摘要变化")
     file["status"] = "new" if not prior else "unchanged" if prior["sha256"] == file["sha256"] else "changed"
     if path.suffix in (".docx", ".xlsx"):
-        check_office(path)
+        file["office"] = check_office(path)
     if path.suffix == ".docx":
         current, file["word"] = word_body(path)
         if file["status"] == "changed":
@@ -198,6 +228,7 @@ def baseline(root, workflow):
 
 def publish(root, data):
     previous, old = baseline(root, data["workflow"])
+    data["report_version"] = 2
     fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
     if old and old["fingerprint"] == fingerprint:
         return previous, old, True
@@ -207,7 +238,7 @@ def publish(root, data):
     data.update(fingerprint=fingerprint, previous=previous.name if previous else None,
                 removed=[{"role": role, "name": name} for role, name in prior],
                 reviewed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                scope="自动复核；修订为主文档正文差异摘录，不含版式、图片或人工签审结论")
+                scope="Office 属性为文件声明值，word 为文件内记录，redline 为系统生成的主文档正文差异摘录，均不证明人工签审")
     report = Path("report.json")
     report.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     folder = root / uuid.uuid4().hex

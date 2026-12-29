@@ -48,20 +48,20 @@ onUnmounted(()=>{generation++;if(searchTimer)clearTimeout(searchTimer);});
 <template>
  <Column :gap="16">
   <Row x="between" wrap y="center" :gap="12">
-   <Column :gap="6"><h1 class="text-2xl font-bold text-ink-heading">成果库</h1><p class="text-sm text-muted">跨项目查看出题成果和归档状态，项目验收结果可进入题目详情查看。</p></Column>
-   <Row wrap :gap="8">
-    <v-select v-model="searchField" :items="QUESTION_SEARCH_FIELD_OPTIONS" item-title="label" item-value="value" label="搜索字段" aria-label="选择成果搜索字段" hide-details class="filter-field-compact w-160px" />
-    <v-text-field v-model="search" placeholder="搜索任务名称、prompt、附件、rubric、标答或项目" aria-label="搜索成果" hide-details clearable class="filter-field-compact min-w-260px" />
-    <v-select v-model="publication" :items="['全部','待归档','已归档']" label="归档状态" hide-details class="filter-field-compact w-140px" />
+   <h1 class="page-title">成果库</h1>
+   <Row wrap y="center" :gap="8">
+    <v-select v-model="searchField" :items="QUESTION_SEARCH_FIELD_OPTIONS" item-title="label" item-value="value" label="字段" aria-label="选择成果搜索字段" hide-details class="filter-field-compact w-140px" />
+    <v-text-field v-model="search" placeholder="搜索成果、prompt、附件、rubric 或标答" aria-label="搜索成果" hide-details clearable class="filter-field-compact min-w-240px" />
+    <v-select v-model="publication" :items="['全部','待归档','已归档']" label="状态" hide-details class="filter-field-compact w-120px" />
     <v-btn :loading="loading" :disabled="loading" @click="refresh"><template #prepend><UiIcon name="refresh" /></template>刷新</v-btn>
    </Row>
   </Row>
-  <v-alert v-if="error" type="error" role="alert">{{ error }}</v-alert>
-  <p v-if="loading&&!data" class="text-sm text-muted">正在读取成果…</p>
+  <v-alert v-if="error" type="error" density="compact" role="alert">{{ error }}</v-alert>
+  <p v-if="loading&&!data" class="text-sm text-muted">读取中…</p>
   <section v-else-if="data" class="surface-card">
-   <v-empty-state v-if="!visible.length" :title="search.trim()||publication!=='全部'?'没有符合筛选条件的成果':'暂无出题成果'" :text="search.trim()||publication!=='全部'?'调整搜索内容、搜索字段或归档状态后再试。':'完成出题的当前版本会汇总到这里，归档须满足项目验收要求。'" />
+   <v-empty-state v-if="!visible.length" :title="search.trim()||publication!=='全部'?'无匹配成果':'暂无成果'" />
    <Column v-else class="w-full overflow-x-auto">
-    <v-table density="comfortable" class="min-w-920px">
+    <v-table density="compact" class="project-records-table min-w-920px">
      <thead><tr><th scope="col">项目 / 题目</th><th scope="col">所属材料包</th><th scope="col">版本</th><th scope="col">归档状态</th><th scope="col">创建时间</th><th scope="col">操作</th></tr></thead>
      <tbody>
       <tr v-for="item in visible" :key="item.workflow_id">

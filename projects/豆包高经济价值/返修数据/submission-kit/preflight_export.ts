@@ -13,6 +13,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { buildDocx, preparedTextDocument } from "../../../../server/document-generation/docx.ts";
 import { renderReferenceFiles } from "../../../../server/document-generation/reference-files.ts";
+import { verifyOfficeCore } from "../../../../server/document-generation/office-evidence.ts";
 import { nextOfficeVersion, officeContentHash, OFFICE_PROPERTIES_VERSION } from "../../../../server/document-generation/office-properties.ts";
 import { formatDoubaoRubric } from "../../../../server/lifecycle/projects/doubao-projection.ts";
 import { assertAttachmentBudget, packInputArchive } from "../../../../server/publishing/input-archives.ts";
@@ -625,7 +626,7 @@ export function buildInputDelivery(
   };
 }
 
-function verifiedFile(dir: string, name: string, expected: string): CachedFile {
+function verifiedFile(dir: string, name: string, expected: string, check?: (bytes: Buffer) => void): CachedFile {
   if (!name || path.basename(name)!==name || name.includes("\\") || !fs.lstatSync(dir).isDirectory()) {
     throw new Error("导出件路径无效");
   }
@@ -633,11 +634,12 @@ function verifiedFile(dir: string, name: string, expected: string): CachedFile {
   if (!fs.lstatSync(dest).isFile()) throw new Error("导出件必须为普通文件");
   const bytes = fs.readFileSync(dest);
   if (!bytes.length || sha256(bytes)!==expected) throw new Error(`导出件校验失败：${name}`);
+  check?.(bytes);
   return {name,path:dest,size_bytes:bytes.length,sha256:expected};
 }
 
 /** 私有回执随本题版本保存在 ref/ 外，防止中断后重封装改变 Office 字节。 */
-export function resumeReferences(dir:string, version:string, names:string[]):CachedFile[]|undefined {
+export function resumeReferences(dir:string, version:string, names:string[], sourceFinishedAt?:string):CachedFile[]|undefined {
   const receipt=path.join(dir,".reference-files.json");
   if (!fs.existsSync(receipt)) return;
   if (!fs.lstatSync(receipt).isFile()) throw new Error("标答分件回执必须为普通文件");
@@ -645,11 +647,76 @@ export function resumeReferences(dir:string, version:string, names:string[]):Cac
   if (saved.version!==version || !Array.isArray(saved.files) || names.length!==saved.files.length) {
     throw new Error("标答分件版本或件数变化");
   }
+  if (saved.schema !== undefined && (saved.schema !== "reference-export-v2" ||
+      saved.office_properties_version !== OFFICE_PROPERTIES_VERSION ||
+      saved.source_finished_at !== (sourceFinishedAt ?? null))) {
+    throw new Error("标答回执格式或来源版本变化");
+  }
   return names.map((name,i)=>{
     const file=saved.files[i];
     if (file.name!==name) throw new Error("标答分件清单变化");
-    return verifiedFile(path.join(dir,"ref"),name,file.sha256);
+    return verifiedFile(path.join(dir,"ref"),name,file.sha256, bytes => {
+      // 历史回执只记录分件摘要，不能补推生成履历。
+      if (!saved.schema) return;
+      if (name.endsWith(".pdf")) {
+        const parent = saved.files[i-1];
+        if (!parent?.office || parent.name.slice(0,-5)+".pdf" !== name ||
+            file.derived_from?.name !== parent.name || file.derived_from?.sha256 !== parent.sha256) {
+          throw new Error("标答 PDF 与来源文件不一致");
+        }
+      } else if (!file.office || file.office.source_finished_at !== sourceFinishedAt ||
+                 !verifyOfficeCore(bytes, file.office, saved.office_properties_version)) {
+        throw new Error("标答 Office 属性与回执不一致");
+      }
+    });
   });
+}
+
+/** 从已冻结题版生成标答。逐件来源仅存私有回执，交付清单仍只返回文件描述。 */
+export async function exportReferences(
+  dir: string, version: string, answer: string, files: {name:string; pdf:boolean}[],
+  needSplit: boolean, sourceFinishedAt?: string,
+): Promise<CachedFile[]> {
+  const specs = files.map(file => ({ ...file, name: sanitizeFileName(file.name || "attachment") }));
+  const names = specs.flatMap(file => file.pdf ? [file.name, file.name.slice(0,-5)+".pdf"] : [file.name]);
+  if (needSplit) names.push(COMPANION_NAME);
+  if (new Set(names.map(n => n.normalize("NFC").toLowerCase())).size !== names.length) {
+    throw new Error("标答附件或完整文本补件重名");
+  }
+  const prior = resumeReferences(dir, version, names, sourceFinishedAt);
+  if (prior) return prior;
+  const rendered = await renderReferenceFiles(answer, specs, undefined, sourceFinishedAt);
+  if (needSplit) {
+    const source = preparedTextDocument(answer, "reference");
+    const office = nextOfficeVersion(officeContentHash(source), undefined, sourceFinishedAt);
+    const bytes = await buildDocx(source, {
+      attachment: {name: COMPANION_NAME, role: "标准答案-附件", version: office},
+    });
+    rendered.push({name: COMPANION_NAME, bytes, office});
+  }
+  if (!rendered.length) return [];
+  const outputs = rendered.map(({name, bytes}) => ({
+    name, path: path.join(dir, "ref", name), size_bytes: bytes.length, sha256: sha256(bytes),
+  }));
+  const records = outputs.map(({name, sha256}, index) => {
+    const {office, bytes} = rendered[index];
+    if (office) {
+      if (!verifyOfficeCore(Buffer.from(bytes), office)) throw new Error("标答生成属性核对失败");
+      return {name, sha256, office};
+    }
+    const parent = outputs[index-1];
+    if (!rendered[index-1]?.office || parent.name.slice(0,-5)+".pdf" !== name) {
+      throw new Error("标答 PDF 缺少来源 Office 文件");
+    }
+    return {name, sha256, derived_from: {name: parent.name, sha256: parent.sha256}};
+  });
+  outputs.forEach((file, index) => writeFileVerified(file.path, rendered[index].bytes, file.sha256));
+  const receipt = Buffer.from(JSON.stringify({
+    schema: "reference-export-v2", version, office_properties_version: OFFICE_PROPERTIES_VERSION,
+    source_finished_at: sourceFinishedAt ?? null, files: records,
+  }));
+  writeFileVerified(path.join(dir, ".reference-files.json"), receipt, sha256(receipt));
+  return outputs;
 }
 
 /** CLI 的 artifacts 保留冻结顺序，不能依文件名重排同卷文书。 */
@@ -1142,7 +1209,7 @@ export async function main(argv = process.argv.slice(2)) {
   const pdfJobs: Array<{ item: any; wf: string; inDir: string; label: string }> = [];
   const byAccount = new Map<string, Map<TableKey, any[]>>();
 
-  const pendingExports: Array<{ sourceFinishedAt?:string; qDir: string; inDir: string; refDir: string; fieldsBytes: Buffer; rawRefAns: string; needSplit: boolean; q: any; qid: string; globalIdx: number; item: any }> = [];
+  const pendingExports: Array<{ sourceFinishedAt?:string; qDir: string; inDir: string; fieldsBytes: Buffer; rawRefAns: string; needSplit: boolean; q: any; qid: string; globalIdx: number; item: any }> = [];
 
   for (const r of candidates) {
     const wf = String(r.exec_new_workflow_id || "").trim();
@@ -1319,9 +1386,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (!dryRun) {
       const qDir = path.join(outDir, safeSlug(acct), tableKey, qid || `idx_${r.global_idx}`, item.manifest_sha256.slice(0, 12));
       const inDir = path.join(qDir, "input");
-      const refDir = path.join(qDir, "ref");
       const fieldsBytes = Buffer.from(JSON.stringify({ ...expectedFields, _orig_reference_answer_len: rawRefAns.length }, null, 2) + "\n", "utf8");
-      pendingExports.push({ sourceFinishedAt, qDir, inDir, refDir, fieldsBytes, rawRefAns, needSplit, q, qid, globalIdx: r.global_idx, item });
+      pendingExports.push({ sourceFinishedAt, qDir, inDir, fieldsBytes, rawRefAns, needSplit, q, qid, globalIdx: r.global_idx, item });
     }
 
     if (!byAccount.has(acct)) byAccount.set(acct, new Map());
@@ -1347,50 +1413,10 @@ export async function main(argv = process.argv.slice(2)) {
       if (!skipPdf) {
         pdfJobs.push({ item: exp.item, wf: exp.item.workflow_id, inDir: exp.inDir, label: `${exp.qid || exp.globalIdx}` });
       }
-      const sanitized = (exp.q.reference_files ?? []).map((item: any) => ({
-        ...item,
-        name: sanitizeFileName(item.name || "attachment"),
-      }));
-      const names = sanitized.flatMap((file:{name:string;pdf:boolean}) =>
-        file.pdf ? [file.name, file.name.slice(0,-5)+".pdf"] : [file.name]);
-      if (exp.needSplit) names.push(COMPANION_NAME);
-      const prior = resumeReferences(exp.qDir,exp.item.manifest_sha256,names);
-      if (prior) {
-        exp.item.expected_ref_files=prior;
-        exp.item.expected_ref_policy="replace";
-        continue;
-      }
-      const rendered: CachedFile[] = [];
-      if (sanitized.length) {
-        const renderedFiles = await renderReferenceFiles(exp.rawRefAns, sanitized, undefined, exp.sourceFinishedAt);
-        for (const rf of renderedFiles) {
-          const fname = sanitizeFileName(rf.name);
-          const p = path.join(exp.refDir, fname);
-          const digest = sha256(rf.bytes);
-          writeFileVerified(p, rf.bytes, digest);
-          rendered.push({ name: fname, path: p, size_bytes: rf.bytes.length, sha256: digest });
-        }
-      }
-      if (exp.needSplit) {
-        const docxPath = path.join(exp.refDir, COMPANION_NAME);
-        const source = preparedTextDocument(exp.rawRefAns, "reference");
-        const version = nextOfficeVersion(officeContentHash(source), undefined, exp.sourceFinishedAt);
-        const bytes = await buildDocx(source, {
-          attachment: {name: COMPANION_NAME, role: "标准答案-附件", version},
-        });
-        const digest = sha256(bytes);
-        writeFileVerified(docxPath, bytes, digest);
-        rendered.push({ name: COMPANION_NAME, path: docxPath, size_bytes: bytes.length, sha256: digest });
-      }
-      if (rendered.length) {
-        const receipt=Buffer.from(JSON.stringify({
-          version:exp.item.manifest_sha256,
-          office_properties_version:OFFICE_PROPERTIES_VERSION,
-          source_finished_at:exp.sourceFinishedAt ?? null,
-          files:rendered.map(({name,sha256})=>({name,sha256})),
-        }));
-        writeFileVerified(path.join(exp.qDir,".reference-files.json"),receipt,sha256(receipt));
-      }
+      const rendered = await exportReferences(
+        exp.qDir, exp.item.manifest_sha256, exp.rawRefAns, exp.q.reference_files ?? [],
+        exp.needSplit, exp.sourceFinishedAt,
+      );
       exp.item.expected_ref_files = rendered.length > 0 ? rendered : null;
       exp.item.expected_ref_policy = rendered.length > 0 ? "replace" : "skip";
     }

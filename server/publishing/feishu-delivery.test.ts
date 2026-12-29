@@ -490,7 +490,7 @@ describe('多项目目标路由、大文件分片上传与本地快照零跨网�
    expect(first.files).toHaveLength(1);
    expect(first.files[0]!.filename).toBe('脱敏材料.docx');
    expect(first.files[0]!.bytes.readUInt32LE(0)).toBe(0x04034b50);
-   expect(JSON.parse(savedManifests[0]!.content).renderer_version).toBe(REDACTED_DOCX_RENDERER_VERSION+'-source-v1');
+   expect(JSON.parse(savedManifests[0]!.content).renderer_version).toBe(REDACTED_DOCX_RENDERER_VERSION+'-source-v2');
 
    // 第二次同源导出：命中 reused 且跳过全部 INSERT/UPDATE/DELETE 数据库写操作
    writeSqlCount=0;
@@ -581,7 +581,7 @@ describe('多项目目标路由、大文件分片上传与本地快照零跨网�
     const pdfPath=join(cacheDir,'0-借款合同.pdf');
     await writeFile(pdfPath,fakePdf);
     const cacheKey=sha256(JSON.stringify({
-     version:'feishu-delivery-pdf-cache-v2',
+     version:'feishu-delivery-pdf-cache-v3-qpdf',
      maxBytes:15_000_000,
      items:[{stem:'借款合同',size:docxBytes.byteLength,sha256:sha256(docxBytes)}],
     })).slice(0,24);

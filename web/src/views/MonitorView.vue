@@ -12,7 +12,7 @@ const {data:sources,error}=useResource<{id:string;label:string}[]>('/monitor-sou
  <Column :gap="16">
   <h1 class="page-title">任务监控</h1>
   <p v-if="error" class="text-sm text-error">独立服务列表读取失败：{{ error }}</p>
-  <DispatchBatches />
   <WorkerMonitor v-for="source in sources ?? [{id:'local',label:'当前服务'}]" :key="source.id" :source="source.id" :label="source.label" />
+  <DispatchBatches />
  </Column>
 </template>

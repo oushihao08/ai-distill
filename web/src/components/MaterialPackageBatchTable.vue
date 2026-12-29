@@ -29,13 +29,13 @@ const status = (value: string) => labels[value] ?? value;
 
 <template>
   <Column :gap="0" class="surface-card min-h-0 overflow-hidden">
-    <Row wrap x="between" y="center" :gap="12" class="p-12 border-b border-line">
-      <span class="text-sm">共 {{ total }} 个包 · 已勾选 {{ selectedIds.length }} 个（跨页保留）</span>
-      <v-btn variant="text" :disabled="disabled || !selectedIds.length" @click="emit('clear')">清除勾选</v-btn>
+    <Row wrap x="between" y="center" :gap="12" class="px-12 py-8 border-b border-line">
+      <span class="text-xs text-muted tabular-nums">共 {{ total }} 包 · 已选 {{ selectedIds.length }}</span>
+      <v-btn variant="text" :disabled="disabled || !selectedIds.length" @click="emit('clear')">清空</v-btn>
     </Row>
     <v-progress-linear v-if="loading" indeterminate color="primary" />
     <div class="overflow-auto">
-      <v-table class="min-w-900px" aria-label="材料批处理列表">
+      <v-table density="compact" class="project-records-table min-w-900px" aria-label="材料批处理列表">
         <thead><tr>
           <th scope="col"><v-checkbox-btn :model-value="pageSelected" :indeterminate="pagePartSelected" :disabled="disabled || loading || !selectable.length" aria-label="勾选本页材料包" @update:model-value="emit('togglePage')" /></th>
           <th scope="col">材料包</th><th scope="col">文件数</th><th scope="col">文本提取</th><th scope="col">脱敏任务</th><th scope="col" title="当前版本最近一次整理任务，跨来源与期次；具体来源是否就绪以批处理预览为准">整理任务</th><th scope="col">使用范围</th><th scope="col">更新时间</th><th scope="col">操作</th>

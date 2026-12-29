@@ -91,6 +91,11 @@ test('Work archive passes only validated external identity to the archive handle
  const valid=await app.request(`/api/workflows/${id}/publish`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delivery_identity:{task_id:'LAW-012',org:'org-legal'}})});
  expect(valid.status).toBe(200);expect(received).toEqual({delivery_identity:{task_id:'LAW-012',org:'org-legal'}});
  const custom=await app.request(`/api/workflows/${id}/publish`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delivery_identity:{task_id:'CUSTOM-42',org:'Project-B'}})});expect(custom.status).toBe(200);expect(received).toEqual({delivery_identity:{task_id:'CUSTOM-42',org:'Project-B'}});
+ received='sentinel';
+ expect((await app.request(`/api/workflows/${id}/publish`,{method:'POST'})).status).toBe(200);expect(received).toBeUndefined();
+ received='sentinel';
+ expect((await app.request(`/api/workflows/${id}/publish`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status).toBe(200);expect(received).toBeUndefined();
+ expect((await app.request(`/api/workflows/${id}/publish`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({extra:1})})).status).toBe(400);
  for(const identity of [{task_id:'',org:'org-legal'},{task_id:'LAW-012',org:''},{task_id:'LAW-012',org:'org-legal',extra:'x'}])expect((await app.request(`/api/workflows/${id}/publish`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delivery_identity:identity})})).status).toBe(400);
 });
 test('step-eight publication has an execution route and rejects incomplete prerequisites',async()=>{

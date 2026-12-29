@@ -155,7 +155,7 @@ export function registerWorkflowExecutionRoutes(app:Hono,{pool,dispatch,storageR
    const raw=await c.req.text();
    if(raw.trim()){
     let body:unknown;try{body=JSON.parse(raw);}catch{throw new HTTPException(400,{message:'归档参数须为有效JSON'});}
-    if(!body||typeof body!=='object'||Array.isArray(body)||!Object.keys(body).length||Object.keys(body).some(key=>!['delivery_identity','pilot_skip_optional'].includes(key)))throw new HTTPException(400,{message:'归档参数只允许 delivery_identity、pilot_skip_optional'});
+    if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['delivery_identity','pilot_skip_optional'].includes(key)))throw new HTTPException(400,{message:'归档参数只允许 delivery_identity、pilot_skip_optional'});
     const b=body as {delivery_identity?:unknown;pilot_skip_optional?:unknown};
     let parsedPilotSkip:boolean|undefined;
     if('pilot_skip_optional'in b&&b.pilot_skip_optional!==undefined){

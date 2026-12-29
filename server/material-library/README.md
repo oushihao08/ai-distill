@@ -55,7 +55,7 @@
 
 结果按`revision_id + extraction_job_id + 评估算法版本`记录于`library_load_eligibility`，保存`source_digest`、`estimated_page_count`、`load_eligible`和评估时间。列表、已加载材料及题目接口返回`load_estimated_docx_pages`和`load_eligible`；`null`表示尚未评估或算法版本变化。首次加载前快速计算并持久化，写事务复核评估记录存在；来源结构缺失或评估失败时保持未知并拒绝加载。新revision和新成功提取任务须分别判定。页数靠近10页时可能受字体、表格和Word实际换行影响，结果仅为快速规则评估，**不是OCR准确度、材料实质质量或题目可用性的验收**（五维语义难度分级与高经济价值 `170` 有效页以上组合体量参考详见 [`GRADING.md`](GRADING.md)，两者严禁混淆）；已加载的历史关系及题目保留原状态。
 
-提取发布（含MinerU桌面结果和GLM-OCR结构结果导入）通过`storeExtractedDocument()`显式启用共用英文整段过滤：完整纯英文句及至少八词、含小写字母的纯英文OCR截断段清空；全大写标题、数字、网址、邮箱、编号、单位及中英混排保留，不按任意无中文字段删除；表格逐单元格、列表逐项处理，ID、页序及合并关系保留。删除沿用原始OCR副本和精确坐标审计；结构与正文投影同步发布。历史结果不回写，已有成功任务不自动重跑。Agent计划编译的默认扫描噪声规则不因此扩大。
+提取发布（含MinerU桌面结果和GLM-OCR结构结果导入）通过`storeExtractedDocument()`显式启用`cleanScanNoisePages(..., {englishOnlyParagraphs: true})`（覆盖词间斜杠英文独白、中英占位符、VLM 提示词泄漏、扫描水印畸变、空/孤立代码围栏、`img_url` 占位图、ASCII 控制字符与破损角标时间戳）；全大写标题、数字、网址、邮箱、编号、单位、业务括号（如`(以下内容为空白)`）、分离式银行回单打印栏（如 `打印日期: YYYYMMDD 打印时间: HH:MM:SS`）及中英混排保留（含合并日期时间的 `打印时间：YYYY-MM-DD HH:MM:SS` 按既有水印契约清理）；表格逐单元格、列表逐项处理，ID、页序及合并关系保留。删除沿用原始OCR副本和精确坐标审计；结构与正文投影同步发布。历史结果不回写，已有成功任务不自动重跑。材料DOCX导出亦统一复用同一规则源。
 
 `POST /api/material-library/revisions/:id/glm-extractions`接收`request_key`及同版完整`files:[{file_id,source_sha256,pages}]`；DOCX文件另须提供`rendered_sha256`。PDF直接核对原件页数；DOCX复用只读PDF预览转换，核对原件摘要、渲染副本摘要和页数，保留DOCX原件身份。接口还校验页级结构与正文投影，在单事务写入成功提取任务和材料正文；任务来源标记为`glm-ocr`、`model_invoked:true`，不冒记为MinerU结果。重复请求键只复用完全相同的已保存结果。该入口只导入已取得的结构化结果，本身不发起模型调用；运行服务需加载新路由后才能使用。
 
@@ -273,7 +273,7 @@ Agent完整语义计划交付到固定私有文件`output/material-plan.json`（
 
 材料文本的HTML/XML、实体及文字转义残留统一由`shared/material-markup.ts`生成局部编辑，并由`scan-noise`在提取发布与脱敏计划编译中应用：标签外壳移除，标签内文字保留，多层实体还原；法规名称与比较符号保留。它不改DOCX、不整字段覆盖已应用的化名/号码遮盖，原始OCR及清理审计沿原发布机制保存。
 
-Agent返回计划后，编译器调用`shared/scan-noise.ts`的统一正则规则，将固定OCR占位符、扫描时间戳及有扫描/跨页证据的页角码清理合并入精确原文编辑，随后重新计算分册范围并校验完整覆盖。普通独立数字行保留；前一非空块明确为金额、数量、编号等短业务标签时，扫描号或跨页证据也不能据此删除其数值。此保护不覆盖全部业务语义。表格/列表不参与页角数字推断，已提交编辑覆盖的纯数字候选不重复清理。技术校验不证明所有业务数字均已语义核验。规则与边界唯一说明见`shared/README.md`。清理可能使分册片段只剩换行，prepared-structure保留其精确覆盖，DOCX渲染跳过空段。旧API字段映射执行已删除。既有发布结果和题目快照不追溯改写；现有材料修复须生成新版本。
+Agent返回计划后，编译器（`compileAgentTextMaterialPlan()`）自动在保留完整 `table`/`list`/`code`/`formula` 结构与前块 `followsTimeLabel` 语境的脱敏后副本上，执行最多 3 轮不动点收敛的 `cleanScanNoisePages(..., { englishOnlyParagraphs: false })`（覆盖 Agent、API、离线三通道，连同模型改写相邻或新引入的 `[code]`/`[Code Image]`/`(No text to output)` 及嵌套实体占位符一并清理），再调用 `shared/scan-noise.ts` 的 `findScanNoiseEdits()` 将整页/跨页确定性 OCR 占位符、扫描时间戳及有扫描/跨页证据的页角码清理合并入精确原文编辑，随后重新计算分册范围并校验完整覆盖。普通独立数字行保留；前一非空块明确为金额、数量、编号等短业务标签时，扫描号或跨页证据也不能据此删除其数值。此保护不覆盖全部业务语义。表格/列表不参与页角数字推断，已提交编辑覆盖的纯数字候选不重复清理。技术校验不证明所有业务数字均已语义核验。规则与边界唯一说明见`shared/README.md`。清理可能使分册片段只剩换行，prepared-structure保留其精确覆盖，DOCX渲染跳过空段。旧API字段映射执行已删除。既有发布结果和题目快照不追溯改写；存量材料可主动运行 `bun run ai-distill library purify` 逐件核查/净化，或重新生成新版本。
 
 
 ## 停止、原因与提取续作

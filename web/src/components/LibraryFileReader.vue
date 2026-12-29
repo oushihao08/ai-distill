@@ -6,7 +6,7 @@ import {dateLabel} from '../utils/format';
 import type {MaterialProcessingMode} from '@shared/material-library';
 import type {LibraryFile,LibraryRevision} from '../types/material-library';
 type Mode='source'|'redacted'|'compare'|'prepare';
-const props=defineProps<{file:LibraryFile;revision:LibraryRevision;mode:Mode;redactionId:string;projectId?:string;processingMode?:MaterialProcessingMode}>();
+const props=defineProps<{file:LibraryFile;revision:LibraryRevision;mode:Mode;redactionId:string;projectId?:string;processingMode?:MaterialProcessingMode;showPrepare?:boolean}>();
 const emit=defineEmits<{ 'update:mode':[value:Mode]; refresh:[] }>();
 const mode=computed({get:()=>props.mode,set:(value:Mode)=>emit('update:mode',value)});
 interface Page {page:number;text:string}
@@ -43,7 +43,7 @@ watch(()=>[props.file.id,props.revision.id,mode.value,selectedRedaction.value?.i
 onUnmounted(()=>{controller?.abort();});
 </script>
 <template><Column :gap="0" class="min-w-0">
- <Row x="between" wrap y="center" :gap="8" class="border-b border-line px-8"><v-tabs v-model="mode" color="primary" aria-label="文件查看方式" class="min-w-0 flex-1"><v-tab value="source">识别原文</v-tab><v-tab value="redacted">脱敏文本</v-tab><v-tab value="compare">原文与脱敏对照</v-tab><v-tab value="prepare">材料整理</v-tab></v-tabs><a :href="`/api/material-library/files/${file.id}/content`" class="link-text text-sm shrink-0 px-8 py-4">下载原文件</a></Row>
+ <Row x="between" wrap y="center" :gap="8" class="border-b border-line px-8"><v-tabs v-model="mode" color="primary" density="compact" aria-label="文件查看方式" class="min-w-0 flex-1"><v-tab value="source">原文</v-tab><v-tab value="redacted">脱敏</v-tab><v-tab value="compare">对照</v-tab><v-tab v-if="showPrepare" value="prepare">整理（历史）</v-tab></v-tabs><a :href="`/api/material-library/files/${file.id}/content`" class="link-text text-xs shrink-0 px-8 py-4">下载原件</a></Row>
  <Row v-if="mode==='source'&&extractions.length" wrap y="center" :gap="12" class="px-16 py-8 border-b border-line">
   <v-select v-if="mode==='source'&&extractions.length" v-model="extractionSelection" :items="extractionItems" label="识别版本" hide-details class="max-w-380 w-full"/>
  </Row>

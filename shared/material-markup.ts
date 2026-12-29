@@ -12,12 +12,16 @@ export function materialMarkupEdits(source:string,options:{preserveEscapes?:bool
  // 解码投影同时保留原文位置；实体与Unicode嵌套继续还原，不留下编码后的标签。
  for(;;){
   const references:{start:number;end:number;value:string}[]=[];
-  for(const match of text.matchAll(/&(?:(?:amp|#0*38|#x0*26);)*(?:(#x[\da-f]+|#\d+|[a-z][a-z\d]+);|(nbsp|ensp|emsp|thinsp|amp|lt|gt|quot|apos)(?![a-z\d]))/gi)){
+  for(const match of text.matchAll(/&(?:(?:amp|#0*38|#x0*26);)*(?:(#x[\da-f]+|#\d+|[a-z][a-z\d]+);|(nbsp|ensp|emsp|thinsp|amp|lt|gt|quot|apos)(?![a-z\d=]))/gi)){
    const entity=(match[1]??match[2])!;let value:string;
    if(entity[0]==='#'){
     const point=entity[1]?.toLowerCase()==='x'?Number.parseInt(entity.slice(2),16):Number(entity.slice(1));
     value=point>0&&point<=0x10ffff&&!(point>=0xd800&&point<=0xdfff)?String.fromCodePoint(point):'�';
-   }else value=named[entity.toLowerCase()]??entity;
+   }else{
+    const resolved=named[entity.toLowerCase()];
+    if(resolved===undefined)continue;
+    value=resolved;
+   }
    references.push({start:match.index!,end:match.index!+match[0].length,value});
   }
   if(!options.preserveEscapes){
@@ -62,15 +66,37 @@ export function materialMarkupEdits(source:string,options:{preserveEscapes?:bool
   add(match.index!,match.index!+match[0].length,'');
  }
  if(!options.preserveEscapes){
-  // 已在真实材料中出现的LaTeX角度/百分号排版：还原符号，不猜测OCR本来应是什么数字。
+  // 仅当 $...$ 内只含简单百分号/角度（不含中文、多字母英文单词或 \times/\frac/\sim 等其他 LaTeX 命令）时才脱壳并还原 \%，避免误伤双美元金额行。
+  const isSimplePercentOrAngleMath=(inner:string)=>{
+   if(/[\u4e00-\u9fff]/.test(inner))return false;
+   const withoutAngle=inner.replace(/\\angle(?![a-z])/gi,'');
+   if(/[A-Za-z]{2,}/.test(withoutAngle))return false;
+   return /\\(?:angle(?![a-z])|%)/.test(inner)&&!/\\(?!angle(?![a-z])|%)[A-Za-z]+/.test(inner);
+  };
   for(const match of text.matchAll(/\\angle(?![a-z])/gi))add(match.index!,match.index!+match[0].length,'∠');
   for(const match of text.matchAll(/\$([^$\r\n]*\\(?:angle|%)[^$\r\n]*)\$/g)){
+   if(!isSimplePercentOrAngleMath(match[1]!))continue;
    add(match.index!,match.index!+1,'');add(match.index!+match[0].length-1,match.index!+match[0].length,'');
   }
+  // 识别 LaTeX 公式区间（跳过简单百分号/角度壳），避免反转义破坏真实公式。
+  const mathSpans:{start:number;end:number}[]=[];
+  for(const match of text.matchAll(/\$\$[\s\S]*?\$\$/g))mathSpans.push({start:match.index!,end:match.index!+match[0].length});
+  for(const match of text.matchAll(/(?<!\$)\$(?!\$)([^$\r\n]+?)(?<!\$)\$(?!\$)/g)){
+   if(isSimplePercentOrAngleMath(match[1]!))continue;
+   if(mathSpans.some(span=>match.index!>=span.start&&match.index!<span.end))continue;
+   mathSpans.push({start:match.index!,end:match.index!+match[0].length});
+  }
+  const inMath=(pos:number)=>mathSpans.some(span=>pos>=span.start&&pos<span.end);
   // 路径规范分隔符，不把路径中的\n、\t误解为换行/制表符。
   for(const match of text.matchAll(/\b[A-Za-z]:\\[^\s<>"'；，。]+/g))add(match.index!,match.index!+match[0].length,match[0].replace(/\\+/g,'/'));
   for(const match of text.matchAll(/\\+([nrt"'\/\\*_#%\[\]`{}()~!|])/g)){
-   const value=match[1]!,replacement=({n:'\n',r:'\n',t:'\t'} as Record<string,string>)[value]??(value==='\\'?'/':value);
+   const value=match[1]!,after=text[match.index!+match[0].length]??'';
+   // 保护 \times、\tag、\text、\neq、\right 等 LaTeX 命令，绝不把 \t/\n/\r+字母 毁为控制字符。
+   if((value==='n'||value==='r'||value==='t')&&/[A-Za-z]/.test(after))continue;
+   if(inMath(match.index!))continue;
+   // 保护 LaTeX 换行符 \\ 或 \\[4pt]。
+   if(value==='\\'&&(after===''||/[\s\r\n\[]/.test(after)))continue;
+   const replacement=({n:'\n',r:'\n',t:'\t'} as Record<string,string>)[value]??(value==='\\'?'/':value);
    add(match.index!,match.index!+match[0].length,replacement);
   }
  }

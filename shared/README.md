@@ -15,14 +15,14 @@
 | `reference-files.test.ts` | 验证标答工作簿公式数值、文本（`t="str"`）、布尔（`t="b"`）与 `null` 离线缓存生成，以及公式错误码、控制字符与超长缓存拦截。 |
 | `agent-defaults.ts` | 服务端、工作台和本机脚本的初始模型与推理档位 |
 | `material-filenames.ts` | DOCX导出和飞书DOCX/PDF交付共用名称净化；去掉历史摘要/UUID片段，同名以顺序号消歧，不修改来源摘要与正文 |
-| `material-paragraph-filter.ts` | 材料入库与材料DOCX导出共用的整段英文过滤；清理完整纯英文句和至少八词、含小写字母的纯英文OCR截断段；保留全大写标题、网址、邮箱、编号、单位和中英混排，表格逐单元格处理 |
+| `material-paragraph-filter.ts` | 材料入库与材料DOCX导出共用的整段英文过滤；清理完整纯英文句和至少八词、含小写字母的纯英文OCR截断段（允许词间斜杠如 `figures/diagrams`，排除 `\t` 分隔表头、URL、首尾斜杠路径、末尾缩写如 `Co.`/`Ltd.`/`No.`、连续首字母缩写如 `H.H.`，且优先在句末标点判断前保护公司/机构/国名/官方双语证照术语，以及首词后 Title-Case 占比 ≥40% 的英文抬头）；保留全大写标题、网址、邮箱、编号、单位和中英混排，表格逐单元格处理 |
 | `step-prompts.ts` | 步骤 4 的主项目锚点缺省值和单作者私有记事本操作指令，由派发端绑定。`types.ts` 的 `ProjectStage.config.solution_anchors` 为可选布尔值，省略继承，false 显式关闭。 |
 | `workflow-config.ts` | 项目阶段扩展配置及旧钩子声明的结构校验（历史 async 兼容读取，新执行统一同步）；缺省不添加字段，不解释业务规则。钩子执行由 server/lifecycle 统一接入，启用所需表仍需按环境核实 |
 | `types.ts` | 项目材料模式、材料包／派生题目身份、材料、步骤、执行尝试与 API 返回类型，含跨项目成果库摘要 |
 | `material-library.ts` | 独立材料库、项目加载关系、材料任务状态和题目材料来源（兼容单包与 `bundle_id` 组合包）的 DTO；不替代旧材料类型 |
 | `material-load-policy.ts` | 项目级材料加载准入策略（`MaterialLoadPolicy`）契约、主项目默认规则（豆包要求 `prepared`，Work 禁组合，初牛/ALE 允许组合）及按实时处理模式推导有效准入阶段的纯函数 |
 | `material-bundle.ts` | 基础包原文提取身份、组合包独立版本与整包化名状态、期次固定结果、材料标注到建题档位的映射、作者可见蓝图及历史组合化名覆盖兼容 |
-| `material-markup.ts` | 材料文本去HTML/XML标签、多层实体及文字转义的精确编辑；保留标签内正文、法规名称与比较符号，不处理DOCX |
+| `material-markup.ts` | 材料文本去HTML/XML标签、多层实体及文字转义的精确编辑；保留标签内正文、法规名称、比较符号、URL 参数（如 `&lt=2`）与未知 `&name;` 实体（如 `Tom&Jerry;`），避开 `\times`/`\tag`/`\text`/`\neq`/`\right` 等 LaTeX 命令、含其他命令的 `$`/`$$` 公式区间（含 `$5\% \sim 10\%$`，仅脱简单百分号/角度壳并单轮还原）与 `\\` 换行，不处理DOCX |
 | `material-preparation.ts` | CLI与服务端共用的精确编辑、分册范围和完整覆盖校验；不判断主体或法律内容，不访问数据库 |
 | `step-prompts.ts` | 脱敏与出题的系统提示词；出题另提供固定通用规则，作者任务单独冻结该规则与项目可配置提示词 |
 | `step-registry.ts` | 步骤 key、持久化 ordinal、可见 position、默认启用项与脱敏默认提示词 |
@@ -56,7 +56,7 @@ workflow-config.ts 的可选 `content_contract=work_legal_v1` 供出题阶段显
 
 `material-preparation.ts`提供CLI/HTTP共用计划入口校验与文字编辑/覆盖校验；入口身份校验不能代替数据库里的来源/模板绑定，也不证明模型识别的主体及分册判断正确。
 
-`agent-material-plan.ts`以`AGENT_TEXT_REDACTION_PROTOCOL=id-text-v2`定义材料库新脱敏契约：模型仅收发完整`{id,text}`字段列表，附带分册范围与疑点；`compileAgentTextMaterialPlan()`校验新格式和完整ID集合，按冻结字段映射回填原结构并复用精确计划/分册编译。新字段ID沿用带文件/页作用域的原块ID并追加字段路径；缺失/重复块ID仅在定位键中补冻结位置，不修改原结构ID或按文本匹配。`compileAgentMaterialPlan()`继续兼容历史entities/edits计划及v1位置ID重验；原块ID重复的歧义旧映射明确拒绝。确定扫描垃圾与格式残留仍走共用清理规则；ID/结构校验不代替脱敏语义验收。任务冻结、续作及发布说明见[材料库](../server/material-library/README.md#agent材料执行与验收)。
+`agent-material-plan.ts`以`AGENT_TEXT_REDACTION_PROTOCOL=id-text-v2`定义材料库新脱敏契约：模型仅收发完整`{id,text}`字段列表，附带分册范围与疑点；`compileAgentTextMaterialPlan()`校验新格式和完整ID集合，先在保留完整 `table`/`list`/`code`/`formula` 结构与前块 `followsTimeLabel` 语境的脱敏后副本上运行最多 3 轮不动点收敛的 `cleanScanNoisePages(..., { englishOnlyParagraphs: false })`，再按冻结字段映射回填原结构并复用精确计划/分册编译与整页/跨页 `findScanNoiseEdits()`。新字段ID沿用带文件/页作用域的原块ID并追加字段路径；缺失/重复块ID仅在定位键中补冻结位置，不修改原结构ID或按文本匹配。`compileAgentMaterialPlan()`继续兼容历史entities/edits计划及v1位置ID重验；原块ID重复的歧义旧映射明确拒绝。确定扫描垃圾与格式残留仍走共用清理规则；ID/结构校验不代替脱敏语义验收。任务冻结、续作及发布说明见[材料库](../server/material-library/README.md#agent材料执行与验收)。
 
 
 
@@ -69,7 +69,7 @@ workflow-config.ts 的可选 `content_contract=work_legal_v1` 供出题阶段显
 
 `material-library.ts`区分当前可保存两模式`NewMaterialProcessingMode`与含历史mask的`MaterialProcessingMode`及兼容解析/来源映射/结果分类函数，供后端和页面共用。处理意图与original/redacted快照来源是不同层次：mask和aliases均冻结redacted，原文冻结original；执行后端不写进处理方式枚举。
 
-`scan-noise.ts`通过`findScanNoiseEdits()`及`cleanScanNoisePages()`提供结构化清理：将明确OCR占位标记、数字前缀扫描时间戳、扫描/打印时间标签替换为空串；仅独立位于页首或页尾的扫描全能王品牌行按来源水印删除，正文中提及该软件时保留；页尾无正文的成对Markdown代码围栏删除，带实际代码或JSON正文的围栏保留。普通独立数字行（包括`-22-`）默认保留，保留换行；支持大小写和常见空格/下划线变体。固定列表包括NO TEXT、NO TEXT DETECTED、NO TEXT FOUND、QR Code、Image、Barcode、Bar Code、UNREADABLE等，不泛删`[证据1]`等正文。数字行不作用于表格/列表/公式/代码块；已被Agent编辑覆盖的纯数字候选不重复清理；页角数字仍按扫描证据处理，不能把技术通过视为业务数字已全面核验。普通正文日期、带单位金额、小数和`1、`条目不匹配。
+`scan-noise.ts`通过`findScanNoiseEdits()`、`cleanScanNoisePages()`、`purifyMaterialTextWithReport()`（最多 3 轮不动点收敛确保严格幂等）及`purifyMaterialText()`提供统一确定性清理规则（唯一事实源，支持 `ScanNoiseOptions`：`englishOnlyParagraphs` 与 `stripAllFenceLines`；`purifyMaterialTextWithReport()` 自动识别任意语言成对代码围栏、`$$...$$` 公式与含 `\t` 表行并按页标/`---`切分逻辑页，确保跨页扫描号聚合与非正文保护生效，且在 OCR 提示词泄漏内屏蔽 `/^#\s+/` 伪分页）：覆盖①明确OCR占位标记（含方括号 `NO TEXT*` / `NO LEGIBLE TEXT` / `EMPTY STRING` / `ILLEGIBLE*` / `UNREADABLE*` / `BLANK PAGE` / `QR CODE` / `CODE IMAGE` / `BARCODE` / `IMAGE`，圆括号/全角括号 `NO TEXT TO OUTPUT/EXTRACT` / `无法识别` / `无文字` / `空白页`，及模型终止符 `<|content_end|>` 等；保留 `[Signature]` 签名存在标记与 `(以下内容为空白)` 等业务括号）；②独立整行的典型 VLM OCR 引擎独白/拒答（含 `no legible text` / `should not output` / `output nothing` / `too blurry` / `graphic design and does not contain` / 锚定英文 `There is no text to extract`）及连续 VLM System Prompt 泄漏段（仅续接具明确 Markdown 提示词格式 `#`/`**`/`` ` `` 或 OCR/排版专有词的行，遇英文合同条款、纯数字/金额/日期、常规英文表格或中文正文即停）；③非 `code`/`formula` 块中独占一行的 `[code]`/`[/code]`/`[json]`/`[/json]`/`[xml]`/`[/xml]` 包装标记、任意位置空/孤立 Markdown 代码围栏（`stripAllFenceLines: true` 时清除非 `code`/`formula` 全部独占语言围栏行）、`![]('img_url')` 占位图及非法 ASCII 控制字符（保留 `\t\n\r`）；④数字前缀扫描时间戳（左边界排除小数点；表格单元格内仅认显式下划线或中文扫描/打印时间标签，绝不删空格金额+时间）、分离式银行打印栏保留、以及仅用于非表格/列表/代码/公式块的混合破损分隔符且含完整时分秒的角标时间/机号时间戳（排除 `2020-2022-10-29 10-28` 等年份区间无秒位保全期限与全空格流水时间 `2022 01 24 17 06 48`）；⑤独立整行的扫描全能王水印及常见 OCR 畸变（含 `3亿人[都在要在]{2}`）。普通独立数字行（包括`-22-`）默认保留，保留换行；数字行不作用于表格/列表/公式/代码块。普通正文日期、带单位金额、小数和`1、`条目不匹配。
 
 `findScanNoiseEdits()`复用`materialMarkupEdits()`清除材料文本中的标签外壳（含中文/未知/错配标签）及多层实体残留，保留标签内正文；法规名称尖括号转书名号，数字比较符号保留。标签与实体使用局部精确编辑，不以整字段替换覆盖化名或号码遮盖。它将清理和确定格式还原转为原文精确坐标，供Agent计划编译并验证文书覆盖；`cleanScanNoisePages()`按结构字段生成副本，供新提取正文发布前复用并重建正文/索引。两者不改传入结构或既有发布结果；提取发布的原始OCR与编辑审计由材料库执行器保存。普通数字行保留；C类角码需处于页边界且同文件已有重复扫描签名证据，其他数字需跨页页角证据。条码编号只在“数字+[Barcode]”独占同一字段行时一起清理，业务编号与标记相邻不等于垃圾。文字格式还原覆盖Unicode、星号/下划线/引号等转义、字面换行/制表符及真实材料出现的LaTeX角度/百分号排版；不反推OCR本来应是什么数字。Windows路径只规范分隔符，代码和公式保留其语法转义。实体支持缺分号的常见残留，XML声明、命名空间标签和CDATA外壳清除，内部正文保留。测试覆盖坐标、幂等、单位/日期、表格和映射后编号保留。
 

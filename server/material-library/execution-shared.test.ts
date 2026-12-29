@@ -35,3 +35,20 @@ test('does not create a raw copy or remove ambiguous business information when n
  const out=await storeExtractedDocument(s.db,input);
  expect(s.contents).toHaveLength(1);expect(JSON.parse(s.contents[0]!).cleanup).toBeUndefined();expect(out.cleanup_edit_count).toBe(0);expect(out.document.pages[0]!.text).toBe(text);
 });
+
+test('入库清理case_L40三类真实OCR噪声并保留全大写英文抬头和标准时间戳',async()=>{
+ const blocks:DocumentBlock[]=[
+  {id:'b1',kind:'paragraph',text:'The image contains a barcode of the data, which is a standard graphic design and not textual content. According to the instructions, non-text figures/diagrams are to be ignored. Therefore, the correct OCR output is an empty string.'},
+  {id:'b2',kind:'paragraph',text:'(No text to output)'},
+  {id:'b3',kind:'paragraph',text:'2026-02 05 14-49 12'},
+  {id:'b4',kind:'paragraph',text:'NATIONAL ENTERPRISE CREDIT INFORMATION PUBLICITY SYSTEM'},
+  {id:'b5',kind:'paragraph',text:'2025-03-26 15:20:36'},
+ ];
+ const input=ensurePages([{page:1,text:documentBlocksToText(blocks),structure:blocks,method:'ocr'}],'source'),before=JSON.stringify(input),s=storage();
+ const out=await storeExtractedDocument(s.db,input),saved=JSON.parse(s.contents[1]!);
+ expect(s.contents).toHaveLength(2);
+ expect(s.contents[0]).toBe(before);
+ expect(saved.cleanup.edits).toHaveLength(3);
+ for(const edit of saved.cleanup.edits)expect(input.pages[0]!.text.slice(edit.start,edit.end)).toBe(edit.source_text);
+ expect(out.document.pages[0]!.text).toBe('\n\n\nNATIONAL ENTERPRISE CREDIT INFORMATION PUBLICITY SYSTEM\n2025-03-26 15:20:36');
+});

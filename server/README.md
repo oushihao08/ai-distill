@@ -1,5 +1,7 @@
 # 服务端与 worker
 
+[无界面 Office 交付模块](document-generation/README.md#交付副本)供本地 CLI 按需调用。常驻 Worker、出题和归档不会自动处理私有作者库。分件属性与批注复用本地交付计划，见[作者与交付副本](../cli/README.md#作者与交付副本)。
+
 豆包普通与返修项目的归档后飞书同步可用 `AI_DISTILL_ATTACHMENT_REVIEW=1` 开启[本地附件复核](publishing/README.md)，默认关闭。
 
 步骤 4 通过 `authoring_settings.authoring_mode` 选择本地原生会话。Goal 模式单独冻结主项目可选的 `GOAL.md`，Worker 使用派发时的目标。见[原生作者会话](authoring/README.md#原生作者会话)。

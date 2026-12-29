@@ -226,7 +226,7 @@ export async function convertDocxFilesToImagePdfs(
   return outputs;
 }
 
-const IMAGE_PDF_CACHE_VERSION = 'feishu-delivery-pdf-cache-v2';
+const IMAGE_PDF_CACHE_VERSION = 'feishu-delivery-pdf-cache-v3-qpdf';
 
 function imagePdfCachePath(
   files: ReadonlyArray<{ bytes: Uint8Array }>,

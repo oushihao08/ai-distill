@@ -9,6 +9,7 @@ import {projectStepPolicies,resolveStepProjectKey} from '../lifecycle/steps';
 import {customStepRegistry,invalidateDownstreamCustomSteps,readLatestCustomRepairEvaluation,runBeforeAnchorGates} from '../custom-steps';
 import {ensureCageToolsSyncedForAuthoring} from '../project-cage/cage-tools-sync';
 import {materializeRegisteredBeforeGateInputs,resolveRegisteredBeforeGateTextMaterials} from '../project-cage/pre-authoring-lock';
+import {purifyMaterialText} from '../../shared/scan-noise';
 import {startAttemptHeartbeat} from '../attempt-heartbeat';
 import { readCurrentAuthoringResult } from './current-result';
 import {assertWorkflowNotArchived} from '../workflow-archive-guard';
@@ -617,6 +618,16 @@ export async function runNextAuthoring(pool: Pool, root: string, author: Authore
             if (verifiedTextMaterials) {
                 materials = verifiedTextMaterials.map(({ prepared_documents: _docs, ...rest }) => rest);
             }
+        }
+        if (!expectsDbText) {
+            // 非 db_text 锁定投影在挂载作者沙盒前统一做确定性纯净化；正文发生变化时同步更新挂载 sha256，确保 author_work.py 清单校验一致。
+            materials = materials.map((mat) => {
+                const purified = purifyMaterialText(mat.text, { englishOnlyParagraphs: false });
+                if (purified !== mat.text && purified.trim()) {
+                    return { ...mat, text: purified, sha256: hash(purified) };
+                }
+                return mat;
+            });
         }
         const rawMeta = job.input.material_origin?.kind === 'library_v1' && job.input.material_origin.material_mode === 'original'
             ? await readRawPassthroughMeta(pool, job.workflow_id, { allowUnorganizedOriginalFallback: expectsRawPassthrough, storageRoot: root })

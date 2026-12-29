@@ -7,13 +7,31 @@ import type {DocumentBlock} from './document-structure';
 import {documentBlockFields} from './prepared-structure';
 
 // 完整英文句至少两词；无句末标点时，至少八词且含小写字母才视为OCR说明残片，避免删除全大写英文标题。
-const englishOnlyCharacters=/^[A-Za-z\s,.;:!?"'“”‘’()\[\]—–-]+$/u;
+// 允许单词间斜杠（如 figures/diagrams、and/or），排除制表符分隔表头、URL（:// 或 //）和首尾斜杠路径。
+const englishOnlyCharacters=/^[A-Za-z \n\r,.;:!?"'“”‘’()\[\]—–\-\/]+$/u;
 const englishSentenceEnding=/[.!?]["'“”‘’)]*$/u;
+const englishTrailingAbbrev=/\b(?:Co|Ltd|Inc|Corp|LLC|No|St|Rd|Ave|Dr|Mr|Mrs|Ms|Dept|Tel|Ref|P\.R\.C)\.(?:["'“”‘’)]*)$/iu;
+const englishTrailingInitials=/(?:\b[A-Za-z]\.){2,}["'“”‘’)]*$/u;
+const englishEntityTerms=/\b(?:Co\.?,?\s*Ltd\.?|Limited|Corporation|Law\s+Firm|Law\s+Offices|Republic\s+of\s+China|Ministry\s+of|Certificate\b|Registered\s+Real\s+Estate\s+Appraiser|Institute\s+of\s+CPAs)\b/iu;
 export function isEnglishOnlyParagraph(text:string):boolean{
  const normalized=text.trim();
  if(!englishOnlyCharacters.test(normalized))return false;
+ if(normalized.includes('://')||normalized.includes('//')||normalized.startsWith('/')||normalized.endsWith('/'))return false;
  const words=normalized.match(/\b[A-Za-z]+\b/g)??[];
- return words.length>=2&&(englishSentenceEnding.test(normalized)||(words.length>=8&&/[a-z]/.test(normalized)));
+ if(words.length<2)return false;
+ // 先保护含公司/机构/官方双语证照术语的英文段落，避免句末标点分支误删官方双语证书正文。
+ if(englishEntityTerms.test(normalized))return false;
+ if(englishSentenceEnding.test(normalized)){
+  if(englishTrailingAbbrev.test(normalized)||englishTrailingInitials.test(normalized))return false;
+  return true;
+ }
+ if(words.length>=8&&/[a-z]/.test(normalized)){
+  const rest=words.slice(1);
+  const capitalized=rest.filter(word=>/^[A-Z]/.test(word)).length;
+  if(capitalized/rest.length>=0.4)return false;
+  return true;
+ }
+ return false;
 }
 
 /** 一个结构字段视为一个段落；换行仍属于该段，表格逐单元格、列表逐项处理，保留ID和合并关系。 */

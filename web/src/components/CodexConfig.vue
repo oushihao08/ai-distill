@@ -85,15 +85,11 @@ onMounted(load);
 </script>
 
 <template><section class="surface-card p-16"><Column :gap="12">
- <Row x="between" wrap :gap="8"><Column :gap="4"><h2 class="section-title">Codex 凭证</h2><p class="text-xs text-muted">路径保存在本地数据库；凭证文件内容不会上传或展示。</p></Column><v-chip v-if="probe" color="success" size="small">已连通</v-chip><v-chip v-else-if="probeFailed" color="error" size="small">测试失败</v-chip></Row>
- <v-text-field v-model="path" density="compact" variant="outlined" hide-details label="Codex凭证目录或 auth.json 路径" placeholder="留空使用当前运行环境默认凭证" :disabled="loading||busy" @update:model-value="clearProbe" />
- <p class="text-xs text-muted">接受绝对路径或 ~/ 开头路径；填写 auth.json 时自动取其所在目录。</p>
- <Column class="border-t border-line-subtle pt-12" :gap="8">
-  <Column :gap="4"><h3 class="text-sm font-semibold">默认 Agent 模型（Codex / Antigravity）</h3><p class="text-xs text-muted">仅作为未单独设置模型的后续任务默认值；支持无前缀 Codex 模型或 agy: 前缀 Antigravity 模型。</p></Column>
-  <Row wrap :gap="12"><v-select v-if="drivers.length>1" v-model="selectedDriver" label="Agent 工具筛选" :items="driverItems" hide-details :disabled="loading||busy" /><v-combobox :return-object="false" v-model="model" label="默认模型" :items="modelItems" hide-details :disabled="loading||busy" @update:model-value="clearProbe" /><v-combobox :return-object="false" v-model="effort" label="默认推理强度" :items="effortItems" hide-details :disabled="loading||busy" @update:model-value="clearProbe" /></Row>
-  <p v-if="!loading&&!modelItems.length" class="text-xs text-warning">本机模型建议暂不可用，可直接输入模型和推理强度；实际可用性由执行时反馈。</p>
- </Column>
+ <Row x="between" wrap y="center" :gap="8"><h2 class="section-title">Codex 凭证与默认模型</h2><v-chip v-if="probe" color="success" size="small">已连通</v-chip><v-chip v-else-if="probeFailed" color="error" size="small">测试失败</v-chip></Row>
+ <v-text-field v-model="path" density="compact" variant="outlined" hide-details label="凭证目录或 auth.json 路径" placeholder="留空使用环境默认凭证" :disabled="loading||busy" @update:model-value="clearProbe" />
+ <Row wrap :gap="12"><v-select v-if="drivers.length>1" v-model="selectedDriver" label="Agent 工具" :items="driverItems" hide-details :disabled="loading||busy" /><v-combobox :return-object="false" v-model="model" label="默认模型" :items="modelItems" hide-details :disabled="loading||busy" @update:model-value="clearProbe" /><v-combobox :return-object="false" v-model="effort" label="推理强度" :items="effortItems" hide-details :disabled="loading||busy" @update:model-value="clearProbe" /></Row>
+ <p v-if="!loading&&!modelItems.length" class="text-xs text-warning">模型建议不可用，可直接输入。</p>
  <v-alert v-if="error" :type="probeFailed?'error':'warning'" density="compact">{{ error }}</v-alert>
- <p v-if="probe" class="text-sm text-success">连接正常 · {{ probe.model }} · 推理 {{ probe.reasoning_effort }} · {{ (probe.duration_ms/1000).toFixed(1) }} 秒</p>
- <Row x="between" wrap :gap="8"><span class="text-xs text-muted">{{ savedPath?'已配置自定义凭证目录':'使用运行环境默认凭证' }}</span><Row :gap="8"><v-btn size="small" :disabled="loading||busy||!changed||!canSaveDefaults" @click="save">保存设置</v-btn><v-btn size="small" color="primary" variant="flat" :loading="busy" :disabled="loading||busy||!canSaveDefaults" @click="test">保存并测试</v-btn></Row></Row>
+ <p v-if="probe" class="text-xs text-success">连接正常 · {{ probe.model }} · {{ probe.reasoning_effort }} · {{ (probe.duration_ms/1000).toFixed(1) }}s</p>
+ <Row x="between" wrap y="center" :gap="8"><span class="text-xs text-muted">{{ savedPath?'自定义凭证目录':'环境默认凭证' }}</span><Row :gap="8"><v-btn :disabled="loading||busy||!changed||!canSaveDefaults" @click="save">保存</v-btn><v-btn color="primary" variant="flat" :loading="busy" :disabled="loading||busy||!canSaveDefaults" @click="test">保存并测试</v-btn></Row></Row>
 </Column></section></template>

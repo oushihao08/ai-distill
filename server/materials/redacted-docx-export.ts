@@ -18,28 +18,28 @@ import {basename,dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import type {Pool,PoolClient} from 'pg';
 import {HTTPException} from 'hono/http-exception';
 import {redactionInputDigest} from './redaction-jobs';
-import {REDACTED_DOCX_RENDERER_VERSION,buildDocx,preparedTextDocument,type RedactedDocumentStructure} from '../document-generation/docx';
+import {REDACTED_DOCX_RENDERER_VERSION,buildDocx,docxContentSource,preparedTextDocument,type RedactedDocumentStructure} from '../document-generation/docx';
 import {documentBlocksToText} from './pdf';
 import {readQuestionMaterials,readQuestionMaterialsWithIndex,type QuestionMaterials,type QuestionMaterialsWithIndex} from '../question-materials';
-import {filterEnglishOnlyBlocks,filterEnglishOnlyText} from '../../shared/material-paragraph-filter';
-import {documentBlockFields} from '../../shared/prepared-structure';
 import {readLibraryBlob} from '../material-library/storage';
 import {imageDimensions} from '../material-library/image-candidates';
-import {isStandaloneNumberLine} from '../../shared/scan-noise';
+import {cleanScanNoisePages,isStandaloneNumberLine,purifyMaterialText} from '../../shared/scan-noise';
 
-/** 仅移除独占一行的模型包装；不删代码内容、行内标记或业务正文。 */
-function stripMaterialWrapperLines(text:string):string{
- return text.split(/(\r\n|\r|\n)/).map(line=>/^\s*(?:\[\/?(?:code|json|xml)\]|```(?:code|json|xml|markdown)?)\s*$/i.test(line)?'':line).join('');
-}
-/** 材料导出专属投影，不修改冻结来源；标准成果等非材料DOCX不应用这条过滤规则。 */
-export function filterMaterialDocxSource(source:string|RedactedDocumentStructure):string|RedactedDocumentStructure{
- return typeof source==='string'
-  ?stripMaterialWrapperLines(filterEnglishOnlyText(source)).split(/(\r\n|\r|\n)/).map(line=>isStandaloneNumberLine(line)?'':line).join('')
-  :{...source,pages:source.pages.map(page=>{
-   const blocks=filterEnglishOnlyBlocks(page.blocks).filter(block=>block.kind==='table'||block.kind==='list'||!isStandaloneNumberLine(block.text));
-   for(const block of blocks)for(const field of documentBlockFields(block))field.set(stripMaterialWrapperLines(field.text));
-   return{...page,blocks};
-  })};
+/** 材料导出专属投影，统一复用 shared/scan-noise.ts 清理规则（含 [code]/[json]/[xml] 与独占围栏行），不修改冻结来源；标准成果等非材料DOCX不应用这条过滤规则。 */
+export function filterMaterialDocxSource(source:string|RedactedDocumentStructure,preservePageText=false):string|RedactedDocumentStructure{
+ if(typeof source==='string'){
+  const purified=purifyMaterialText(source,{englishOnlyParagraphs:!preservePageText,stripAllFenceLines:true});
+  return preservePageText?purified:purified.split(/(\r\n|\r|\n)/).map(line=>isStandaloneNumberLine(line)?'':line).join('');
+ }
+ const cleaned=cleanScanNoisePages(
+  source.pages.map(page=>({file_id:'docx',page:page.page,blocks:page.blocks})),
+  {englishOnlyParagraphs:!preservePageText,stripAllFenceLines:true},
+ ).pages;
+ return{...source,pages:source.pages.map((page,idx)=>{
+  // 有来源页的证据中，独立金额、编号及外文单元格均可能是正文，preservePageText=true 时保留之，仅清除确定扫描与OCR噪声。
+  const blocks=cleaned[idx]!.blocks.filter(block=>preservePageText||block.kind==='table'||block.kind==='list'||!isStandaloneNumberLine(block.text));
+  return{...page,blocks};
+ })};
 }
 
 const digest=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -371,7 +371,7 @@ type VolumeInput = Pick<ExportContext, 'question_materials' | 'selected_material
  'prepared_documents' | 'materialDocuments' | 'materialMarkdown' | 'sourceOrder'>;
 
 /** 原附件只提供边界和顺序。受限快照只合并已选正文，绝不从全卷补页。 */
-export function sourceVolumeSections(input: VolumeInput) {
+export function sourceVolumeSections(input: VolumeInput, mode:'redacted'|'original'='redacted') {
  const manifest = input.question_materials?.snapshot_manifest;
  const members = manifest?.version === 4 ? manifest.member_markdowns : undefined;
  const scoped = manifest?.material_scope || members?.some((m: {material_scope?: unknown}) => m.material_scope);
@@ -393,17 +393,28 @@ export function sourceVolumeSections(input: VolumeInput) {
  const ids: string[] | undefined = manifest?.files?.map((file: {material_id: string}) => file.material_id) ?? input.sourceOrder;
  if (!ids?.length || new Set(ids).size !== ids.length || ids.length !== input.materialMarkdown.size)
   throw new HTTPException(409, {message:'冻结原附件顺序缺失或重复'});
- return ids.map(id => {
+ return ids.map((id, index) => {
   const markdown = input.materialMarkdown.get(id);
   if (markdown === undefined) throw new HTTPException(409, {message:'冻结原附件缺少对应正文'});
-  const document = input.materialDocuments.get(id)?.document ?? preparedTextDocument(markdown, id);
-  return {id, title:'案卷材料', document};
+  const frozen = input.materialDocuments.get(id)?.document;
+  const document = frozen ?? preparedTextDocument(markdown, id);
+  // 在合册重排页序前保留来源位置。禁止把整理片段或 Markdown 占位页当作来源页。
+  const sourcePageLabels = frozen && mode==='redacted'
+   ? frozen.pages.map(page => `来源卷${String(index+1).padStart(2,'0')} · 第${page.page}页`)
+   : undefined;
+  return {id, title:'案卷材料', document, sourcePageLabels};
  });
 }
 
 /** 项目布局选定后共用的纯导出计划；逐份直接使用正文，合并时才处理文书边界标题。 */
-export function planMaterialDocxExports(sections:ReadonlyArray<{id:string;title:string;duplicate_of?:string|null;document:RedactedDocumentStructure}>,layout:MaterialDocxLayout,mode:'redacted'|'original',includeHeadings=true){
- if(layout==='combined')return[{id:'combined-material',title:mode==='original'?'原文材料':'脱敏材料',filename:mode==='original'?'原文材料.docx':'脱敏材料.docx',document:combineMaterialSections(sections,includeHeadings)}];
+export function planMaterialDocxExports(sections:ReadonlyArray<{id:string;title:string;duplicate_of?:string|null;document:RedactedDocumentStructure;sourcePageLabels?:string[]}>,layout:MaterialDocxLayout,mode:'redacted'|'original',includeHeadings=true){
+ if(layout==='combined'){
+  const sourcePageLabels=sections.every(section=>section.sourcePageLabels)
+   ?sections.flatMap(section=>section.sourcePageLabels!):undefined;
+  return [{id:'combined-material',title:mode==='original'?'原文材料':'脱敏材料',
+   filename:mode==='original'?'原文材料.docx':'脱敏材料.docx',
+   document:combineMaterialSections(sections,includeHeadings),sourcePageLabels}];
+ }
  if(layout==='source')return sections.map((section,index)=>({
   ...section,filename:sections.length===1?'案卷材料.docx':`案卷材料-卷${String(index+1).padStart(2,'0')}.docx`,
  }));
@@ -476,7 +487,7 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
   const projectLayout=materialDocxLayout(context);
   const bySource=projectLayout==='source';
   const layout=options.deliveryLayout??(context.selected_materials&&!bySource?'separate':projectLayout);
-  const renderer=bySource?REDACTED_DOCX_RENDERER_VERSION+'-source-v1':REDACTED_DOCX_RENDERER_VERSION;
+  const renderer=bySource?REDACTED_DOCX_RENDERER_VERSION+'-source-v2':REDACTED_DOCX_RENDERER_VERSION;
   const originalsById=new Map(context.originals.map(item=>[item.id,item]));
   const frozenFiles=context.question_materials?.snapshot_manifest?.files;
   if(bySource && frozenFiles?.length){
@@ -491,7 +502,7 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
     return {id:material.id,title:fallbackSectionTitle(material,document,materialMode),document};
    });
   }
-  const sourceSections=bySource?sourceVolumeSections(context):documentSections();
+  const sourceSections=bySource?sourceVolumeSections(context,materialMode):documentSections();
   const exportItems=planMaterialDocxExports(sourceSections,layout,materialMode,!bySource).map(prepared=>({
    material:originalsById.get(prepared.id)??context.originals[0]!,prepared,
   }));
@@ -510,8 +521,9 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
    const filename=prepared.filename,docxPath=join(dirname(location.docxPath),filename),storagePath=location.storagePath.replace(/[^/]+$/,filename);
    const current=prior.find(row=>row.material_id===material.id&&row.storage_path===storagePath);
    const document_sha256=digest(JSON.stringify(prepared.document));
-   const source=filterMaterialDocxSource(prepared.document);
-   const contentHash=officeContentHash(source);
+   const {sourcePageLabels}=prepared;
+   const source=filterMaterialDocxSource(prepared.document,Boolean(sourcePageLabels));
+   const contentHash=officeContentHash(docxContentSource(source,sourcePageLabels));
    const key=digest(JSON.stringify([workflowId,materialMode,layout,prepared.id]));
    const last=previousByKey.get(key);
    const legacy=legacyMatches && current ? priorManifest?.materials.find(item=>
@@ -534,7 +546,7 @@ export async function exportCurrentMaterialDocx(pool:Pool,workflowId:string,stor
     ? {bytes:existing,office:previous} : undefined;
    const office=reuse?.office??nextOfficeVersion(contentHash,previous);
    const docx=reuse?.bytes??Buffer.from(await buildDocx(source,{
-    materialMath:true,attachment:{name:filename,role:'输入附件',version:office},
+    materialMath:true,sourcePageLabels,attachment:{name:filename,role:'输入附件',version:office},
    }));
    const sha256=digest(docx);
    if(!reuse)await installFile(docxPath,docx,sha256,changes);

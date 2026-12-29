@@ -86,7 +86,7 @@ const editingRepairStep = shallowRef<string | null>(null);
 const repairJsonDraft = shallowRef('');
 
 const sectionTitle = computed(
-  () => steps.value.find((s) => s.section_title)?.section_title ?? '项目专属质检、多路事务标定与返修诊断',
+  () => steps.value.find((s) => s.section_title)?.section_title ?? '项目专属步骤',
 );
 
 function presetsForStep(step: CustomStepView): PresetOption[] {

@@ -1,6 +1,8 @@
 # ai-distill
 
-豆包交付可选[本地附件复核](cli/README.md#附件复核)，复核库单独保存历史 DOCX、正文对照稿和核验报告。默认关闭。
+豆包普通、返修共用[私有作者登记与 Office 交付后处理](cli/README.md#作者与交付副本)。仅在本地封包显式指定 `--office-dir` 时启用，也可独立处理。作者库不进入出题上下文。标答署名、用途与内部批注由交付计划按件指定，实际改文对照稿仅进私有库。无须改写的 Office 件核验后保留源字节，案卷图像 PDF 合并和结构检查依赖 qpdf。
+
+豆包交付可选[本地附件复核](cli/README.md#附件复核)，复核库单独保存历史 DOCX、正文对照稿和核验报告。报告按件列明 Office 文件声明属性与实际正文变更记录。默认关闭。
 
 豆包法律普通与返修项目的标答附件按件记录[题版来源与实体生成时间](server/document-generation/README.md#逐件版本)，归档后用 `workflow delivery-package meta --workflow UUID --json` 核对。 自动导出件在应用字段记录生成工具，署名留空，分件来源时间仅存私有回执。
 
@@ -30,7 +32,7 @@ ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](
 
 ## 阅读入口
 
-豆包法律普通及返修项目共用第 8 步归档和飞书自动同步，分别按本期目标核对回执。步骤 4 同版保存完整文本标答和私有分件声明 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷，沿用项目布局（法律与返修默认按冻结原附件分卷，`--combined` 可合册）。新生成的材料 DOCX 与标答 DOCX/XLSX 按件追踪系统首建、内容修改、修订号和实际封装时间，相同版本校验后复用。详见[文件版本](server/document-generation/README.md#逐件版本)。也可离线交接（用 `feishu local-pack --public-only` 导出的隔离 `公开/`，证明材料置于 `公开/` 之外）。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，内部稿可用 `internal_review` 引用正文意见生成原生批注。归档 ZIP 供下载及飞书取件；九期原行返修走 `projects/豆包高经济价值/返修数据/submission-kit`（`--approved-manifests`）。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
+豆包法律普通及返修项目共用第 8 步归档和飞书自动同步，分别按本期目标核对回执。步骤 4 同版保存完整文本标答和私有分件声明 `reference_files`。送测用 [CLI](cli/README.md#豆包飞书交付) 的 `workflow public-input export` 仅导出题面和案卷，沿用项目布局（法律与返修默认按冻结原附件分卷，完整结构化脱敏卷保留来源页界，`--combined` 可合册）。新生成的材料 DOCX 与标答 DOCX/XLSX 按件追踪系统首建、内容修改、修订号和实际封装时间，相同版本校验后复用。详见[文件版本](server/document-generation/README.md#逐件版本)。也可离线交接（用 `feishu local-pack --public-only` 导出的隔离 `公开/`，证明材料置于 `公开/` 之外）。声明分件时，步骤 8 通过[跨项目公用函数](server/document-generation/README.md#标答文件)生成标答 DOCX、XLSX 和可选 PDF，内部稿可用 `internal_review` 引用正文意见生成原生批注。归档 ZIP 供下载及飞书取件；九期原行返修走 `projects/豆包高经济价值/返修数据/submission-kit`（`--approved-manifests`）。操作见[标答制作与交付](toolSkills/doubao-answer-review/references/标答制作与交付.md)。
 
 豆包法律普通与返修的飞书「输入附件」按题封成一个标准 ZIP。包内只放公开材料，15 MB 继续用于 PDF 分册。正式交付前核当期原创、脱敏与授权条件，见[交付质检](projects/豆包高经济价值/质检与评分规范/完备性与AI率检查规范.md#三ai-率检查与正式候选资格)。
 
@@ -60,7 +62,7 @@ ALE 专家法律新题由操作 Agent 在永久占用前[核实委托并选版](
 
 [材料库](http://127.0.0.1:3800/materials?view=bundles) 分基础材料包与组合材料包。按 [组合操作手册](toolSkills/material-bundle-composer/SKILL.md) 只读未脱敏原文选材，`library bundle compose` 输出 L3、L4、L4+ 等候选，`library bundle create` 固定库内原文组合，随后可整包化名。永久删除同时清除组合自己的脱敏和整理结果，基础包独立保留。私有清理未完成时用原 ID、原版本在任务所属执行端重放删除。需按序应用迁移 068、069 并更新服务与 Worker。[CLI 参数与输出](cli/README.md#bundle-compose)
 
-1. 新界面创建主项目下的 `library_v1` 期次。在全局材料库提交独立提取入库任务（054原子导入契约）。上传只建立任务与暂存文件，全部提取通过后才在一个事务写入正式包、版本、文件与正文；失败不新增正式材料数据。脱敏仍由用户单独派发。部署和兼容边界见材料库模块README。
+1. 新界面创建主项目下的 `library_v1` 期次。在全局材料库提交独立提取入库任务（054原子导入契约）。上传只建立任务与暂存文件，全部提取通过后才在一个事务写入正式包、版本、文件与正文；失败不新增正式材料数据。脱敏仍由用户单独派发。**统一材料纯净化**（唯一事实源 [`shared/scan-noise.ts`](shared/scan-noise.ts)）在**提取完**与**脱敏完**自动执行（并在步骤 4 非 `db_text` 锁定文本挂载与材料 DOCX/PDF 导出时兜底），同时可随时通过 `bun run ai-distill library purify` 主动对本地文件/目录或存量材料库包逐件调用。部署和兼容边界见材料库模块README。
 2. 每期的出题设置默认 `redacted`，也可显式使用 `original`。脱敏模式须选择成功可用的脱敏结果；原文模式须选择完整成功提取的版本。原文模式使用提取文字与结构，不把原始二进制直接交给模型。
 3. 本期材料加载关系保存选版与顺序；建题时可填写角色、场景、方向和标签。除从全局材料库选包建题外，期次还支持直接指定本机/仓库内材料目录或文件列表（`POST /api/projects/:id/direct-raw-questions` 的 `source_dir` / `file_paths` 或 CLI `project materials direct-question`）免云端提取秒级建题（`raw_passthrough`）。新题冻结所选来源与正文摘要，后续更换期次设置或材料版本不切换旧题来源。
 4. 题目按步骤 4 出题、可选项目隔离定制步骤（如反例门禁与 `formal_5` / `sample_3` / `formal_3models` 多模型标定组）、第 8 步归档推进。项目同时支持单目录 `skill/`、纯多垂类 `skills/<垂类>/` 及混合布局，所有项目单次或批量出题均可通过 `skill_path` 指定 Skill。本地 Worker 在本次选中的 Skill 目录启动作者，材料与产物按尝试隔离。出题使用本次冻结附件和项目有效 Skill；项目定制步骤中的被测 Agent 仅接收公开任务与工作区材料，绝不读取项目出题 Skill 或参考答案。
