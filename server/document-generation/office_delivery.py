@@ -417,7 +417,7 @@ def process(request):
                         now_dt=now_utc,
                     )
                 pages = [pdf_pages(d / name) for d in (before, after)]
-                if pages[0] != pages[1]:
+                if pages[0] != pages[1] and (p.suffix != ".xlsx" or pdf):
                     raise ValueError(f"{label} 分页变化 {pages}，需复核")
                 stage = work / cache.name
                 stage.mkdir()

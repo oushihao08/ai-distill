@@ -6,13 +6,39 @@
 
 `preflight_export.ts` 的核准清单和传统台账导出均可选 `--review-dir 私有复核库`。实际导出时复核输入分件和标答附件，跳过证明件。与 `--skip-pdf` 互斥，`--dry-run` 不写复核库。复核失败按导出错误处理，修复后换新导出目录，沿用原私有库。目录与依赖见 [CLI](../../../../cli/README.md#附件复核)。
 
-- [九期规则](../../README.md)禁止 AI 出题和 AI 脱敏。正式写入或续传前，按同一题版和实交附件核实专家原创、材料授权与脱敏方式。证明策略 `skip` 会保留远端旧证明，须核对旧件是否仍与本版对应。发现不对应时，按项目方补正指示处置。
+- [八、九期项目口径](../../README.md)允许 AI 出题和 AI 脱敏。写入或续传前按[逐题对账](../八九期题量与交付对账.md)核对表号、题号、题版、材料授权及原件与脱敏附件的对应关系。证明策略 `skip` 会保留远端旧证明，须核对旧件是否仍与本版对应。发现不对应时，按项目方补正指示处置。
 - 两条导出路径都用**新输出目录**。传统台账默认按脱敏分类逐份输出 `<文书名>.pdf`（无 15MB 分册、无 `001-` 前缀），显式 `--combined` 合并为单文件 `案卷材料.pdf`（`image` 分册流程已废弃），核准模式按原清单保留原生输入。每题 `input/` 继续保存分件，只有 `upload/输入附件-<ZIP SHA-256 前 16 位>.zip` 进入飞书输入列。ZIP 根目录平铺原文件，`ref/` 标答和 `proof/` 证明分别交到对应列。三列本次发送的附件合计按 2,000,000,000 字节封顶。单件 15 MB 约束仅用于核准输入默认值。
-- 私有账号清单的 `source_manifest_sha256` 是核准快照原摘要，传统路径取本次导出源配置摘要并保留工作流返回的 `question_material_origin`（缺失时为空）。`input_archive` 记录来源类型、按序成员及 ZIP 的名、字节数、SHA-256。`workflow_pdf` 可能是重排导出件，`approved_inputs` 表示核准快照提供的输入。来源类型和核准索引的 `source_type` 均不能单独证明原创或人工脱敏。
+- 私有账号清单的 `source_manifest_sha256` 是核准快照原摘要，传统路径取本次导出源配置摘要并保留工作流返回的 `question_material_origin`（缺失时为空）。`input_archive` 记录来源类型、按序成员及 ZIP 的名、字节数、SHA-256。`workflow_pdf` 可能是重排导出件，`approved_inputs` 表示核准快照提供的输入。来源类型和核准索引的 `source_type` 仅标识输入来源，脱敏方式查实际执行记录。
 - 逐题 `manifest_sha256` 绑定来源、ZIP 及标答和证明文件摘要，供提交、盲审、回账一致使用。旧账号清单仍按原分件与旧键续跑，不自动补传或覆盖已完成行。ZIP 上传等待最多约 10 分钟，超时后按原记录核对。网页核验范围仍限附件名。
 - 提交与回账各自重算 ZIP 交付摘要并核本地附件。ZIP 回账一律提供非空对象 `--receipt`，包括六七期旧台账。逐题 `marked_done` 要匹配表、题号、交付摘要及目标状态，整表 `verified_accounts` 要匹配账号、表、账号清单文件 SHA-256 和目标状态。仅有改状态记录或跳过部分行时，须先完成同版整表刷新核验再回账。
 - 实际重入同账号、同表、同版清单时，先撤销该表这一版的旧终核记录。仅完整刷新通过后恢复终核，失败时保留逐题标记供续核。整表已验证且直接跳过的续跑保留原回执。
 - 离线测试使用独立 ZIP 解压器检查成员顺序、大小及字节摘要，并在模拟页面核对分列上传与完成状态。真实飞书大文件接收、评测端解压与质检结果需单独核验。
+
+## v2.6 红队复审全闭环加固（`2026-12-31`）
+
+- **P0-1 多租户/跨 Profile 命名空间隔离**：`pack_direct_delivery_manifests.ts` 的 `qDir` 与 manifest 文件名（`account_<profile>_<name>_<title>.json`）纳入 `account_title`；`feishu_submit.mjs` 与 `sync_account_ledger.py` 的 `verified_accounts` / `verified_filled` 按 `profile_id::account_name::account_title` 主键隔离（仅在无冲突时镜像兼容旧 `account_name` 键）；`feishu_roster_scan.mjs` 的 `doneKey` 纳入 `profile_id` 与 `login`。
+- **P0-2 严格租户校验（拒绝空 `cur.title`）**：`feishu_submit.mjs`、`feishu_blind_audit.mjs`、`feishu_roster_scan.mjs` 对真实 DOM `{ name, title }` 返回值，在目标 `account_title` 非空时强制 `cur.title === targetTitle`；盲审补齐切号 3 次 hover 重试与 `ti > 0` 会话漂移复核，并输出 `account_title` / `verified_title`；`sync_account_ledger.py` 校验单账号 `--audit` 的 `verified_account` / `profile_id` / `verified_title`。
+- **P0-3 `fill_and_selfcheck` 表级跳过与按模式清核**：`fill_and_selfcheck` 全初态命中同版 `verified_filled` 时直接跳过；`validateInputArchive` 后移至表级跳过之后；重入时 `fill_and_selfcheck` 仅清 `verified_filled`，`mark_done` 仅清 `verified_accounts`，`fill_and_mark` 清两者。
+- **P0-4 回退门控**：`getAllowedInitialStatuses` 仅在显式 `job.allowRevertStatus === true` 或单题缺失 `expected_initial_status` 时采用 `job.expectedCurrentStatus` 覆盖；`.active_submit.json` 重置为无回退选项的安全 `fill_and_selfcheck` 模板。
+- **P0-5 适配器实扫与绑定强门禁**：`pack_direct_delivery_manifests.ts` 默认在非 `--dry-run` 时强制 `--live-roster`（仅显式 `--no-live-roster` 可豁免）；校验池题绑定 `profile_id`/`account_name`/`account_title` 非空且与实扫一致（不一致抛 `POOL_BINDING_LIVE_MISMATCH` 绝不静默覆盖）；非 `--dry-run` 下若存在 `pendingProof` / `missingPoolBinding` / `unmatchedLiveRoster` 返回退出码 `2`。
+- **P1/P2 加固**：`attOverflow` 改为仅检测可见非 `.attach-item-title` 的展开按钮（修复文件名误报）；`replaceAttachments` 删空检查前自动再展开折叠区一次；`saveState()` / `saveOut()` / 台账落盘均改用 tmp + `rename`/`os.replace` 原子写；`feishu_submit.mjs` 顶层 `catch` 落盘 `FATAL_ERROR`；`feishu_blind_audit.mjs` 支持 `expectedCompletion: "initial"`；`sync_account_ledger.py` 拒绝旧台账 `--stage filled`；`pack_direct_delivery_manifests.ts` 补查 `cp:lastModifiedBy`（`re.DOTALL` + `html.unescape`）、缺失/空作者与 PDF `/Author`（`pypdf` 可用时），将 `expected_fields` 摘要、`ref_digests`、`expected_protected_fields` 与 `expected_initial_status` 纳入 `bundleSha`，`sameAccountSimilarCases` 仅扫描 `prompt` 并覆盖常见案号前缀。
+
+## v2.5 `fill_and_selfcheck` 两阶段默认模式（`2026-12-31`）
+
+- **默认不点击 `返修完成`**：批量上传默认走 `mode: "fill_and_selfcheck"`（写完 6 文本 + `输入附件` ZIP + `标准答案-附件` + `AI证明材料` ZIP → 整页重载自检 → 落盘 `state.verified_filled` → 零心智盲审 `expectedCompletion: "待返修"` → `sync_account_ledger.py --stage filled` 记为 `已上传待改完成`）。仅获明确指令后，再执行 `mode: "mark_done"` + 终态盲审 + `--stage marked_done` 转为 `已提交飞书`。
+- **回退修复**：`getAllowedInitialStatuses` 改为显式 `job.expectedCurrentStatus` 优先（支持从 `返修完成` 安全回退为 `待返修`）。
+- **适配器修复**：`pack_direct_delivery_manifests.ts` 显式覆盖每张表的 `tables[].profile_id` 为账号真实 Profile，新增 `sameAccountSimilarCases` 同账号同源案号尾号告警，并输出 `anchor_check.json` 锚点核对表。
+
+## v2.4 全量加固与零重渲直接交付适配（`2026-12-31`）
+
+- **补齐 `B8` 表坐标（线上 DOM 探针实测）**：`XPKxbZ2o2aidWesCWf7cAuuOnHh / tblnmosQGIls2pCm`（侧栏 `1226一次质检结果表`，下拉允许 `未完成 / 已完成 / 待返修 / 返修完成 / 放弃返修`，默认 `返修完成`，证明列长名 `AI证明材料（返修时可提供对应数据原始资料截图）`）。
+- **零重渲直接交付包适配器 `pack_direct_delivery_manifests.ts`**：直接校验并解包已验收 `*-直接交付包.zip` + `*-AI证明材料.zip` → `submission-kit` v3 manifest（不重跑 LibreOffice/PDF）；强制全题必带 AI 证明（缺件进 `pendingProof` 绝不静默跳过）；池题强制 1:1 `pool_binding_plan.json` 与 `core.xml` `dc:creator` 署名一致；产出普通单链接文件并对齐 `input-zip-v1` 摘要契约。
+- **P0/P1 全链路加固（4 个浏览器脚本 + `sync_account_ledger.py`）**：
+  - 严格精确匹配 `name + title + status===0`（删除静默无租户降级），实测读取 `._pp-panel-name` / `._pp-panel-tenant-name`；升级盲审/终验头像选择器并删除 `feishu_submit.mjs` 点击「切换账号」；跨 Profile 混跑硬拦截；多表每表复核会话；
+  - `feishu_roster_scan.mjs` 补采保护列、证明列名与既有附件、子表名、`NO_PERMISSION` vs `EMPTY_TABLE` 及首行下拉枚举，`drawer_scan` 撞上限抛 `DRAWER_SCAN_TRUNCATED`；
+  - `feishu_submit.mjs` 贯通 5 处 `expected_initial_status` + 写前/改态前质检列硬拦截；附件区先展开折叠 → 删旧 → 硬断言 `0` 残留 → 精准点 `.b-collapsed-attach-editor__plus/.btn` → `/\.zip$/i` 600s 超时 → 可见 loading → NFC 比对 → 逐列断点不重传；流式写日志、默认 `finishSpace: true`；盲审 `attOverflow` 展开后仍溢出必判 `FAIL`；
+  - 最优提速：`fastMode: true` 默认 `chunkSize=12000`，`fill_and_mark` 合并为「1 次重载内先全量核对通过再当场改态 + 第 2 次重载终核」；
+  - `sync_account_ledger.py` 纳入 `B8` 至独立台账表集合，允许起始状态补入 `已上传飞书_状态回退待返修` 与 `阻塞待处理`，并校验 `verified_accounts` 中的 `profile_id` / `account_title`。
 
 ## v2.3 九期核准单源与安全加固增量（`2026-12-27`）
 

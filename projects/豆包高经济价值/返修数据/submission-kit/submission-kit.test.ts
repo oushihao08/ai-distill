@@ -285,7 +285,8 @@ async function runKitScript(fileName: string, env: Record<string, string>, mockT
 
 describe('E3-1 选表、精确状态枚举与 B9 目标状态保护', () => {
   test('inferTableKey 拒绝未知期次默认落 B7/C7，显式识别 B9/C9C1/C9C2，兼容七期 tblu18QtZqY9xoSF 并拒绝空来源猜 C7C1', () => {
-    expect(inferTableKey({ static: { 归属端: 'B端', 所属期次: '第八期' } })).toBeNull();
+    expect(inferTableKey({ static: { 归属端: 'B端', 所属期次: '第八期' } })).toBe('B8');
+    expect(inferTableKey({ static: { 归属端: 'B端', 所属期次: '第十期' } })).toBeNull();
     expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第九期', 飞书来源表: '' } })).toBeNull();
     expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第七期', 飞书来源表: '' } })).toBeNull();
     expect(inferTableKey({ static: { 归属端: 'C端', 所属期次: '第七期', 飞书来源表: 'tblu18QtZqY9xoSF(第七期返修)' } })).toBe('C7C1');
@@ -1217,6 +1218,374 @@ describe('E3-3 & E3-4 feishu_submit 与 feishu_blind_audit 真实脚本沙盒回
       expect(finalState.recovery[rkB].attachments['输入附件'].status).toBe('uploaded');
       expect(recRows[0].selects['题目是否完成']).toBe('返修完成');
       expect(recRows[1].selects['题目是否完成']).toBe('返修完成');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('v2.4 加固回归：跨 Profile 混跑拦截、删旧未净拦截、attOverflow 判 FAIL、初态+质检列拦截与直接交付包端到端闭环', async () => {
+    const { packDirectDeliveryManifests } = await import('./pack_direct_delivery_manifests');
+    const root = await mkdtemp(join(tmpdir(), 'kit-v24-'));
+    try {
+      // 1) 跨 Profile 混跑硬拦截
+      const mP1 = join(root, 'p1.json');
+      const mP3 = join(root, 'p3.json');
+      await writeFile(mP1, JSON.stringify({ profile_id: 'Profile 1', account_name: 'A', tables: [] }));
+      await writeFile(mP3, JSON.stringify({ profile_id: 'Profile 3', account_name: 'B', tables: [] }));
+      const cfgCross = join(root, 'cfg_cross.json');
+      await writeFile(cfgCross, JSON.stringify({ accountManifestPaths: [mP1, mP3], mode: 'fill_and_mark', spaceName: 'x' }));
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cfgCross }, async () => ({
+        page: () => makeStatefulMockPage([]), finish: async () => {},
+      }))).rejects.toThrow('CROSS_PROFILE_FORBIDDEN');
+      const cfgAuditCross = join(root, 'cfg_audit_cross.json');
+      await writeFile(cfgAuditCross, JSON.stringify({ accountManifestPaths: [mP1, mP3], spaceName: 'x', outPath: join(root, 'a.json') }));
+      await expect(runKitScript('feishu_blind_audit.mjs', { FEISHU_AUDIT_CONFIG: cfgAuditCross }, async () => ({
+        page: () => makeStatefulMockPage([]), finish: async () => {},
+      }))).rejects.toThrow('CROSS_PROFILE_FORBIDDEN');
+
+      // 2) 直接交付包 + AI证明材料 ZIP -> 零重渲适配器 -> feishu_submit 沙盒 fill_and_mark -> sync_account_ledger 端到端闭环
+      const pyScript = `
+import hashlib, io, json, os, sys, zipfile
+root = sys.argv[1]
+inner_buf = io.BytesIO()
+with zipfile.ZipFile(inner_buf, 'w') as iz:
+    iz.writestr('卷一.pdf', b'%PDF-1.4 sample')
+in_bytes = inner_buf.getvalue()
+in_sha = hashlib.sha256(in_bytes).hexdigest()
+in_name = f'输入附件-{in_sha[:16]}.zip'
+
+dzip = os.path.join(root, 'BGJ8xpert9001-测试律师-直接交付包.zip')
+fields = {
+    '任务名称': 'v24端到端测试题',
+    '任务类型': '执行审查',
+    'prompt': '请审查',
+    '考点rubric': '考点1',
+    '作答思路': '思路1',
+    '标准答案-文本': '答案1',
+}
+with zipfile.ZipFile(dzip, 'w') as z:
+    z.writestr(f'输入附件/{in_name}', in_bytes)
+    z.writestr('标准答案-附件/标答.pdf', b'%PDF-1.4 ref')
+    z.writestr('飞书文本字段.json', json.dumps(fields, ensure_ascii=False))
+
+p_inner = io.BytesIO()
+with zipfile.ZipFile(p_inner, 'w') as pz:
+    pz.writestr('AI证明材料（返修时提供对应数据原始资料截图）/01_卷一_第001页.jpg', b'\\xff\\xd8\\xff\\xe0jpg')
+p_outer = os.path.join(root, 'batch-proof.zip')
+with zipfile.ZipFile(p_outer, 'w') as oz:
+    oz.writestr('batch/BGJ8xpert9001-测试律师/AI证明材料（返修时提供对应数据原始资料截图）.zip', p_inner.getvalue())
+print(json.dumps({'dzip': dzip, 'p_outer': p_outer, 'in_name': in_name}))
+`;
+      const built = JSON.parse(spawnSync('python3', ['-I', '-B', '-c', pyScript, root], { encoding: 'utf8' }).stdout);
+      const rosterPath = join(root, 'roster.json');
+      await writeFile(rosterPath, JSON.stringify([{
+        profile_id: 'Profile 6',
+        table_id: 'B8',
+        real: '测试律师',
+        login: '陈媛媛',
+        title: '豆包账号',
+        access_status: 'OK',
+        rows: [{
+          qid: 'BGJ8xpert9001',
+          recordId: 'rec9001',
+          done: '已完成',
+          passStatus: '完备性不通过',
+          protectedFields: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '' },
+          proofFieldName: PROOF_FIELD_LONG_NAME,
+        }],
+      }]));
+      const outDir = join(root, 'packed_out');
+      const packSum = packDirectDeliveryManifests({
+        deliveryZips: [built.dzip],
+        proofZips: [built.p_outer],
+        liveRosterPath: rosterPath,
+        outDir,
+      });
+      expect(packSum.readyCount).toBe(1);
+      expect(packSum.pendingProof).toEqual([]);
+      const manifestPath = packSum.accounts[0].manifest_path!;
+      const manifestObj = JSON.parse(await readFile(manifestPath, 'utf8'));
+      const item = manifestObj.tables[0].items[0];
+      expect(manifestObj.tables[0].profile_id).toBe('Profile 6');
+      expect(item.expected_initial_status).toBe('已完成');
+      expect(item.expected_proof_policy).toBe('replace');
+      expect(existsSync(packSum.anchorCheckPath)).toBe(true);
+
+      // 跑 feishu_submit 沙盒 fill_and_mark（验证初态=已完成+质检列=完备性不通过可放行，且改态为 返修完成）
+      const statePath = join(root, 'state_v24.json');
+      const cfgRun = join(root, 'cfg_v24.json');
+      await writeFile(cfgRun, JSON.stringify({
+        accountManifestPath: manifestPath,
+        mode: 'fill_and_mark',
+        fastMode: true,
+        resume: true,
+        spaceName: 'v24',
+        createSpace: true,
+        finishSpace: true,
+        statePath,
+      }));
+      const mockRow = {
+        qid: 'BGJ8xpert9001',
+        fieldNames: ['题目ID', '任务名称', '任务类型', 'prompt', '考点rubric', '作答思路', '标准答案-文本', '输入附件', '标准答案-附件', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成', '1226题目状态'],
+        texts: { 任务名称: 'old', 任务类型: 'old', prompt: 'old', 考点rubric: 'old', 作答思路: 'old', '标准答案-文本': 'old' },
+        atts: { 输入附件: ['old.pdf'], '标准答案-附件': [], [PROOF_FIELD_LONG_NAME]: [] },
+        selects: { 二级行业: '诉讼与仲裁', L1职业簇: '法律与合规', L2职业: '', 题目是否完成: '已完成', '1226题目状态': '完备性不通过' },
+      };
+      const v24Page = makeStatefulMockPage([mockRow]);
+      const origEval = v24Page.evaluate;
+      v24Page.evaluate = async (fn: any, arg: any) => {
+        const res = await origEval(fn, arg);
+        if (res && typeof res === 'object' && 'selects' in res && 'fieldNames' in res) {
+          return { ...res, passField: '1226题目状态', passStatus: mockRow.selects['1226题目状态'] };
+        }
+        return res;
+      };
+      await runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cfgRun }, async () => ({
+        page: () => v24Page, finish: async () => {},
+      }));
+      expect(mockRow.selects['题目是否完成']).toBe('返修完成');
+
+      // 跑 sync_account_ledger.py 跨语言核账（含终态 audit.json）
+      const ledgerPath = join(root, 'b8_ledger.json');
+      const auditPath = join(root, 'final_audit.json');
+      await writeFile(ledgerPath, JSON.stringify({
+        records: [{ table_id: 'B8', qid: 'BGJ8xpert9001', record_id: 'rec9001', exec_status: '已上传飞书_状态回退待返修' }],
+      }));
+      await writeFile(auditPath, JSON.stringify({
+        tables: [{
+          table_id: 'B8',
+          comparisons: [{ qid: 'BGJ8xpert9001', status: 'PASS', manifest_sha256: item.manifest_sha256, expectedDone: '返修完成' }],
+        }],
+      }));
+      const syncRes = spawnSync('python3', ['-I', '-B', join(KIT_DIR, 'sync_account_ledger.py'),
+        '--manifest', manifestPath, '--ledger', ledgerPath, '--receipt', statePath, '--audit', auditPath, '--auditor-id', 'aud-v24', '--done-status-map', 'B8=返修完成',
+      ], { encoding: 'utf8' });
+      if (syncRes.status !== 0) throw new Error(syncRes.stdout + syncRes.stderr);
+      expect(JSON.parse(await readFile(ledgerPath, 'utf8')).records[0].exec_status).toBe('已提交飞书');
+
+      // 3) 质检列为 "题目通过" 时即使初态符合也必须硬拦截
+      mockRow.selects['题目是否完成'] = '已完成';
+      mockRow.selects['1226题目状态'] = '题目通过';
+      const cfgBlocked = join(root, 'cfg_blocked.json');
+      await writeFile(cfgBlocked, JSON.stringify({
+        accountManifestPath: manifestPath,
+        mode: 'fill_and_mark',
+        fastMode: true,
+        resume: false,
+        spaceName: 'v24b',
+        createSpace: true,
+        finishSpace: true,
+        statePath: join(root, 'state_blocked.json'),
+      }));
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cfgBlocked }, async () => ({
+        page: () => v24Page, finish: async () => {},
+      }))).rejects.toThrow('REFUSE TO EDIT PASSED ROW');
+
+      // 4) 缺失证明 ZIP 的题目必须进 pendingProof，绝不静默跳过
+      const dryNoProof = packDirectDeliveryManifests({
+        deliveryZips: [built.dzip],
+        proofZips: [],
+        liveRosterPath: rosterPath,
+        outDir: join(root, 'unused'),
+        dryRun: true,
+      });
+      expect(dryNoProof.readyCount).toBe(0);
+      expect(dryNoProof.pendingProof).toEqual(['BGJ8xpert9001-测试律师']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('v2.6 红队加固回归：多租户命名空间、空 title 拒绝、fill_and_selfcheck 跳过与按模式清核、allowRevertStatus 门控、池绑定与作者校验、blind_audit initial', async () => {
+    const { packDirectDeliveryManifests } = await import('./pack_direct_delivery_manifests');
+    const root = await mkdtemp(join(tmpdir(), 'kit-v26-'));
+    try {
+      const inFile = join(root, '案卷.docx');
+      await writeFile(inFile, VALID_DOCX);
+      const expectedTexts = {
+        任务名称: 'T26', 任务类型: '执行审查', prompt: 'P26', 考点rubric: 'R26', 作答思路: 'A26', '标准答案-文本': 'S26',
+      };
+      const fieldNames = ['题目ID', '任务名称', '任务类型', 'prompt', '考点rubric', '作答思路', '标准答案-文本', '输入附件', '标准答案-附件', PROOF_FIELD_LONG_NAME, '二级行业', 'L1职业簇', 'L2职业', '题目是否完成'];
+
+      // 1) feishu_submit 拒绝真实 DOM 对象空 title（targetTitle='豆包账号'）
+      const mObj = join(root, 'm_obj.json');
+      const sObj = join(root, 's_obj.json');
+      const cObj = join(root, 'c_obj.json');
+      await writeFile(mObj, JSON.stringify({
+        profile_id: 'Profile 3',
+        account_name: 'EGW-九盈-谢德武',
+        account_title: '豆包账号',
+        tables: [{
+          table_id: 'B8',
+          target_url: 'https://example.invalid/b8',
+          sidebar_table_name: 'B8',
+          locate_mode: 'drawer_scan',
+          done_status: '返修完成',
+          items: [{
+            qid: 'BGJ8xpert1',
+            manifest_sha256: '1'.repeat(64),
+            expected_fields: expectedTexts,
+            expected_input_files: [{ name: '案卷.docx', path: inFile, sha256: sha256Hex(VALID_DOCX) }],
+            expected_protected_fields: { 二级行业: '', L1职业簇: '', L2职业: '' },
+            expected_initial_status: '已完成',
+          }],
+        }],
+      }));
+      await writeFile(cObj, JSON.stringify({
+        accountManifestPath: mObj, mode: 'fill_and_selfcheck', fastMode: true, resume: true, spaceName: 'v26a', createSpace: true, finishSpace: true, statePath: sObj,
+      }));
+      const emptyTitlePage = makeStatefulMockPage([{
+        qid: 'BGJ8xpert1', fieldNames, texts: expectedTexts, atts: { 输入附件: ['案卷.docx'], '标准答案-附件': [] }, selects: { 二级行业: '', L1职业簇: '', L2职业: '', 题目是否完成: '已完成' },
+      }]);
+      const origEval1 = emptyTitlePage.evaluate;
+      emptyTitlePage.evaluate = async (fn: any, arg: any) => {
+        if (String(fn).includes('切换账号') && String(fn).includes('popover')) return { name: 'EGW-九盈-谢德武', title: '' };
+        return origEval1(fn, arg);
+      };
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cObj }, async () => ({
+        page: () => emptyTitlePage, finish: async () => {},
+      }))).rejects.toThrow('Switch menu item missing');
+
+      // 2) fill_and_selfcheck 表级跳过（命中 scoped verified_filled）；mark_done 重入仅清 verified_accounts 不清 verified_filled
+      const mObjSha = sha256Hex(await readFile(mObj));
+      const scopedKey = 'Profile 3::EGW-九盈-谢德武::豆包账号';
+      await writeFile(sObj, JSON.stringify({
+        filled: {},
+        marked_done: {},
+        verified_filled: {
+          [scopedKey]: { [`B8@${mObjSha}@已完成`]: { manifest_sha256: mObjSha, target_status: '已完成', profile_id: 'Profile 3', account_title: '豆包账号' } },
+        },
+        verified_accounts: {
+          [scopedKey]: { [`B8@${mObjSha}@返修完成`]: { manifest_sha256: mObjSha, target_status: '返修完成', profile_id: 'Profile 3', account_title: '豆包账号' } },
+        },
+        recovery: {},
+      }));
+      const skipLogs = await runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cObj }, async () => ({
+        page: () => emptyTitlePage, finish: async () => {},
+      }));
+      expect(skipLogs.some(l => l.includes('SKIP VERIFIED FILLED'))).toBe(true);
+
+      // 3) allowRevertStatus 未开启时，job.expectedCurrentStatus 不能放宽单题 expected_initial_status
+      await writeFile(cObj, JSON.stringify({
+        accountManifestPath: mObj, mode: 'mark_done', doneStatus: '待返修', expectedCurrentStatus: ['返修完成', '已完成'], fastMode: true, resume: true, spaceName: 'v26b', createSpace: true, finishSpace: true, statePath: sObj,
+      }));
+      const wrongStatusPage = makeStatefulMockPage([{
+        qid: 'BGJ8xpert1', fieldNames, texts: expectedTexts, atts: { 输入附件: ['案卷.docx'], '标准答案-附件': [] }, selects: { 二级行业: '', L1职业簇: '', L2职业: '', 题目是否完成: '返修完成' },
+      }]);
+      const origEval2 = wrongStatusPage.evaluate;
+      wrongStatusPage.evaluate = async (fn: any, arg: any) => {
+        if (String(fn).includes('切换账号') && String(fn).includes('popover')) return { name: 'EGW-九盈-谢德武', title: '豆包账号' };
+        return origEval2(fn, arg);
+      };
+      await expect(runKitScript('feishu_submit.mjs', { FEISHU_SUBMIT_CONFIG: cObj }, async () => ({
+        page: () => wrongStatusPage, finish: async () => {},
+      }))).rejects.toThrow('PRE_MARK_CONTENT_MISMATCH');
+      const stateAfterMarkFail = JSON.parse(await readFile(sObj, 'utf8'));
+      expect(stateAfterMarkFail.verified_accounts[scopedKey][`B8@${mObjSha}@返修完成`]).toBeUndefined();
+      expect(stateAfterMarkFail.verified_filled[scopedKey][`B8@${mObjSha}@已完成`]).toBeDefined();
+
+      // 4) blind_audit expectedCompletion="initial" 取单题初态并输出 account_title / verified_title
+      const auditOut = join(root, 'audit_v26.json');
+      const auditCfg = join(root, 'audit_cfg_v26.json');
+      await writeFile(auditCfg, JSON.stringify({ accountManifestPath: mObj, spaceName: 'aud26', expectedCompletion: 'initial', outPath: auditOut }));
+      const auditPage = makeMockPage({
+        qid: 'BGJ8xpert1', fieldNames, texts: expectedTexts, atts: { 输入附件: ['案卷.docx'], '标准答案-附件': [] }, selects: { 二级行业: '', L1职业簇: '', L2职业: '', 题目是否完成: '已完成' },
+      });
+      const origEval3 = auditPage.evaluate.bind(auditPage);
+      auditPage.evaluate = async (fn: any, arg: any) => {
+        const s = String(fn);
+        if (s.includes('切换账号') && s.includes('popover')) return { name: 'EGW-九盈-谢德武', title: '豆包账号' };
+        if (s.includes('btns[btns.length - 1]') && s.includes('btns[0]')) return { ok: false };
+        return origEval3(fn, arg);
+      };
+      await runKitScript('feishu_blind_audit.mjs', { FEISHU_AUDIT_CONFIG: auditCfg }, async () => ({
+        page: () => auditPage, finish: async () => {},
+      }));
+      const auditRep = JSON.parse(await readFile(auditOut, 'utf8'));
+      expect(auditRep.account_title).toBe('豆包账号');
+      expect(auditRep.verified_title).toBe('豆包账号');
+      expect(auditRep.tables[0].comparisons[0].status).toBe('PASS');
+      expect(auditRep.tables[0].comparisons[0].expectedDone).toBe('已完成');
+
+      // 5) pack_direct_delivery_manifests: 命名空间含 account_title、池绑定与实扫冲突抛错、cp:lastModifiedBy/空 dc:creator 拦截、prompt 同源案号识别
+      const pyBuildPool = `
+import hashlib, io, json, os, sys, zipfile
+root = sys.argv[1]
+def make_zip(prefix, prompt_text, creator, last_mod):
+    inner_buf = io.BytesIO()
+    with zipfile.ZipFile(inner_buf, 'w') as iz:
+        iz.writestr('卷一.pdf', b'%PDF-1.4 p')
+    in_bytes = inner_buf.getvalue()
+    in_sha = hashlib.sha256(in_bytes).hexdigest()
+    in_name = f'输入附件-{in_sha[:16]}.zip'
+    doc_buf = io.BytesIO()
+    with zipfile.ZipFile(doc_buf, 'w') as dz:
+        core = f'<cp:coreProperties><dc:creator>{creator}</dc:creator><cp:lastModifiedBy>{last_mod}</cp:lastModifiedBy></cp:coreProperties>'
+        dz.writestr('docProps/core.xml', core.encode('utf-8'))
+    dzip = os.path.join(root, f'{prefix}-直接交付包.zip')
+    fields = {'任务名称': '池题', '任务类型': '执行审查', 'prompt': prompt_text, '考点rubric': 'R', '作答思路': 'A', '标准答案-文本': 'S'}
+    with zipfile.ZipFile(dzip, 'w') as z:
+        z.writestr(f'输入附件/{in_name}', in_bytes)
+        z.writestr('标准答案-附件/意见.docx', doc_buf.getvalue())
+        z.writestr('飞书文本字段.json', json.dumps(fields, ensure_ascii=False))
+    return dzip
+
+p_outer = os.path.join(root, 'pool-proof.zip')
+with zipfile.ZipFile(p_outer, 'w') as oz:
+    for pfx in ('P9池001', 'P9池002', 'P9池003'):
+        pi = io.BytesIO()
+        with zipfile.ZipFile(pi, 'w') as pz:
+            pz.writestr('AI证明材料/01.jpg', b'\\xff\\xd8\\xff\\xe0jpg')
+        oz.writestr(f'b/{pfx}/AI证明材料.zip', pi.getvalue())
+
+z1 = make_zip('P9池001', '涉及执异1234号', '甲', '甲')
+z2 = make_zip('P9池002', '涉及执异1234号', '甲', '甲')
+z3 = make_zip('P9池003', '普通案件', '甲', '错人')
+print(json.dumps({'z1': z1, 'z2': z2, 'z3': z3, 'p_outer': p_outer}))
+`;
+      const pb = JSON.parse(spawnSync('python3', ['-I', '-B', '-c', pyBuildPool, root], { encoding: 'utf8' }).stdout);
+      const bindingPath = join(root, 'bindings.json');
+      await writeFile(bindingPath, JSON.stringify([
+        { pool_prefix: 'P9池001', profile_id: 'Profile 6', account_name: 'EGW-博坤-甲', account_title: '豆包账号', ledger_account_name: '甲', real_name: '甲', table_id: 'B9', qid: 'BGJ9xpert1' },
+        { pool_prefix: 'P9池002', profile_id: 'Profile 6', account_name: 'EGW-博坤-甲', account_title: '豆包账号', ledger_account_name: '甲', real_name: '甲', table_id: 'B9', qid: 'BGJ9xpert2' },
+        { pool_prefix: 'P9池003', profile_id: 'Profile 6', account_name: 'EGW-博坤-甲', account_title: '豆包账号', ledger_account_name: '甲', real_name: '甲', table_id: 'B9', qid: 'BGJ9xpert3' },
+      ]));
+      const rosterOk = join(root, 'roster_ok.json');
+      await writeFile(rosterOk, JSON.stringify([{
+        profile_id: 'Profile 6', table_id: 'B9', real: '甲', login: 'EGW-博坤-甲', title: '豆包账号', access_status: 'OK',
+        rows: [
+          { qid: 'BGJ9xpert1', done: '待返修', passStatus: 'AI率不通过', protectedFields: { 二级行业: '', L1职业簇: '', L2职业: '' } },
+          { qid: 'BGJ9xpert2', done: '待返修', passStatus: 'AI率不通过', protectedFields: { 二级行业: '', L1职业簇: '', L2职业: '' } },
+          { qid: 'BGJ9xpert3', done: '待返修', passStatus: 'AI率不通过', protectedFields: { 二级行业: '', L1职业簇: '', L2职业: '' } },
+        ],
+      }]));
+      const poolSum = packDirectDeliveryManifests({
+        deliveryZips: [pb.z1, pb.z2, pb.z3],
+        proofZips: [pb.p_outer],
+        poolBindingPath: bindingPath,
+        liveRosterPath: rosterOk,
+        outDir: join(root, 'pool_out'),
+      });
+      expect(poolSum.readyCount).toBe(2);
+      expect(poolSum.authorMismatches).toHaveLength(1);
+      expect(poolSum.authorMismatches[0].creators[0]).toContain('cp:lastModifiedBy=错人');
+      expect(poolSum.sameAccountSimilarCases).toHaveLength(1);
+      expect(poolSum.sameAccountSimilarCases[0].reason).toContain('执异1234号');
+      expect(poolSum.accounts[0].manifest_path).toContain('account_Profile_6_EGW-博坤-甲_豆包账号.json');
+
+      const rosterBad = join(root, 'roster_bad.json');
+      await writeFile(rosterBad, JSON.stringify([{
+        profile_id: 'Profile 5', table_id: 'B9', real: '甲', login: 'EGW-博坤-甲', title: '其他租户', access_status: 'OK',
+        rows: [{ qid: 'BGJ9xpert1', done: '待返修', passStatus: 'AI率不通过', protectedFields: { 二级行业: '', L1职业簇: '', L2职业: '' } }],
+      }]));
+      expect(() => packDirectDeliveryManifests({
+        deliveryZips: [pb.z1],
+        proofZips: [pb.p_outer],
+        poolBindingPath: bindingPath,
+        liveRosterPath: rosterBad,
+        outDir: join(root, 'pool_bad'),
+        dryRun: true,
+      })).toThrow('POOL_BINDING_LIVE_MISMATCH');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

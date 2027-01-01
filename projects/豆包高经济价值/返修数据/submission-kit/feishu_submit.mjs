@@ -10,9 +10,27 @@ const crypto = await import("node:crypto");
 
 const PROOF_FIELD_LONG_NAME = "AI证明材料（返修时可提供对应数据原始资料截图）";
 const PROOF_FIELD_NAMES = [PROOF_FIELD_LONG_NAME, "AI证明材料"];
+const PASS_FIELD_NAMES = ["1226题目通过状态", "1226题目状态", "1226质检结果", "题目通过状态", "1226一次质检结果", "是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"];
+const PASS_STATUSES = new Set(["题目通过", "一次通过", "通过"]);
+const REPAIRABLE_STATUSES = new Set([
+  "AI率不通过",
+  "难度不通过",
+  "完备性不通过",
+  "完备性和AI率都不通过",
+  "AI率和完备性都不通过",
+  "AI率不通过（需返修）",
+  "AI率不通过（待返修）",
+  "难度不通过（需返修）",
+  "完备不通过（需返修）",
+  "难度不合格需返修",
+  "难度不足待返修",
+  "完备性不通过（待返修）",
+  "FDE完备不通过（待返修）",
+]);
 const ALLOWED_DONE_STATUS_BY_TABLE = {
   B6: ["未完成", "已完成", "待返修", "废弃", "放弃返修"],
   B7: ["未完成", "已完成", "待返修", "返修完成", "修改中"],
+  B8: ["未完成", "已完成", "待返修", "返修完成", "放弃返修"],
   B9: ["未完成", "已完成", "待返修", "返修完成"],
   C6C1: ["未完成", "已完成", "待返修", "返修完成"],
   C7C1: ["未完成", "已完成", "待返修", "返修完成"],
@@ -23,7 +41,99 @@ const ALLOWED_DONE_STATUS_BY_TABLE = {
   C9C2: ["未完成", "已完成", "待返修", "返修完成"],
 };
 const VERIFICATION_SCOPE_NOTE = "browser_attachment_names_only_not_remote_bytes_sha256";
+const nfc = s => String(s ?? "").normalize("NFC");
 const sha256Hex = buf => crypto.createHash("sha256").update(buf).digest("hex");
+const getExpectedInitialStatus = (it, jobCfg) => {
+  const fromItem = String(it?.expected_initial_status || "").trim();
+  if (fromItem) return fromItem;
+  if (Array.isArray(jobCfg?.expectedCurrentStatus) && jobCfg.expectedCurrentStatus.length > 0) {
+    return String(jobCfg.expectedCurrentStatus[0] || "待返修").trim();
+  }
+  return String(jobCfg?.expectedCurrentStatus || "待返修").trim();
+};
+const getAllowedInitialStatuses = (it, jobCfg) => {
+  // 仅在显式开启 allowRevertStatus=true 或单题无 expected_initial_status 时才采用 job.expectedCurrentStatus 覆盖
+  const fromItem = String(it?.expected_initial_status || "").trim();
+  const useJobOverride = jobCfg?.allowRevertStatus === true || !fromItem;
+  if (useJobOverride) {
+    if (Array.isArray(jobCfg?.expectedCurrentStatus) && jobCfg.expectedCurrentStatus.length > 0) {
+      return jobCfg.expectedCurrentStatus.map(x => String(x || "").trim()).filter(Boolean);
+    }
+    if (typeof jobCfg?.expectedCurrentStatus === "string" && jobCfg.expectedCurrentStatus.trim()) {
+      return [jobCfg.expectedCurrentStatus.trim()];
+    }
+  }
+  if (fromItem) return [fromItem];
+  return ["待返修"];
+};
+const getScopedAcctKey = (acc) => `${acc.profile_id || ""}::${acc.account_name}::${acc.account_title || ""}`;
+const isIdentityMatch = (cur, targetName, targetTitle) => {
+  const isObj = cur && typeof cur === "object";
+  const curName = isObj ? cur.name : cur;
+  const curTitle = isObj ? cur.title : "";
+  if (curName !== targetName) return false;
+  if (isObj && targetTitle) return curTitle === targetTitle;
+  return !curTitle || curTitle === targetTitle;
+};
+const isEntryCompatibleWithAccount = (entry, acc) => {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.profile_id && acc.profile_id && String(entry.profile_id) !== String(acc.profile_id)) return false;
+  if (entry.account_title && acc.account_title && String(entry.account_title) !== String(acc.account_title)) return false;
+  return true;
+};
+const getVerifiedEntry = (bucket, acc, tableKey) => {
+  const scopedKey = getScopedAcctKey(acc);
+  const scoped = bucket?.[scopedKey]?.[tableKey];
+  if (scoped !== undefined) return scoped;
+  const legacy = bucket?.[acc.account_name]?.[tableKey];
+  return isEntryCompatibleWithAccount(legacy, acc) ? legacy : undefined;
+};
+const setVerifiedEntry = (bucket, acc, tableKey, entry) => {
+  const scopedKey = getScopedAcctKey(acc);
+  if (!bucket[scopedKey]) bucket[scopedKey] = {};
+  bucket[scopedKey][tableKey] = entry;
+  const existingPlain = bucket[acc.account_name]?.[tableKey];
+  const hasConflict = existingPlain && typeof existingPlain === "object" && !isEntryCompatibleWithAccount(existingPlain, acc);
+  if (!hasConflict) {
+    if (!bucket[acc.account_name]) bucket[acc.account_name] = {};
+    bucket[acc.account_name][tableKey] = entry;
+  }
+};
+const deleteMatchingVerifiedEntries = (bucket, acc, tableVersion) => {
+  let changed = false;
+  const scopedKey = getScopedAcctKey(acc);
+  for (const key of Object.keys(bucket?.[scopedKey] ?? {})) {
+    if (key === tableVersion || key.startsWith(tableVersion + "@")) {
+      delete bucket[scopedKey][key];
+      changed = true;
+    }
+  }
+  for (const key of Object.keys(bucket?.[acc.account_name] ?? {})) {
+    if ((key === tableVersion || key.startsWith(tableVersion + "@")) && isEntryCompatibleWithAccount(bucket[acc.account_name][key], acc)) {
+      delete bucket[acc.account_name][key];
+      changed = true;
+    }
+  }
+  return changed;
+};
+const assertQualityColumnAllowsEdit = (snap, qid, expectedInitial) => {
+  const passStatus = String(snap?.passStatus || "").trim();
+  if (!passStatus) {
+    if (expectedInitial !== "待返修" && snap?.passField) {
+      throw new Error(`PRE_WRITE_EMPTY_QUALITY_STATUS ${qid}: initial=${expectedInitial} requires non-empty repairable ${snap.passField}`);
+    }
+    return;
+  }
+  if (PASS_STATUSES.has(passStatus)) {
+    throw new Error(`REFUSE TO EDIT PASSED ROW ${qid}: ${snap.passField || "质检状态"}=${passStatus}`);
+  }
+  if (passStatus.includes("申诉")) {
+    throw new Error(`REFUSE TO EDIT APPEAL ROW ${qid}: ${snap.passField || "质检状态"}=${passStatus}`);
+  }
+  if (expectedInitial !== "待返修" && !REPAIRABLE_STATUSES.has(passStatus)) {
+    throw new Error(`REFUSE TO EDIT NON_REPAIRABLE ROW ${qid}: initial=${expectedInitial} ${snap.passField || "质检状态"}=${passStatus}`);
+  }
+};
 
 const resolveProofFieldName = (fieldNames, preferredName = "") => {
   const list = Array.isArray(fieldNames) ? fieldNames : [];
@@ -140,6 +250,11 @@ const manifestPaths = Array.isArray(job.accountManifestPaths) && job.accountMani
   ? job.accountManifestPaths
   : [job.accountManifestPath || job.manifestPath];
 
+const distinctProfiles = [...new Set(manifestPaths.map(mp => String(JSON.parse(fs.readFileSync(mp, "utf8")).profile_id || "").trim()).filter(Boolean))];
+if (distinctProfiles.length > 1) {
+  throw new Error(`CROSS_PROFILE_FORBIDDEN: submit manifests span multiple profiles: ${JSON.stringify(distinctProfiles)}`);
+}
+
 const normalizeAccount = (rawManifest) => ({
   profile_id: rawManifest.profile_id,
   account_name: rawManifest.account_name,
@@ -161,8 +276,10 @@ const normalizeAccount = (rawManifest) => ({
 let account = normalizeAccount(JSON.parse(fs.readFileSync(manifestPaths[0], "utf8")));
 
 const FAST_MODE = Boolean(job.fastMode);
-const CHUNK_SIZE = Number(job.chunkSize || (FAST_MODE ? 6000 : 3200));
+const CHUNK_SIZE = Number(job.chunkSize || (FAST_MODE ? 12000 : 3200));
 const MIN_POST_MS = Number(job.minPostMs || (FAST_MODE ? 160 : 500));
+const ACCOUNT_COOLDOWN_MS = Number(job.accountCooldownMs || 0);
+const FINISH_SPACE = job.finishSpace !== false;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const waitRemainingPacing = async (t0, minPostMs = MIN_POST_MS) => {
   if (FAST_MODE) {
@@ -177,22 +294,31 @@ const sq = s => (s || "").replace(/\u200b/g, "").replace(/\r\n/g, "\n").replace(
 const statePath = job.statePath || "";
 const state = (statePath && fs.existsSync(statePath))
   ? JSON.parse(fs.readFileSync(statePath, "utf8"))
-  : { filled: {}, marked_done: {}, verified_accounts: {}, recovery: {} };
+  : { filled: {}, marked_done: {}, verified_accounts: {}, verified_filled: {}, recovery: {} };
 if (!state.filled) state.filled = {};
 if (!state.marked_done) state.marked_done = {};
 if (!state.verified_accounts) state.verified_accounts = {};
+if (!state.verified_filled) state.verified_filled = {};
 if (!state.recovery) state.recovery = {};
 const saveState = () => {
   if (!statePath) return;
   fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n", "utf8");
+  const tmpPath = `${statePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", "utf8");
+  fs.renameSync(tmpPath, statePath);
 };
 
+if (job.logPath) {
+  fs.mkdirSync(path.dirname(job.logPath), { recursive: true });
+}
 const logLines = [];
 const log = (msg) => {
   const line = `[${new Date().toISOString().slice(11, 19)}] ${msg}`;
   console.log(line);
   logLines.push(line);
+  if (job.logPath) {
+    fs.appendFileSync(job.logPath, line + "\n", "utf8");
+  }
 };
 
 let task = job.createSpace
@@ -201,14 +327,20 @@ let task = job.createSpace
 const page = task.page("p1");
 
 async function openAvatarMenuAndReadAccount() {
-  const readPopName = () => page.evaluate(() => {
+  const readPopIdentity = () => page.evaluate(() => {
     const pop = [...document.querySelectorAll("[class*=popover], [class*=dropdown], [role=menu]")].find(el => {
       const r = el.getBoundingClientRect();
       return r.width > 120 && r.height > 100 && (el.innerText || "").includes("切换账号");
     });
-    return pop ? (pop.innerText || "").split("\n")[0].trim() : "";
+    if (!pop) return null;
+    const nameEl = pop.querySelector("._pp-panel-name");
+    const tenantEl = pop.querySelector("._pp-panel-tenant-name");
+    const lines = (pop.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+    const name = (nameEl?.textContent || lines[0] || "").trim();
+    const title = (tenantEl?.textContent || "").trim();
+    return name ? { name, title } : null;
   });
-  const alreadyOpen = await readPopName();
+  const alreadyOpen = await readPopIdentity();
   if (alreadyOpen) return alreadyOpen;
   for (let retry = 0; retry < 10; retry++) {
     const avatarBox = await page.evaluate(() => {
@@ -228,15 +360,15 @@ async function openAvatarMenuAndReadAccount() {
     await page.mouse.click(avatarBox.x, avatarBox.y);
     for (let wi = 0; wi < 8; wi++) {
       await sleep(250);
-      const name = await readPopName();
-      if (name) return name;
+      const id = await readPopIdentity();
+      if (id) return id;
     }
     if (retry < 2) {
       await page.keyboard.press("Escape"); // safe: outside drawer
       await sleep(450);
     }
   }
-  return "";
+  return { name: "", title: "" };
 }
 
 async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount = true) {
@@ -244,11 +376,17 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
   await sleep(4500);
   if (verifyAccount) {
     let cur = await openAvatarMenuAndReadAccount();
-    log(`ACCOUNT_CHECK initial=${cur} target=${account.account_name}(${account.account_title}) table=${sidebarTableName}`);
-    if (cur !== account.account_name) {
+    let curName = typeof cur === "string" ? cur : cur.name;
+    let curTitle = typeof cur === "string" ? "" : cur.title;
+    log(`ACCOUNT_CHECK initial=${curName}|${curTitle} target=${account.account_name}(${account.account_title}) table=${sidebarTableName}`);
+    if (!isIdentityMatch(cur, account.account_name, account.account_title)) {
       let clicked = null;
-      for (let swTry = 0; swTry < 3; swTry++) {
-        if (swTry > 0) {
+      for (let swTry = 0; swTry < 5; swTry++) {
+        if (swTry >= 2) {
+          await page.reload();
+          await sleep(4500);
+          await openAvatarMenuAndReadAccount();
+        } else if (swTry > 0) {
           await page.keyboard.press("Escape"); // safe: outside drawer
           await sleep(500);
           await openAvatarMenuAndReadAccount();
@@ -260,7 +398,7 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
           return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
         });
         if (!sw) {
-          if (swTry < 2) continue;
+          if (swTry < 4) continue;
           throw new Error("Switch menu item missing");
         }
         await page.mouse.move(sw.x, sw.y);
@@ -271,9 +409,9 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
             listReady = true;
             break;
           }
-          if (wi === 4) {
-            await page.mouse.move(sw.x - 12, sw.y);
-            await sleep(120);
+          if (wi === 3 || wi === 7 || wi === 11) {
+            await page.mouse.move(sw.x, Math.max(20, sw.y - 36));
+            await sleep(150);
             await page.mouse.move(sw.x, sw.y);
             await page.evaluate(() => {
               const el = [...document.querySelectorAll("*")].find(e => e.childElementCount === 0 && (e.textContent || "").trim() === "切换账号" && e.getBoundingClientRect().width > 0);
@@ -283,13 +421,11 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
                 }
               }
             });
-          } else if (wi === 8) {
-            await page.mouse.click(sw.x, sw.y);
           }
         }
         if (!listReady) {
           clicked = { err: "empty items timeout" };
-          if (swTry < 2) continue;
+          if (swTry < 4) continue;
           break;
         }
         clicked = await page.evaluate(({ targetName, targetTitle }) => {
@@ -307,15 +443,18 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
           if (!optList) return { err: "optionList missing" };
           const flat = [];
           for (const g of optList) for (const o of (g.options || [])) flat.push(o);
-          let idx = flat.findIndex(o => o.name === targetName && o.title === targetTitle);
-          if (idx < 0) idx = flat.findIndex(o => o.name === targetName && o.title === "豆包账号");
-          if (idx < 0) idx = flat.findIndex(o => o.name === targetName);
-          if (idx < 0 || !items[idx]) return { err: "account not found", targetName, targetTitle };
+          const isUsable = o => o && (o.status === undefined || o.status === 0);
+          // 严格精确匹配 name + title + status===0，严禁降级到同名其他租户
+          const idx = flat.findIndex(o => o.name === targetName && o.title === targetTitle && isUsable(o));
+          if (idx < 0 || !items[idx]) {
+            const sameName = flat.filter(o => o.name === targetName).map(o => ({ name: o.name, title: o.title, status: o.status }));
+            return { err: sameName.length ? "tenant_or_status_mismatch" : "account not found", targetName, targetTitle, sameName };
+          }
           items[idx].click();
           return { ok: true, idx, name: flat[idx].name, title: flat[idx].title };
         }, { targetName: account.account_name, targetTitle: account.account_title });
         if (clicked.ok) break;
-        if (clicked.err === "account not found") break;
+        if (clicked.err === "account not found" || clicked.err === "tenant_or_status_mismatch") break;
       }
       if (!clicked || !clicked.ok) throw new Error("Switch failed: " + JSON.stringify(clicked));
       log(`ACCOUNT_SWITCHED ${JSON.stringify(clicked)}`);
@@ -323,8 +462,12 @@ async function ensureAccountAndTable(targetUrl, sidebarTableName, verifyAccount 
       await page.goto(targetUrl);
       await sleep(4500);
       cur = await openAvatarMenuAndReadAccount();
-      if (cur !== account.account_name) throw new Error(`Account verify mismatch: got ${cur}, want ${account.account_name}`);
-      log(`ACCOUNT_VERIFIED ${cur}`);
+      curName = typeof cur === "string" ? cur : cur.name;
+      curTitle = typeof cur === "string" ? "" : cur.title;
+      if (!isIdentityMatch(cur, account.account_name, account.account_title)) {
+        throw new Error(`Account verify mismatch: got ${curName}|${curTitle}, want ${account.account_name}|${account.account_title}`);
+      }
+      log(`ACCOUNT_VERIFIED ${curName}|${curTitle}`);
     }
     await page.keyboard.press("Escape"); // safe: outside drawer
     await sleep(350);
@@ -623,8 +766,10 @@ async function navigateDrawerTo(targetQid, locateMode) {
   await waitDrawerFieldsReady();
   let cur = await getDrawerQid();
   if (cur === targetQid) return;
+  const maxSteps = Number(job.maxDrawerSteps || 100);
   for (const dir of ["next", "prev"]) {
-    for (let step = 0; step < 30; step++) {
+    let hitCap = false;
+    for (let step = 0; step < maxSteps; step++) {
       const btn = await page.evaluate((direction) => {
         const d = document.querySelector(".ud__drawer__content__wrapper");
         if (!d) return null;
@@ -646,7 +791,9 @@ async function navigateDrawerTo(targetQid, locateMode) {
       if (now === targetQid) { await waitDrawerFieldsReady(); return; }
       if (now === cur) break;
       cur = now;
+      if (step === maxSteps - 1) hitCap = true;
     }
+    if (hitCap) throw new Error(`DRAWER_SCAN_TRUNCATED while searching ${targetQid} (dir=${dir}, cap=${maxSteps}, at=${cur})`);
   }
   throw new Error(`Could not navigate drawer to ${targetQid}, currently at ${cur}`);
 }
@@ -781,14 +928,38 @@ async function blurLabel(fieldName) {
   if (pos) await page.mouse.click(pos.x, pos.y);
 }
 
+async function expandAttachmentRowIfFolded(fieldName) {
+  const clicked = await page.evaluate((fname) => {
+    const d = document.querySelector(".ud__drawer__content__wrapper");
+    if (!d) return false;
+    const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
+    if (!row) return false;
+    const btn = [...row.querySelectorAll("button, a, span, div")].find(el => {
+      const t = (el.innerText || "").trim();
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && el.childElementCount <= 2 && /^(展开|更多|查看全部|\+\d+)$/.test(t);
+    });
+    if (btn) { btn.click(); return true; }
+    return false;
+  }, fieldName);
+  if (clicked) await sleep(FAST_MODE ? 150 : 250);
+  return clicked;
+}
+
 async function readDrawerAuditSnapshot(preferredProofField = "") {
-  const raw = await page.evaluate((proofNames) => {
+  for (const fn of ["输入附件", "标准答案-附件", ...PROOF_FIELD_NAMES]) {
+    await expandAttachmentRowIfFolded(fn);
+  }
+  const raw = await page.evaluate(({ proofNames, passNames }) => {
     const d = document.querySelector(".ud__drawer__content__wrapper");
     if (!d) return null;
     const fieldNames = [];
     const texts = {};
     const atts = {};
+    const attOverflow = {};
     const selects = {};
+    let passField = "";
+    let passStatus = "";
     for (const row of d.querySelectorAll(".base_record_card_field_editor_wrapper")) {
       const name = (row.querySelector(".bitable-card-field-label__name")?.innerText || "").trim();
       if (name) fieldNames.push(name);
@@ -796,13 +967,24 @@ async function readDrawerAuditSnapshot(preferredProofField = "") {
         texts[name] = row.querySelector(".zone-container")?.innerText || "";
       } else if (["输入附件", "标准答案-附件", ...proofNames].includes(name)) {
         atts[name] = [...row.querySelectorAll(".attach-item-title")].map(e => e.getAttribute("title") || e.innerText.trim());
+        attOverflow[name] = [...row.querySelectorAll("button, a, span, div")].some(el => {
+          if (el.closest(".attach-item-title")) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && el.childElementCount <= 2 && /^(展开|更多|查看全部|\+\d+)$/.test((el.innerText || "").trim());
+        });
       } else if (["二级行业", "L1职业簇", "L2职业", "题目是否完成"].includes(name)) {
         const ed = row.querySelector(".bitable-card-edit-cell-editor-SingleSelect");
         selects[name] = ((ed ? ed.innerText : row.innerText.replace(name, "")) || "").trim().split("\n")[0].trim();
       }
+      if (!passField && passNames.includes(name)) {
+        passField = name;
+        const ed = row.querySelector(".bitable-card-edit-cell-editor-SingleSelect");
+        const rawPass = ((ed ? ed.innerText : row.innerText.replace(name, "")) || "").trim().split("\n")[0].trim();
+        passStatus = rawPass === "请选择选项" ? "" : rawPass;
+      }
     }
-    return { fieldNames, texts, atts, selects };
-  }, PROOF_FIELD_NAMES);
+    return { fieldNames, texts, atts, attOverflow, selects, passField, passStatus };
+  }, { proofNames: PROOF_FIELD_NAMES, passNames: PASS_FIELD_NAMES });
   if (!raw) return null;
   const proofFieldName = resolveProofFieldName(raw.fieldNames, preferredProofField);
   return { ...raw, proofFieldName };
@@ -816,28 +998,31 @@ function evaluateItemDiffs(snap, tbl, it, expectedCompletion, checkContent) {
         bad.push(`${fn}(${sq(snap.texts[fn]).length}/${sq(it.expected_fields[fn]).length})`);
       }
     }
-    const expIn = (it.expected_input_files || []).map(x => x.name).sort();
-    const actIn = [...(snap.atts["输入附件"] || [])].sort();
+    const expIn = (it.expected_input_files || []).map(x => nfc(x.name)).sort();
+    const actIn = [...(snap.atts["输入附件"] || [])].map(nfc).sort();
     if (!expIn.length) bad.push("输入附件(EMPTY_EXPECTED)");
     else if (JSON.stringify(expIn) !== JSON.stringify(actIn)) bad.push(`输入附件(${actIn.length}/${expIn.length})`);
+    if (snap.attOverflow?.["输入附件"]) bad.push("输入附件(OVERFLOW_TRUNCATED)");
 
     const refPolicy = it.expected_ref_policy || (it.expected_ref_files && it.expected_ref_files.length > 0 ? "replace" : (Array.isArray(it.expected_ref_files) ? "expect_empty" : "skip"));
-    const actRef = [...(snap.atts["标准答案-附件"] || [])].sort();
+    const actRef = [...(snap.atts["标准答案-附件"] || [])].map(nfc).sort();
     if (refPolicy === "replace") {
-      const expRef = (it.expected_ref_files || []).map(x => x.name).sort();
+      const expRef = (it.expected_ref_files || []).map(x => nfc(x.name)).sort();
       if (JSON.stringify(expRef) !== JSON.stringify(actRef)) bad.push(`标准答案-附件(${actRef.length}/${expRef.length})`);
+      if (snap.attOverflow?.["标准答案-附件"]) bad.push("标准答案-附件(OVERFLOW_TRUNCATED)");
     } else if (refPolicy === "expect_empty" && actRef.length > 0) {
       bad.push(`标准答案-附件(UNEXPECTED:${actRef.length})`);
     }
 
     const proofPolicy = it.expected_proof_policy || (it.expected_proof_files && it.expected_proof_files.length > 0 ? "replace" : (Array.isArray(it.expected_proof_files) ? "expect_empty" : "skip"));
     const proofField = snap.proofFieldName || "";
-    const actProof = proofField ? [...(snap.atts[proofField] || [])].sort() : [];
+    const actProof = proofField ? [...(snap.atts[proofField] || [])].map(nfc).sort() : [];
     if (proofPolicy === "replace") {
       if (!proofField) bad.push("AI证明材料(COLUMN_MISSING)");
       else {
-        const expProof = (it.expected_proof_files || []).map(x => x.name).sort();
+        const expProof = (it.expected_proof_files || []).map(x => nfc(x.name)).sort();
         if (JSON.stringify(expProof) !== JSON.stringify(actProof)) bad.push(`AI证明材料(${actProof.length}/${expProof.length})`);
+        if (snap.attOverflow?.[proofField]) bad.push("AI证明材料(OVERFLOW_TRUNCATED)");
       }
     } else if (proofPolicy === "expect_empty" && actProof.length > 0) {
       bad.push(`AI证明材料(UNEXPECTED:${actProof.length})`);
@@ -854,6 +1039,7 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
   const checkedEntries = validateLocalAttachmentFiles(fileEntries, fieldName);
   const checkedPaths = checkedEntries.map(e => e.path);
   const t0 = Date.now();
+  await expandAttachmentRowIfFolded(fieldName);
   const preExisting = await page.evaluate((fname) => {
     const d = document.querySelector(".ud__drawer__content__wrapper");
     const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
@@ -906,7 +1092,10 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
         const r = t.getBoundingClientRect();
         return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + Math.min(20, r.height / 2)) };
       }, fieldName);
-      if (!card) break;
+      if (!card) {
+        if (await expandAttachmentRowIfFolded(fieldName)) continue;
+        break;
+      }
       await page.mouse.move(card.x, card.y);
       await sleep(FAST_MODE ? 140 : 250);
       await page.evaluate((fname) => {
@@ -927,6 +1116,15 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
         await sleep(FAST_MODE ? 220 : 500);
       }
     }
+    await expandAttachmentRowIfFolded(fieldName);
+    const remainingAfterDelete = await page.evaluate((fname) => {
+      const d = document.querySelector(".ud__drawer__content__wrapper");
+      const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
+      return [...(row?.querySelectorAll(".attach-item-title") || [])].map(e => e.getAttribute("title") || e.innerText.trim());
+    }, fieldName);
+    if (remainingAfterDelete.length > 0) {
+      throw new Error(`DELETE_ATTACHMENTS_INCOMPLETE on ${fieldName}: ${JSON.stringify(remainingAfterDelete)}`);
+    }
     await sleep(FAST_MODE ? 180 : 400);
 
     const batchSize = FAST_MODE ? 12 : (checkedPaths.length > 10 ? 8 : checkedPaths.length);
@@ -943,7 +1141,8 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
       const addBtn = await page.evaluate((fname) => {
         const d = document.querySelector(".ud__drawer__content__wrapper");
         const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
-        const b = row.querySelector("button");
+        const explicit = row.querySelector(".b-collapsed-attach-editor__plus, .b-collapsed-attach-editor__btn");
+        const b = explicit || [...row.querySelectorAll("button")].find(bt => !/^(展开|收起|更多|查看全部|\+\d+|下载)$/.test((bt.innerText || "").trim())) || row.querySelector("button");
         if (!b) return null;
         const r = b.getBoundingClientRect();
         return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
@@ -954,9 +1153,9 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
       await page.setInputFiles("css=#attachment-upload", chunk);
 
       let lastState = { titles: [], loading: -1 };
-      // 大卷 ZIP 单次上传可能超过原分件的 84 秒窗口。仅延长等待，不重发。
+      // 大卷 ZIP 单次上传可能超过原分件的 84 秒窗口。大小写不敏感匹配 .zip，仅延长等待不重发。
       const pollMs = FAST_MODE ? 350 : 1400;
-      const timeoutMs = chunk.some(file => file.endsWith(".zip")) ? 600_000 : 84_000;
+      const timeoutMs = chunk.some(file => /\.zip$/i.test(file)) ? 600_000 : 84_000;
       const maxPolls = Math.ceil(timeoutMs / pollMs);
       for (let i = 0; i < maxPolls; i++) {
         await sleep(pollMs);
@@ -964,7 +1163,10 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
           const d = document.querySelector(".ud__drawer__content__wrapper");
           const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
           const titles = [...row.querySelectorAll(".attach-item-title")].map(e => e.getAttribute("title") || e.innerText.trim());
-          const loading = row.querySelectorAll("[class*=loading], [class*=progress], [class*=spin]").length;
+          const loading = [...row.querySelectorAll("[class*=loading], [class*=progress], [class*=spin]")].filter(el => {
+            const rc = el.getBoundingClientRect();
+            return rc.width > 0 && rc.height > 0;
+          }).length;
           return { titles, loading };
         }, fieldName);
         if (lastState.titles.length >= expectedCount && lastState.loading === 0) break;
@@ -977,13 +1179,14 @@ async function replaceAttachments(fieldName, fileEntries, recoveryCtx = null) {
 
     await blurLabel(fieldName);
     await waitRemainingPacing(t0, MIN_POST_MS);
+    await expandAttachmentRowIfFolded(fieldName);
     const finalTitles = await page.evaluate((fname) => {
       const d = document.querySelector(".ud__drawer__content__wrapper");
       const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === fname);
       return [...row.querySelectorAll(".attach-item-title")].map(e => e.getAttribute("title") || e.innerText.trim());
     }, fieldName);
-    const expNames = checkedPaths.map(p => path.basename(p)).sort();
-    const actNames = [...finalTitles].sort();
+    const expNames = checkedPaths.map(p => nfc(path.basename(p))).sort();
+    const actNames = [...finalTitles].map(nfc).sort();
     const ok = JSON.stringify(expNames) === JSON.stringify(actNames);
     const elapsed = Date.now() - t0;
     if (!FAST_MODE && elapsed < 2000) throw new Error(`Pacing violation on ${fieldName}: ${elapsed}ms`);
@@ -1023,14 +1226,16 @@ async function selfCheckTable(tbl, expectedCompletion, checkContent = true, reso
   if (!allPass) throw new Error(`Self-check failed on ${account.account_name}/${tbl.table_id}`);
 }
 
-async function markDoneCurrentDrawer(qid, targetStatus = "返修完成") {
+async function markDoneCurrentDrawer(qid, targetStatus = "返修完成", allowedBeforeOverride = null) {
   const t0 = Date.now();
   const val = await getRowSelectValue("题目是否完成");
   if (val === targetStatus) { log(`  [SKIP] ${qid} already ${targetStatus}`); return; }
-  const allowedBeforeList = Array.isArray(job.expectedCurrentStatus)
-    ? job.expectedCurrentStatus.map(x => String(x || "").trim())
-    : [String(job.expectedCurrentStatus || "待返修").trim()];
-  if (!allowedBeforeList.includes(val)) throw new Error(`Protected/unexpected status on ${qid}: ${val}`);
+  const allowedBeforeList = Array.isArray(allowedBeforeOverride) && allowedBeforeOverride.length > 0
+    ? allowedBeforeOverride.map(x => String(x || "").trim())
+    : Array.isArray(job.expectedCurrentStatus)
+      ? job.expectedCurrentStatus.map(x => String(x || "").trim())
+      : [String(job.expectedCurrentStatus || "待返修").trim()];
+  if (!allowedBeforeList.includes(val)) throw new Error(`Protected/unexpected status on ${qid}: ${val} (allowed=${JSON.stringify(allowedBeforeList)})`);
   const info = await page.evaluate(() => {
     const d = document.querySelector(".ud__drawer__content__wrapper");
     const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === "题目是否完成");
@@ -1080,28 +1285,55 @@ try {
     let accountVerified = false;
     for (let ti = 0; ti < activeTables.length; ti++) {
       const tbl = activeTables[ti];
-      for (const item of tbl.items) validateInputArchive(item);
-      const acctKey = `${account.account_name}`;
+      const acctKey = getScopedAcctKey(account);
       const configuredTargetStatus = job.mode === "fill_and_selfcheck"
         ? "待返修"
         : String(job.doneStatusByTable?.[tbl.table_id] || job.doneStatus || tbl.done_status || "").trim();
       const tableResumeKey = getTableResumeKey(tbl.table_id, manifestSha, configuredTargetStatus);
       const hasSkippedRows = Array.isArray(job.skipQids) && tbl.items.some(it => job.skipQids.includes(it.qid));
-      if (job.mode === "fill_and_mark" && job.resume && !hasSkippedRows && isStateDoneForManifest(state.verified_accounts?.[acctKey]?.[tableResumeKey], manifestSha, configuredTargetStatus)) {
+      if (job.mode === "fill_and_mark" && job.resume && !hasSkippedRows && isStateDoneForManifest(getVerifiedEntry(state.verified_accounts, account, tableResumeKey), manifestSha, configuredTargetStatus)) {
         log(`=== SKIP VERIFIED ACCOUNT ${acctKey}/${tableResumeKey} ===`);
         continue;
       }
-      // 实际重入同一版表即撤销旧终核（含切换目标状态）。导航、写入或刷新失败都不能沿用旧通过记录。
-      const verified = state.verified_accounts[acctKey];
-      const tableVersion = getTableResumeKey(tbl.table_id, manifestSha);
-      const previous = Object.keys(verified ?? {}).filter(key => key === tableVersion || key.startsWith(tableVersion + "@"));
-      if (previous.length) {
-        for (const key of previous) delete verified[key];
-        saveState();
+      if (job.mode === "fill_and_selfcheck" && job.resume && !hasSkippedRows) {
+        const filledTargets = [...new Set(tbl.items.map(it => getExpectedInitialStatus(it, job)))];
+        if (filledTargets.length > 0 && filledTargets.every(ft => isStateDoneForManifest(getVerifiedEntry(state.verified_filled, account, getTableResumeKey(tbl.table_id, manifestSha, ft)), manifestSha, ft))) {
+          log(`=== SKIP VERIFIED FILLED ${acctKey}/${tbl.table_id}@${manifestSha.slice(0, 12)} (${filledTargets.join(",")}) ===`);
+          continue;
+        }
       }
+      for (const item of tbl.items) validateInputArchive(item);
+      // 实际重入同一版表即撤销旧终核：fill_and_selfcheck 仅清 verified_filled，mark_done 仅清 verified_accounts，fill_and_mark 清两者。
+      const tableVersion = getTableResumeKey(tbl.table_id, manifestSha);
+      let clearedAny = false;
+      if (job.mode === "mark_done" || job.mode === "fill_and_mark") {
+        clearedAny = deleteMatchingVerifiedEntries(state.verified_accounts, account, tableVersion) || clearedAny;
+      }
+      if (job.mode === "fill_and_selfcheck" || job.mode === "fill_and_mark") {
+        clearedAny = deleteMatchingVerifiedEntries(state.verified_filled, account, tableVersion) || clearedAny;
+      }
+      if (clearedAny) saveState();
       log(`=== ACCOUNT ${mi + 1}/${manifestPaths.length}: ${acctKey} (${tbl.table_id}, ${tbl.items.length} rows, mode=${job.mode}, fast=${FAST_MODE}, manifest=${manifestSha.slice(0, 12)}) ===`);
       await ensureAccountAndTable(tbl.target_url, tbl.sidebar_table_name, !accountVerified);
+      if (accountVerified) {
+        const recheck = await openAvatarMenuAndReadAccount();
+        const rName = typeof recheck === "string" ? recheck : recheck.name;
+        const rTitle = typeof recheck === "string" ? "" : recheck.title;
+        await page.keyboard.press("Escape"); // safe: outside drawer
+        await sleep(200);
+        if (!isIdentityMatch(recheck, account.account_name, account.account_title)) {
+          throw new Error(`SESSION_DRIFT ${account.account_name}/${tbl.table_id}: got ${rName}|${rTitle}, want ${account.account_name}|${account.account_title}`);
+        }
+      }
       accountVerified = true;
+      const isSameVersionColUploaded = (resumeKey, itemSha, colName, remoteNames, expectedFiles) => {
+        if (!job.resume || !expectedFiles?.length) return false;
+        const rec = state.recovery[resumeKey];
+        if (!rec || rec.manifest_sha256 !== itemSha || rec.attachments?.[colName]?.status !== "uploaded") return false;
+        const exp = expectedFiles.map(x => nfc(x.name)).sort();
+        const act = [...(remoteNames || [])].map(nfc).sort();
+        return JSON.stringify(exp) === JSON.stringify(act);
+      };
       if (job.mode === "fill_and_selfcheck" || job.mode === "fill_and_mark") {
         const targetStatus = configuredTargetStatus;
         if (job.mode === "fill_and_mark") {
@@ -1112,10 +1344,11 @@ try {
         for (const it of tbl.items) {
           const itemSha = it.manifest_sha256 || manifestSha;
           const resumeKey = getItemResumeKey(tbl.table_id, it, manifestSha);
+          const expectedInitial = getExpectedInitialStatus(it, job);
           if (job.skipQids && job.skipQids.includes(it.qid)) { log(`=== SKIP ${resumeKey} (skipQids) ===`); continue; }
           if (job.mode === "fill_and_selfcheck" && job.resume && isStateDoneForManifest(state.filled[resumeKey], itemSha)) { log(`=== SKIP ${resumeKey} (filled same manifest) ===`); continue; }
           if (job.mode === "fill_and_mark" && job.resume && isStateDoneForManifest(state.marked_done[resumeKey], itemSha, targetStatus)) { log(`=== SKIP ${resumeKey} (marked_done same manifest & target) ===`); continue; }
-          log(`=== START ${resumeKey} (mode=${tbl.locate_mode}) ===`);
+          log(`=== START ${resumeKey} (mode=${tbl.locate_mode}, init=${expectedInitial}) ===`);
           await navigateDrawerTo(it.qid, tbl.locate_mode);
           const lockedQid = await getDrawerQid();
           if (lockedQid !== it.qid) throw new Error(`PRE_WRITE_QID_MISMATCH: drawer=${lockedQid}, expected=${it.qid}`);
@@ -1127,7 +1360,8 @@ try {
             log(`  [SKIP] ${resumeKey} already filled (same manifest) & ${targetStatus}`);
             continue;
           }
-          if (curDone !== "待返修") throw new Error(`REFUSE TO EDIT PROTECTED ROW ${it.qid}: status=${curDone}`);
+          if (curDone !== expectedInitial) throw new Error(`REFUSE TO EDIT PROTECTED ROW ${it.qid}: status=${curDone} (expected=${expectedInitial})`);
+          assertQualityColumnAllowsEdit(preSnap, it.qid, expectedInitial);
           // 写第一格之前先校验保护字段（含空值相等检查）
           const preProtectedBad = checkProtectedFields(preSnap.selects, it.expected_protected_fields, sq);
           if (preProtectedBad.length > 0) {
@@ -1152,12 +1386,7 @@ try {
             if (!proofFieldName) throw new Error(`PRE_WRITE_PROOF_COLUMN_MISSING ${it.qid}: 未找到 ${PROOF_FIELD_LONG_NAME} 或 AI证明材料`);
             proofEntries = validateLocalAttachmentFiles(it.expected_proof_files, proofFieldName);
             const remoteProofs = preSnap.atts[proofFieldName] || [];
-            const expProofNames = (it.expected_proof_files || []).map(x => x.name).sort();
-            const actProofNames = [...remoteProofs].sort();
-            const sameVersionProofAlreadyUploaded =
-              state.recovery[resumeKey]?.manifest_sha256 === itemSha
-              && state.recovery[resumeKey]?.attachments?.[proofFieldName]?.status === "uploaded"
-              && JSON.stringify(actProofNames) === JSON.stringify(expProofNames);
+            const sameVersionProofAlreadyUploaded = isSameVersionColUploaded(resumeKey, itemSha, proofFieldName, remoteProofs, it.expected_proof_files);
             if (remoteProofs.length > 0 && !job.allowOverwriteProof) {
               if (sameVersionProofAlreadyUploaded) {
                 skipProofUploadThisRow = true;
@@ -1168,6 +1397,8 @@ try {
           } else if (wantsProof && proofPolicy === "expect_empty" && proofFieldName && (preSnap.atts[proofFieldName] || []).length > 0) {
             throw new Error(`PRE_WRITE_PROOF_CONFLICT ${it.qid}: expected empty, remote has ${(preSnap.atts[proofFieldName] || []).length}`);
           }
+          const skipInputUploadThisRow = fields.includes("输入附件") && isSameVersionColUploaded(resumeKey, itemSha, "输入附件", preSnap.atts["输入附件"], it.expected_input_files);
+          const skipRefUploadThisRow = fields.includes("标准答案-附件") && refPolicy === "replace" && isSameVersionColUploaded(resumeKey, itemSha, "标准答案-附件", preSnap.atts["标准答案-附件"], it.expected_ref_files);
 
           if (!state.recovery[resumeKey]) {
             state.recovery[resumeKey] = {
@@ -1196,10 +1427,12 @@ try {
           }
           const recCtx = { resumeKey, qid: it.qid, tableId: tbl.table_id, itemSha };
           if (fields.includes("输入附件")) {
-            await replaceAttachments("输入附件", inputEntries, recCtx);
+            if (skipInputUploadThisRow) log(`  [ATT] 输入附件 SKIPPED (same-manifest already uploaded)`);
+            else await replaceAttachments("输入附件", inputEntries, recCtx);
           }
           if (fields.includes("标准答案-附件")) {
-            if (refPolicy === "replace") await replaceAttachments("标准答案-附件", refEntries, recCtx);
+            if (skipRefUploadThisRow) log(`  [ATT] 标准答案-附件 SKIPPED (same-manifest already uploaded)`);
+            else if (refPolicy === "replace") await replaceAttachments("标准答案-附件", refEntries, recCtx);
             else log(`  [ATT] 标准答案-附件 ${refPolicy}`);
           }
           if (wantsProof) {
@@ -1210,39 +1443,68 @@ try {
           state.recovery[resumeKey].status = "filled";
           newlyFilledKeys.push({ resumeKey, itemSha });
           saveState();
-          log(`=== FILLED ${resumeKey} (kept 待返修 pending reload self-check) ===`);
+          log(`=== FILLED ${resumeKey} (kept ${expectedInitial} pending reload self-check) ===`);
           await sleep(FAST_MODE ? 150 : 600);
         }
-        // 严守“先同版完整回读 + 保护字段复核，再落 filled / 改 题目是否完成”
-        await selfCheckTable(tbl, "待返修", true, it => {
-          const itemSha = it.manifest_sha256 || manifestSha;
-          const rk = getItemResumeKey(tbl.table_id, it, manifestSha);
-          return (job.mode === "fill_and_mark" && job.resume && isStateDoneForManifest(state.marked_done[rk], itemSha, targetStatus))
-            ? targetStatus
-            : "待返修";
-        });
-        for (const rec of newlyFilledKeys) {
-          state.filled[rec.resumeKey] = { at: new Date().toISOString(), manifest_sha256: rec.itemSha, verification_scope: VERIFICATION_SCOPE_NOTE };
-        }
-        saveState();
-        if (job.mode === "fill_and_mark") {
+
+        if (job.mode === "fill_and_selfcheck") {
+          // 严守“先同版完整回读 + 保护字段复核，再落 filled 与 verified_filled”
+          await selfCheckTable(tbl, "待返修", true, it => getExpectedInitialStatus(it, job));
+          for (const rec of newlyFilledKeys) {
+            state.filled[rec.resumeKey] = { at: new Date().toISOString(), manifest_sha256: rec.itemSha, verification_scope: VERIFICATION_SCOPE_NOTE };
+          }
+          if (!hasSkippedRows) {
+            const filledTargets = [...new Set(tbl.items.map(it => getExpectedInitialStatus(it, job)))];
+            for (const ft of filledTargets) {
+              const filledResumeKey = getTableResumeKey(tbl.table_id, manifestSha, ft);
+              setVerifiedEntry(state.verified_filled, account, filledResumeKey, {
+                at: new Date().toISOString(),
+                manifest_sha256: manifestSha,
+                target_status: ft,
+                profile_id: account.profile_id || "",
+                account_title: account.account_title || "",
+                verification_scope: VERIFICATION_SCOPE_NOTE,
+              });
+            }
+          }
+          saveState();
+        } else {
+          // fill_and_mark 最优解：1 次重载内「逐题全量核对通过 -> 当场改目标态」+ 改态后第 2 次重载全量终核
+          log(`=== RELOAD & VERIFY-THEN-MARK (${account.account_name}/${tbl.table_id}) target=${targetStatus} ===`);
+          await page.goto(tbl.target_url);
+          await sleep(tbl.locate_mode === "search_jump" ? 5500 : (FAST_MODE ? 3200 : 4500));
           for (const it of tbl.items) {
+            if (job.skipQids && job.skipQids.includes(it.qid)) continue;
             const itemSha = it.manifest_sha256 || manifestSha;
             const resumeKey = getItemResumeKey(tbl.table_id, it, manifestSha);
-            if (job.skipQids && job.skipQids.includes(it.qid)) continue;
-            if (job.resume && isStateDoneForManifest(state.marked_done[resumeKey], itemSha, targetStatus)) continue;
+            const expectedInitial = getExpectedInitialStatus(it, job);
+            const alreadyMarked = job.resume && isStateDoneForManifest(state.marked_done[resumeKey], itemSha, targetStatus);
             await navigateDrawerTo(it.qid, tbl.locate_mode);
-            const preMarkSnap = await readDrawerAuditSnapshot(tbl.proof_field_name || it.proof_field_name || "");
-            const preMarkProt = checkProtectedFields(preMarkSnap.selects, it.expected_protected_fields, sq);
-            if (preMarkProt.length > 0) throw new Error(`PRE_MARK_PROTECTED_FIELD_MISMATCH ${it.qid}: ${preMarkProt.join(", ")}`);
-            await markDoneCurrentDrawer(it.qid, targetStatus);
-            state.marked_done[resumeKey] = { at: new Date().toISOString(), manifest_sha256: itemSha, target_status: targetStatus, verification_scope: VERIFICATION_SCOPE_NOTE };
-            saveState();
+            const snap = await readDrawerAuditSnapshot(tbl.proof_field_name || it.proof_field_name || "");
+            const expectBefore = alreadyMarked ? targetStatus : expectedInitial;
+            const bad = evaluateItemDiffs(snap, tbl, it, expectBefore, true);
+            if (bad.length) {
+              throw new Error(`Self-check failed on ${account.account_name}/${tbl.table_id} ${it.qid}: ${bad.join(", ")}`);
+            }
+            if (!alreadyMarked) {
+              assertQualityColumnAllowsEdit(snap, it.qid, expectedInitial);
+              state.filled[resumeKey] = { at: new Date().toISOString(), manifest_sha256: itemSha, verification_scope: VERIFICATION_SCOPE_NOTE };
+              saveState();
+              await markDoneCurrentDrawer(it.qid, targetStatus, getAllowedInitialStatuses(it, job));
+              state.marked_done[resumeKey] = { at: new Date().toISOString(), manifest_sha256: itemSha, target_status: targetStatus, verification_scope: VERIFICATION_SCOPE_NOTE };
+              saveState();
+            }
           }
           await selfCheckTable(tbl, targetStatus, true);
           if (!hasSkippedRows) {
-            if (!state.verified_accounts[acctKey]) state.verified_accounts[acctKey] = {};
-            state.verified_accounts[acctKey][tableResumeKey] = { at: new Date().toISOString(), manifest_sha256: manifestSha, target_status: targetStatus, verification_scope: VERIFICATION_SCOPE_NOTE };
+            setVerifiedEntry(state.verified_accounts, account, tableResumeKey, {
+              at: new Date().toISOString(),
+              manifest_sha256: manifestSha,
+              target_status: targetStatus,
+              profile_id: account.profile_id || "",
+              account_title: account.account_title || "",
+              verification_scope: VERIFICATION_SCOPE_NOTE,
+            });
             saveState();
           }
         }
@@ -1255,30 +1517,36 @@ try {
           if (job.skipQids && job.skipQids.includes(it.qid)) { log(`=== SKIP ${tbl.table_id}:${it.qid} (skipQids) ===`); continue; }
           const itemSha = it.manifest_sha256 || manifestSha;
           const resumeKey = getItemResumeKey(tbl.table_id, it, manifestSha);
+          const expectedInitial = getExpectedInitialStatus(it, job);
           await navigateDrawerTo(it.qid, tbl.locate_mode);
           const curSnap = await readDrawerAuditSnapshot(tbl.proof_field_name || it.proof_field_name || "");
           if (curSnap.selects["题目是否完成"] === targetStatus && isStateDoneForManifest(state.marked_done[resumeKey], itemSha, targetStatus)) {
             log(`  [SKIP] ${resumeKey} already ${targetStatus} (same manifest & target)`);
             continue;
           }
-          // 改状态前必须完整核对同版 6 文本 + 附件 + 保护字段（支持显式指定 expectedCurrentStatus 用于回退 返修完成->待返修）
-          const allowedBeforeList = Array.isArray(job.expectedCurrentStatus)
-            ? job.expectedCurrentStatus.map(x => String(x || "").trim())
-            : [String(job.expectedCurrentStatus || "待返修").trim()];
+          // 改状态前必须完整核对同版 6 文本 + 附件 + 保护字段 + 质检状态列
+          const allowedBeforeList = getAllowedInitialStatuses(it, job);
           const curDoneVal = sq(curSnap.selects["题目是否完成"] ?? "");
           const expectedBefore = allowedBeforeList.includes(curDoneVal) ? curDoneVal : allowedBeforeList[0];
           const preBad = evaluateItemDiffs(curSnap, tbl, it, expectedBefore, true);
           if (preBad.length > 0) {
             throw new Error(`PRE_MARK_CONTENT_MISMATCH ${it.qid}: ${preBad.join(", ")}`);
           }
-          await markDoneCurrentDrawer(it.qid, targetStatus);
+          assertQualityColumnAllowsEdit(curSnap, it.qid, expectedInitial);
+          await markDoneCurrentDrawer(it.qid, targetStatus, allowedBeforeList);
           state.marked_done[resumeKey] = { at: new Date().toISOString(), manifest_sha256: itemSha, target_status: targetStatus, verification_scope: VERIFICATION_SCOPE_NOTE };
           saveState();
         }
         await selfCheckTable(tbl, targetStatus, true);
         if (!hasSkippedRows) {
-          if (!state.verified_accounts[acctKey]) state.verified_accounts[acctKey] = {};
-          state.verified_accounts[acctKey][tableResumeKey] = { at: new Date().toISOString(), manifest_sha256: manifestSha, target_status: targetStatus, verification_scope: VERIFICATION_SCOPE_NOTE };
+          setVerifiedEntry(state.verified_accounts, account, tableResumeKey, {
+            at: new Date().toISOString(),
+            manifest_sha256: manifestSha,
+            target_status: targetStatus,
+            profile_id: account.profile_id || "",
+            account_title: account.account_title || "",
+            verification_scope: VERIFICATION_SCOPE_NOTE,
+          });
           saveState();
         }
       } else {
@@ -1286,13 +1554,19 @@ try {
       }
     }
     log(`=== ACCOUNT FINISHED ${account.account_name} elapsedSec=${Math.round((Date.now() - tAccStart) / 1000)} ===`);
+    if (ACCOUNT_COOLDOWN_MS > 0 && mi < manifestPaths.length - 1) {
+      await sleep(ACCOUNT_COOLDOWN_MS);
+    }
   }
+} catch (err) {
+  log(`FATAL_ERROR ${err instanceof Error ? (err.stack || err.message) : String(err)}`);
+  throw err;
 } finally {
-  if (job.logPath) {
+  if (job.logPath && !fs.existsSync(job.logPath)) {
     fs.mkdirSync(path.dirname(job.logPath), { recursive: true });
     fs.writeFileSync(job.logPath, logLines.join("\n") + "\n", "utf8");
   }
-  if (job.finishSpace) {
+  if (FINISH_SPACE) {
     await task.finish({ keep: [] });
     log(`SPACE_FINISHED ${job.spaceName}`);
   }

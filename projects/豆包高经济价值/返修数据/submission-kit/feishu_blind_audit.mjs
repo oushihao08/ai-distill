@@ -38,7 +38,26 @@ const normalizeAccount = (rawManifest) => ({
   })),
 });
 
+const nfc = s => String(s ?? "").normalize("NFC");
+const manifestProfiles = manifestPaths.map(mp => {
+  const raw = JSON.parse(fs.readFileSync(mp, "utf8"));
+  return { mp, profile_id: String(raw.profile_id || "").trim() };
+});
+const distinctProfiles = [...new Set(manifestProfiles.map(x => x.profile_id).filter(Boolean))];
+if (distinctProfiles.length > 1) {
+  throw new Error(`CROSS_PROFILE_FORBIDDEN: blind audit manifests span multiple profiles: ${JSON.stringify(distinctProfiles)}`);
+}
+
 let account = normalizeAccount(JSON.parse(fs.readFileSync(manifestPaths[0], "utf8")));
+
+const isIdentityMatch = (cur, targetName, targetTitle) => {
+  const isObj = cur && typeof cur === "object";
+  const curName = isObj ? cur.name : cur;
+  const curTitle = isObj ? cur.title : "";
+  if (curName !== targetName) return false;
+  if (isObj && targetTitle) return curTitle === targetTitle;
+  return !curTitle || curTitle === targetTitle;
+};
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const sq = s => (s || "").replace(/\u200b/g, "").replace(/\r\n/g, "\n").replace(/\t/g, " ").replace(/ +/g, " ").replace(/\n+/g, "\n").trim();
@@ -48,20 +67,26 @@ const page = task.page("p1");
 
 try {
   async function openAvatarMenuAndRead() {
-    const readPopName = () => page.evaluate(() => {
+    const readPopIdentity = () => page.evaluate(() => {
       const pop = [...document.querySelectorAll("[class*=popover], [class*=dropdown], [role=menu]")].find(el => {
         const r = el.getBoundingClientRect();
         return r.width > 120 && r.height > 100 && (el.innerText || "").includes("切换账号");
       });
-      return pop ? (pop.innerText || "").split("\n")[0].trim() : "";
+      if (!pop) return null;
+      const nameEl = pop.querySelector("._pp-panel-name");
+      const tenantEl = pop.querySelector("._pp-panel-tenant-name");
+      const lines = (pop.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+      const name = (nameEl?.textContent || lines[0] || "").trim();
+      const title = (tenantEl?.textContent || "").trim();
+      return name ? { name, title } : null;
     });
-    const alreadyOpen = await readPopName();
+    const alreadyOpen = await readPopIdentity();
     if (alreadyOpen) return alreadyOpen;
-    for (let retry = 0; retry < 3; retry++) {
+    for (let retry = 0; retry < 10; retry++) {
       const avatarBox = await page.evaluate(() => {
-        const imgs = [...document.querySelectorAll("img")].filter(el => {
+        const imgs = [...document.querySelectorAll("._pp-header-avatar, ._pp-header-avatar-box, img")].filter(el => {
           const r = el.getBoundingClientRect();
-          return r.x > window.innerWidth - 100 && r.y < 70 && r.width >= 20 && r.height >= 20;
+          return r.x > window.innerWidth - 120 && r.y < 70 && r.width >= 20 && r.height >= 20;
         });
         imgs.sort((a, b) => b.getBoundingClientRect().x - a.getBoundingClientRect().x);
         if (!imgs.length) return null;
@@ -69,81 +94,139 @@ try {
         return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
       });
       if (!avatarBox) {
-        if (retry < 2) { await sleep(700); continue; }
+        if (retry < 9) { await sleep(700); continue; }
         throw new Error("Avatar not found");
       }
       await page.mouse.click(avatarBox.x, avatarBox.y);
       for (let wi = 0; wi < 8; wi++) {
         await sleep(250);
-        const name = await readPopName();
-        if (name) return name;
+        const id = await readPopIdentity();
+        if (id) return id;
       }
       if (retry < 2) {
         await page.keyboard.press("Escape"); // safe: outside drawer
         await sleep(450);
       }
     }
-    return "";
+    return { name: "", title: "" };
   }
 
   async function ensureAccount(targetUrl) {
     await page.goto(targetUrl);
     await sleep(4500);
-    let accountName = await openAvatarMenuAndRead();
+    let cur = await openAvatarMenuAndRead();
+    let curName = typeof cur === "string" ? cur : cur.name;
+    let curTitle = typeof cur === "string" ? "" : cur.title;
     let switched = false;
-    if (accountName !== account.account_name) {
-      const sw = await page.evaluate(() => {
-        const els = [...document.querySelectorAll("*")].filter(el => el.childElementCount === 0 && (el.textContent || "").trim() === "切换账号" && el.getBoundingClientRect().width > 0);
-        if (!els.length) return null;
-        const r = els[0].getBoundingClientRect();
-        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-      });
-      if (!sw) throw new Error("Switch menu item missing");
-      await page.mouse.move(sw.x, sw.y);
-      for (let wi = 0; wi < 14; wi++) {
-        await sleep(400);
-        if (await page.evaluate(() => document.querySelectorAll("._pp-tenant-list-wrapper ._pp-select-item").length > 0)) break;
-        if (wi === 4 || wi === 8) {
-          await page.mouse.move(sw.x - 10, sw.y);
-          await sleep(120);
-          await page.mouse.move(sw.x, sw.y);
+    if (!isIdentityMatch(cur, account.account_name, account.account_title)) {
+      let clicked = null;
+      for (let swTry = 0; swTry < 5; swTry++) {
+        if (swTry >= 2) {
+          await page.reload();
+          await sleep(4500);
+          await openAvatarMenuAndRead();
+        } else if (swTry > 0) {
+          await page.keyboard.press("Escape"); // safe: outside drawer
+          await sleep(500);
+          await openAvatarMenuAndRead();
         }
+        const sw = await page.evaluate(() => {
+          const els = [...document.querySelectorAll("*")].filter(el => el.childElementCount === 0 && (el.textContent || "").trim() === "切换账号" && el.getBoundingClientRect().width > 0);
+          if (!els.length) return null;
+          const r = els[0].getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        });
+        if (!sw) {
+          if (swTry < 4) continue;
+          throw new Error("Switch menu item missing");
+        }
+        await page.mouse.move(sw.x, sw.y);
+        let listReady = false;
+        for (let wi = 0; wi < 14; wi++) {
+          await sleep(400);
+          if (await page.evaluate(() => document.querySelectorAll("._pp-tenant-list-wrapper ._pp-select-item").length > 0)) {
+            listReady = true;
+            break;
+          }
+          if (wi === 3 || wi === 7 || wi === 11) {
+            await page.mouse.move(sw.x, Math.max(20, sw.y - 36));
+            await sleep(150);
+            await page.mouse.move(sw.x, sw.y);
+            await page.evaluate(() => {
+              const el = [...document.querySelectorAll("*")].find(e => e.childElementCount === 0 && (e.textContent || "").trim() === "切换账号" && e.getBoundingClientRect().width > 0);
+              if (el) {
+                for (const t of ["pointerenter", "mouseenter", "mouseover", "mousemove"]) {
+                  el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true }));
+                }
+              }
+            });
+          }
+        }
+        if (!listReady) {
+          clicked = { err: "empty items timeout" };
+          if (swTry < 4) continue;
+          break;
+        }
+        clicked = await page.evaluate(({ targetName, targetTitle }) => {
+          const wrap = document.querySelector("._pp-tenant-list-wrapper");
+          if (!wrap) return { err: "no wrap" };
+          const items = [...wrap.querySelectorAll("._pp-select-item")];
+          const el0 = items[0];
+          if (!el0) return { err: "empty items" };
+          const key = Object.keys(el0).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$"));
+          let node = el0[key], optList = null;
+          for (let d = 0; d < 10 && node; d++) {
+            if (node.memoizedProps && Array.isArray(node.memoizedProps.optionList)) { optList = node.memoizedProps.optionList; break; }
+            node = node.return;
+          }
+          if (!optList) return { err: "optionList missing" };
+          const flat = [];
+          for (const g of optList) for (const o of (g.options || [])) flat.push(o);
+          const isUsable = o => o && (o.status === undefined || o.status === 0);
+          // 严格精确匹配 name + title + status===0，严禁静默降级
+          const idx = flat.findIndex(o => o.name === targetName && o.title === targetTitle && isUsable(o));
+          if (idx < 0 || !items[idx]) return { err: "exact tenant not found", targetName, targetTitle };
+          items[idx].click();
+          return { ok: true, name: flat[idx].name, title: flat[idx].title };
+        }, { targetName: account.account_name, targetTitle: account.account_title });
+        if (clicked.ok) break;
+        if (clicked.err === "exact tenant not found") break;
       }
-      const clicked = await page.evaluate(({ targetName, targetTitle }) => {
-        const wrap = document.querySelector("._pp-tenant-list-wrapper");
-        if (!wrap) return { err: "no wrap" };
-        const items = [...wrap.querySelectorAll("._pp-select-item")];
-        const el0 = items[0];
-        if (!el0) return { err: "empty items" };
-        const key = Object.keys(el0).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$"));
-        let node = el0[key], optList = null;
-        for (let d = 0; d < 10 && node; d++) {
-          if (node.memoizedProps && Array.isArray(node.memoizedProps.optionList)) { optList = node.memoizedProps.optionList; break; }
-          node = node.return;
-        }
-        const flat = [];
-        for (const g of optList) for (const o of (g.options || [])) flat.push(o);
-        let idx = flat.findIndex(o => o.name === targetName && o.title === targetTitle);
-        if (idx < 0) idx = flat.findIndex(o => o.name === targetName && o.title === "豆包账号");
-        if (idx < 0) idx = flat.findIndex(o => o.name === targetName);
-        if (idx < 0 || !items[idx]) return { err: "not found", targetName, targetTitle };
-        items[idx].click();
-        return { ok: true, name: flat[idx].name, title: flat[idx].title };
-      }, { targetName: account.account_name, targetTitle: account.account_title });
-      if (!clicked.ok) throw new Error("Switch failed: " + JSON.stringify(clicked));
+      if (!clicked || !clicked.ok) throw new Error("Switch failed: " + JSON.stringify(clicked));
       switched = true;
       await sleep(5000);
       await page.goto(targetUrl);
       await sleep(4500);
-      accountName = await openAvatarMenuAndRead();
-      if (accountName !== account.account_name) throw new Error(`Account mismatch: got ${accountName}, want ${account.account_name}`);
+      cur = await openAvatarMenuAndRead();
+      curName = typeof cur === "string" ? cur : cur.name;
+      curTitle = typeof cur === "string" ? "" : cur.title;
+      if (!isIdentityMatch(cur, account.account_name, account.account_title)) {
+        throw new Error(`Account mismatch: got ${curName}|${curTitle}, want ${account.account_name}|${account.account_title}`);
+      }
     }
     await page.keyboard.press("Escape"); // safe: outside drawer
     await sleep(300);
-    return { accountName, switched };
+    return { accountName: curName, accountTitle: curTitle, switched };
   }
 
   async function readDrawerSnapshot() {
+    const expanded = await page.evaluate((proofNames) => {
+      const d = document.querySelector(".ud__drawer__content__wrapper");
+      if (!d) return 0;
+      let clicked = 0;
+      for (const row of d.querySelectorAll(".base_record_card_field_editor_wrapper")) {
+        const name = (row.querySelector(".bitable-card-field-label__name")?.innerText || "").trim();
+        if (!["输入附件", "标准答案-附件", ...proofNames].includes(name)) continue;
+        const btn = [...row.querySelectorAll("button, a, span, div")].find(el => {
+          const t = (el.innerText || "").trim();
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && el.childElementCount <= 2 && /^(展开|更多|查看全部|\+\d+)$/.test(t);
+        });
+        if (btn) { btn.click(); clicked++; }
+      }
+      return clicked;
+    }, PROOF_FIELD_NAMES);
+    if (expanded > 0) await sleep(220);
     return page.evaluate(() => {
       const d = document.querySelector(".ud__drawer__content__wrapper");
       if (!d) return null;
@@ -168,7 +251,11 @@ try {
           texts[name] = row.querySelector(".zone-container")?.innerText || "";
         } else if (["输入附件", "标准答案-附件", "AI证明材料（返修时可提供对应数据原始资料截图）", "AI证明材料"].includes(name)) {
           atts[name] = [...row.querySelectorAll(".attach-item-title")].map(e => e.getAttribute("title") || e.innerText.trim());
-          attOverflow[name] = /(?:展开|更多|\+\d+)/.test((row.innerText || "").replace(/\s+/g, " "));
+          attOverflow[name] = [...row.querySelectorAll("button, a, span, div")].some(el => {
+            if (el.closest(".attach-item-title")) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && el.childElementCount <= 2 && /^(展开|更多|查看全部|\+\d+)$/.test((el.innerText || "").trim());
+          });
         } else if (["二级行业", "L1职业簇", "L2职业", "题目是否完成", "飞书账号"].includes(name)) {
           const ed = row.querySelector(".bitable-card-edit-cell-editor-SingleSelect");
           selects[name] = ((ed ? ed.innerText : row.innerText.replace(name, "")) || "").trim().split("\n")[0].trim();
@@ -428,6 +515,14 @@ try {
       } else {
         await page.goto(tbl.target_url);
         await sleep(tbl.locate_mode === "search_jump" ? 5500 : 3600);
+        const recheck = await openAvatarMenuAndRead();
+        const rName = typeof recheck === "string" ? recheck : recheck.name;
+        const rTitle = typeof recheck === "string" ? "" : recheck.title;
+        await page.keyboard.press("Escape"); // safe: outside drawer
+        await sleep(200);
+        if (!isIdentityMatch(recheck, account.account_name, account.account_title)) {
+          throw new Error(`SESSION_DRIFT ${account.account_name}/${tbl.table_id}: got ${rName}|${rTitle}, want ${account.account_name}|${account.account_title}`);
+        }
       }
       const sidebarOk = await page.evaluate((tName) => (document.body.innerText || "").includes(tName), tbl.sidebar_table_name);
       const liveByQid = {};
@@ -461,14 +556,18 @@ try {
           if (!(await clickHeaderNav("prev", b))) break;
           if ((await readDrawerSnapshot())?.qid === b) break;
         }
-        for (let i = 0; i < 50; i++) {
+        const maxAuditRows = Number(cfg.maxDrawerRows || 100);
+        let truncated = false;
+        for (let i = 0; i < maxAuditRows; i++) {
           await waitDrawerFieldsReady();
           const snap = await readDrawerSnapshot();
           if (!snap || !snap.qid || liveByQid[snap.qid]) break;
           liveByQid[snap.qid] = snap;
           liveOrder.push(snap.qid);
           if (!(await clickHeaderNav("next", snap.qid))) break;
+          if (i === maxAuditRows - 1) truncated = true;
         }
+        if (truncated) throw new Error(`DRAWER_SCAN_TRUNCATED on ${account.account_name}/${tbl.table_id} (cap=${maxAuditRows})`);
       }
 
       const manifestQids = new Set(tbl.items.map(it => it.qid));
@@ -487,18 +586,20 @@ try {
             diffs.push(`${fn}(${a.length}/${e.length}@${p})`);
           }
         }
-        const expIn = (it.expected_input_files || []).map(x => x.name).sort();
-        const actIn = [...(live.atts["输入附件"] || [])].sort();
+        const expIn = (it.expected_input_files || []).map(x => nfc(x.name)).sort();
+        const actIn = [...(live.atts["输入附件"] || [])].map(nfc).sort();
         if (!expIn.length || JSON.stringify(expIn) !== JSON.stringify(actIn)) diffs.push(`输入附件(${actIn.length}/${expIn.length})`);
+        if (live.attOverflow?.["输入附件"]) diffs.push("输入附件(OVERFLOW_TRUNCATED)");
 
-        // 区分“预期为空(expect_empty)”与“本次不改(skip)”；冲突旧附件必须计入 diffs
+        // 区分“预期为空(expect_empty)”与“本次不改(skip)”；冲突旧附件与折叠截断必须计入 diffs
         const refPolicy = it.expected_ref_policy || (it.expected_ref_files && it.expected_ref_files.length > 0 ? "replace" : (Array.isArray(it.expected_ref_files) ? "expect_empty" : "skip"));
-        const actRef = [...(live.atts["标准答案-附件"] || [])].sort();
+        const actRef = [...(live.atts["标准答案-附件"] || [])].map(nfc).sort();
         let refStatus = "SKIPPED (not_modified)";
         if (refPolicy === "replace") {
-          const expRef = (it.expected_ref_files || []).map(x => x.name).sort();
+          const expRef = (it.expected_ref_files || []).map(x => nfc(x.name)).sort();
           refStatus = `${actRef.length}/${expRef.length}`;
           if (JSON.stringify(expRef) !== JSON.stringify(actRef)) diffs.push(`标准答案-附件(${refStatus})`);
+          if (live.attOverflow?.["标准答案-附件"]) diffs.push("标准答案-附件(OVERFLOW_TRUNCATED)");
         } else if (refPolicy === "expect_empty") {
           if (actRef.length > 0) {
             refStatus = `UNEXPECTED(${actRef.length})`;
@@ -517,7 +618,7 @@ try {
           : PROOF_FIELD_NAMES.filter(n => fieldNames.includes(n));
         const proofCol = matchedProofCols.length === 1 ? matchedProofCols[0] : "";
         const proofPolicy = it.expected_proof_policy || (it.expected_proof_files && it.expected_proof_files.length > 0 ? "replace" : (Array.isArray(it.expected_proof_files) ? "expect_empty" : "skip"));
-        const actProof = proofCol ? [...(live.atts[proofCol] || [])].sort() : [];
+        const actProof = proofCol ? [...(live.atts[proofCol] || [])].map(nfc).sort() : [];
         let proofStatus = "SKIPPED (not_modified)";
         if (matchedProofCols.length > 1 && proofPolicy !== "skip") {
           proofStatus = "AMBIGUOUS_COLUMN";
@@ -527,9 +628,10 @@ try {
             proofStatus = "COLUMN_MISSING";
             diffs.push("AI证明材料(COLUMN_MISSING)");
           } else {
-            const expProof = (it.expected_proof_files || []).map(x => x.name).sort();
+            const expProof = (it.expected_proof_files || []).map(x => nfc(x.name)).sort();
             proofStatus = `${actProof.length}/${expProof.length}`;
             if (JSON.stringify(expProof) !== JSON.stringify(actProof)) diffs.push(`AI证明材料(${proofStatus})`);
+            if (live.attOverflow?.[proofCol]) diffs.push("AI证明材料(OVERFLOW_TRUNCATED)");
           }
         } else if (proofPolicy === "expect_empty") {
           if (actProof.length > 0) {
@@ -549,7 +651,8 @@ try {
           const exp = rawExp === "请选择选项" ? "" : rawExp;
           if (act !== exp) diffs.push(`${pk}(${JSON.stringify(act)}!=${JSON.stringify(exp)})`);
         }
-        const expectedDone = String(cfg.expectedCompletionByTable?.[tbl.table_id] || cfg.expectedCompletion || tbl.expected_completion || it.expected_completion_status || "待返修").trim();
+        const rawExpectedDone = String(cfg.expectedCompletionByTable?.[tbl.table_id] || cfg.expectedCompletion || tbl.expected_completion || it.expected_completion_status || "待返修").trim();
+        const expectedDone = rawExpectedDone === "initial" ? String(it.expected_initial_status || "待返修").trim() : rawExpectedDone;
         if (expectedDone && live.selects["题目是否完成"] !== expectedDone) {
           diffs.push(`题目是否完成(${live.selects["题目是否完成"]}!=${expectedDone})`);
         }
@@ -588,8 +691,10 @@ try {
     }
     const accRep = {
       profile_id: account.profile_id,
+      account_title: account.account_title || "",
       ledger_account_name: account.ledger_account_name,
       verified_account: accountInfo?.accountName || "",
+      verified_title: accountInfo?.accountTitle || "",
       manifest_sha256: manifestSha,
       verification_scope: VERIFICATION_SCOPE_NOTE,
       switched: accountInfo?.switched || false,

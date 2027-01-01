@@ -2,9 +2,11 @@
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from hashlib import sha256
 import json
+import math
 import os
 import secrets
 import tempfile
@@ -171,14 +173,17 @@ def _zip_datetime_from_iso(iso_text):
     return (year, dt_obj.month, dt_obj.day, dt_obj.hour, dt_obj.minute, dt_obj.second)
 
 
-def _rewrite_zip_members(path, replacements, entry_date_time=None):
-    """原子重写指定 ZIP 成员，其余条目逐字节保留（可选统一 ZIP 条目时间）。"""
+def _rewrite_zip_members(path, replacements, entry_date_time=None, removals=None):
+    """原子重写指定 ZIP 成员，可选删除指定成员并统一 ZIP 条目时间，其余逐字节保留。"""
+    drop = set(removals or ())
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=path.suffix)
     os.close(fd)
     try:
         written = set()
         with ZipFile(path, "r") as src, ZipFile(tmp_name, "w") as dst:
             for info in src.infolist():
+                if info.filename in drop:
+                    continue
                 payload = replacements[info.filename] if info.filename in replacements else src.read(info.filename)
                 if info.filename in replacements:
                     written.add(info.filename)
@@ -188,7 +193,7 @@ def _rewrite_zip_members(path, replacements, entry_date_time=None):
                 new_info.create_system = info.create_system
                 dst.writestr(new_info, payload)
             for name, payload in replacements.items():
-                if name not in written:
+                if name not in written and name not in drop:
                     new_info = ZipInfo(name, date_time=entry_date_time or (2025, 1, 1, 0, 0, 0))
                     new_info.compress_type = ZIP_DEFLATED
                     dst.writestr(new_info, payload)
@@ -197,6 +202,157 @@ def _rewrite_zip_members(path, replacements, entry_date_time=None):
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+def _sync_docx_comment_dates(path, created_iso, modified_iso, entry_date_time=None):
+    """将 DOCX word/comments.xml 批注时间同步落在 created ~ modified 区间内。"""
+    with ZipFile(path, "r") as archive:
+        if "word/comments.xml" not in archive.namelist():
+            return
+        raw = archive.read("word/comments.xml")
+    ET.register_namespace("w", W[1:-1])
+    root = ET.fromstring(raw)
+    nodes = root.findall(W + "comment")
+    if not nodes:
+        return
+    c_dt = datetime.fromisoformat(created_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+    m_dt = datetime.fromisoformat(modified_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+    lo = c_dt + timedelta(minutes=5)
+    hi = m_dt - timedelta(minutes=1)
+    if hi <= lo:
+        lo = c_dt
+        hi = m_dt
+    span = max(0, int((hi - lo).total_seconds()))
+    rng = secrets.SystemRandom()
+    if len(nodes) == 1:
+        stamps = [lo + timedelta(seconds=rng.randint(0, span))]
+    else:
+        stamps = sorted(lo + timedelta(seconds=rng.randint(0, span)) for _ in nodes)
+    for node, st in zip(nodes, stamps):
+        node.set(W + "date", st.replace(microsecond=0).isoformat().replace("+00:00", "Z"))
+    _rewrite_zip_members(
+        path,
+        {"word/comments.xml": ET.tostring(root, encoding="utf-8", xml_declaration=True)},
+        entry_date_time=entry_date_time,
+    )
+
+
+def _add_docx_rsids_and_stats(path, entry_date_time=None):
+    """为 DOCX 补齐随机 w:rsid 会话标记（不动正文文本）并计算真实段落/词/字符/行统计。"""
+    w_ns = W[1:-1]
+    with ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        if "word/document.xml" not in names:
+            return {}
+        doc_raw = archive.read("word/document.xml")
+        settings_raw = archive.read("word/settings.xml") if "word/settings.xml" in names else None
+
+    rng = secrets.SystemRandom()
+    rsid_pool = [f"{rng.getrandbits(32):08X}" for _ in range(rng.randint(2, 4))]
+    replacements = {}
+
+    ET.register_namespace("w", w_ns)
+    doc_root = ET.fromstring(doc_raw)
+    total_chars = 0
+    total_words = 0
+    para_count = 0
+    for p_el in doc_root.iter(W + "p"):
+        para_count += 1
+        if W + "rsidR" not in p_el.attrib:
+            r_id = rsid_pool[rng.randrange(len(rsid_pool))]
+            p_el.set(W + "rsidR", r_id)
+            p_el.set(W + "rsidRDefault", r_id)
+        txt = "".join(t.text or "" for t in p_el.iter(W + "t"))
+        if txt:
+            total_chars += len(txt)
+            total_words += max(1, len(txt) // 2) if any("\u4e00" <= ch <= "\u9fff" for ch in txt) else len(txt.split())
+    replacements["word/document.xml"] = ET.tostring(doc_root, encoding="utf-8", xml_declaration=True)
+
+    if settings_raw is not None:
+        s_root = ET.fromstring(settings_raw)
+        if s_root.find(W + "rsids") is None:
+            rsids_el = ET.SubElement(s_root, W + "rsids")
+            ET.SubElement(rsids_el, W + "rsidRoot", {W + "val": rsid_pool[0]})
+            for val in rsid_pool:
+                ET.SubElement(rsids_el, W + "rsid", {W + "val": val})
+            replacements["word/settings.xml"] = ET.tostring(s_root, encoding="utf-8", xml_declaration=True)
+
+    _rewrite_zip_members(path, replacements, entry_date_time=entry_date_time)
+    return {
+        "Paragraphs": str(max(1, para_count)),
+        "Words": str(max(1, total_words)),
+        "Characters": str(max(1, total_chars)),
+        "Lines": str(max(1, (total_chars // 42) + 1)),
+    }
+
+
+def _clean_xlsx_workbook_and_custom(path, entry_date_time=None):
+    """清除 XLSX xl/workbook.xml 的 Calc/loext 指纹及空 docProps/custom.xml，返回工作表名列表。"""
+    with ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        if "xl/workbook.xml" not in names:
+            return []
+        wb_raw = archive.read("xl/workbook.xml")
+        custom_raw = archive.read("docProps/custom.xml") if "docProps/custom.xml" in names else None
+        ct_raw = archive.read("[Content_Types].xml") if "[Content_Types].xml" in names else None
+        rels_raw = archive.read("_rels/.rels") if "_rels/.rels" in names else None
+
+    replacements = {}
+    removals = set()
+
+    ET.register_namespace("", _SSML_NS)
+    ET.register_namespace("r", _REL_DOC_NS)
+    wb_root = ET.fromstring(wb_raw)
+    wb_changed = False
+    for fv in wb_root.findall(f"{{{_SSML_NS}}}fileVersion"):
+        if (fv.attrib.get("appName") or "").lower() == "calc":
+            fv.attrib["appName"] = "xl"
+            fv.attrib["lastEdited"] = "7"
+            fv.attrib["lowestEdited"] = "7"
+            fv.attrib["rupBuild"] = "27425"
+            wb_changed = True
+    for ext_lst in list(wb_root.findall(f"{{{_SSML_NS}}}extLst")):
+        for ext_el in list(ext_lst):
+            blob = ET.tostring(ext_el, encoding="unicode")
+            if "libreoffice" in blob.lower() or "loext" in blob.lower():
+                ext_lst.remove(ext_el)
+                wb_changed = True
+        if len(ext_lst) == 0:
+            wb_root.remove(ext_lst)
+            wb_changed = True
+    sheet_names = [el.attrib.get("name", "") for el in wb_root.findall(f".//{{{_SSML_NS}}}sheet") if el.attrib.get("name")]
+    if wb_changed:
+        replacements["xl/workbook.xml"] = ET.tostring(wb_root, encoding="utf-8", xml_declaration=True)
+
+    if custom_raw is not None:
+        c_root = ET.fromstring(custom_raw)
+        if len(c_root) == 0:
+            removals.add("docProps/custom.xml")
+            if ct_raw is not None:
+                ET.register_namespace("", _CT_NS)
+                ct_root = ET.fromstring(ct_raw)
+                ct_changed = False
+                for el in list(ct_root):
+                    if el.attrib.get("PartName") == "/docProps/custom.xml":
+                        ct_root.remove(el)
+                        ct_changed = True
+                if ct_changed:
+                    replacements["[Content_Types].xml"] = ET.tostring(ct_root, encoding="utf-8", xml_declaration=True)
+            if rels_raw is not None:
+                ET.register_namespace("", _PKG_REL_NS)
+                r_root = ET.fromstring(rels_raw)
+                r_changed = False
+                for el in list(r_root):
+                    tgt = (el.attrib.get("Target") or "").lstrip("/")
+                    if tgt == "docProps/custom.xml":
+                        r_root.remove(el)
+                        r_changed = True
+                if r_changed:
+                    replacements["_rels/.rels"] = ET.tostring(r_root, encoding="utf-8", xml_declaration=True)
+
+    if replacements or removals:
+        _rewrite_zip_members(path, replacements, entry_date_time=entry_date_time, removals=removals)
+    return sheet_names
 
 
 def _update_docx_comment_author(path, old_author, new_author):
@@ -409,6 +565,31 @@ def apply_ooxml_metadata(
         _set_xml_text(app_root, f"{{{_APP_NS}}}AppVersion", app_version)
 
     entry_dt = _zip_datetime_from_iso(modified)
+    suffix = path.suffix.lower()
+    if suffix == ".docx":
+        stats = _add_docx_rsids_and_stats(path, entry_date_time=entry_dt)
+        for tag, val in stats.items():
+            _set_xml_text(app_root, f"{{{_APP_NS}}}{tag}", val)
+    elif suffix == ".xlsx":
+        sheet_names = _clean_xlsx_workbook_and_custom(path, entry_date_time=entry_dt)
+        if sheet_names:
+            hp = app_root.find(f"{{{_APP_NS}}}HeadingPairs")
+            if hp is None:
+                hp = ET.SubElement(app_root, f"{{{_APP_NS}}}HeadingPairs")
+            hp.clear()
+            hp_vec = ET.SubElement(hp, f"{{{_VT_NS}}}vector", {"size": "2", "baseType": "variant"})
+            v1 = ET.SubElement(hp_vec, f"{{{_VT_NS}}}variant")
+            ET.SubElement(v1, f"{{{_VT_NS}}}lpstr").text = "工作表"
+            v2 = ET.SubElement(hp_vec, f"{{{_VT_NS}}}variant")
+            ET.SubElement(v2, f"{{{_VT_NS}}}i4").text = str(len(sheet_names))
+            tp = app_root.find(f"{{{_APP_NS}}}TitlesOfParts")
+            if tp is None:
+                tp = ET.SubElement(app_root, f"{{{_APP_NS}}}TitlesOfParts")
+            tp.clear()
+            tp_vec = ET.SubElement(tp, f"{{{_VT_NS}}}vector", {"size": str(len(sheet_names)), "baseType": "lpstr"})
+            for sn in sheet_names:
+                ET.SubElement(tp_vec, f"{{{_VT_NS}}}lpstr").text = sn
+
     _rewrite_zip_members(
         path,
         {
@@ -417,7 +598,9 @@ def apply_ooxml_metadata(
         },
         entry_date_time=entry_dt,
     )
-    if path.suffix.lower() == ".xlsx":
+    if suffix == ".docx":
+        _sync_docx_comment_dates(path, created, modified, entry_date_time=entry_dt)
+    elif suffix == ".xlsx":
         ensure_xlsx_calc_chain(path, entry_date_time=entry_dt)
 
 
@@ -682,9 +865,38 @@ def word_body(path):
 
 def canonical_formula(value):
     items = []
-    for token in Tokenizer(value).items:
+    tokens = Tokenizer(value).items
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
         data = token.value
-        if token.subtype == "RANGE":
+        if token.type == "WHITE-SPACE":
+            i += 1
+            continue
+        if (
+            token.type == "FUNC"
+            and token.subtype == "OPEN"
+            and data.upper() in ("TRUE(", "FALSE(")
+            and i + 1 < len(tokens)
+            and tokens[i + 1].type == "FUNC"
+            and tokens[i + 1].subtype == "CLOSE"
+        ):
+            items.append(("OPERAND", "LOGICAL", data[:-1].upper()))
+            i += 2
+            continue
+        if token.type == "OPERAND" and token.subtype == "LOGICAL":
+            data = data.upper()
+        elif token.type == "OPERAND" and token.subtype == "NUMBER":
+            try:
+                d = Decimal(data).normalize()
+                if d == 0:
+                    data = "0"
+                else:
+                    s = format(d, "f")
+                    data = s.rstrip("0").rstrip(".") if "." in s else s
+            except InvalidOperation:
+                pass
+        elif token.subtype == "RANGE":
             sheet, mark, address = data.rpartition("!")
             if sheet.startswith("'") and sheet.endswith("'"):
                 sheet = sheet[1:-1].replace("''", "'")
@@ -693,6 +905,7 @@ def canonical_formula(value):
                 address = first
             data = (sheet, mark, address)
         items.append((token.type, token.subtype, data))
+        i += 1
     return items
 
 
@@ -707,12 +920,20 @@ def workbook(path):
                 if cell.value in (None, "") and not cell.comment:
                     continue
                 value = cell.value
-                if cell.data_type == "f":
+                dtype = cell.data_type
+                if dtype == "f":
                     value = canonical_formula(value)
-                    result = values[sheet.title][cell.coordinate]
-                    cache[(sheet.title, cell.coordinate)] = (result.data_type, result.value)
+                    if value == [("OPERAND", "LOGICAL", "TRUE")]:
+                        dtype, value = "b", True
+                    elif value == [("OPERAND", "LOGICAL", "FALSE")]:
+                        dtype, value = "b", False
+                    else:
+                        result = values[sheet.title][cell.coordinate]
+                        cache[(sheet.title, cell.coordinate)] = (result.data_type, result.value)
+                elif dtype == "n" and isinstance(value, float) and math.isfinite(value):
+                    value = float(f"{value:.15g}")
                 comment = (cell.comment.author, cell.comment.text) if cell.comment else None
-                cells[cell.coordinate] = (cell.data_type, value, comment)
+                cells[cell.coordinate] = (dtype, value, comment)
             structure[sheet.title] = (sheet.sheet_state, sorted(map(str, sheet.merged_cells.ranges)), cells)
         return (doc.sheetnames, structure), cache
     finally:

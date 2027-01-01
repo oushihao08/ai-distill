@@ -229,7 +229,7 @@ def _convert_batch_worker(args: tuple[str, list[dict], str]) -> list[dict]:
             target_cache = Path(it["cache_pdf_path"])
             tmp_target = page_cache_dir / f".tmp-{os.getpid()}-{pos}-{mode}.pdf"
             if mode == "vector":
-                trim_vector_pdf_file(vec_pdf, tmp_target)
+                trim_vector_pdf_file(vec_pdf, tmp_target, seed_hex=str(it.get("docx_sha256") or it.get("id") or ""))
             else:
                 doc = pdfium.PdfDocument(str(vec_pdf))
                 raw_imgs = []
@@ -354,7 +354,7 @@ def main() -> None:
             if mode not in ("vector", "scan"):
                 raise RuntimeError(f"Invalid per_document mode: {mode!r}")
             sha = str(d["sha256"])
-            cp = page_cache_dir / f"{sha}_{mode}_v2.pdf"
+            cp = page_cache_dir / f"{sha}_{mode}_v3.pdf"
             item = {
                 "id": f"doc_{int(d['index']):04d}",
                 "index": int(d["index"]),

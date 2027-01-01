@@ -1,25 +1,8 @@
 {
-  "spaceName": "c89-revert-10accts",
-  "createSpace": false,
-  "mode": "mark_done",
-  "doneStatus": "待返修",
-  "expectedCurrentStatus": [
-    "返修完成",
-    "待返修"
-  ],
+  "mode": "fill_and_selfcheck",
   "fastMode": true,
-  "resume": true,
-  "statePath": "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/state_revert_c89_10accts.json",
-  "accountManifestPaths": [
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_杨政.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_丁变合.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_李娜.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_周小榆.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_黄琴.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_尹豪.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_张静.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_胡敏.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_谭禅.json",
-    "/Users/jack/Documents/codes/lvgou/ai-distill/assets/out/c89_submit_20261228/export_v1/account_黄良川.json"
-  ]
+  "chunkSize": 12000,
+  "statePath": "",
+  "logPath": "",
+  "accountManifestPath": ""
 }

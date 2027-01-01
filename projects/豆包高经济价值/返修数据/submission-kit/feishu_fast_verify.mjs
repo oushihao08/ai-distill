@@ -38,18 +38,24 @@ async function readPopName() {
       const r = el.getBoundingClientRect();
       return r.width > 120 && r.height > 100 && (el.innerText || "").includes("切换账号");
     });
-    return pop ? (pop.innerText || "").split("\n")[0].trim() : "";
+    if (!pop) return null;
+    const nameEl = pop.querySelector("._pp-panel-name");
+    const tenantEl = pop.querySelector("._pp-panel-tenant-name");
+    const lines = (pop.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+    const name = (nameEl?.textContent || lines[0] || "").trim();
+    const title = (tenantEl?.textContent || "").trim();
+    return name ? { name, title } : null;
   });
 }
 
 async function openAvatar() {
   const already = await readPopName();
   if (already) return already;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 10; i++) {
     const box = await page.evaluate(() => {
-      const imgs = [...document.querySelectorAll("img")].filter(el => {
+      const imgs = [...document.querySelectorAll("._pp-header-avatar, ._pp-header-avatar-box, img")].filter(el => {
         const r = el.getBoundingClientRect();
-        return r.x > window.innerWidth - 100 && r.y < 70 && r.width >= 20 && r.height >= 20;
+        return r.x > window.innerWidth - 120 && r.y < 70 && r.width >= 20 && r.height >= 20;
       });
       imgs.sort((a, b) => b.getBoundingClientRect().x - a.getBoundingClientRect().x);
       if (!imgs.length) return null;
@@ -66,14 +72,18 @@ async function openAvatar() {
     await page.keyboard.press("Escape"); // safe: outside drawer
     await sleep(350);
   }
-  return "";
+  return { name: "", title: "" };
 }
 
 async function switchTo(targetName, targetTitle, url) {
   await page.goto(url);
   await sleep(4500);
   let cur = await openAvatar();
-  if (cur === targetName) { await page.keyboard.press("Escape"); await sleep(200); return cur; }
+  let curName = typeof cur === "string" ? cur : cur.name;
+  let curTitle = typeof cur === "string" ? "" : cur.title;
+  if (curName === targetName && (!targetTitle || !curTitle || curTitle === targetTitle)) {
+    await page.keyboard.press("Escape"); await sleep(200); return curName;
+  }
   let clicked = null;
   for (let swTry = 0; swTry < 3; swTry++) {
     if (swTry > 0) { await page.keyboard.press("Escape"); await sleep(400); await openAvatar(); }
@@ -112,27 +122,32 @@ async function switchTo(targetName, targetTitle, url) {
         if (node.memoizedProps && Array.isArray(node.memoizedProps.optionList)) { optList = node.memoizedProps.optionList; break; }
         node = node.return;
       }
+      if (!optList) return { err: "optionList missing" };
       const flat = [];
-      for (const g of (optList || [])) for (const o of (g.options || [])) flat.push(o);
-      let idx = tTitle ? flat.findIndex(o => o.name === tName && o.title === tTitle) : -1;
-      if (idx < 0) idx = flat.findIndex(o => o.name === tName && o.title === "豆包账号");
-      if (idx < 0) idx = flat.findIndex(o => o.name === tName);
-      if (idx < 0 || !items[idx]) return { err: "not found", tName, tTitle, listCount: flat.length };
+      for (const g of optList) for (const o of (g.options || [])) flat.push(o);
+      const isUsable = o => o && (o.status === undefined || o.status === 0);
+      // 严格精确匹配 name + title + status===0，严禁降级到同名其他租户
+      const idx = flat.findIndex(o => o.name === tName && o.title === tTitle && isUsable(o));
+      if (idx < 0 || !items[idx]) return { err: "exact tenant not found", tName, tTitle, listCount: flat.length };
       items[idx].click();
       return { ok: true, idx, name: flat[idx].name, title: flat[idx].title };
     }, { tName: targetName, tTitle: targetTitle || "" });
     if (clicked.ok) break;
-    if (clicked.err === "not found") break;
+    if (clicked.err === "exact tenant not found") break;
   }
   if (!clicked?.ok) throw new Error(`Switch failed ${targetName}: ${JSON.stringify(clicked)}`);
   await sleep(4200);
   await page.goto(url);
   await sleep(3800);
   cur = await openAvatar();
+  curName = typeof cur === "string" ? cur : cur.name;
+  curTitle = typeof cur === "string" ? "" : cur.title;
   await page.keyboard.press("Escape"); // safe: outside drawer
   await sleep(200);
-  if (cur !== targetName) throw new Error(`Verify mismatch: got=${cur} want=${targetName}`);
-  return cur;
+  if (curName !== targetName || (targetTitle && curTitle && curTitle !== targetTitle)) {
+    throw new Error(`Verify mismatch: got=${curName}|${curTitle} want=${targetName}|${targetTitle}`);
+  }
+  return curName;
 }
 
 async function waitDrawerReady() {
@@ -354,14 +369,18 @@ async function scanIsolatedDrawer() {
   }
   const rows = [];
   const seen = new Set();
-  for (let i = 0; i < 40; i++) {
+  const maxRows = Number(cfg.maxDrawerRows || 100);
+  let truncated = false;
+  for (let i = 0; i < maxRows; i++) {
     await waitDrawerReady();
     const s = await readBrief();
     if (!s || !s.qid || seen.has(s.qid)) break;
     seen.add(s.qid);
     rows.push(s);
     if (!(await clickHeaderNav("next", s.qid))) break;
+    if (i === maxRows - 1) truncated = true;
   }
+  if (truncated) throw new Error(`DRAWER_SCAN_TRUNCATED (cap=${maxRows})`);
   return rows;
 }
 

@@ -220,6 +220,178 @@ class SyncAccountLedgerTest(unittest.TestCase):
                     m_b9_lower, "aud-1", ledger_path=ledger, done_status_map={"b9": "废弃"}, receipt_path=receipt
                 )
 
+    def test_b8_and_reverted_status_and_profile_tenant_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            m = t / "m_b8.json"
+            ledger = t / "b8_ledger.json"
+            receipt = t / "state_b8.json"
+            audit = t / "audit_b8.json"
+            sha1 = "d" * 64
+            m_bytes = self._write_json(m, {
+                "schema": "feishu-account-submission-manifest-v3",
+                "profile_id": "Profile 3",
+                "account_name": "测试律师",
+                "account_title": "豆包账号",
+                "tables": [{"table_id": "B8", "items": [{"qid": "BGJ8xpert1", "manifest_sha256": sha1}]}],
+            })
+            self.assertTrue(hashlib.sha256(m_bytes).hexdigest())
+            # B8 不得写入旧六七期台账
+            with self.assertRaisesRegex(ValueError, "拒绝把九期"):
+                sal.sync_account_ledger(m, "aud-1", ledger_path=sal.DEFAULT_LEDGER, done_status="返修完成", run_legacy_rebuild=False)
+            self._write_json(ledger, {
+                "records": [{"table_id": "B8", "qid": "BGJ8xpert1", "exec_status": "已上传飞书_状态回退待返修"}]
+            })
+            self._write_json(receipt, {
+                "marked_done": {f"B8:BGJ8xpert1@{sha1}": {"manifest_sha256": sha1, "target_status": "返修完成"}},
+            })
+            self._write_json(audit, {
+                "tables": [{"table_id": "B8", "comparisons": [{"qid": "BGJ8xpert1", "status": "PASS", "manifest_sha256": sha1, "expectedDone": "返修完成"}]}]
+            })
+            rc, summary = sal.sync_account_ledger(
+                m, "aud-1", ledger_path=ledger, done_status_map={"B8": "返修完成"}, receipt_path=receipt, audit_path=audit
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(summary["updated"][0]["done_status"], "返修完成")
+
+    def test_v25_filled_stage_then_marked_done_transition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            m = t / "m_b9.json"
+            ledger = t / "pool_ledger.json"
+            receipt = t / "state_filled.json"
+            audit_pending = t / "audit_pending.json"
+            audit_done = t / "audit_done.json"
+            path = t / "tmp.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("案卷.pdf", b"pdf")
+            digest = sal.sha256_file(path)
+            path = path.rename(t / f"输入附件-{digest[:16]}.zip")
+            file = {"name": path.name, "size_bytes": path.stat().st_size, "sha256": digest}
+            source = "2" * 64
+            archive_info = {
+                **file, "format": "input-zip-v1", "source_kind": "direct_delivery_zip",
+                "members": [{"name": "案卷.pdf", "size_bytes": 3, "sha256": hashlib.sha256(b"pdf").hexdigest()}],
+            }
+            payload = {"input_archive": archive_info, "source_manifest_sha256": source, "answers": [], "proofs": []}
+            item_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            m_bytes = self._write_json(m, {
+                "schema": "feishu-account-submission-manifest-v3",
+                "profile_id": "Profile 6",
+                "account_name": "EGW-博坤-测试",
+                "account_title": "豆包账号",
+                "tables": [{
+                    "table_id": "B9",
+                    "items": [{
+                        "qid": "BGJ9xpert100",
+                        "source_manifest_sha256": source,
+                        "manifest_sha256": item_sha,
+                        "expected_initial_status": "待返修",
+                        "input_archive": archive_info,
+                        "expected_input_files": [{**file, "path": str(path)}],
+                    }],
+                }],
+            })
+            m_sha = hashlib.sha256(m_bytes).hexdigest()
+            self._write_json(ledger, {"records": [{"table_id": "B9", "qid": "BGJ9xpert100", "exec_status": "待提交飞书"}]})
+            self._write_json(receipt, {
+                "filled": {f"B9:BGJ9xpert100@{item_sha}": {"manifest_sha256": item_sha}},
+                "verified_filled": {"EGW-博坤-测试": {f"B9@{m_sha}@待返修": {"manifest_sha256": m_sha, "target_status": "待返修", "profile_id": "Profile 6", "account_title": "豆包账号"}}},
+            })
+            self._write_json(audit_pending, {
+                "tables": [{"table_id": "B9", "comparisons": [{"qid": "BGJ9xpert100", "status": "PASS", "manifest_sha256": item_sha, "expectedDone": "待返修"}]}]
+            })
+            rc1, s1 = sal.sync_account_ledger(m, "aud-fill", ledger_path=ledger, done_status_map={"B9": "返修完成"}, receipt_path=receipt, audit_path=audit_pending, stage="filled")
+            self.assertEqual(rc1, 0)
+            self.assertEqual(s1["updated"][0]["done_status"], "待返修")
+            self.assertEqual(json.loads(ledger.read_text(encoding="utf-8"))["records"][0]["exec_status"], "已上传待改完成")
+
+            # 后续获准改 返修完成 时，支持从 已上传待改完成 -> 已提交飞书
+            self._write_json(receipt, {
+                "marked_done": {f"B9:BGJ9xpert100@{item_sha}": {"manifest_sha256": item_sha, "target_status": "返修完成"}},
+                "verified_accounts": {"EGW-博坤-测试": {f"B9@{m_sha}@返修完成": {"manifest_sha256": m_sha, "target_status": "返修完成", "profile_id": "Profile 6", "account_title": "豆包账号"}}},
+            })
+            self._write_json(audit_done, {
+                "tables": [{"table_id": "B9", "comparisons": [{"qid": "BGJ9xpert100", "status": "PASS", "manifest_sha256": item_sha, "expectedDone": "返修完成"}]}]
+            })
+            rc2, s2 = sal.sync_account_ledger(m, "aud-done", ledger_path=ledger, done_status_map={"B9": "返修完成"}, receipt_path=receipt, audit_path=audit_done, stage="marked_done")
+            self.assertEqual(rc2, 0)
+            self.assertEqual(json.loads(ledger.read_text(encoding="utf-8"))["records"][0]["exec_status"], "已提交飞书")
+
+    def test_v26_legacy_rejects_filled_scoped_key_and_audit_account_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            m = t / "m_v26.json"
+            ledger = t / "ledger_v26.json"
+            receipt = t / "state_v26.json"
+            audit = t / "audit_v26.json"
+            path = t / "tmp.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("案卷.pdf", b"pdf")
+            digest = sal.sha256_file(path)
+            path = path.rename(t / f"输入附件-{digest[:16]}.zip")
+            file = {"name": path.name, "size_bytes": path.stat().st_size, "sha256": digest}
+            source = "3" * 64
+            archive_info = {
+                **file, "format": "input-zip-v1", "source_kind": "direct_delivery_zip",
+                "members": [{"name": "案卷.pdf", "size_bytes": 3, "sha256": hashlib.sha256(b"pdf").hexdigest()}],
+            }
+            payload = {"input_archive": archive_info, "source_manifest_sha256": source, "answers": [], "proofs": []}
+            item_sha = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            m_bytes = self._write_json(m, {
+                "schema": "feishu-account-submission-manifest-v3",
+                "profile_id": "Profile 3",
+                "account_name": "EGW-九盈-谢德武",
+                "account_title": "豆包账号",
+                "tables": [{
+                    "table_id": "B9",
+                    "items": [{
+                        "qid": "BGJ9xpert200",
+                        "source_manifest_sha256": source,
+                        "manifest_sha256": item_sha,
+                        "expected_initial_status": "待返修",
+                        "input_archive": archive_info,
+                        "expected_input_files": [{**file, "path": str(path)}],
+                    }],
+                }],
+            })
+            m_sha = hashlib.sha256(m_bytes).hexdigest()
+            self._write_json(ledger, {"records": [{"table_id": "B9", "qid": "BGJ9xpert200", "exec_status": "待提交飞书"}]})
+
+            # 1) 旧台账拒绝 --stage filled
+            with patch.object(sal, "DEFAULT_LEDGER", ledger):
+                with self.assertRaisesRegex(ValueError, "旧台账不支持 --stage filled"):
+                    sal.sync_account_ledger(m, "aud-1", ledger_path=ledger, stage="filled")
+
+            # 2) scoped key lookup (profile_id::account_name::account_title) 无需旧 plain key
+            scoped_key = "Profile 3::EGW-九盈-谢德武::豆包账号"
+            self._write_json(receipt, {
+                "filled": {f"B9:BGJ9xpert200@{item_sha}": {"manifest_sha256": item_sha}},
+                "verified_filled": {
+                    scoped_key: {f"B9@{m_sha}@待返修": {"manifest_sha256": m_sha, "target_status": "待返修", "profile_id": "Profile 3", "account_title": "豆包账号"}},
+                    "EGW-九盈-谢德武": {f"B9@{m_sha}@待返修": {"manifest_sha256": m_sha, "target_status": "待返修", "profile_id": "Profile 3", "account_title": "谢德武"}},
+                },
+            })
+            self._write_json(audit, {
+                "profile_id": "Profile 3",
+                "verified_account": "EGW-九盈-谢德武",
+                "verified_title": "谢德武",
+                "tables": [{"table_id": "B9", "comparisons": [{"qid": "BGJ9xpert200", "status": "PASS", "manifest_sha256": item_sha, "expectedDone": "待返修"}]}],
+            })
+            # 3) 单账号 audit 租户不匹配立即拒绝
+            with self.assertRaisesRegex(ValueError, "盲审报告租户不匹配"):
+                sal.sync_account_ledger(m, "aud-v26", ledger_path=ledger, done_status_map={"B9": "返修完成"}, receipt_path=receipt, audit_path=audit, stage="filled")
+
+            self._write_json(audit, {
+                "profile_id": "Profile 3",
+                "verified_account": "EGW-九盈-谢德武",
+                "verified_title": "豆包账号",
+                "tables": [{"table_id": "B9", "comparisons": [{"qid": "BGJ9xpert200", "status": "PASS", "manifest_sha256": item_sha, "expectedDone": "待返修"}]}],
+            })
+            rc, summary = sal.sync_account_ledger(m, "aud-v26", ledger_path=ledger, done_status_map={"B9": "返修完成"}, receipt_path=receipt, audit_path=audit, stage="filled")
+            self.assertEqual(rc, 0)
+            self.assertEqual(summary["updated"][0]["done_status"], "待返修")
+
 
 if __name__ == "__main__":
     unittest.main()

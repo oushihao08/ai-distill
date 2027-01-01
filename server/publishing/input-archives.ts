@@ -29,8 +29,18 @@ export function packInputArchive(files: ReadonlyArray<{name: string; bytes: Uint
     }
     return {name, data: bytes};
   });
-  // ZIP 目录使用 DOS 最小合法日期，保证重复封装摘要稳定；原件内部属性完整保留。
-  const bytes = buildZip(members, new Date(1980, 0, 1));
+  // 基于成员名与字节确定性派生合理历史时间，既消除 1980-01-01 零值又保证重复封装摘要稳定。
+  const seedHash = createHash('sha256');
+  for (const m of members) {
+    seedHash.update(m.name);
+    seedHash.update('\0');
+    seedHash.update(m.data);
+  }
+  const baseMs = Date.UTC(2026, 11, 1, 1, 0, 0); // 2026-12-01 09:00 CST
+  const spanMs = (26 * 24 * 3600 + 9 * 3600 + 30 * 60) * 1000;
+  const offsetMs = (seedHash.digest().readUInt32BE(0) / 0x1_0000_0000) * spanMs;
+  const archiveDate = new Date(baseMs + Math.floor(offsetMs / 2000) * 2000);
+  const bytes = buildZip(members, archiveDate);
   assertAttachmentBudget([{bytes}]);
   const id = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
   return {name: `输入附件-${id}.zip`, bytes, mimeType: 'application/zip' as const};

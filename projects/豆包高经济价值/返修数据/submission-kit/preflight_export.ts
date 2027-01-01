@@ -161,6 +161,21 @@ export const TABLE_COORDS = {
     done_status: "返修完成",
     allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成", "修改中"],
   },
+  B8: {
+    table_id: "B8",
+    track: "B",
+    phase: "8",
+    profile_id: "Profile 3",
+    base_token: "XPKxbZ2o2aidWesCWf7cAuuOnHh",
+    bitable_table_id: "tblnmosQGIls2pCm",
+    view_id: "vewgflIgSb",
+    target_url: "https://bytedance.larkoffice.com/base/XPKxbZ2o2aidWesCWf7cAuuOnHh?table=tblnmosQGIls2pCm&view=vewgflIgSb",
+    sidebar_table_name: "1226一次质检结果表",
+    locate_mode: "drawer_scan",
+    done_status: "返修完成",
+    allowed_done_statuses: ["未完成", "已完成", "待返修", "返修完成", "放弃返修"],
+    proof_field_name: PROOF_FIELD_LONG_NAME,
+  },
   B9: {
     table_id: "B9",
     track: "B",
@@ -216,6 +231,7 @@ export type TableKey = keyof typeof TABLE_COORDS;
 const TABLE_ALIAS: Record<string, TableKey> = {
   B6: "B6",
   B7: "B7",
+  B8: "B8",
   B9: "B9",
   C6C1: "C6C1",
   C7C1: "C7C1",
@@ -286,6 +302,7 @@ export function inferTableKey(rec: any): TableKey | null {
   if (end === "B端") {
     if (ph.includes("六")) return "B6";
     if (ph.includes("七")) return "B7";
+    if (ph.includes("八")) return "B8";
     if (ph.includes("九")) return "B9";
     return null;
   }
@@ -474,13 +491,17 @@ export function inferRosterTable(entry: any, filePath: string): TableKey | "" {
   if (explicit) return explicit;
   const sampleQid = String(entry?.rows?.[0]?.qid || "");
   if (sampleQid.startsWith("BGJ9")) return "B9";
+  if (sampleQid.startsWith("BGJ8")) return "B8";
   if (sampleQid.startsWith("BGJ7")) return "B7";
   if (sampleQid.startsWith("BGJ6")) return "B6";
   if (sampleQid.startsWith("AGJ6") || sampleQid.startsWith("CGJ6")) return "C6C1";
   const base = path.basename(filePath).toLowerCase();
+  if (base.includes("c8c1") || base.includes("c8_1")) return "C8C1";
+  if (base.includes("c8c2") || base.includes("c8_2")) return "C8C2";
   if (base.includes("c9c1") || base.includes("c9_1")) return "C9C1";
   if (base.includes("c9c2") || base.includes("c9_2")) return "C9C2";
   if (base.includes("b9")) return "B9";
+  if (base.includes("b8")) return "B8";
   if (base.includes("b7")) return "B7";
   if (base.includes("b6")) return "B6";
   if (base.includes("c6c1") || base.includes("c6_1")) return "C6C1";

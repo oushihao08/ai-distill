@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -14,9 +15,11 @@ DEFAULT_LEDGER = ROOT / "projects/豆包高经济价值/返修数据/返修材�
 SYNC_SCRIPT = ROOT / "projects/豆包高经济价值/返修数据/sync_repair_ledger.py"
 LEGACY_TABLES = {"B6", "B7", "C6C1", "C7C1", "C7C2"}
 PHASE9_TABLES = {"B9", "C8C1", "C8C2", "C9C1", "C9C2"}
+INDEPENDENT_LEDGER_TABLES = PHASE9_TABLES | {"B8"}
 TABLE_ALIAS = {
     "B6": "B6",
     "B7": "B7",
+    "B8": "B8",
     "B9": "B9",
     "C6C1": "C6C1",
     "C7C1": "C7C1",
@@ -33,6 +36,7 @@ TABLE_ALIAS = {
 ALLOWED_DONE_BY_TABLE = {
     "B6": {"未完成", "已完成", "待返修", "废弃", "放弃返修"},
     "B7": {"未完成", "已完成", "待返修", "返修完成", "修改中"},
+    "B8": {"未完成", "已完成", "待返修", "返修完成", "放弃返修"},
     "B9": {"未完成", "已完成", "待返修", "返修完成"},
     "C6C1": {"未完成", "已完成", "待返修", "返修完成"},
     "C7C1": {"未完成", "已完成", "待返修", "返修完成"},
@@ -135,6 +139,40 @@ def load_audit_index(audit_path: Path | None) -> dict[tuple[str, str], dict]:
     return idx
 
 
+def verify_audit_account(audit_path: Path | None, manifest: dict) -> None:
+    if not audit_path:
+        return
+    raw = json.loads(audit_path.read_text(encoding="utf-8"))
+    if isinstance(raw.get("accounts"), list):
+        return
+    v_acct = str(raw.get("verified_account") or "").strip()
+    m_acct = str(manifest.get("account_name") or "").strip()
+    if v_acct and m_acct and v_acct != m_acct:
+        raise ValueError(f"盲审报告账号不匹配: audit={v_acct!r} != manifest={m_acct!r}")
+    v_prof = str(raw.get("profile_id") or "").strip()
+    m_prof = str(manifest.get("profile_id") or "").strip()
+    if v_prof and m_prof and v_prof != m_prof:
+        raise ValueError(f"盲审报告 Profile 不匹配: audit={v_prof!r} != manifest={m_prof!r}")
+    v_title = str(raw.get("verified_title") or raw.get("account_title") or "").strip()
+    m_title = str(manifest.get("account_title") or "").strip()
+    if v_title and m_title and v_title != m_title:
+        raise ValueError(f"盲审报告租户不匹配: audit={v_title!r} != manifest={m_title!r}")
+
+
+def lookup_verified_account_map(bucket: dict | object, manifest: dict) -> dict | None:
+    if not isinstance(bucket, dict):
+        return None
+    prof = str(manifest.get("profile_id") or "").strip()
+    name = str(manifest.get("account_name") or "").strip()
+    title = str(manifest.get("account_title") or "").strip()
+    scoped_key = f"{prof}::{name}::{title}"
+    entry = bucket.get(scoped_key)
+    if isinstance(entry, dict):
+        return entry
+    fallback = bucket.get(name)
+    return fallback if isinstance(fallback, dict) else None
+
+
 def sync_account_ledger(
     manifest_path: Path,
     auditor_id: str,
@@ -145,12 +183,17 @@ def sync_account_ledger(
     audit_path: Path | None = None,
     note: str = "",
     run_legacy_rebuild: bool = True,
+    stage: str = "marked_done",
 ) -> tuple[int, dict]:
+    if stage not in ("marked_done", "filled"):
+        raise ValueError(f"--stage 须为 'marked_done' 或 'filled'，当前：{stage}")
     manifest_bytes = manifest_path.read_bytes()
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     manifest = json.loads(manifest_bytes.decode("utf-8"))
     data = json.loads(ledger_path.read_text(encoding="utf-8"))
     is_legacy_ledger = ledger_path.resolve() == DEFAULT_LEDGER.resolve()
+    if is_legacy_ledger and stage == "filled":
+        raise ValueError("旧台账不支持 --stage filled，请使用独立台账或 --stage marked_done")
     now_iso = datetime.now(timezone(timedelta(hours=8))).isoformat()
 
     tables = manifest.get("tables")
@@ -158,7 +201,7 @@ def sync_account_ledger(
         tables = [{"table_id": manifest.get("batch_id", "single"), "items": manifest.get("items", [])}]
 
     table_ids = {normalize_table_id(t.get("table_id", "")) for t in tables}
-    is_phase9_manifest = bool(table_ids & PHASE9_TABLES) or manifest.get("schema") == "feishu-account-submission-manifest-v3"
+    is_phase9_manifest = bool(table_ids & INDEPENDENT_LEDGER_TABLES) or manifest.get("schema") == "feishu-account-submission-manifest-v3"
     if is_legacy_ledger and (is_phase9_manifest or not table_ids.issubset(LEGACY_TABLES)):
         raise ValueError(f"拒绝把九期/非六七期 manifest ({sorted(table_ids)}) 回写进六/七期旧台账 {ledger_path}；请显式指定 --ledger")
 
@@ -170,9 +213,13 @@ def sync_account_ledger(
     if receipt_path and (not isinstance(receipt_state, dict) or not receipt_state):
         raise ValueError("--receipt 必须是非空 JSON 对象")
     marked_done_map = (receipt_state or {}).get("marked_done", {})
+    filled_map = (receipt_state or {}).get("filled", {})
     if not isinstance(marked_done_map, dict):
         raise ValueError("--receipt 的 marked_done 必须是对象")
+    if not isinstance(filled_map, dict):
+        raise ValueError("--receipt 的 filled 必须是对象")
     audit_index = load_audit_index(audit_path)
+    verify_audit_account(audit_path, manifest)
     norm_status_map = {normalize_table_id(k): v for k, v in (done_status_map or {}).items()}
 
     if is_legacy_ledger:
@@ -222,26 +269,62 @@ def sync_account_ledger(
                     failed.append({"table_id": tid, "qid": qid, "reason": f"INVALID_INPUT_ARCHIVE:{exc}"})
                     continue
 
+            expected_initial = str(it.get("expected_initial_status") or "待返修").strip()
+            expected_audit_done = expected_initial if stage == "filled" else target_status
             if receipt_state is not None:
-                mark_entry = marked_done_map.get(resume_key) or marked_done_map.get(norm_resume_key)
-                if not isinstance(mark_entry, dict):
-                    failed.append({"table_id": tid, "qid": qid, "reason": "RECEIPT_MISSING_OR_VERSION_MISMATCH"})
-                    continue
-                if str(mark_entry.get("manifest_sha256", "")).lower() != item_sha:
-                    failed.append({"table_id": tid, "qid": qid, "reason": "RECEIPT_SHA_MISMATCH"})
-                    continue
-                if str(mark_entry.get("target_status", "")).strip() != target_status:
-                    failed.append({"table_id": tid, "qid": qid, "reason": f"RECEIPT_STATUS_MISMATCH:{mark_entry.get('target_status')}"})
-                    continue
-                if zip_delivery:
-                    verified = receipt_state.get("verified_accounts", {})
-                    account = verified.get(manifest.get("account_name")) if isinstance(verified, dict) else None
-                    table_key = f"{raw_tid}@{manifest_sha}@{target_status}"
-                    final = account.get(table_key) if isinstance(account, dict) else None
-                    if (not isinstance(final, dict) or final.get("manifest_sha256") != manifest_sha
-                            or final.get("target_status") != target_status):
-                        failed.append({"table_id": tid, "qid": qid, "reason": "FINAL_VERIFICATION_MISSING_OR_MISMATCH"})
+                if stage == "filled":
+                    fill_entry = filled_map.get(resume_key) or filled_map.get(norm_resume_key)
+                    if not isinstance(fill_entry, dict):
+                        failed.append({"table_id": tid, "qid": qid, "reason": "FILLED_RECEIPT_MISSING_OR_VERSION_MISMATCH"})
                         continue
+                    if str(fill_entry.get("manifest_sha256", "")).lower() != item_sha:
+                        failed.append({"table_id": tid, "qid": qid, "reason": "FILLED_RECEIPT_SHA_MISMATCH"})
+                        continue
+                    if zip_delivery:
+                        verified = receipt_state.get("verified_filled", {})
+                        account = lookup_verified_account_map(verified, manifest)
+                        table_key = f"{raw_tid}@{manifest_sha}@{expected_initial}"
+                        final = account.get(table_key) if isinstance(account, dict) else None
+                        if (not isinstance(final, dict) or final.get("manifest_sha256") != manifest_sha
+                                or final.get("target_status") != expected_initial):
+                            failed.append({"table_id": tid, "qid": qid, "reason": "VERIFIED_FILLED_MISSING_OR_MISMATCH"})
+                            continue
+                        if (final.get("profile_id") and manifest.get("profile_id")
+                                and str(final.get("profile_id")).strip() != str(manifest.get("profile_id")).strip()):
+                            failed.append({"table_id": tid, "qid": qid, "reason": "VERIFIED_FILLED_PROFILE_MISMATCH"})
+                            continue
+                        if (final.get("account_title") and manifest.get("account_title")
+                                and str(final.get("account_title")).strip() != str(manifest.get("account_title")).strip()):
+                            failed.append({"table_id": tid, "qid": qid, "reason": "VERIFIED_FILLED_TENANT_MISMATCH"})
+                            continue
+                else:
+                    mark_entry = marked_done_map.get(resume_key) or marked_done_map.get(norm_resume_key)
+                    if not isinstance(mark_entry, dict):
+                        failed.append({"table_id": tid, "qid": qid, "reason": "RECEIPT_MISSING_OR_VERSION_MISMATCH"})
+                        continue
+                    if str(mark_entry.get("manifest_sha256", "")).lower() != item_sha:
+                        failed.append({"table_id": tid, "qid": qid, "reason": "RECEIPT_SHA_MISMATCH"})
+                        continue
+                    if str(mark_entry.get("target_status", "")).strip() != target_status:
+                        failed.append({"table_id": tid, "qid": qid, "reason": f"RECEIPT_STATUS_MISMATCH:{mark_entry.get('target_status')}"})
+                        continue
+                    if zip_delivery:
+                        verified = receipt_state.get("verified_accounts", {})
+                        account = lookup_verified_account_map(verified, manifest)
+                        table_key = f"{raw_tid}@{manifest_sha}@{target_status}"
+                        final = account.get(table_key) if isinstance(account, dict) else None
+                        if (not isinstance(final, dict) or final.get("manifest_sha256") != manifest_sha
+                                or final.get("target_status") != target_status):
+                            failed.append({"table_id": tid, "qid": qid, "reason": "FINAL_VERIFICATION_MISSING_OR_MISMATCH"})
+                            continue
+                        if (final.get("profile_id") and manifest.get("profile_id")
+                                and str(final.get("profile_id")).strip() != str(manifest.get("profile_id")).strip()):
+                            failed.append({"table_id": tid, "qid": qid, "reason": "FINAL_VERIFICATION_PROFILE_MISMATCH"})
+                            continue
+                        if (final.get("account_title") and manifest.get("account_title")
+                                and str(final.get("account_title")).strip() != str(manifest.get("account_title")).strip()):
+                            failed.append({"table_id": tid, "qid": qid, "reason": "FINAL_VERIFICATION_TENANT_MISMATCH"})
+                            continue
 
             if audit_path is not None:
                 comp = audit_index.get((tid, qid))
@@ -256,7 +339,7 @@ def sync_account_ledger(
                     failed.append({"table_id": tid, "qid": qid, "reason": "AUDIT_SHA_MISSING_OR_MISMATCH"})
                     continue
                 comp_done = str(comp.get("expectedDone", "")).strip()
-                if not comp_done or comp_done != target_status:
+                if not comp_done or comp_done != expected_audit_done:
                     failed.append({"table_id": tid, "qid": qid, "reason": f"AUDIT_STATUS_MISSING_OR_MISMATCH:{comp_done}"})
                     continue
 
@@ -289,25 +372,45 @@ def sync_account_ledger(
                 if it.get("record_id") and r.get("record_id") and str(it["record_id"]) != str(r["record_id"]):
                     failed.append({"table_id": tid, "qid": qid, "reason": "LEDGER_RECORD_ID_MISMATCH"})
                     continue
-                if r.get("exec_status") == "已提交飞书" and str(r.get("submitted_manifest_sha256", "")).lower() == item_sha:
-                    skipped.append({"table_id": tid, "qid": qid, "reason": "ALREADY_SUBMITTED_SAME_SHA"})
-                    continue
-                if r.get("exec_status") not in ("已重出待提交", "待提交飞书", "待返修"):
-                    failed.append({"table_id": tid, "qid": qid, "reason": f"UNEXPECTED_STATUS:{r.get('exec_status')}"})
-                    continue
-                r["exec_status"] = "已提交飞书"
-                r["done_status"] = target_status
-                r["submitted_manifest_sha256"] = item_sha
-                r["verification_scope"] = "browser_attachment_names_only_not_remote_bytes_sha256"
-                r["exec_updated_by"] = "submission-kit-v3"
-                r["auditor_id"] = auditor_id
-                r["exec_updated_at"] = now_iso
-                if extra:
-                    r["exec_evidence_note"] = (r.get("exec_evidence_note") or "") + extra
-                updated.append({"table_id": tid, "qid": qid, "done_status": target_status, "manifest_sha256": item_sha})
+                if stage == "filled":
+                    if r.get("exec_status") == "已上传待改完成" and str(r.get("submitted_manifest_sha256", "")).lower() == item_sha:
+                        skipped.append({"table_id": tid, "qid": qid, "reason": "ALREADY_FILLED_SAME_SHA"})
+                        continue
+                    if r.get("exec_status") not in ("已重出待提交", "待提交飞书", "待返修", "已上传飞书_状态回退待返修", "阻塞待处理", "已上传待改完成"):
+                        failed.append({"table_id": tid, "qid": qid, "reason": f"UNEXPECTED_STATUS:{r.get('exec_status')}"})
+                        continue
+                    r["exec_status"] = "已上传待改完成"
+                    r["done_status"] = expected_initial
+                    r["submitted_manifest_sha256"] = item_sha
+                    r["verification_scope"] = "browser_attachment_names_only_not_remote_bytes_sha256"
+                    r["exec_updated_by"] = "submission-kit-v2.5"
+                    r["auditor_id"] = auditor_id
+                    r["exec_updated_at"] = now_iso
+                    if extra:
+                        r["exec_evidence_note"] = (r.get("exec_evidence_note") or "") + extra
+                    updated.append({"table_id": tid, "qid": qid, "done_status": expected_initial, "manifest_sha256": item_sha})
+                else:
+                    if r.get("exec_status") == "已提交飞书" and str(r.get("submitted_manifest_sha256", "")).lower() == item_sha:
+                        skipped.append({"table_id": tid, "qid": qid, "reason": "ALREADY_SUBMITTED_SAME_SHA"})
+                        continue
+                    if r.get("exec_status") not in ("已重出待提交", "待提交飞书", "待返修", "已上传飞书_状态回退待返修", "阻塞待处理", "已上传待改完成"):
+                        failed.append({"table_id": tid, "qid": qid, "reason": f"UNEXPECTED_STATUS:{r.get('exec_status')}"})
+                        continue
+                    r["exec_status"] = "已提交飞书"
+                    r["done_status"] = target_status
+                    r["submitted_manifest_sha256"] = item_sha
+                    r["verification_scope"] = "browser_attachment_names_only_not_remote_bytes_sha256"
+                    r["exec_updated_by"] = "submission-kit-v3"
+                    r["auditor_id"] = auditor_id
+                    r["exec_updated_at"] = now_iso
+                    if extra:
+                        r["exec_evidence_note"] = (r.get("exec_evidence_note") or "") + extra
+                    updated.append({"table_id": tid, "qid": qid, "done_status": target_status, "manifest_sha256": item_sha})
 
     if updated:
-        ledger_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_path = ledger_path.with_name(f"{ledger_path.name}.tmp.{os.getpid()}")
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, ledger_path)
 
     account_complete = total_items > 0 and len(failed) == 0 and len(skipped) == 0
     summary = {
@@ -340,6 +443,7 @@ def main() -> int:
     ap.add_argument("--receipt", default="", help="feishu_submit.mjs 生成的 state.json（ZIP 或非旧台账必填）")
     ap.add_argument("--audit", default="", help="可选 feishu_blind_audit.mjs 盲审输出 JSON，核验同版 PASS、清单摘要与预期状态")
     ap.add_argument("--note", default="", help="可选附加备注")
+    ap.add_argument("--stage", choices=["marked_done", "filled"], default="marked_done", help="回账阶段：filled=仅上传字段保持待返修，marked_done=已改完成态")
     args = ap.parse_args()
 
     rc, _ = sync_account_ledger(
@@ -351,6 +455,7 @@ def main() -> int:
         receipt_path=Path(args.receipt) if args.receipt else None,
         audit_path=Path(args.audit) if args.audit else None,
         note=args.note,
+        stage=args.stage,
     )
     return rc
 

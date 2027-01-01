@@ -1,0 +1,8 @@
+﻿端别,姓名,浏览器,飞书面板名,组织,问题,期次,已确认未上传题数,核查结果,处理办法,已确认未上传题号,依据
+C端,姜方林,Profile 1,姜方林,豆包账号,待定位登录身份,C8+C9,12,C端账号未列出，8、9期各6题有包,核实C端豆包账号所在浏览器，按题号核对,AGJ8xpert6275、AGJ8xpert6276、AGJ8xpert6279、AGJ8xpert6280、AGJ8xpert6281、AGJ8xpert6282、CGJ9xpert7077、CGJ9xpert7078、CGJ9xpert7079、CGJ9xpert7080、CGJ9xpert7081、CGJ9xpert7082,01-01 16:42 Profile 1 登录列表、C端全状态表
+C端,陈媛媛,Profile 1,陈媛媛,豆包账号,待定位登录身份,C8+C9,12,独立C端账号未列出。16:50核实同名B端账号可开B8和B9，访问C8一表和C9二表均被拒,核实C端豆包账号所在浏览器，按题号核对,AGJ8xpert6283、AGJ8xpert6284、AGJ8xpert6285、AGJ8xpert6286、AGJ8xpert6287、AGJ8xpert6288、CGJ9xpert7014、CGJ9xpert7015、CGJ9xpert7016、CGJ9xpert7017、CGJ9xpert7018、CGJ9xpert7019,01-01 16:42 Profile 1 登录列表、16:50 Profile 3 两端实表
+C端,丁变合,Profile 1,丁变合,豆包账号,待定位登录身份,C8+C9,11,C端账号未列出，八期5题、九期6题有包，CGJ8xpert6221已通过保护,核实C端豆包账号所在浏览器，按题号核对,CGJ8xpert6222、CGJ8xpert6223、CGJ8xpert6224、CGJ8xpert6225、CGJ8xpert6226、CGJ9xpert7050、CGJ9xpert7051、CGJ9xpert7052、CGJ9xpert7053、CGJ9xpert7054、CGJ9xpert7055,01-01 16:42 Profile 1 登录列表、C端全状态表
+B端,唐龙,Profile 3,EGW-九盈-唐龙,用户845197的组织,缺八期交付包,B8,4,八期已有2题上传，另4题缺包。九期6题已上传,核实可用八期包并绑定题号,BGJ8xpert6271、BGJ8xpert6272、BGJ8xpert6273、BGJ8xpert6274,roster_p3_b8_pool3.json、B端池题台账
+B端,李辛化,Profile 6,EGW-博坤-李辛化,豆包账号,无表权限,B8+B9,未知,16:56 复核已登录豆包账号，两表均显示没有权限访问，旧名单两期均记 0,核实是否有分配及是否需要开通对应表权限,,01-01 16:56 实表及 roster_wave6_rescan_p6.json
+B端,周建全,Profile 2,EGW-博坤-周建全,重庆汇声汇瑟企业管理咨询有限公司,分配差异,B9,待核,16:52 实表 5 行均已上传，名单记 6。可见题尾号 16735、16736、16737、16743、16744,对原分配表查第6个题号是否存在,,roster_p2_bokun29.json、B端总名单
+B端待认领,用户952670（姓名待核）,Profile 3,用户952670,豆包账号,无表权限,B8+B9,未知,两表均提示没有权限访问，未关联到人员名单,先核账号归属及是否分配，勿并入已知姓名,,01-01 16:50 账号菜单与两张飞书表

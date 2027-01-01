@@ -39,7 +39,7 @@ ALE 法律题入库后如需网页文字盲测，按 [分角色导出](../cli/RE
 
 ## 1. 优先级、协作耦合与硬边界
 
-正式交付或续传前核对当期规则及同版来源。九期禁止 AI 出题和 AI 脱敏，确认命中的版本限内部研究。核准原稿、案卷和来源证明按[交付质检规范](../projects/豆包高经济价值/质检与评分规范/完备性与AI率检查规范.md)核对。飞书输入单题单 ZIP，只收公开案卷。
+豆包高经济价值八、九期及其返修允许 AI 出题和 AI 脱敏（2027-01-01 项目负责人确认）。交付或续传前按[题量与交付对账](../projects/豆包高经济价值/返修数据/八九期题量与交付对账.md)核对题号、题版与同版来源。核准原稿、案卷和来源证明按[交付质检规范](../projects/豆包高经济价值/质检与评分规范/完备性与AI率检查规范.md)核对。飞书输入单题单 ZIP，只收公开案卷。
 
 豆包法律普通及返修项目依[标答制作与交付](../toolSkills/doubao-answer-review/references/标答制作与交付.md)执行。步骤 4 同版保存 `reference_answer` 和 `reference_files`，出题与实验按结构核对标答，送测用 `workflow public-input export` 导出的题面及案卷（默认项目布局，`--combined` 合册）（或独立核准的本地快照 `公开/`），核对同版与外发范围。仅旧题缺少所需分件声明时用 `workflow authoring recover-draft` 补入同源完整题包并核对新版本。步骤 8 按声明渲染，`workflow delivery-package download` 下载，归档后自动从同一 ZIP 取件同步本期目标，按 `workflow delivery show` 核对飞书回执。离线原生快照支持 `feishu local-pack`（含 `--proof-dir` 隔离证明与 `--plain-text-answer`/`--public-only`）、`local-check`；仅纯 PDF+非空标答走旧 `local-sync` 草稿上传，九期原行返修统一走 `projects/豆包高经济价值/返修数据/submission-kit`（`--approved-manifests`）。
 

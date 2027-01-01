@@ -10,12 +10,84 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 from typing import Sequence
 
 from PIL import Image
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
+
+_CST = timezone(timedelta(hours=8))
+_NEUTRAL_PRODUCERS = (
+    "Adobe PDF Library 15.0",
+    "macOS Quartz PDFContext",
+    "Microsoft: Print To PDF",
+    "WPS PDF",
+)
+
+
+def _normalize_trimmed_pdf_info(pdf_path: Path, seed_hex: str = "") -> None:
+    """用 qpdf 重写输入 PDF /Info：修正未来时间并清除 PDFium/LibreOffice 构建指纹与 XMP。"""
+    qpdf_bin = shutil.which("qpdf") or ("/opt/homebrew/bin/qpdf" if Path("/opt/homebrew/bin/qpdf").is_file() else None)
+    if not qpdf_bin:
+        return
+    digest = hashlib.sha256((seed_hex or pdf_path.name).encode("utf-8")).digest()
+    base_cst = datetime(2026, 11, 15, 9, 0, 0, tzinfo=_CST)
+    span_s = 42 * 24 * 3600 + 9 * 3600 + 30 * 60
+    offset_s = int.from_bytes(digest[:4], "big") % span_s
+    ts_str = (base_cst + timedelta(seconds=offset_s)).strftime("D:%Y%m%d%H%M%S+08'00'")
+    producer = _NEUTRAL_PRODUCERS[digest[4] % len(_NEUTRAL_PRODUCERS)]
+
+    raw_json = subprocess.check_output([qpdf_bin, "--json", "--json-key=qpdf", str(pdf_path)], text=True)
+    objs = json.loads(raw_json)["qpdf"][1]
+    trailer = objs["trailer"]["value"]
+    info_ref = trailer.get("/Info")
+    root_ref = trailer.get("/Root")
+    if not info_ref or not root_ref:
+        return
+
+    info_val = {
+        "/Producer": f"u:{producer}",
+        "/CreationDate": f"u:{ts_str}",
+        "/ModDate": f"u:{ts_str}",
+    }
+    update_objs: dict = {f"obj:{info_ref}": {"value": info_val}}
+    root_key = f"obj:{root_ref}"
+    if root_key in objs and isinstance(objs[root_key], dict) and isinstance(objs[root_key].get("value"), dict):
+        root_val = dict(objs[root_key]["value"])
+        if "/Metadata" in root_val:
+            root_val.pop("/Metadata")
+            update_objs[root_key] = {"value": root_val}
+    if "/DocChecksum" in trailer:
+        new_trailer = dict(trailer)
+        new_trailer.pop("/DocChecksum")
+        update_objs["trailer"] = {"value": new_trailer}
+
+    fd_j, json_path = tempfile.mkstemp(dir=str(pdf_path.parent), suffix=".json")
+    fd_p, tmp_pdf = tempfile.mkstemp(dir=str(pdf_path.parent), suffix=".pdf")
+    os.close(fd_j)
+    os.close(fd_p)
+    try:
+        with open(json_path, "w", encoding="utf-8") as jf:
+            json.dump({"qpdf": [{"jsonversion": 2}, update_objs]}, jf, ensure_ascii=False)
+        subprocess.run(
+            [qpdf_bin, str(pdf_path), f"--update-from-json={json_path}", tmp_pdf],
+            check=True,
+            capture_output=True,
+        )
+        os.replace(tmp_pdf, pdf_path)
+    finally:
+        if os.path.exists(json_path):
+            os.unlink(json_path)
+        if os.path.exists(tmp_pdf):
+            os.unlink(tmp_pdf)
 
 
 DEFAULT_PAD_PT = 28.0
@@ -122,6 +194,7 @@ def trim_vector_pdf_file(
     blank_threshold_pt: float = DEFAULT_BLANK_THRESHOLD_PT,
     min_height_pt: float = DEFAULT_MIN_HEIGHT_PT,
     white_threshold: int = DEFAULT_WHITE_THRESHOLD,
+    seed_hex: str = "",
 ) -> int:
     """
     Drop 100%-blank overflow pages and tighten PDF MediaBox/CropBox on vector pages with large blank regions.
@@ -191,6 +264,7 @@ def trim_vector_pdf_file(
             tmp_dst = dst_p.with_name(f".tmp-trim-{dst_p.name}")
             try:
                 out_doc.save(str(tmp_dst))
+                _normalize_trimmed_pdf_info(tmp_dst, seed_hex=seed_hex)
                 tmp_dst.replace(dst_p)
             finally:
                 tmp_dst.unlink(missing_ok=True)

@@ -6,6 +6,11 @@
 const fs = await import("node:fs");
 const path = await import("node:path");
 
+const PROOF_FIELD_LONG_NAME = "AI证明材料（返修时可提供对应数据原始资料截图）";
+const PROOF_FIELD_NAMES = [PROOF_FIELD_LONG_NAME, "AI证明材料"];
+const PASS_FIELD_NAMES = ["1226题目通过状态", "1226题目状态", "1226质检结果", "题目通过状态", "1226一次质检结果", "是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"];
+const NO_PERMISSION_PATTERNS = ["没有权限访问", "暂无权限", "无权限访问", "申请权限", "没有查看权限"];
+
 const DEFAULT_CFG = "/Users/jack/Documents/codes/lvgou/ai-distill/projects/豆包高经济价值/返修数据/submission-kit/.active_scan.json";
 const cfgPath = process.env.FEISHU_SCAN_CONFIG || DEFAULT_CFG;
 const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
@@ -18,25 +23,33 @@ let results = (cfg.resume && fs.existsSync(outPath))
 
 const saveOut = () => {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n", "utf8");
+  const tmpPath = `${outPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(results, null, 2) + "\n", "utf8");
+  fs.renameSync(tmpPath, outPath);
 };
 
-const doneKey = acc => `${acc.table_id || cfg.table_id || ""}:${acc.real || acc.login}`;
-const completedKeys = new Set(results.filter(r => !cfg.retryErrors || (!r.err && r.sw?.ok)).map(doneKey));
+const doneKey = (acc, tblId = "") => `${acc.profile_id || cfg.profile_id || ""}:${tblId || acc.table_id || cfg.table_id || ""}:${acc.real || acc.login}:${acc.login || acc.real}:${acc.title || "豆包账号"}`;
+const completedKeys = new Set(results.filter(r => !cfg.retryErrors || (!r.err && r.sw?.ok)).map(r => doneKey(r)));
 
 const task = await createTaskSpace(cfg.spaceName || "roster-scan", { profileId: cfg.profile_id });
 const page = task.page("p1");
 
 try {
   async function openAvatarMenuAndRead() {
-    const readPopName = () => page.evaluate(() => {
+    const readPopIdentity = () => page.evaluate(() => {
       const pop = [...document.querySelectorAll("[class*=popover], [class*=dropdown], [role=menu]")].find(el => {
         const r = el.getBoundingClientRect();
         return r.width > 120 && r.height > 100 && (el.innerText || "").includes("切换账号");
       });
-      return pop ? (pop.innerText || "").split("\n")[0].trim() : "";
+      if (!pop) return null;
+      const nameEl = pop.querySelector("._pp-panel-name");
+      const tenantEl = pop.querySelector("._pp-panel-tenant-name");
+      const lines = (pop.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+      const name = (nameEl?.textContent || lines[0] || "").trim();
+      const title = (tenantEl?.textContent || "").trim();
+      return name ? { name, title } : null;
     });
-    const already = await readPopName();
+    const already = await readPopIdentity();
     if (already) return already;
     for (let retry = 0; retry < 10; retry++) {
       const avatarBox = await page.evaluate(() => {
@@ -56,25 +69,25 @@ try {
       await page.mouse.click(avatarBox.x, avatarBox.y);
       for (let wi = 0; wi < 8; wi++) {
         await sleep(250);
-        const name = await readPopName();
-        if (name) return name;
+        const id = await readPopIdentity();
+        if (id) return id;
       }
       if (retry < 2) {
         await page.keyboard.press("Escape"); // safe: outside drawer
         await sleep(450);
       }
     }
-    return "";
+    return { name: "", title: "" };
   }
 
   async function ensureAccount(targetUrl, targetName, targetTitle = "豆包账号") {
     await page.goto(targetUrl);
     await sleep(4200);
     let cur = await openAvatarMenuAndRead();
-    if (cur === targetName) {
+    if (cur.name === targetName && (!targetTitle || cur.title === targetTitle)) {
       await page.keyboard.press("Escape"); // safe: outside drawer
       await sleep(250);
-      return { ok: true, verified: cur, picked: `${cur}|already` };
+      return { ok: true, verified: cur.name, verified_title: cur.title, picked: `${cur.name}|${cur.title || "already"}` };
     }
     let clicked = null;
     for (let swTry = 0; swTry < 3; swTry++) {
@@ -101,10 +114,18 @@ try {
           listReady = true;
           break;
         }
-        if (wi === 4 || wi === 8) {
-          await page.mouse.move(sw.x - 10, sw.y);
-          await sleep(120);
+        if (wi === 3 || wi === 6 || wi === 10) {
+          await page.mouse.move(sw.x - 16, sw.y + (wi % 2 === 0 ? 2 : -2));
+          await sleep(140);
           await page.mouse.move(sw.x, sw.y);
+          await page.evaluate(() => {
+            const el = [...document.querySelectorAll("*")].find(e => e.childElementCount === 0 && (e.textContent || "").trim() === "切换账号" && e.getBoundingClientRect().width > 0);
+            if (el) {
+              for (const t of ["pointerenter", "mouseenter", "mouseover", "mousemove"]) {
+                el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true }));
+              }
+            }
+          });
         }
       }
       if (!listReady) {
@@ -127,19 +148,22 @@ try {
         if (!optList) return { ok: false, err: "optionList missing" };
         const flat = [];
         for (const g of optList) for (const o of (g.options || [])) flat.push(o);
-        let idx = flat.findIndex(o => o.name === tName && o.title === tTitle);
-        if (idx < 0) idx = flat.findIndex(o => o.name === tName && o.title === "豆包账号");
-        if (idx < 0) idx = flat.findIndex(o => o.name === tName);
-        if (idx < 0 || !items[idx]) return { ok: false, err: "account not found", tName, tTitle };
+        const isUsable = o => o && (o.status === undefined || o.status === 0);
+        // 严格精确匹配 name + title + status===0，严禁降级到同名其他租户
+        const idx = flat.findIndex(o => o.name === tName && o.title === tTitle && isUsable(o));
+        if (idx < 0 || !items[idx]) {
+          const sameName = flat.filter(o => o.name === tName).map(o => ({ name: o.name, title: o.title, status: o.status }));
+          return { ok: false, err: sameName.length ? "tenant_or_status_mismatch" : "account not found", tName, tTitle, sameName };
+        }
         items[idx].click();
         return { ok: true, picked: `${flat[idx].name}|${flat[idx].title}` };
       }, { tName: targetName, tTitle: targetTitle });
       if (clicked.ok) break;
-      if (clicked.err === "account not found") break;
+      if (clicked.err === "account not found" || clicked.err === "tenant_or_status_mismatch") break;
     }
     if (!clicked || !clicked.ok) {
       await page.keyboard.press("Escape"); // safe: outside drawer
-      return { ok: false, err: clicked?.err || "switch failed" };
+      return { ok: false, err: clicked?.err || "switch failed", detail: clicked };
     }
     await sleep(4800);
     await page.goto(targetUrl);
@@ -147,22 +171,91 @@ try {
     cur = await openAvatarMenuAndRead();
     await page.keyboard.press("Escape"); // safe: outside drawer
     await sleep(250);
-    if (cur !== targetName) return { ok: false, err: `verify mismatch: got ${cur}, want ${targetName}`, picked: clicked.picked };
-    return { ok: true, verified: cur, picked: clicked.picked };
+    if (cur.name !== targetName || (targetTitle && cur.title !== targetTitle)) {
+      return { ok: false, err: `verify mismatch: got ${cur.name}|${cur.title}, want ${targetName}|${targetTitle}`, picked: clicked.picked };
+    }
+    return { ok: true, verified: cur.name, verified_title: cur.title, picked: clicked.picked };
+  }
+
+  async function detectNoPermission() {
+    return page.evaluate((patterns) => {
+      const txt = (document.body.innerText || "").slice(0, 2000);
+      const hit = patterns.find(p => txt.includes(p));
+      return hit || "";
+    }, NO_PERMISSION_PATTERNS);
+  }
+
+  async function readSidebarActiveTable() {
+    return page.evaluate(() => {
+      const active = [...document.querySelectorAll("[class*=sidebar] [class*=active], [class*=table-list] [class*=active], [aria-selected=true]")]
+        .map(el => (el.innerText || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      return active[0] || "";
+    });
+  }
+
+  async function expandDrawerAttachments() {
+    return page.evaluate((proofNames) => {
+      const d = document.querySelector(".ud__drawer__content__wrapper");
+      if (!d) return 0;
+      let clicked = 0;
+      for (const row of d.querySelectorAll(".base_record_card_field_editor_wrapper")) {
+        const name = (row.querySelector(".bitable-card-field-label__name")?.innerText || "").trim();
+        if (!["输入附件", "标准答案-附件", ...proofNames].includes(name)) continue;
+        const btn = [...row.querySelectorAll("button, a, span, div")].find(el => {
+          const t = (el.innerText || "").trim();
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && el.childElementCount <= 2 && /^(展开|更多|查看全部|\+\d+)$/.test(t);
+        });
+        if (btn) { btn.click(); clicked++; }
+      }
+      return clicked;
+    }, PROOF_FIELD_NAMES);
+  }
+
+  async function readDrawerDoneOptions() {
+    const info = await page.evaluate(() => {
+      const d = document.querySelector(".ud__drawer__content__wrapper");
+      if (!d) return null;
+      const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === "题目是否完成");
+      if (!row) return null;
+      row.scrollIntoView({ block: "center" });
+      const ed = row.querySelector(".bitable-card-edit-cell-editor-SingleSelect");
+      const lb = row.querySelector(".bitable-card-field-label__name");
+      if (!ed || !lb) return null;
+      const er = ed.getBoundingClientRect();
+      const lr = lb.getBoundingClientRect();
+      return { tx: Math.round(er.right - Math.min(24, er.width / 4)), ty: Math.round(er.top + er.height / 2), lx: Math.round(lr.left + lr.width / 2), ly: Math.round(lr.top + lr.height / 2) };
+    });
+    if (!info) return [];
+    await page.mouse.click(info.tx, info.ty);
+    await sleep(300);
+    const opts = await page.evaluate(() => {
+      const d = document.querySelector(".ud__drawer__content__wrapper");
+      const row = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")].find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === "题目是否完成");
+      return [...(row?.querySelectorAll(".b-select-option") || [])].map(o => (o.innerText || "").trim()).filter(Boolean);
+    });
+    await page.mouse.click(info.lx, info.ly);
+    await sleep(200);
+    return opts;
   }
 
   async function readDrawerRow() {
-    return page.evaluate(() => {
+    const expanded = await expandDrawerAttachments();
+    if (expanded > 0) await sleep(220);
+    return page.evaluate(({ proofNames, passNames }) => {
       const d = document.querySelector(".ud__drawer__content__wrapper");
       if (!d) return null;
       const getText = (row) => (row?.querySelector(".zone-container")?.innerText || row?.querySelector("input")?.value || "").trim();
       const getSelect = (row, name) => {
         if (!row) return "";
         const ed = row.querySelector(".bitable-card-edit-cell-editor-SingleSelect");
-        return ((ed ? ed.innerText : row.innerText.replace(name, "")) || "").trim().split("\n")[0].trim();
+        const val = ((ed ? ed.innerText : row.innerText.replace(name, "")) || "").trim().split("\n")[0].trim();
+        return val === "请选择选项" ? "" : val;
       };
       const rows = [...d.querySelectorAll(".base_record_card_field_editor_wrapper")];
       const byName = name => rows.find(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim() === name);
+      const fieldNames = rows.map(r => (r.querySelector(".bitable-card-field-label__name")?.innerText || "").trim()).filter(Boolean);
 
       const qRow = byName("题目ID");
       const fromRow = qRow ? (qRow.querySelector("input")?.value || qRow.innerText || "").replace("题目ID", "").trim() : "";
@@ -173,12 +266,46 @@ try {
       }
       const title = getText(byName("任务名称")).replace(/\s+/g, " ").trim();
       const done = getSelect(byName("题目是否完成"), "题目是否完成");
-      const passField = ["1226题目通过状态", "1226题目状态", "1226质检结果", "题目通过状态", "1226一次质检结果", "是否通过质检", "1219质检状态", "质检状态", "题目状态", "审核结果"].find(n => !!byName(n));
+      const passField = passNames.find(n => !!byName(n));
       const passStatus = passField ? getSelect(byName(passField), passField) : "";
       const acctRow = byName("飞书账号");
       const feishuAcct = acctRow ? getSelect(acctRow, "飞书账号") : "";
-      return { qid, title, done, passStatus, passField: passField || "", feishuAcct, found: true };
-    });
+      const protectedFields = {
+        "二级行业": getSelect(byName("二级行业"), "二级行业"),
+        "L1职业簇": getSelect(byName("L1职业簇"), "L1职业簇"),
+        "L2职业": getSelect(byName("L2职业"), "L2职业"),
+      };
+      const matchedProof = proofNames.filter(n => fieldNames.includes(n));
+      const proofFieldName = matchedProof.length === 1 ? matchedProof[0] : "";
+      const proofRow = proofFieldName ? byName(proofFieldName) : null;
+      const existingProofFiles = proofRow
+        ? [...proofRow.querySelectorAll(".attach-item-title")].map(e => (e.getAttribute("title") || e.innerText || "").trim()).filter(Boolean)
+        : [];
+      const refRow = byName("标准答案-附件");
+      const existingRefCount = refRow ? refRow.querySelectorAll(".attach-item-title").length : 0;
+      const inRow = byName("输入附件");
+      const existingInputFiles = inRow
+        ? [...inRow.querySelectorAll(".attach-item-title")].map(e => (e.getAttribute("title") || e.innerText || "").trim()).filter(Boolean)
+        : [];
+      const recordId = d.getAttribute("data-record-id") || d.querySelector("[data-record-id]")?.getAttribute("data-record-id") || "";
+      return {
+        qid,
+        recordId,
+        title,
+        done,
+        passStatus,
+        passField: passField || "",
+        feishuAcct,
+        protectedFields,
+        fieldNames,
+        proofFieldName,
+        proofColumnAmbiguous: matchedProof.length > 1 ? matchedProof : null,
+        existingProofFiles,
+        existingInputFiles,
+        existingRefCount,
+        found: true,
+      };
+    }, { proofNames: PROOF_FIELD_NAMES, passNames: PASS_FIELD_NAMES });
   }
 
   async function closeDrawerSafely() {
@@ -407,74 +534,139 @@ try {
     return snap;
   }
 
-  const targetUrl = cfg.target_url;
-  const locateMode = cfg.locate_mode || "drawer_scan";
-  const tableId = cfg.table_id || "";
+  const maxDrawerRows = Number(cfg.maxDrawerRows || 100);
+  const inspectedSchemaTables = new Set();
 
   for (const acc of (cfg.accounts || [])) {
-    const key = doneKey(acc);
-    if (cfg.resume && completedKeys.has(key)) {
-      console.log(`[SKIP] ${acc.real || acc.login}`);
-      continue;
-    }
     const loginName = acc.login || acc.real;
     const loginTitle = acc.title || "豆包账号";
-    console.log(`[SCAN] ${acc.real || loginName} -> ${loginName}(${loginTitle}) mode=${locateMode}`);
-    const sw = await ensureAccount(targetUrl, loginName, loginTitle);
-    const entry = { table_id: tableId, real: acc.real || loginName, login: loginName, title: loginTitle, sw, rows: [] };
-    if (!sw.ok) {
-      entry.err = sw.err || "SWITCH_FAILED";
-    } else if (locateMode === "search_jump") {
-      for (const qid of (acc.target_qids || [])) {
-        entry.rows.push(await searchJumpReadRow(qid));
+    const tables = Array.isArray(acc.tables) && acc.tables.length > 0
+      ? acc.tables
+      : [{ table_id: cfg.table_id || "", target_url: cfg.target_url, locate_mode: cfg.locate_mode || "drawer_scan", target_qids: acc.target_qids || [] }];
+    const pendingTables = tables.filter(t => !cfg.resume || !completedKeys.has(doneKey(acc, t.table_id)));
+    if (!pendingTables.length) {
+      console.log(`[SKIP] ${acc.real || loginName}`);
+      continue;
+    }
+
+    let sw = null;
+    for (let ti = 0; ti < pendingTables.length; ti++) {
+      const tbl = pendingTables[ti];
+      const tableId = tbl.table_id || cfg.table_id || "";
+      const targetUrl = tbl.target_url || cfg.target_url;
+      const locateMode = tbl.locate_mode || cfg.locate_mode || "drawer_scan";
+      const key = doneKey(acc, tableId);
+      console.log(`[SCAN] ${acc.real || loginName} -> ${loginName}(${loginTitle}) table=${tableId} mode=${locateMode}`);
+      if (ti === 0) {
+        sw = await ensureAccount(targetUrl, loginName, loginTitle);
+      } else if (sw?.ok) {
+        await page.goto(targetUrl);
+        await sleep(3800);
+        const checkId = await openAvatarMenuAndRead();
+        await page.keyboard.press("Escape");
+        await sleep(200);
+        if (checkId.name !== loginName || (loginTitle && checkId.title !== loginTitle)) {
+          sw = { ok: false, err: `session drift: got ${checkId.name}|${checkId.title}, want ${loginName}|${loginTitle}` };
+        }
       }
-      if (!entry.rows.some(r => r.found)) entry.err = "NO_ROWS";
-    } else {
-      const g = await largestCanvasRect();
-      let opened = false;
-      if (g) {
-        for (const dy of [48, 92, 118]) {
-          await page.mouse.click(g.x + 400, g.y + 500);
-          await sleep(220);
-          await page.mouse.click(g.x + 220, g.y + dy, { button: "right" });
-          for (let wi = 0; wi < 10; wi++) {
-            await sleep(120);
-            if (await page.evaluate(() => [...document.querySelectorAll("[role=menuitem], li, div")].some(el => (el.innerText || "").trim() === "查看详情" && el.getBoundingClientRect().width > 0))) {
-              await page.click('text="查看详情"');
-              for (let di = 0; di < 12; di++) {
-                await sleep(150);
-                if (await readDrawerRow()) { opened = true; break; }
+      const entry = {
+        profile_id: cfg.profile_id || "",
+        table_id: tableId,
+        real: acc.real || loginName,
+        login: loginName,
+        title: loginTitle,
+        sw,
+        access_status: "OK",
+        sidebar_table: "",
+        done_options: [],
+        rows: [],
+      };
+      if (!sw?.ok) {
+        entry.access_status = "SWITCH_FAILED";
+        entry.err = sw?.err || "SWITCH_FAILED";
+      } else {
+        const noPerm = await detectNoPermission();
+        if (noPerm) {
+          entry.access_status = "NO_PERMISSION";
+          entry.err = `NO_PERMISSION:${noPerm}`;
+        } else {
+          entry.sidebar_table = await readSidebarActiveTable();
+          if (locateMode === "search_jump") {
+            for (const qid of (tbl.target_qids || acc.target_qids || [])) {
+              entry.rows.push(await searchJumpReadRow(qid));
+            }
+            if (!entry.rows.some(r => r.found)) {
+              entry.access_status = "EMPTY_TABLE";
+              entry.err = "NO_ROWS";
+            }
+          } else {
+            const g = await largestCanvasRect();
+            let opened = false;
+            if (g) {
+              for (const dy of [48, 92, 118]) {
+                await page.mouse.click(g.x + 400, g.y + 500);
+                await sleep(220);
+                await page.mouse.click(g.x + 220, g.y + dy, { button: "right" });
+                for (let wi = 0; wi < 10; wi++) {
+                  await sleep(120);
+                  if (await page.evaluate(() => [...document.querySelectorAll("[role=menuitem], li, div")].some(el => (el.innerText || "").trim() === "查看详情" && el.getBoundingClientRect().width > 0))) {
+                    await page.click('text="查看详情"');
+                    for (let di = 0; di < 12; di++) {
+                      await sleep(150);
+                      if (await readDrawerRow()) { opened = true; break; }
+                    }
+                    break;
+                  }
+                }
+                if (opened) break;
               }
-              break;
+            }
+            if (!opened) {
+              const noPerm2 = await detectNoPermission();
+              if (noPerm2) {
+                entry.access_status = "NO_PERMISSION";
+                entry.err = `NO_PERMISSION:${noPerm2}`;
+              } else {
+                entry.access_status = "EMPTY_TABLE";
+                entry.err = "NO_ROWS";
+              }
+            } else {
+              for (let i = 0; i < 30; i++) {
+                const b = (await readDrawerRow())?.qid;
+                if (!(await clickHeaderNav("prev", b))) break;
+                if ((await readDrawerRow())?.qid === b) break;
+              }
+              if (cfg.inspectSchema && !inspectedSchemaTables.has(tableId)) {
+                entry.done_options = await readDrawerDoneOptions();
+                inspectedSchemaTables.add(tableId);
+              }
+              const seen = new Set();
+              let truncated = false;
+              for (let i = 0; i < maxDrawerRows; i++) {
+                const row = await readDrawerRow();
+                if (!row || !row.qid || seen.has(row.qid)) break;
+                seen.add(row.qid);
+                entry.rows.push(row);
+                const moved = await clickHeaderNav("next", row.qid);
+                if (!moved) break;
+                if (i === maxDrawerRows - 1) truncated = true;
+              }
+              if (truncated) {
+                entry.access_status = "TRUNCATED";
+                entry.err = `DRAWER_SCAN_TRUNCATED:${maxDrawerRows}`;
+              }
             }
           }
-          if (opened) break;
         }
       }
-      if (!opened) {
-        entry.err = "NO_ROWS";
-      } else {
-        for (let i = 0; i < 30; i++) {
-          const b = (await readDrawerRow())?.qid;
-          if (!(await clickHeaderNav("prev", b))) break;
-          if ((await readDrawerRow())?.qid === b) break;
-        }
-        const seen = new Set();
-        for (let i = 0; i < 60; i++) {
-          const row = await readDrawerRow();
-          if (!row || !row.qid || seen.has(row.qid)) break;
-          seen.add(row.qid);
-          entry.rows.push(row);
-          if (!(await clickHeaderNav("next", row.qid))) break;
-        }
-      }
+      const existingIdx = results.findIndex(r => doneKey(r) === key);
+      if (existingIdx >= 0) results[existingIdx] = entry;
+      else results.push(entry);
+      saveOut();
+      console.log(`[DONE] ${entry.real}|${tableId}: access=${entry.access_status} rows=${entry.rows.length} found=${entry.rows.filter(r => r.found !== false).length} err=${entry.err || ""}`);
     }
-    const existingIdx = results.findIndex(r => doneKey(r) === key);
-    if (existingIdx >= 0) results[existingIdx] = entry;
-    else results.push(entry);
-    saveOut();
-    console.log(`[DONE] ${entry.real}: rows=${entry.rows.length} found=${entry.rows.filter(r => r.found !== false).length} err=${entry.err || ""}`);
   }
+  // 退出时始终清理当前 TaskSpace，绝不遗留僵尸标签页
 } finally {
   await task.finish({ keep: [] });
 }
